@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import base64, contextlib, datetime, fcntl, hashlib, importlib.machinery, importlib.util, io, json, os, re, shutil
+import base64, contextlib, datetime, functools, fcntl, hashlib, importlib.machinery, importlib.util, io, json, os, re, shutil
 import subprocess, sys, tempfile, threading, time, unittest, urllib.parse, zlib
 from unittest.mock import patch
 
@@ -220,6 +220,7 @@ class FakeWorld:
         self.local_memory = {'availableMb': 64000, 'totalMb': 65536, 'swapFreeMb': 8000, 'swapTotalMb': 8192,
                              'pressure': 'none'}
         self.memory_reads = 0
+        self.cpu_wait = lambda: 0.0   # the share of the last minute in which work here waited for a CPU
         self.learned = {}       # this machine's learned cost per start class (read_learned_costs's answer)
         self.learned_reads = 0
         self.token_scopes = ['repo']
@@ -449,6 +450,17 @@ class Base(unittest.TestCase):
                                                     'windowDurationMins': 300}]
         with open(os.path.join(self.caches, name + '.json'), 'w') as f:
             json.dump({'usageLimits': {'checkedAt': checked, 'windows': win}}, f)
+
+    def frees_after(self, calls, *keys):
+        """The capacity commands `keys` say OK from the (calls+1)th command on: memory comes free mid-pass."""
+        real = self.w.run
+
+        def run(args):
+            out = real(args)
+            if len(self.w.ran) == calls:
+                self.w.capacity.update({k: (0, 'available=5000MB swapfree=4000MB\nOK\n') for k in keys})
+            return out
+        return patch.object(self.w, 'run', run)
 
     def item(self, iid, kind='writer', priority=0, mtime=None, folder=None, **extra):
         brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
@@ -4134,17 +4146,6 @@ class ItemCapacity(Base):
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.w.ran[-1], ['cap', '3072'])
 
-    def frees_after(self, calls, *keys):
-        """The capacity commands `keys` say OK from the (calls+1)th command on: memory comes free mid-pass."""
-        real = self.w.run
-
-        def run(args):
-            out = real(args)
-            if len(self.w.ran) == calls:
-                self.w.capacity.update({k: (0, 'available=5000MB swapfree=4000MB\nOK\n') for k in keys})
-            return out
-        return patch.object(self.w, 'run', run)
-
     def test_a_later_item_asking_as_much_never_takes_memory_an_earlier_one_was_refused(self):
         # #2695, one pass: priority 100 (3072 MB) and 99 (1536 MB) refused NOT OK, then memory came free and the
         # priority 30 writer (3072 MB) took the slot 11 s later
@@ -7502,8 +7503,25 @@ MUTATIONS = {
         "if (age is not None and age < settle) or live(rec):", "if age is not None and age < settle:",
         'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
     'memory: only settled starts are left to the kit': (
-        "age is not None and age >= settle", "True",
+        "at is not None and taken - at >= settle", "True",
         'Memory.test_local_gate_covers_only_settled_children_of_any_provider'),
+    'memory: a kept reading is only for a short time': (
+        "if rec is None or not 0 <= self.reading_age(rec) <= READING_MAX_AGE_S or self.stale_reading(name, rec['reading']):",
+        "if rec is None:",
+        'Memory.test_a_slow_machine_is_placed_by_its_last_good_reading_only_while_that_is_fresh'),
+    'memory: a kept reading does not hold what started just before it': (
+        "taken = min(taken, r['sampledAt'] / 1000)", "pass",
+        'Memory.test_a_kept_reading_does_not_yet_hold_a_child_that_started_just_before_it'),
+    'memory: a slow machine is asked again later in the pass': (
+        "if light and not self.ask_later(name):", "if light:",
+        'Memory.test_a_slow_answer_is_asked_again_at_once_and_later_in_the_pass'),
+    'memory: an item that starts elsewhere keeps none here': (
+        "                self.drop_bars(it)\n                got = self.start(it, name, account,",
+        "                got = self.start(it, name, account,",
+        'Memory.test_an_item_that_starts_elsewhere_keeps_no_memory_here'),
+    'a machine short of CPU comes last': (
+        "            ranked.sort(key=lambda x: self.cpu_busy(x[2]))", "            pass",
+        'Memory.test_work_goes_first_to_a_machine_with_cpu_left'),
     'memory: only a local kit of tier full covers settled children': (
         "r.get('kitTier') == 'full' and cap.get", "cap.get",
         'Memory.test_local_gate_covers_only_settled_children_of_any_provider'),
@@ -8643,6 +8661,7 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
         self.assertTrue(any('north memory unreadable (no answer in 3 seconds)' in l for l in self.log_lines()))
+        self.assertEqual(self.w.api.mem_asked, [['env-north']] * 2)      # once more at once
         self.w.api.mem = {'env-north': {'availableMb': 6000, 'pressure': 'none', 'readMs': 400}}
         self.run_filler()
         self.assertEqual(self.machine_of('w1'), 'north')
@@ -8667,6 +8686,112 @@ class Memory(Base):
         with open(path) as f:
             kept = [json.loads(l)['ms']['north'] for l in f]
         self.assertEqual(kept, list(range(6 - len(kept), 6)))    # the older passes went, the newest stay in order
+
+    def slow_then(self, *answers):
+        """The linked machine's answers in order; the last one repeats."""
+        left, ask = list(answers), functools.partial(FakeApi.memory, self.w.api)
+
+        def memory(parent, envs):
+            self.w.api.mem = {'env-north': left.pop(0) if len(left) > 1 else left[0]}
+            return ask(parent, envs)
+        self.w.api.memory = memory
+
+    def test_a_slow_answer_is_asked_again_at_once_and_later_in_the_pass(self):
+        slow, good = {'error': 'no answer in 3s'}, {'availableMb': 6000, 'pressure': 'none'}
+        self.item('w1', machines=['north'])
+        self.slow_then(slow, good)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        # both first asks fail; a start here takes time, and the next item finds the machine again
+        clock = [NOW + datetime.timedelta(minutes=5)]
+        self.w.now = lambda: clock[0]
+        start = self.w.api.start
+
+        def slow_start(body):
+            clock[0] += datetime.timedelta(seconds=sf.READ_AGAIN_S)
+            return start(body)
+        self.w.api.start = slow_start
+        self.w.api.mem_asked.clear()
+        self.slow_then(slow, slow, good)
+        self.item('w2', priority=9)
+        self.item('w3', priority=1, machines=['north'])
+        self.run_filler()
+        self.assertEqual((self.machine_of('w2'), self.machine_of('w3')), ('local', 'north'))
+        self.assertEqual(len(self.w.api.mem_asked), 3)
+
+    def test_a_slow_machine_is_placed_by_its_last_good_reading_only_while_that_is_fresh(self):
+        path = os.path.join(self.state, 'readings.json')
+        clock = [NOW]
+        self.w.now = lambda: clock[0]
+        self.w.api.mem['env-north'].update(availableMb=9000, sampledAt=int(NOW.timestamp() * 1000), capacityTier='full')
+        self.item('w1', machines=['north'])
+        self.run_filler()
+        self.w.api.mem = {'env-north': {'error': 'no answer in 3s'}}
+        self.item('w2', machines=['north'])
+        clock[0] = NOW + datetime.timedelta(seconds=100)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+        with open(path) as f:
+            kept = f.read()
+        clock[0] = NOW + datetime.timedelta(seconds=121)
+        self.item('w3', machines=['north'])
+        self.run_filler()                                        # too old: nothing starts on it
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('last good reading 121 s ago (9000 MB available)', out.getvalue())
+        self.assertIn('starts no writer now: north memory unreadable (no answer in 3s)', out.getvalue())
+        self.assertIn('1 of 1 queued items may run there', out.getvalue())
+        clock[0] = NOW + datetime.timedelta(seconds=100)
+        for broken in (None, '', kept[:40], '[]', '{"north": 3}', '{"north": {"at": "x", "reading": {}}}'):
+            with self.subTest(broken):
+                if broken is None:
+                    os.remove(path)
+                else:
+                    self.write(path, broken)
+                self.run_filler()
+                self.assertEqual(self.started_ids(), ['w1', 'w2'])
+
+    def test_a_kept_reading_does_not_yet_hold_a_child_that_started_just_before_it(self):
+        r = self.w.api.mem['env-north']
+        r.update(capacityTier='full', sampledAt=int(NOW.timestamp() * 1000))
+        self.old_record('a', 130, task='a', machine='north')
+        self.w.api.live.append({'taskId': 'a', 'status': 'running', 'live': True})
+        f = sf.Filler(self.cfg, self.w)
+        f.read_pending(f.children())
+        self.assertEqual(f.pending_mb('north'), 0)
+        r['sampledAt'] -= 60_000                                 # 70 s after its start: not all of it is in there
+        f = sf.Filler(self.cfg, self.w)
+        f.read_pending(f.children())
+        self.assertEqual(f.pending_mb('north'), 1536)
+
+    def test_work_goes_first_to_a_machine_with_cpu_left(self):
+        self.w.cpu_wait = lambda: 48.0                           # local has more memory, but no CPU to spare
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
+        self.w.api.mem['env-north']['cpuPercent'] = 97           # both busy: memory ranks them, as before
+        self.item('w2')
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertEqual(out.getvalue().count('short of CPU'), 2)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w2'), 'local')
+
+    def test_the_cpu_wait_is_the_last_minutes_some_line(self):
+        psi = self.write('proc/pressure/cpu', 'some avg10=63.00 avg60=47.59 avg300=46.48 total=1\n'
+                         'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n')
+        self.assertEqual(sf.read_cpu_wait(psi), 47.59)
+        self.assertIsNone(sf.read_cpu_wait(self.write('proc/pressure/cpu', 'odd\n')))
+        self.assertIsNone(sf.read_cpu_wait(psi + '.gone'))
+
+    def test_an_item_that_starts_elsewhere_keeps_no_memory_here(self):
+        self.cfg['machines']['local']['capacity'] = {'writer': {'command': ['cap', '1536'], 'mbArg': True}}
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.item('w1', priority=9)                              # refused here, starts on north
+        self.item('w2', priority=1, machines=['local'])
+        with self.frees_after(1, ('cap', '1536')):
+            self.run_filler()
+        self.assertEqual((self.machine_of('w1'), self.machine_of('w2')), ('north', 'local'))
 
     def test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count(self):
         self.w.local_memory['availableMb'] = 2000
@@ -9009,7 +9134,11 @@ class Memory(Base):
         self.assertTrue(any('local runs linux; the item needs macos' in l for l in lines))
         self.assertTrue(any('north does not say its system (no "os:" label in its facts); the item needs macos' in l
                             for l in lines))
-        self.w.api.mem['env-north']['labels'] = ['os:macos']
+        self.w.api.mem['env-north'] = {'error': 'no answer in 3s'}      # not read: its system is not the reason
+        self.run_filler()
+        self.assertTrue(any('waiting l1:' in l and 'north memory unreadable (no answer in 3s)' in l
+                            and 'does not say its system' not in l for l in self.log_lines()))
+        self.w.api.mem['env-north'] = {'availableMb': 6000, 'pressure': 'none', 'labels': ['os:macos']}
         self.run_filler()
         self.assertEqual(self.machine_of('m1'), 'north')
         self.assertFalse(os.path.exists(os.path.join(self.q, 'started', 'l1.json')))   # north says macos
@@ -9300,6 +9429,12 @@ class Memory(Base):
         self.assertIn('local: 1 agents, 1 writers live (T3), no count cap', out.getvalue())
         self.assertIn('memory 8000 MB available, 1536 MB pending, 1024 MB kept free, pressure none', out.getvalue())
         self.assertIn('north: 0 agents', out.getvalue())
+        self.assertIn('a writer fits', out.getvalue().splitlines()[0])
+        self.cfg['machines']['local']['capacity'] = {'writer': {'command': ['cap', '1536'], 'mbArg': True}}
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('starts no writer now: local capacity NOT OK (cap 1536)', out.getvalue().splitlines()[0])
 
     def test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level(self):
         mi = self.write('proc/meminfo', 'MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n'

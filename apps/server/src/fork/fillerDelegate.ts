@@ -43,6 +43,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { remoteTarget } from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
@@ -758,6 +759,8 @@ export interface MachineMemory {
   /** Placement facts plus the linked system from platform.os when the facts omit it. */
   readonly labels?: ReadonlyArray<string>;
   readonly sampledAt?: number;
+  /** That machine's CPU use now in whole percent, when it says: the filler gives work to a calm machine first. */
+  readonly cpuPercent?: number;
   /**
    * That machine's learned memory cost per agent start, by capacity kind (its `agentCostMb`): whole numbers above 0 only. Left out when it gives none (no kit there, an older T3).
    */
@@ -832,6 +835,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
     labels.push(os === "darwin" ? "os:macos" : `os:${os}`);
   }
   const sampledAt = count(host?.sampledAt);
+  const cpuPercent = count(machine?.cpuUsedPercent);
   const fileCacheMb = count(content.fileCacheMb);
   const disks = Array.isArray(host?.disks) ? host.disks : [];
   const diskFreeMb = Object.fromEntries(
@@ -858,6 +862,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
     ...(typeof pressure === "string" ? { pressure } : {}),
     ...(labels.length > 0 || Array.isArray(facts) ? { labels } : {}),
     ...(sampledAt === undefined ? {} : { sampledAt }),
+    ...(cpuPercent === undefined ? {} : { cpuPercent }),
     ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
     ...capacityTier,
     ...(Object.keys(diskFreeMb).length === 0 ? {} : { diskFreeMb }),
@@ -884,7 +889,7 @@ const handleMemory = Effect.fn("FillerDelegate.handleMemory")(function* (
   }
   const parent = yield* world.parent(threadId.value);
   if (parent === null) return json(404, { state: "refused", code: "parent_missing" });
-  const read = (environment: string) => timedMemoryRead(readMemory)(parent, environment);
+  const read = timedMemoryRead(readMemory);
   const machines = yield* Effect.forEach(environments, read, { concurrency: "unbounded" });
   return json(200, { machines });
 });
@@ -1382,13 +1387,13 @@ const makeWorld = (
   pause: Effect.sleep(Duration.seconds(2)),
 });
 
-type MemoryReader = (parent: FillerParent, environment: string) => Effect.Effect<MachineMemory>;
+type MemoryReader = (environment: string) => Effect.Effect<MachineMemory>;
 
 /** A reader whose answer carries how long it took (`readMs`), so the filler can measure its links. */
 export const timedMemoryRead =
   (read: MemoryReader): MemoryReader =>
-  (parent, environment) =>
-    read(parent, environment).pipe(
+  (environment) =>
+    read(environment).pipe(
       Effect.timed,
       Effect.map(([took, machine]) => ({
         ...machine,
@@ -1396,34 +1401,54 @@ export const timedMemoryRead =
       })),
     );
 
-/** A linked machine's memory through this server's own `t3_environment_read`, which forwards over the link. */
-const readMemory: MemoryReader = Effect.fn("readMemory")(function* (
-  parent: FillerParent,
-  environment: string,
-) {
-  const mcp = server;
-  if (mcp === undefined) {
-    return { environmentId: environment, error: "this server's MCP tools are not ready yet" };
-  }
-  const scope = yield* parentScope(parent);
-  return yield* mcp
-    .callTool({ name: "t3_environment_read", arguments: { environmentId: environment } })
-    .pipe(
-      Effect.map((result) => memoryOf(environment, result)),
-      Effect.timeoutOption(MEMORY_READ_TIMEOUT),
-      Effect.map(
-        Option.getOrElse((): MachineMemory => ({
-          environmentId: environment,
-          error: `no answer in ${Duration.format(MEMORY_READ_TIMEOUT)}`,
-        })),
-      ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-      Effect.provideService(McpSchema.McpServerClient, serverClient),
-      Effect.catchCause(() =>
-        Effect.succeed<MachineMemory>({ environmentId: environment, error: "the read failed" }),
-      ),
-    );
-});
+/**
+ * A linked machine's memory: its `t3_environment_read`, asked over the link as read-only. Not through this server's own
+ * tool, which loads the whole parent thread again for each machine (about 1 s each on a busy server, issue 3004).
+ */
+const readMemory = (peers: PeerMcpClient.PeerMcpClient["Service"]): MemoryReader =>
+  Effect.fn("readMemory")(function* (environment: string) {
+    return yield* peers
+      .call({
+        environmentId: EnvironmentId.make(environment),
+        tool: "t3_environment_read",
+        arguments: {},
+        limits: McpInvocationContext.clientModeCeiling(undefined),
+        success: Schema.Unknown,
+      })
+      .pipe(
+        Effect.map((answer) => memoryOf(environment, { content: [], structuredContent: answer })),
+        Effect.catch((failure) =>
+          Effect.succeed<MachineMemory>({
+            environmentId: environment,
+            error: (failure.message || "no answer").slice(0, 300),
+          }),
+        ),
+        Effect.timeoutOption(MEMORY_READ_TIMEOUT),
+        Effect.map(
+          Option.getOrElse((): MachineMemory => ({
+            environmentId: environment,
+            error: `no answer in ${Duration.format(MEMORY_READ_TIMEOUT)}`,
+          })),
+        ),
+        Effect.catchCause(() =>
+          Effect.succeed<MachineMemory>({ environmentId: environment, error: "the read failed" }),
+        ),
+      );
+  });
+
+/**
+ * The links as the memory reads use them: what a call says about its link is written beside the answer, not before it.
+ * The write waits its turn at the database (0.6 s, up to 1.2 s on a busy server), which cost a machine that had already
+ * answered its 3 s (issue 3004).
+ */
+export const layerMemoryLinks = Layer.effect(
+  PeerLinks.PeerLinks,
+  Effect.map(PeerLinks.PeerLinks, (links) => ({
+    ...links,
+    recordOutcome: (environment, outcome) =>
+      links.recordOutcome(environment, outcome).pipe(Effect.forkDetach, Effect.asVoid),
+  })),
+);
 
 /** The routes, given the receipt store and the gate (tests give fakes). */
 export const layerRoutes = Layer.unwrap(
@@ -1433,6 +1458,7 @@ export const layerRoutes = Layer.unwrap(
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
     const links = yield* PeerLinks.PeerLinks;
+    const peers = yield* PeerMcpClient.PeerMcpClient;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const config = yield* ServerConfig;
     const path = yield* Path.Path;
@@ -1503,7 +1529,7 @@ export const layerRoutes = Layer.unwrap(
       HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
       HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
-      HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory)),
+      HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory(peers))),
       HttpRouter.add("POST", FILLER_ROOM_PATH, handleRoom(auth, world, threads, askRoom)),
       guardApprovals,
     );
@@ -1518,6 +1544,7 @@ export const layer = layerRoutes.pipe(
       SlotGate.layer,
       CommandReceiptStore.layerFromApplicationReceipts,
       ProjectionStore.layer,
+      PeerMcpClient.layer.pipe(Layer.provide(layerMemoryLinks)),
     ),
   ),
 );

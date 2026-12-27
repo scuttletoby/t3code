@@ -5,6 +5,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  EnvironmentId,
   CommandId,
   EventId,
   MessageId,
@@ -67,6 +68,7 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -537,6 +539,18 @@ const layerStore = (store: Store) =>
             ),
       ),
     }),
+    Layer.mock(PeerMcpClient.PeerMcpClient)({
+      call: (input) =>
+        Effect.suspend(() => {
+          (store.memoryAsked ??= []).push(input.environmentId);
+          const answer = store.memory?.[input.environmentId];
+          return answer === undefined
+            ? Effect.fail(
+                new OrchestratorMcpFailure({ code: "orchestration_error", message: "unreachable" }),
+              )
+            : Effect.succeed(answer as never);
+        }),
+    }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getRecoveryThreadIds: () => Effect.succeed([parentId]),
     }),
@@ -582,15 +596,7 @@ const layerGate = (store: Store) =>
  */
 const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
   callTool: Effect.fnUntraced(function* (request) {
-    if (request.name !== "t3_environment_read") yield* store.during ?? Effect.void;
-    if (request.name === "t3_environment_read") {
-      const environment = String(request.arguments.environmentId);
-      (store.memoryAsked ??= []).push(environment);
-      const answer = store.memory?.[environment];
-      return answer === undefined
-        ? ({ isError: true, content: [{ type: "text", text: "unreachable" }] } as never)
-        : ({ content: [], structuredContent: answer } as never);
-    }
+    yield* store.during ?? Effect.void;
     store.calls.push(request.arguments);
     if (request.name === "t3_thread_send") {
       return { content: [], structuredContent: { taskId: "task-continued" } } as never;
@@ -792,18 +798,44 @@ describe("a machine's memory from its t3_environment_read answer", () => {
     ).toEqual({ environmentId: "e", error: "capability_denied" });
   });
 
+  it.effect("does not wait for the write that says the link answered", () =>
+    Effect.gen(function* () {
+      const written: Array<string | null> = [];
+      const turn = yield* Deferred.make<void>();
+      const links = yield* PeerLinks.PeerLinks.pipe(
+        Effect.provide(
+          FillerDelegate.layerMemoryLinks.pipe(
+            Layer.provide(
+              Layer.mock(PeerLinks.PeerLinks)({
+                recordOutcome: (_, outcome) =>
+                  Deferred.await(turn).pipe(
+                    Effect.andThen(Effect.sync(() => void written.push(outcome.error))),
+                  ),
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* links.recordOutcome(EnvironmentId.make("e"), { error: null });
+      expect(written).toEqual([]);
+      yield* Deferred.succeed(turn, undefined);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      expect(written).toEqual([null]);
+    }),
+  );
+
   it.effect("carries how long the read over the link took, a failed read too", () =>
     Effect.gen(function* () {
       const slow = (ms: number, machine: FillerDelegate.MachineMemory) =>
         Effect.as(Effect.sleep(Duration.millis(ms)), machine);
-      const read = FillerDelegate.timedMemoryRead((_parent, environment) =>
+      const read = FillerDelegate.timedMemoryRead((environment) =>
         environment === "e"
           ? slow(1250, { environmentId: "e", availableMb: 6000 })
           : slow(3000, { environmentId: environment, error: "no answer in 3 seconds" }),
       );
-      const parent = {} as FillerDelegate.FillerParent;
       const both = yield* Effect.forkChild(
-        Effect.all([read(parent, "e"), read(parent, "far")], { concurrency: "unbounded" }),
+        Effect.all([read("e"), read("far")], { concurrency: "unbounded" }),
       );
       yield* TestClock.adjust(Duration.seconds(3));
       expect(yield* Fiber.join(both)).toEqual([
@@ -1369,7 +1401,12 @@ describe("the slot filler routes in the server's router", () => {
           calls: [],
           memory: {
             "env-mac": {
-              machine: { pressure: { memory: "none" }, memoryAvailableGb: 6.2, memoryTotalGb: 8 },
+              machine: {
+                pressure: { memory: "none" },
+                memoryAvailableGb: 6.2,
+                memoryTotalGb: 8,
+                cpuUsedPercent: 71,
+              },
               hostResources: {
                 sampledAt: 1700000000000,
                 disks: [
@@ -1398,6 +1435,7 @@ describe("the slot filler routes in the server's router", () => {
               pressure: "none",
               labels: ["os:macos", "github-scope:workflow"],
               sampledAt: 1700000000000,
+              cpuPercent: 71,
               diskFreeMb: { "/": 9, "/work": 0 },
               readMs: expect.any(Number),
             },
@@ -1796,6 +1834,7 @@ describe("a slot filler start on the real orchestrator", () => {
           },
         }),
         Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.mock(PeerMcpClient.PeerMcpClient)({}),
         Layer.succeed(ProjectionStore.ProjectionStoreV2, yield* ProjectionStore.ProjectionStoreV2),
         Layer.succeed(
           CommandReceiptStore.CommandReceiptStoreV2,
