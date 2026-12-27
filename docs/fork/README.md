@@ -423,17 +423,34 @@ hash matches. Stop if your computer reports malware or damage, or your administr
   reports `NotSigned`. When you run the installer,
   [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
   may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
-- **Mac with Apple silicon** — Choose `-arm64.dmg`. Check with `shasum -a 256 filename.dmg`.
-  Open the disk image, drag **T3 Code (Beta)** to Applications and open it there. The fork uses its own
-  signature. If Apple can't verify the developer, try opening it once, then use
-  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445)
-  and confirm **Open**.
+- **Mac with Apple silicon** — Choose `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
+  by a space, drag the downloaded disk image into Terminal and press Return. After checking the
+  hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
+  and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
+  The disk image is unsigned and the app uses a self-signed certificate.
+  macOS may say **“T3 Code (Beta)” Not Opened**
+  because Apple could not verify the app is free of malware. For that warning only, if you
+  trust the download, choose **Done**. Within about an hour, go to
+  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
+  for **T3 Code (Beta)** and confirm when prompted.
 - **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
   then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
   for updates.
 
 There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
 blockmaps, YAML files and Mac updater ZIP.
+
+### Trying the fork on a Mac
+
+Both desktop builds share a profile and allow only one running copy per macOS account,
+even with separate `T3CODE_HOME` folders. Opening a second copy can bring the first window
+forward. For an isolated trial, use a separate macOS account and copy the app to a folder
+in that account's home. Open the copy from there.
+
+The Mac app includes its own server. You can open it and
+[connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
+Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
+the Mac's Welcome page.
 
 ### First start
 
@@ -497,9 +514,12 @@ sign-in or its managed tunnel. Keep the host awake and set up your provider on t
    on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
    behind a firewall and don't forward its port from the internet.
 2. In a second terminal in that folder, run `./t3 pair` or `.\t3.exe pair`. In the Mac app, choose
-   **Settings → Environments → Add environment → Remote link** and use the server's reachable
-   private address and pairing code. Use a fresh code for each device. The default code gives
-   broad access, including terminal and file access, and expires in five minutes.
+   **Settings → Environments → Add environment → Remote link**. Paste the entire **Pairing URL**
+   into **Host** to fill both fields. If entering them separately, keep the address prefix
+   (including `http://` when shown) and port. A bare host and port can make the app try HTTPS
+   on an HTTP server. Choose **Add environment** and check for **Connected** in **List**.
+   Keep the URL private. Use a fresh code for each device. The default code gives broad access,
+   including terminal and file access, and expires in five minutes.
 3. For an [unattended host](../user/background-service.md#platform-support), stop the foreground
    server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
    systemd user services and lingering to stay up after logout. On Windows, `up --lan` sets up
