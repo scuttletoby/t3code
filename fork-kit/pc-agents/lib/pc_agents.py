@@ -1173,10 +1173,10 @@ def home_problem(c):
 
 
 def give_way(c):
-    """Caps T3's unit and every as-agent unit to giveWay's cpuQuota while the PC's people use it (or nobody can tell),
-    and gives them the machine file's cpuQuota back when it is free, or when giveWay is off again. The running units'
-    control groups only: systemd's own setting stays the kit's file (a drop-in would fail the walls), and a cap never
-    pauses or stops anything. Returns why it could not, or None."""
+    """Caps T3's unit and every as-agent unit to giveWay's cpuQuota while the PC's people use it, for the moment after
+    (settling) and while nobody can tell, and gives them the machine file's cpuQuota back when it is free, or when
+    giveWay is off again. The running units' control groups only: systemd's own setting stays the kit's file (a drop-in
+    would fail the walls), and a cap never pauses or stops anything. Returns why it could not, or None."""
     record, off = ROOT + IN_USE, not c['giveWay']
     if off and not os.path.exists(record):
         return None

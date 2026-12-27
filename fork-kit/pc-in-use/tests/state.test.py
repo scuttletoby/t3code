@@ -64,40 +64,99 @@ class State(unittest.TestCase):
                 self.assertIsNone(rec['why'])
                 self.assertEqual(rec['state'], state)
                 if state == 'free':
+                    self.assertEqual(self.state(), p.SETTLING)
                     self.report(r, 'free', 120)
                 self.assertEqual(self.state(), state)
 
     def test_locked_free_must_settle_and_a_game_restarts_the_wait(self):
         r = self.receiver()
-        for attempt in range(2):
+        for _ in range(2):
+            r.line(self.line('in use', why='GameProcess'))
             for _ in range(8):
                 r.line(self.line('free', why='Locked'))
-                self.assertEqual(self.state(), p.IN_USE)
+                self.assertEqual(self.state(), p.SETTLING)
                 self.c.tick(15)
-            if attempt == 0:
-                r.line(self.line('in use', why='GameProcess'))
         r.line(self.line('free', why='Locked'))
         with open(self.path) as f:
             rec = json.load(f)
         self.assertEqual(p.meaning(rec, self.c.wall, self.c.boot, self.c.id), (p.FREE, 'Locked'))
 
-    def test_free_only_after_the_settle_time_without_a_gap(self):
+    def test_free_at_once_but_for_the_settle_time_after_a_real_use(self):
         r = self.receiver()
-        self.report(r, 'free', 105)
-        self.assertEqual(self.state(), p.IN_USE)
+        for state in ('free', 'unknown', 'free'):              # nothing was open: no wait
+            self.report(r, state)
+            self.assertEqual(self.state(), state)
+        for _ in range(2):                                     # a restart of the game does not flip it back
+            self.report(r, 'in use')
+            self.assertEqual(self.state(), p.IN_USE)
+            self.report(r, 'free', 105)
+            self.assertEqual(self.state(), p.SETTLING)
+        self.report(r, 'unknown')                              # nor does a moment without an answer end the wait
+        self.report(r, 'free')
+        self.assertEqual(self.state(), p.SETTLING)
         self.report(r, 'free', 15)
         self.assertEqual(self.state(), p.FREE)
-        self.report(r, 'in use')                 # at once, and a restart of the game does not flip it back
-        self.assertEqual(self.state(), p.IN_USE)
-        self.report(r, 'free', 90)
+
+    def test_a_new_connection_is_no_use_and_hides_none(self):
+        breaks = {
+            'the reporter ended': lambda r: r.end(),
+            'the receiver was killed': lambda r: None,
+            'the link was gone for longer than a record holds': lambda r: self.c.tick(75),
+            'the receiver\'s machine started again': lambda r: (setattr(self.c, 'id', self.c.id + '+'),
+                                                                setattr(self.c, 'boot', 20.0)),
+        }
+        for what, broke in breaks.items():
+            with self.subTest(what):
+                r = self.receiver()
+                self.report(r, 'free', 150)
+                broke(r)
+                r = self.receiver()
+                self.report(r, 'free')
+                self.assertEqual(self.state(), p.FREE)
+                self.report(r, 'in use')
+                broke(r)
+                r = self.receiver()
+                self.report(r, 'free', 30)
+                self.assertEqual(self.state(), p.SETTLING)
+                self.report(r, 'free', 90)
+                self.assertEqual(self.state(), p.FREE)
+
+    def test_a_late_in_use_still_starts_the_wait(self):
+        r = self.receiver()
+        self.report(r, 'free')
+        self.c.lag = 30
+        r.line(self.line('in use'))
+        self.assertEqual(self.state(), p.UNKNOWN)              # it says nothing of now
+        self.c.lag = 0
+        self.report(r, 'free')
+        self.assertEqual(self.state(), p.SETTLING)
+
+    def test_records_of_before_used_at_and_readers_that_know_only_free_since(self):
+        def old(**more):
+            with open(self.path, 'w') as f:
+                json.dump({'v': 1, 'state': 'free', 'why': None, 'wall': self.c.wall, 'boot': self.c.boot,
+                           'bootId': self.c.id, 'freeSince': None, 'settle': 120, 'stale': 60, 'connection': 'old', **more}, f)
+        # what the record says to a new reader, and once a new receiver takes over from it
+        for more, says, then in ((dict(freeSince=self.c.boot - 30), p.SETTLING, p.SETTLING),
+                                 (dict(freeSince=self.c.boot - 130), p.FREE, p.FREE),
+                                 (dict(state='in use'), p.IN_USE, p.SETTLING), (dict(state='unknown'), p.UNKNOWN, p.FREE),
+                                 ({}, p.UNKNOWN, p.FREE), (dict(freeSince=self.c.boot + 9), p.UNKNOWN, p.SETTLING)):
+            with self.subTest(more):
+                old(**more)
+                self.assertEqual(self.state(), says)
+                self.report(self.receiver(), 'free')
+                self.assertEqual(self.state(), then)
+
+        def free_for():             # an old reader says free from 120 s on, in use before
+            with open(self.path) as f:
+                return self.c.boot - json.load(f)['freeSince']
+        os.unlink(self.path)
+        r = self.receiver()
+        self.report(r, 'free')
+        self.assertGreaterEqual(free_for(), 120)
         self.report(r, 'in use')
-        self.report(r, 'free', 105)
-        self.assertEqual(self.state(), p.IN_USE)
         self.report(r, 'free', 15)
-        self.assertEqual(self.state(), p.FREE)
-        self.c.tick(61)                          # a gap in the reports starts the wait again
-        self.report(r, 'free', 15)
-        self.assertEqual(self.state(), p.IN_USE)
+        self.assertEqual(free_for(), 15)
 
     def test_whatever_nobody_can_tell_is_unknown(self):
         self.assertEqual(self.state(), p.UNKNOWN)            # no report yet
@@ -120,7 +179,8 @@ class State(unittest.TestCase):
             'this machine started again': lambda: setattr(self.c, 'id', 'boot-2'),
             'a report from later than now': lambda: record(boot=self.c.boot + 100),
             'an empty record': lambda: open(self.path, 'w').close(),
-            'a record of another shape': lambda: record(freeSince=None),
+            'a record of another shape': lambda: record(usedAt='x'),
+            'a use from later than its report': lambda: record(usedAt=self.c.boot + 9),
             'a later version': lambda: record(v=2),
             'a line that is no report': lambda: r.line('{"v": 1, "state": "off", "up": 5}'),
             'half a line': lambda: r.line('{"v": 1, "sta'),
@@ -152,9 +212,9 @@ class State(unittest.TestCase):
         self.assertFalse(old.line(self.line('free')))         # a half-open link that wakes up again
         old.end()
         self.assertEqual(self.state(), p.IN_USE)
-        os.unlink(self.path)                                   # removed by hand: written again
-        self.report(new, 'in use')
-        self.assertEqual(self.state(), p.IN_USE)
+        os.unlink(self.path)                                   # removed by hand: written again, with what it knew
+        self.report(new, 'free')
+        self.assertEqual(self.state(), p.SETTLING)
 
     def test_the_command_from_a_pipe_to_its_exit_codes(self):
         def state():
@@ -172,6 +232,7 @@ class State(unittest.TestCase):
                 self.assertEqual(got, want)
             began = int(time.monotonic() * 1000)
             say(b'in use', (3, 'in use'))
+            say(b'free', (5, 'settling'))
             say(b'free', (0, 'free'))
             c.kill()                                            # no goodbye: the record goes old, nothing else says so
         with open(self.path) as f:
@@ -185,7 +246,7 @@ class State(unittest.TestCase):
     def test_the_end_of_the_connection_is_written_and_told(self):
         told = []
         p.receive(io.BytesIO((self.line('free') + '\n\n').encode()), self.receiver(), lambda: told.append(self.state()))
-        self.assertEqual(told, [p.IN_USE, p.UNKNOWN])
+        self.assertEqual(told, [p.FREE, p.UNKNOWN])
 
 
 if __name__ == '__main__':

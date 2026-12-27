@@ -1317,12 +1317,15 @@ def load_config(path):
             raise ConfigError(f'config {path}: "hosts.{host}" takes "maxAgents" and "maxWriters", whole numbers, 0 '
                               'or more, and "inUse"')
         use = caps.get('inUse')
-        if 'inUse' in caps and not (isinstance(use, dict) and set(use) <= {'file', 'lightAgents'}
+        if 'inUse' in caps and not (isinstance(use, dict) and set(use) <= {'file', 'lightAgents', 'alsoStartWhen'}
                                     and isinstance(use.get('file'), str) and os.path.isabs(expand(use['file']))
-                                    and isinstance(use.get('lightAgents', False), bool)):
+                                    and isinstance(use.get('lightAgents', False), bool)
+                                    and isinstance(use.get('alsoStartWhen', []), list)
+                                    and all(x in (pc_in_use.SETTLING, pc_in_use.UNKNOWN)
+                                            for x in use.get('alsoStartWhen', []))):
             raise ConfigError(f'config {path}: "hosts.{host}.inUse" must be {{"file": "<absolute path>", '
-                              '"lightAgents": true or false}}: the record `pc-in-use receive` keeps for that computer '
-                              '(fork-kit/pc-in-use)')
+                              '"lightAgents": true or false, "alsoStartWhen": a list of "settling" and "unknown"}}: '
+                              'the record `pc-in-use receive` keeps for that computer (fork-kit/pc-in-use)')
     wake = c.get('wake')
     if wake is not None:
         files = wake.get('files', []) if isinstance(wake, dict) else None
@@ -4697,16 +4700,18 @@ class Filler:
 
     def pc_refuses(self, name, it):
         """Why the machine's computer takes no start of this item now, or None: its people play a game or use a
-        full-screen program, or nobody can tell (unknown counts as in use). A light agent (no writer, no capacityMb
-        above a light start's) may still start where `lightAgents` says so. One sentence per state, so an item that
-        waits is logged once; `status` says more."""
+        full-screen program, or did a moment ago (settling), or nobody can tell (unknown). `alsoStartWhen` names which of
+        the last two take starts all the same. A light agent (no writer, no capacityMb above a light start's) may still
+        start where `lightAgents` says so. One sentence per state, so an item that waits is logged once; `status` says
+        more."""
         got = self.pc_use(name)
-        if got is None or got[1] == pc_in_use.FREE:
+        if got is None or got[1] == pc_in_use.FREE or got[1] in got[0].get('alsoStartWhen', []):
             return None
         light = it.get('kind') != 'writer' and (whole_mb(it.get('capacityMb')) or 0) <= COLD_COST_MB['light']
         if light and got[0].get('lightAgents'):
             return None
-        said = 'is in use' if got[1] == pc_in_use.IN_USE else 'does not say whether it is in use'
+        said = {pc_in_use.IN_USE: 'is in use', pc_in_use.SETTLING: 'was in use a moment ago'}.get(
+            got[1], 'does not say whether it is in use')
         return f'{name}: its host {self.cfg["machines"][name]["host"]} {said}'
 
     # --- memory ----------------------------------------------------------------------------------------------

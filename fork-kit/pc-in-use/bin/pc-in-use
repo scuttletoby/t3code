@@ -3,8 +3,9 @@
 
   pc-in-use receive NAME [--settle S] [--stale S]   the reporter's end of its ssh connection: its lines (stdin) become
                                                     NAME's record. Pin the PC's key to this command.
-  pc-in-use state NAME                              prints "free", "in use" or "unknown", a tab and why.
-                                                    Exit 0 free, 3 in use, 4 unknown (counts as in use).
+  pc-in-use state NAME                              prints the state, a tab and why. Exit 0 free, 3 in use,
+                                                    4 unknown (nobody can tell), 5 settling (was in use a moment
+                                                    ago). Only "in use" is a reason to stop work that runs.
 Both take --dir DIR (default ~/.local/state/pc-in-use): the record is DIR/NAME.json."""
 import argparse, os, signal, sys
 
@@ -13,7 +14,7 @@ _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
 import pc_in_use  # noqa: E402
 
-EXIT = {pc_in_use.FREE: 0, pc_in_use.IN_USE: 3, pc_in_use.UNKNOWN: 4}
+EXIT = {pc_in_use.FREE: 0, pc_in_use.IN_USE: 3, pc_in_use.UNKNOWN: 4, pc_in_use.SETTLING: 5}
 
 
 def name(text):

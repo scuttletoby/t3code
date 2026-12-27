@@ -4,14 +4,16 @@ A reporter sends an optional fixed rule (why) with {"v": 1, "state": "free" | "i
 `receive` turns the lines of one connection into a record file; `read` says what a record means now. Both run on the
 machine that holds the file, so the PC's own clock decides nothing.
 
-`unknown` counts as in use. It is the answer for: no record, one that cannot be read, one older than `stale` seconds,
-one from before this machine's last boot, a wall clock that jumped since the record, a line that came late (it says
-how the PC was, not how it is), a line that is not one, a connection that ended. `free` is said only after `settle`
-seconds of `free` without a gap, so a game that restarts does not flip the PC back and forth.
+`unknown` is the answer for: no record, one that cannot be read, one older than `stale` seconds, one from before this
+machine's last boot, a wall clock that jumped since the record, a line that came late (it says how the PC was, not how
+it is), a line that is not one, a connection that ended. `settling` is `free` less than `settle` seconds after a real
+`in use`, so a game that restarts does not flip the PC back and forth. Only a real `in use` starts that wait, and
+neither a new connection nor `unknown` ends it: each record carries the last `in use` on (usedAt).
+Only `in use` may stop work that runs; README.md has the table of what each state allows.
 """
 import contextlib, fcntl, json, os, re, tempfile, time
 
-FREE, IN_USE, UNKNOWN = 'free', 'in use', 'unknown'
+FREE, IN_USE, SETTLING, UNKNOWN = 'free', 'in use', 'settling', 'unknown'
 RULES = ('Clear', 'GameProcess', 'GameWindow', 'FullScreen', 'Busy', 'Direct3D', 'Presentation', 'NotPresent',
          'Locked', 'ScreenSaver', 'OtherUser', 'Unreadable')
 SETTLE_S, STALE_S = 120, 60
@@ -53,11 +55,13 @@ def meaning(rec, wall, boot, this_boot):
         if rec['state'] == IN_USE:
             return IN_USE, why if why in RULES else 'a game or a full-screen program is open'
         return UNKNOWN, str(why or 'the PC cannot tell')[:120]
-    since = rec.get('freeSince')
-    if not number(since) or since > rec['boot']:
+    # A record of before usedAt has only the time its free reports began, after a game or not: nobody can tell.
+    old = 'usedAt' not in rec
+    used = rec.get('freeSince' if old else 'usedAt')
+    if (old or used is not None) and (not number(used) or used > rec['boot']):
         return UNKNOWN, 'the report is not one'
-    if boot - since < rec['settle']:
-        return IN_USE, f'free for {boot - since:.0f} s, not yet for {rec["settle"]:.0f} s'
+    if used is not None and boot - used < rec['settle']:
+        return SETTLING, f'closed {boot - used:.0f} s ago, free after {rec["settle"]:.0f} s'
     return FREE, rec['why'] if rec.get('why') in ('Locked', 'ScreenSaver') else 'free'
 
 
@@ -73,6 +77,19 @@ def read(path, wall=time.time, boot=boot_clock, this_boot=boot_id):
         return UNKNOWN, f'the report cannot be read ({e.__class__.__name__})'
 
 
+def last_use(prev, now, wall, this_boot, stale):
+    """When the PC was last really in use, on this boot's clock, by the record before this one, or None."""
+    if not isinstance(prev, dict) or prev.get('v') != 1 or not all(number(prev.get(k)) for k in ('wall', 'boot')):
+        return None
+    # The clock of an earlier boot says nothing now: its moments are carried over by the wall clock.
+    shift = 0 if prev.get('bootId') == this_boot else (now - wall) - (prev['boot'] - prev['wall'])
+    wrote = prev['boot'] + shift
+    if prev.get('state') == IN_USE:
+        return now if now - wrote <= stale else wrote       # in use to every reader until now, or until its last line
+    used = prev['usedAt'] if 'usedAt' in prev else prev.get('freeSince')
+    return min(used + shift, now) if number(used) else None
+
+
 class Receiver:
     """One connection's lines -> the record file. The newest connection owns the file: an older one that still hangs
     (a half-open link) can neither write over it nor mark it ended."""
@@ -80,8 +97,7 @@ class Receiver:
         self.path, self.settle, self.stale = path, settle, stale
         self.wall, self.boot, self.boot_id = wall, boot, this_boot()
         self.me = f'{os.getpid()}-{os.urandom(6).hex()}'
-        self.started = False
-        self.free_since = None
+        self.rec = None         # what this connection wrote last
         self.base = self.last_boot = self.last_up = None
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
 
@@ -99,7 +115,7 @@ class Receiver:
 
     def line(self, text):
         """Takes one line. False: a newer connection owns the file, so this one must end."""
-        now, why = self.boot(), None
+        now, why, used = self.boot(), None, False
         try:
             got = json.loads(text) if len(text) <= LINE_MAX else None
         except (ValueError, RecursionError):
@@ -111,26 +127,27 @@ class Receiver:
             state = got['state']
             if got.get('why') in RULES:
                 why = got['why']
+            used = state == IN_USE      # a late one too: it was in use a moment ago
             if self.late(got['up'], now):
                 state, why = UNKNOWN, 'the report came late'
-        # A gap longer than `stale` was `unknown` to every reader: what came before it does not count as free time.
-        if self.started and now - self.wrote > self.stale:
-            self.free_since = None
-        self.free_since = None if state != FREE else now if self.free_since is None else self.free_since
-        return self.write(state, now, why)
+        return self.write(state, now, why, used)
 
     def end(self):
         """The connection is over."""
-        if self.started:
-            self.free_since = None
+        if self.rec:
             self.write(UNKNOWN, self.boot(), 'the PC stopped reporting')
 
-    def write(self, state, now, why):
+    def write(self, state, now, why, used=False):
         with self.locked():
-            if self.started and self.owner() != self.me:
+            prev = self.before()
+            if self.rec and prev.get('connection') != self.me:
                 return False
-            rec = {'v': 1, 'state': state, 'why': why, 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.wall())),
-                   'wall': self.wall(), 'boot': now, 'bootId': self.boot_id, 'freeSince': self.free_since,
+            wall = self.wall()
+            used_at = now if used else last_use(prev, now, wall, self.boot_id, self.stale)
+            # freeSince is for the readers of before usedAt: they say free `settle` seconds after it.
+            free_since = None if state != FREE else now - self.settle if used_at is None else used_at
+            rec = {'v': 1, 'state': state, 'why': why, 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(wall)),
+                   'wall': wall, 'boot': now, 'bootId': self.boot_id, 'usedAt': used_at, 'freeSince': free_since,
                    'settle': self.settle, 'stale': self.stale, 'connection': self.me}
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path), prefix='.' + os.path.basename(self.path))
             try:
@@ -141,16 +158,17 @@ class Receiver:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
                 raise
-        self.started, self.wrote = True, now
+        self.rec = rec
         return True
 
-    def owner(self):
+    def before(self):
+        """The record in the file. Deleted or broken by hand: this connection's own last one, which it writes again."""
         try:
             with open(self.path, encoding='utf-8') as f:
                 rec = json.load(f)
-            return rec.get('connection') if isinstance(rec, dict) else None
-        except (OSError, ValueError):
-            return self.me      # deleted or broken by hand: the connection that still reports writes it again
+        except (OSError, ValueError, RecursionError):
+            rec = None
+        return rec if isinstance(rec, dict) else self.rec
 
     @contextlib.contextmanager
     def locked(self):

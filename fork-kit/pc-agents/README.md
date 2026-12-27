@@ -489,10 +489,10 @@ the units go, the settings and the log stay.
 For a PC its people also play on: `"giveWay": { "cpuQuota": "50%" }` in the machine file's `pc-agents` section (less
 than `cpuQuota`), then `pc-agents setup`, after a kit release that knows the key (an older kit refuses it). The PC's
 reporter ([pc-in-use](../pc-in-use/README.md)) starts `pc-agents give-way` in the distro as root and writes to it
-whether someone plays. Unless the answer is `free`, T3's unit and every `as-agent` unit are held to that CPU share;
+whether someone plays. Unless the answer is `free` (so also for 2 minutes after a game: `settling`), T3's unit and every `as-agent` unit are held to that CPU share;
 nothing is paused or stopped. The cap is set in the running units' control groups (`cpu.max`), so the unit files and the
 walls stay as they are. The 2-minute walls check sets it too: for a T3 that started since, and when the reporter went
-silent (`unknown` counts as in use). So with `giveWay` on and no reporter, T3 stays capped. Take the key out and the
+silent (`unknown` caps too). So with `giveWay` on and no reporter, T3 stays capped. Take the key out and the
 next check gives the full share back.
 
 ## Plain Linux box (`"platform": "linux"`)

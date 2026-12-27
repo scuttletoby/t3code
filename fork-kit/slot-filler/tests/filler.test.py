@@ -387,9 +387,11 @@ class Base(unittest.TestCase):
     def pc_says(self, state, settled=True, **extra):
         """The record `pc-in-use receive` would hold now for the host `desk`, whose two machines the config has."""
         path = os.path.join(self.tmp, 'desk.json')
+        if os.path.exists(path):
+            os.unlink(path)
         r = sf.pc_in_use.Receiver(path)
-        if settled:
-            r.free_since = r.boot() - 9999
+        if not settled:
+            r.line(json.dumps({'v': 1, 'state': 'in use', 'up': 1000}))
         r.line(json.dumps({'v': 1, 'state': state, 'up': 1000, **extra}))
         for m in self.cfg['machines'].values():
             m['host'] = 'desk'
@@ -7851,6 +7853,24 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['big', 'o1', 'o2', 'w1'])
 
+    def test_also_start_when_takes_the_named_states_and_never_in_use(self):
+        path = self.pc_says('in use')
+        self.item('w1')
+        for also, says in ((['settling', 'unknown'], lambda: None), (['unknown'], lambda: self.pc_says('free', settled=False)),
+                           (['settling'], lambda: self.pc_says('unknown'))):
+            self.cfg['hosts'] = {'desk': {'inUse': {'file': path, 'alsoStartWhen': also}}}
+            says()
+            self.run_filler()
+            self.assertEqual(self.started_ids(), [])
+        self.cfg['hosts']['desk']['inUse']['alsoStartWhen'] = ['unknown']
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.item('w2')
+        self.cfg['hosts']['desk']['inUse']['alsoStartWhen'] = ['settling']
+        self.pc_says('free', settled=False)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+
     def test_a_pc_that_someone_sits_down_at_during_the_pass_gets_no_start(self):
         path = self.pc_says('free')
         self.cfg['hosts'] = {'desk': {'inUse': {'file': path}}}
@@ -7896,6 +7916,7 @@ class Memory(Base):
         for bad in ({'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
                     {'hosts': {'desk': {'maxAgents': '2'}}}, {'hosts': {'desk': {'inUse': None}}},
                     {'hosts': {'desk': {'inUse': {'file': 'desk.json'}}}},
+                    {'hosts': {'desk': {'inUse': {'file': '/x', 'alsoStartWhen': ['in use']}}}},
                     {'hosts': {'desk': {'inUse': {'file': '/x', 'lightAgent': True}}}}, {'machines': {'local': {'host': ''}}, 'hosts': {}},
                     {'wake': []}, {'wake': {'files': ['ended.json']}}, {'wake': {'waitSeconds': 0}}):
             with self.subTest(bad), self.assertRaises(sf.ConfigError):
