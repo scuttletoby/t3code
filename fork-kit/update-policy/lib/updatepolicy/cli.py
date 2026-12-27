@@ -4,6 +4,9 @@
   update-policy tick        one tick of the restart policy (update-policy.timer runs it every 5 minutes, as root)
   update-policy idle        looks only: is the machine idle now? the busy reasons; exit 0 idle, 75 busy
   update-policy baseline    the daily check: prints only drift, alerts with it; exit 0 none, 1 drift
+  update-policy hold        while a restart is pending: stops the machine's CI runners between two jobs, from before
+                            the quiet window (update-policy-hold.service, started by the tick)
+  update-policy release     starts the runners the hold stopped (the same service, however the hold ended)
   update-policy booted      after a boot: says once that a restart this kit made came back (update-policy-boot)
   update-policy status      the role, the window, a pending restart and what the last ticks saw
   update-policy exposure    the daily exposure check: KEV, security fixes waiting, ranked by EPSS; exit 0 none, 1 any
@@ -18,7 +21,7 @@ The facts of the machine (role, quiet hour, time zone, alert command, ...) are i
 """
 import argparse, datetime, json, os, sys
 
-from updatepolicy import baseline, exposure, idle, logins, settings, tick, window
+from updatepolicy import baseline, exposure, hold, idle, logins, settings, tick, window
 
 LEVELS = {'err': 3, 'warning': 4, 'notice': 5, 'info': 6}
 EXIT_IDLE, EXIT_BUSY = 0, 75
@@ -61,6 +64,11 @@ def status(host, m, read_settings):
     print(f'role: {s["role"]} ({does})')
     print(f'window: {"now, " + w.text() if w else "next " + nxt.id + " " + nxt.text()}')
     print(f'pending: {pending.text(now) if pending else "no restart pending"}')
+    held = hold.held(host)
+    if held is None or held:
+        print('hold: ' + ('its record cannot be read' if held is None else
+                          'stopped until the restart or the window\'s end: '
+                          + ', '.join(idle.runner_name(r) for r in held)))
     st = m.read_state()
     for key in ('window', 'lastLook', 'busy', 'restartAt', 'restartWhy', 'backSeen', 'lastAlertError'):
         if st.get(key):
@@ -99,6 +107,8 @@ def main(argv, host=None, read_settings=None):
     i.add_argument('--json', action='store_true')
     sub.add_parser('baseline')
     sub.add_parser('booted')
+    sub.add_parser('hold')
+    sub.add_parser('release')
     sub.add_parser('status')
     e = sub.add_parser('exposure')
     e.add_argument('--cache', default=exposure.CACHE)
@@ -123,8 +133,13 @@ def main(argv, host=None, read_settings=None):
     if a.cmd == 'exposure-alert':
         return exposure.alert(m, read_settings, a.cache)
     if a.cmd == 'tick':
-        return tick.tick(m, read_settings, lambda s: idle.look(host, s),
+        code = tick.tick(m, read_settings, lambda s: idle.look(host, s),
                          lambda s, st, now: baseline.watch(host, s, st, now))
+        return hold.keep(host, m, read_settings) or code
+    if a.cmd == 'hold':
+        return hold.run(host, m, read_settings)
+    if a.cmd == 'release':
+        return hold.release(host, m, read_settings)
     if a.cmd == 'logins':
         return logins.run(m, read_settings)
     if a.cmd == 'booted':
