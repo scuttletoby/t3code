@@ -3,6 +3,18 @@
   "growthRoom": { "keptGrowths": 2, "agentsPerKeptGrowth": 3 },
   "//": "Cases every capacity evaluator must answer the same way. Expected values are worked by hand from the rule (each why says how), never copied from an evaluator. Format: README.md beside this file.",
   "factSets": {
+    "capped-job": {
+      "totalMb": 32000,
+      "availableMb": 15000,
+      "cpuCores": 8,
+      "pieceCaps": true,
+      "swap": { "totalMb": 4096, "freeMb": 2048 },
+      "psi": { "someAvg10Pct": 6, "fullAvg10Pct": 5.85 },
+      "boxPsi": { "someAvg10Pct": 12, "fullAvg10Pct": 11.5 },
+      "capPsi": { "someAvg10Pct": 12, "fullAvg10Pct": 11.5 },
+      "boxCapAtMs": 10000,
+      "pieces": [{ "kind": "job-test", "demandMb": 357 }]
+    },
     "owing-agents-12gb": {
       "//": "#1762, the second reading: 5 writers that learned 1408 MB (passed as learned) and 2 light agents, no job running.",
       "totalMb": 11900,
@@ -3314,6 +3326,58 @@
         "level": "ok",
         "elevatedSeenMs": null
       }
+    },
+    {
+      "name": "#2850: one job at its limit inside a slice with room",
+      "why": "The child accounts for all the slice stall and the machine is below severe. Another job fits.",
+      "facts": "capped-job",
+      "nowMs": 10000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "ok", "admit": true }
+    },
+    {
+      "name": "#2850: the slice still has unexplained stalls",
+      "why": "After taking off the child's 11.5% full, 2.5% remains, above elevated.",
+      "facts": "capped-job",
+      "patch": { "boxPsi": { "someAvg10Pct": 15, "fullAvg10Pct": 14 } },
+      "nowMs": 10000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false }
+    },
+    {
+      "name": "#2850: old attribution cannot excuse a new severe slice read",
+      "why": "The capped descendant was observed on a different sample.",
+      "facts": "capped-job",
+      "nowMs": 15000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: unreadable cap pressure gives no slice discount",
+      "why": "Even a matching timestamp cannot explain the stall without a valid pressure reading.",
+      "facts": "capped-job",
+      "patch": { "capPsi": "unreadable" },
+      "nowMs": 10000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: a slice stall while available memory is short",
+      "why": "Below the margin the raw slice reading still counts, even when a descendant is at its limit.",
+      "facts": "capped-job",
+      "patch": { "availableMb": 3000 },
+      "nowMs": 10000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: a local stall during machine pressure",
+      "why": "Even with room and a verified descendant, machine full at 10% stops every start immediately.",
+      "facts": "capped-job",
+      "patch": { "psi": { "someAvg10Pct": 12, "fullAvg10Pct": 10 } },
+      "nowMs": 10000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "severe", "admit": false }
     },
     {
       "name": "#2188: one cgroup at its own limit holds the machine's PSI up",

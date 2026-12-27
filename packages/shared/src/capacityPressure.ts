@@ -72,6 +72,7 @@ export interface PressureReadings {
    * machine's some/full up while the rest is calm. `null`: none read (no discount).
    */
   readonly capPsi?: CapacityPsi | null;
+  readonly boxCapAtMs?: number | null;
   readonly osLevel: CapacityLevel | null | "unreadable";
 }
 
@@ -84,7 +85,7 @@ export function readPsi(value: unknown): CapacityPsi | null | "unreadable" {
   return valid(someAvg10Pct) && valid(fullAvg10Pct) ? { someAvg10Pct, fullAvg10Pct } : "unreadable";
 }
 
-/** The machine's PSI less the stall of a cgroup at its own limit (never below 0). */
+/** PSI less the stall of a cgroup at its own limit (never below 0). */
 function withoutCap(
   psi: CapacityPsi | null | "unreadable",
   cap: CapacityPsi | null | undefined,
@@ -107,6 +108,7 @@ export function rawLevel(
   readings: PressureReadings,
   marginMb: number,
   previousSwapFreeMb?: number | null,
+  nowMs?: number,
 ): {
   readonly level: CapacityLevel;
   readonly calm: boolean;
@@ -116,15 +118,26 @@ export function rawLevel(
 } {
   const { elevated, severe, calm } = rule;
   const { swap, osLevel } = readings;
-  const softReads = [withoutCap(readings.psi, readings.capPsi), readings.boxPsi].filter(
+  // Raw machine severe always wins. Only this sample can vouch for room in the slice
+  // and a descendant at its own limit. An unrelated machine cap never excuses the box.
+  const available100 = readings.availableMb * 100;
+  const box =
+    isFiniteNumber(nowMs) &&
+    readings.boxCapAtMs === nowMs &&
+    readings.psi !== null &&
+    readings.psi !== "unreadable" &&
+    available100 >= marginMb * elevated.availableBelowMarginPercent
+      ? withoutCap(readings.boxPsi, readings.capPsi)
+      : readings.boxPsi;
+  const machine = withoutCap(readings.psi, readings.capPsi);
+  const softReads = [machine, box].filter(
     (psi): psi is CapacityPsi => typeof psi === "object" && psi !== null,
   );
   const psiUnreadable = readings.psi === "unreadable" || readings.boxPsi === "unreadable";
-  const available100 = readings.availableMb * 100;
   const available = (percent: number) =>
     `available ${Math.floor(readings.availableMb)} MB < ${percent}% of margin ${marginMb} MB`;
   const severeSignals = [
-    ...psiSignals(readings, "full", severe.psiFullAvg10Pct, false),
+    ...psiSignals(readings.psi, box, "full", severe.psiFullAvg10Pct),
     ...(available100 < marginMb * severe.availableBelowMarginPercent
       ? [available(severe.availableBelowMarginPercent)]
       : []),
@@ -156,8 +169,8 @@ export function rawLevel(
   }
   const elevatedSignals = [
     ...(osLevel === "elevated" ? ["os level elevated"] : []),
-    ...psiSignals(readings, "some", elevated.psiSomeAvg10Pct, true),
-    ...psiSignals(readings, "full", elevated.psiFullAvg10Pct, true),
+    ...psiSignals(machine, box, "some", elevated.psiSomeAvg10Pct),
+    ...psiSignals(machine, box, "full", elevated.psiFullAvg10Pct),
     ...(available100 < marginMb * elevated.availableBelowMarginPercent
       ? [available(elevated.availableBelowMarginPercent)]
       : []),
@@ -185,22 +198,18 @@ export function rawLevel(
   return { level: "ok", calm: quiet, trendKnown, unread: false, signals: [] };
 }
 
-/**
- * The machine's and the box's PSI `line` at or over `limit`, as log text (`soft`: the machine's
- * less a cgroup at its own limit, as the elevated line reads it; the severe line reads it whole).
- */
+/** Report the same PSI values used to decide the level. */
 function psiSignals(
-  readings: PressureReadings,
+  machine: PressureReadings["psi"],
+  box: PressureReadings["boxPsi"],
   line: "some" | "full",
   limit: number,
-  soft: boolean,
 ): ReadonlyArray<string> {
   const key = line === "some" ? "someAvg10Pct" : "fullAvg10Pct";
-  const machine = soft ? withoutCap(readings.psi, readings.capPsi) : readings.psi;
   return (
     [
       ["machine", machine],
-      ["box", readings.boxPsi],
+      ["box", box],
     ] as const
   ).flatMap(([where, psi]) =>
     typeof psi === "object" && psi !== null && psi[key] >= limit

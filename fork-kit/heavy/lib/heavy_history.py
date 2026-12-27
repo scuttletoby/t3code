@@ -29,6 +29,7 @@ KEEP = {
     'measured.jsonl': (60, 256 << 10, 256 * MB),
     'waits.log': (60, 768 << 10, 256 * MB),         # under the 1 MiB at which an older heavy still cuts this file
     'agent-growth.jsonl': (30, 2 * MB, 256 * MB),
+    'pressure.jsonl': (14, 256 << 10, 4 * MB),
     'capacity-shadow.jsonl': (14, 8 * MB, 512 * MB),
 }
 KEEP_OTHER = (14, 2 * MB, 512 * MB)                 # growth-decisions.jsonl and the trial logs
@@ -253,7 +254,7 @@ def report(folder):
     oldest piece, so rows go back at least that far; dropped: the pieces the disk guard took before their time."""
     logs = {}
     for name in ('measured.jsonl', 'waits.log', 'agent-growth.jsonl', 'growth-decisions.jsonl',
-                 'capacity-shadow.jsonl'):
+                 'capacity-shadow.jsonl', 'pressure.jsonl'):
         found, path = {}, os.path.join(folder, name)
         for p in [q for q, _ in dated(path)] + [path + '.1', path]:
             try:

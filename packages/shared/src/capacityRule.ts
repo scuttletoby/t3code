@@ -187,6 +187,8 @@ export interface CapacityFacts {
    * without it, but for the severe line. Absent, `null` or broken: no discount.
    */
   readonly capPsi?: CapacityPsi | null | "unreadable";
+  /** Sample time when capPsi came from a descendant and this box had room. */
+  readonly boxCapAtMs?: number | null;
   readonly osLevel?: CapacityLevel | null | "unreadable";
   readonly pieces?: ReadonlyArray<CapacityPiece> | null;
   readonly reservations?: ReadonlyArray<CapacityReservation> | null;
@@ -294,6 +296,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     psi: readPsi(facts.psi),
     boxPsi: readPsi(facts.boxPsi),
     capPsi: capPsiOf(facts.capPsi),
+    boxCapAtMs: facts.boxCapAtMs ?? null,
     osLevel,
   };
 }
@@ -377,7 +380,7 @@ function pressureOf(
   marginMb: number,
   input: { readonly previous?: PressureState | null; readonly nowMs?: number },
 ): { readonly pressure: PressureState; readonly signals: ReadonlyArray<string> } {
-  const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb);
+  const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb, input.nowMs);
   const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs);
   // The swap free of this read, for the next one's trend (`swapFillingMb`).
   const swap = readings.swap;
