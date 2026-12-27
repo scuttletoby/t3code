@@ -441,6 +441,7 @@ export function sendMessage(
         runtimeMode,
         interactionMode,
         dispatchMode,
+        explicitQueue: dispatchMode === "queue" && !input.compactFirst && input.canSteer !== false, // Fork
         ...(input.freshContext ? { freshContext: true } : {}),
         ...(input.onSent ? { waitForSession: true, onSent: input.onSent } : {}),
       },

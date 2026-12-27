@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { forkFollowUpText } from "@t3tools/client-runtime/state/thread-workflows"; // Fork
 import {
   formatComposerModelMention,
   type ComposerModelMentionOccurrence,
@@ -342,6 +343,7 @@ function SendButton(props: {
               id: action,
               title: m(FOLLOW_UP_ACTION_LABEL[action]),
               subtitle: m(FOLLOW_UP_ACTION_SUBTITLE[action]),
+              ...forkFollowUpText(action), // Fork (typed steer)
               group: "",
               on: action === presentation.action,
             }))}

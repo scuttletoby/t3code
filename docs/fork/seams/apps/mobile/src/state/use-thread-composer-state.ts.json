@@ -1,11 +1,7 @@
 {
   "why": "Typed messages steer (#3062): the choice is saved with the message, and a provider that would stop its work is not steered.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "queueWorkflow.steersWithoutStopping && // Fork (typed steer)",
-      "...(followUpAction === \"queue\" && !setupRunning ? { explicitQueue: true } : {}), // Fork"
-    ]
-  }
+  "added": [
+    "queueWorkflow.steersWithoutStopping && // Fork (typed steer)",
+    "...(followUpAction === \"queue\" && !setupRunning ? { explicitQueue: true } : {}), // Fork"
+  ]
 }

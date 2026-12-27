@@ -418,6 +418,7 @@ export function useThreadComposerState(input: {
   });
   const canSteerActiveTurn =
     queueWorkflow?.canPromoteToSteer === true &&
+    queueWorkflow.steersWithoutStopping && // Fork (typed steer)
     !compactionBlocksSteer &&
     !runStopRequested(selectedThreadProjection?.projection, activeRunId);
   // A stop or a restart holds the queue, completion wakes included, until it
@@ -948,6 +949,7 @@ export function useThreadComposerState(input: {
           ? {}
           : { dispatchMode: followUpDispatchMode }),
       ...(freshContext ? { freshContext: true } : {}),
+      ...(followUpAction === "queue" && !setupRunning ? { explicitQueue: true } : {}), // Fork
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });

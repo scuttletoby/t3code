@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { steerWasRead } from "@t3tools/client-runtime/state/thread-workflows"; // Fork
 import {
   linkPastedSecretReferences,
   secretRequestPrivacyNote,
@@ -2796,6 +2797,7 @@ function renderFeedEntry(
             message.inputIntent,
             message.projectedItem?.item.status === "pending",
             props.m,
+            steerWasRead(message.projectedItem?.item), // Fork (typed steer)
           );
       const referenceIds = new Set(
         collectComposerContextReferences(renderedText).map((reference) => reference.contextId),
