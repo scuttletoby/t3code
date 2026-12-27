@@ -8,7 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import check, coldcopy, config, journal, live, osadapter, pause, strays  # noqa: E402
+from golive import barrier, check, coldcopy, config, journal, live, osadapter, pause, strays  # noqa: E402
 
 # A stub command: appends ["<name>", <env facts>] to the shared call log, then exits with the next code from
 # <name>.codes (one per line; the last one repeats; none: 0).
@@ -1125,6 +1125,35 @@ os.rename = lambda src, dst: kill() if dst.endswith('manifest.json') else real_r
         self.adapter.stop()
         self.assertEqual(coldcopy.guard(config.load(), self.adapter, 'no-such-run'), [])
         self.assertEqual(self.calls(), ['stop'])
+
+
+class Barrier(CopyBase):
+    """#886 S10: the practice stop too waits for every run to pause, not for a quiet point."""
+
+    def setUp(self):
+        super().setUp()
+        self.barrier = fx.FakeBarrier(self.m)
+        self.m.spawn_server(fx.LIVE)
+        self.configure(quietCommand=None, pauseWaitSeconds=1)
+        patcher = mock.patch.multiple(barrier, POLL=0.01, LIFT_WAIT=0.2)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_stop_lies_between_raise_and_lift(self):
+        self.copy()
+        self.assertEqual([c for c in self.calls() if c in ('raise', 'stop', 'start', 'lift')],
+                         ['raise', 'stop', 'start', 'lift'])
+
+    def test_a_copy_that_dies_while_it_waits_leaves_no_barrier_and_nothing_to_settle(self):
+        self.barrier.busy = lambda: [{'title': 'Long build', 'why': 'tool call running'}]
+        with mock.patch.object(barrier, 'busy', side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.copy()
+        self.assertIsNotNone(self.barrier.barrier)
+        self.assertIsNone(journal.unfinished(self.m.state))
+        coldcopy.guard(config.load(), self.adapter, self.last_run()['id'])
+        self.assertIsNone(self.barrier.barrier)
+        self.assertNotIn('stop', self.calls())
 
 
 class Restore(CopyBase):

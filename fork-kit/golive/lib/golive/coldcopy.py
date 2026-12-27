@@ -20,7 +20,7 @@ again if the run left it stopped, so a killed copy cannot leave T3 down.
 import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, select, shutil, signal, sqlite3, stat, \
     subprocess, sys, tempfile, time
 
-from golive import check as check_mod, handoff, journal, keptruntime, live, osadapter, pause, strays
+from golive import barrier, check as check_mod, handoff, journal, keptruntime, live, osadapter, pause, strays
 
 KIT_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
                        't3-golive')
@@ -2332,9 +2332,10 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
         if incomplete or kept:
             say(_room_note(incomplete, kept)[2:])
         _free_check(cfg, _plan_total(cfg), incomplete, kept)  # before the wait: no use waiting hours for no room
-        if cfg.quiet_command is None and not owner_says_go:
-            raise journal.Refused('the machine file has no golive.quietCommand: set one, or pass --owner-says-go')
-        if not owner_says_go:
+        with_barrier = barrier.usable(cfg, server, owner_says_go, say)
+        if cfg.quiet_command is None and not owner_says_go and not with_barrier:
+            raise journal.Refused(barrier.NO_QUIET)
+        if not owner_says_go and not with_barrier:
             wait_quiet(cfg, server['version'], say)
             _free_check(cfg, _plan_total(cfg), incomplete, kept)  # and again after it: the wait may have taken hours
         # the wait may have taken hours: all of it again
@@ -2356,7 +2357,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
                 held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
-            with run.step('guard') as facts:
+            with run.step('guard', throwaway=True) as facts:
                 unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
                 try:
                     adapter.run_detached(unit, [KIT_BIN, 'guard', '--run', run.id])
@@ -2368,10 +2369,12 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                 raise journal.Refused(f'the guard {unit} did not come up within {GUARD_WAIT} s'
                                       f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped; '
                                       f'{look}')
+            busy = barrier.hold(run, cfg, server, owner_says_go, say) if with_barrier else None
+            if busy is not None:  # no pre hook ran, so no post hook does
+                raise barrier.refusal(run, cfg, adapter, busy, say)
             failed_hook = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
             if failed_hook is None and not owner_says_go:
-                ok, detail = quiet_now(cfg, server['version'])
-                failed_hook = None if ok else f'not quiet any more: {detail}'
+                failed_hook = barrier.changed(run, cfg, server, with_barrier, lambda: quiet_now(cfg, server['version']))
             if failed_hook is None:  # the last look before the stop
                 failed_hook = _server_changed(cfg, adapter, server) or _home_problem(cfg)
             if failed_hook is None and not _guard_alive(adapter, unit):
@@ -2382,7 +2385,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                 again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
                 if again:  # jobs may stay paused: not a clean refusal, the owner must look (settle)
                     raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
-                raise journal.Refused(f'{failed_hook}; T3 was not stopped')
+                raise barrier.refusal(run, cfg, adapter, failed_hook, say)
             say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
             error, lock, stopping, watch = None, None, False, None
             try:
@@ -2441,6 +2444,12 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                     strays.journal_stops(run, watch, say)
                 except BaseException as e:
                     errors.append(e)
+            if with_barrier:  # T3 runs again (or did not come up: then it stays up for whoever starts it)
+                try:
+                    if why := barrier.let_go(run, cfg, adapter, say):
+                        errors.append(RuntimeError(why))
+                except BaseException as e:
+                    errors.append(e)
             try:  # a journal that cannot be written stops this too: the guard then runs the post hooks
                 failed_hook = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
                 if failed_hook:
@@ -2477,7 +2486,7 @@ def guard(cfg, adapter, run_id):
     # A slow guard must not take the kit lock from the rehearsal that follows a successful copy.
     # Still check the service: even a verified server could have exited since the copy's last check.
     ended = journal.ended_run(cfg.state_dir, run_id)
-    if ended and ended['command'] == 'copy' and ended['end']['result'] == 'ok':
+    if ended and ended['command'] == 'copy' and ended['end']['result'] == 'ok' and not barrier.needs_lift(ended):
         stopped, paused = _guard_checks(ended)
         try:
             if not paused and (not stopped or adapter.service()['active']):
@@ -2490,8 +2499,9 @@ def guard(cfg, adapter, run_id):
             runs, _ = journal.read(cfg.state_dir)
             mine = [r for r in runs if r['id'] == run_id]
             stopped, paused = _guard_checks(mine[0]) if mine else (False, False)
+            raised = bool(mine) and barrier.needs_lift(mine[0])
         except (journal.Damaged, OSError) as e:  # Newer included
-            mine, stopped, paused = [], True, True
+            mine, stopped, paused, raised = [], True, True, True
             did.append(f'journal unreadable, so T3 is put back as if the run had stopped it: {e}')
         if stopped:
             try:
@@ -2510,6 +2520,8 @@ def guard(cfg, adapter, run_id):
                     did += [f'stopped a stray server: {strays.described(watch.all())}'] if watch.all() else []
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
+        if raised:
+            did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
         if paused:
             did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
                                         lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT))
@@ -2535,7 +2547,7 @@ def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr,
         except osadapter.AdapterError as e:
             print(f't3-golive: {e}', file=err)
             return 1
-        print(f'started detached as {unit}: it waits for a quiet point (up to {cfg.quiet_wait_seconds} s), then '
+        print(f'started detached as {unit}: it waits until every run is paused (an older T3: for a quiet point), then '
               f'stops T3 for the copy and starts it again. Follow it with: journalctl --user -u {unit} -f',
               file=out)
         return 0

@@ -26,7 +26,7 @@ import contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, 
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune, rehearse as rehearse_mod, stage as stage_mod
-from golive import launchers, pause, strays
+from golive import barrier, launchers, pause, strays
 from golive.config import EXACT_VERSION
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
@@ -551,9 +551,10 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
     has_migs = bool(rehearsal['migrations'])
     _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs)
-    if cfg.quiet_command is None and not owner_says_go:
-        raise journal.Refused('the machine file has no golive.quietCommand: set one, or pass --owner-says-go')
-    if not owner_says_go:
+    with_barrier = barrier.usable(cfg, server, owner_says_go, say)
+    if cfg.quiet_command is None and not owner_says_go and not with_barrier:
+        raise journal.Refused(barrier.NO_QUIET)
+    if not owner_says_go and not with_barrier:
         coldcopy.wait_quiet(cfg, server['version'], say)
         _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs)
     # the wait may have taken hours: again
@@ -564,7 +565,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     if os.path.lexists(dest):
         raise journal.Refused(f'{dest} already exists; a copy never goes over another: try again in a second')
     return {'server': server, 'binary': binary, 'archive': archive, 'sha': sha, 'rehearsal': rehearsal, 'dest': dest,
-            'features': result['features'], 'sshClientsOk': ssh_clients_ok}
+            'features': result['features'], 'sshClientsOk': ssh_clients_ok, 'barrier': with_barrier}
 
 
 def features_changed(cfg, binary, server, features):
@@ -684,7 +685,8 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 facts['files'] = sum(h[0] == 'file' for h in p['held'].values())
             server, rehearsal = p['server'], p['rehearsal']
             old = server['version']
-            with run.step('keep-runtime', version=old) as facts:  # the update prunes the old runtime W1 needs
+            # throwaway: outside the home, and an unfinished keep is done again
+            with run.step('keep-runtime', version=old, throwaway=True) as facts:  # the update prunes the old runtime W1 needs
                 try:
                     facts.update(keptruntime.keep(run, cfg, old))
                 except Exception as e:  # a failed keep changed nothing live: the step is done, the run refuses
@@ -698,7 +700,7 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
             limit = max(MIN_LIMIT, 3 * rehearsal['seconds'])
             rec = {'version': old, 'pid': server['pid'], 'copy': p['dest'], 'limit': limit,
                    'migrations': rehearsal['migrations'], 'targetSha256': p['sha']}
-            with run.step('guard') as facts:
+            with run.step('guard', throwaway=True) as facts:
                 unit = facts['unit'] = f't3-golive-switch-{os.getpid()}-{os.urandom(3).hex()}'
                 facts['boot'] = boot
                 guard = [coldcopy.KIT_BIN, 'switch-guard', '--run', run.id]
@@ -721,10 +723,13 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     next step and puts T3 back."""
     server, dest, rehearsal, limit = p['server'], p['dest'], p['rehearsal'], rec['limit']
     old, build = server['version'], (p['archive'], p['sha'])
+    busy = (barrier.hold(run, cfg, server, owner_says_go, say, stopped=lambda: bool(stops.got)) if p['barrier']
+            else None)
+    if busy is not None:  # no pre hook ran, so no post hook does
+        raise barrier.refusal(run, cfg, adapter, busy, say)
     failed = coldcopy._hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
     if failed is None and not owner_says_go:
-        ok, detail = coldcopy.quiet_now(cfg, old)
-        failed = None if ok else f'not quiet any more: {detail}'
+        failed = barrier.changed(run, cfg, server, p['barrier'], lambda: coldcopy.quiet_now(cfg, old))
     failed = failed or check_mod.server_changed(cfg, adapter, server)
     # Read beside the running T3 only, as check's (fork #180): the server is checked again after the read.
     failed = (failed or features_changed(cfg, p['binary'], server, p['features'])
@@ -742,7 +747,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         again = coldcopy._hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
         if again:
             raise RuntimeError(f'{failed}; T3 was not stopped; then a post hook failed: {again}')
-        raise journal.Refused(f'{failed}; T3 was not stopped')
+        raise barrier.refusal(run, cfg, adapter, failed, say)
     say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
     error, lock, noted, watch = None, None, 0, None
 
@@ -855,6 +860,8 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     if error is not None and w1_holds(journal.read(cfg.state_dir)[0][-1]['steps']):
         errors[0].add_note(f'no post hook ran: {W1_HOLDS}')
     else:
+        if p['barrier'] and (why := barrier.let_go(run, cfg, adapter, say)):  # a T3 is verified: work goes on
+            errors.append(RuntimeError(why))
         failed = coldcopy._hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
         if failed:
             errors.append(RuntimeError(f'post hook failed: {failed}'))
@@ -914,7 +921,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
             pass
     did = []
     try:
-        if journal.ended_run(cfg.state_dir, run_id):
+        ended = journal.ended_run(cfg.state_dir, run_id)
+        if ended and not _left_up(ended):
             return _guard_done(cfg, run_id, [f'nothing to do: run {run_id} ended'], say)
         with journal.lock(cfg.state_dir, 'switch-guard', exclusive=True, wait=True):
             try:
@@ -932,6 +940,7 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     finally:
                         handoff.close(cfg.home)
                     did.append(f'started {osadapter.UNIT}')
+                did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
                 did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
                                             lambda p: coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT))
             mine = runs[-1] if runs and runs[-1]['id'] == run_id else None
@@ -939,6 +948,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 cfg = _installed_by(cfg, mine['steps'])
             if runs is not None and (mine is None or mine['end'] is not None or mine['settled']):
                 did.append(f'nothing to do: run {run_id} ended, was settled or is not the last run')
+                if any(r['id'] == run_id and _left_up(r) for r in runs):
+                    did.append(barrier.told(barrier.release(cfg, adapter, run_id)) or 'no update barrier was up')
             elif mine is not None and _needs_consent(cfg, mine, lose_work_since):
                 did.append(_needs_consent(cfg, mine, lose_work_since))
             elif mine is not None:
@@ -968,13 +979,20 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 steps = journal.read(cfg.state_dir)[0][-1]['steps']
                 if w1_holds(steps):
                     did.append(f'no post hook ran: {W1_HOLDS}')
-                elif not _resumed(mine):
+                elif barrier.needs_lift(mine):
+                    did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+                if not w1_holds(steps) and not _resumed(mine):
                     did.append(coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home) or pause.kept(cfg.state_dir)
                                or 'post hooks ran')
                 r._append('end', result='failed', detail=f'stopped half-way; the guard: {"; ".join(did)}'[:500])
     except journal.Busy as e:
         did.append(f'nothing done: {e}')
     return _guard_done(cfg, run_id, did, say)
+
+
+def _left_up(run):
+    """The run raised the update barrier and never lifted it, and no stopped W1 needs it up."""
+    return barrier.needs_lift(run) and not w1_holds(run['steps'])
 
 
 def _guard_done(cfg, run_id, did, say):
@@ -1473,8 +1491,11 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         return refuse(f'T3CODE_UPDATE_TARGET_VERSION is {asked!r}, not an exact version')
     target_cfg = cfg.with_target(asked)
     manual = origin == 'manual'
-    if not manual and target_cfg.quiet_command is None:
+    with_barrier = _has_barrier(target_cfg, adapter)
+    if not manual and target_cfg.quiet_command is None and not with_barrier:
         return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
+    # The barrier pauses every run within minutes, so a press needs no going over busy ones; an older T3 has none.
+    go = manual and not with_barrier
     locks = _active_locks(target_cfg.state_dir)
     if locks is not None:
         if manual:
@@ -1508,7 +1529,7 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
             if not can_switch and not target_cfg.release_base_url:
                 return refuse(failed or str(e))
         if can_switch:
-            return main_switch(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual,
+            return main_switch(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual,
                                target=(asked if asked != cfg.target_version else None))
     elif not target_cfg.release_base_url:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
@@ -1519,7 +1540,15 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     _, why = _rollout_precheck(target_cfg, adapter, asked, manual)
     if why is not None:
         return refuse(why)
-    return main_rollout(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual, target=asked)
+    return main_rollout(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual, target=asked)
+
+
+def _has_barrier(cfg, adapter):
+    """Whether the live T3 has the update barrier; False when that cannot be told (the run then says why)."""
+    try:
+        return barrier.there(cfg, live.live_server(cfg.home, adapter.service()['mainPid']))
+    except (journal.Refused, osadapter.AdapterError, live.NotLive):
+        return False
 
 
 FOLLOW_LATER = 75  # EX_TEMPFAIL: a run is going or was just started; ask again on the next wake
