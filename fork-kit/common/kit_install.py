@@ -10,8 +10,8 @@ self-test, and adds what only that kit does (an option, a unit file, a check). E
   put the last one kept back on uninstall, with its mode and owner, over the link in one step (replaced/order lists
   them in the order they were kept);
 - write <etc>/installed.tsv, which `self-check` reads to report drift;
-- one installer (or uninstall) at a time; safe to run again and to stop at any step. Old version folders stay:
-  a timer or a detached run may name one. uninstall refuses while a process or a transient systemd unit (a timer
+- one installer (or uninstall) at a time; safe to run again and to stop at any step. Old versions stay unless
+  cleanup is explicitly enabled (see README). uninstall refuses while a process or a transient systemd unit (a timer
   still pending) runs code from <libexec>;
 - install only the release whose installer runs: an installed installer given a newer release refuses (its file
   list is not the release's), and the bootstrap runs the release's own.
@@ -616,11 +616,199 @@ class Installer:
             done(step)
         rows = self.record_rows(a.sha, plan)
         self.write_file(self.INSTALLED, f'# path\tkind\twant (written by {self.PROG}; read by its self-check)\n'
-                        + ''.join('\t'.join(r) + '\n' for r in rows))
+                        + self.rollback_record(a.sha) + ''.join('\t'.join(r) + '\n' for r in rows))
         done('record')
+        self.prune_if_configured()
         self.say(f'installed release {a.sha}' + self.installed_summary(plan))
         for path, kind, want in rows:
             self.say(f'  {path}  {kind}  {want}')
+        return 0
+
+    def _record_versions(self):
+        """The last completed switch and the one before it. Older installers ignore comment lines."""
+        with open(self.p(self.INSTALLED), encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        prefix = f'{self.CURRENT}\tlink\t{self.VERSIONS}/'
+        active = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+        previous = [line[11:] for line in lines if line.startswith('# rollback ')]
+        if len(active) != 1 or len(previous) > 1 or not all(SHA_RE.fullmatch(x) for x in active + previous):
+            raise Refused(f'invalid version record in {self.INSTALLED}')
+        return active[0], previous
+
+    def rollback_record(self, sha):
+        # Read the old record, not current (already switched, possibly on an interrupted earlier attempt).
+        try:
+            active, previous = self._record_versions()
+        except (OSError, UnicodeError, Refused):
+            return ''  # fresh install or repair: no known rollback until the next successful upgrade
+        if active != sha:
+            previous = [active]
+        return ''.join(f'# rollback {x}\n' for x in previous)
+
+    @staticmethod
+    def add_prune_options(sub):
+        p = sub.add_parser('prune-versions', allow_abbrev=False, help='list old versions, remove only with --apply')
+        p.add_argument('--keep-newest', type=int, required=True, metavar='N')
+        p.add_argument('--keep-sha', action='append', default=[], help='additional rollback release (repeatable)')
+        p.add_argument('--apply', action='store_true', help='remove the listed unused versions')
+
+    def _live_paths(self):
+        """Never print process data. A disappearing task or fd is normal, a denied read stops the prune."""
+        for pid in os.listdir(self.PROC):
+            if not pid.isdigit():
+                continue
+            base = os.fsencode(os.path.join(self.PROC, pid))
+            try:
+                with open(base + b'/cmdline', 'rb') as f:
+                    args = f.read().split(b'\0')
+                cwd = None
+                for item in (b'cwd', b'exe'):
+                    with contextlib.suppress(FileNotFoundError):
+                        path = os.readlink(base + b'/' + item)
+                        if item == b'cwd':
+                            cwd = path
+                        yield path
+                for arg in args:
+                    if arg:
+                        yield arg
+                        if b'/' in arg:
+                            yield self._norm(arg, cwd)
+                for fd in os.listdir(base + b'/fd'):
+                    with contextlib.suppress(FileNotFoundError):
+                        yield os.readlink(base + b'/fd/' + fd)
+                with open(base + b'/maps', 'rb') as f:
+                    yield f.read()
+            except (FileNotFoundError, ProcessLookupError):
+                if os.path.isdir(base):
+                    raise
+        folders = self.unit_folders()
+        try:
+            for folder, fd in folders:
+                for name in os.listdir(fd):
+                    text = self._read_unit(folder, fd, name, (1 << 20) + 1)
+                    if text:
+                        if len(text) > 1 << 20:
+                            raise Refused(f'cannot check all of {folder}/{name}')
+                        yield text
+        finally:
+            for _, fd in folders:
+                os.close(fd)
+
+    def _busy_versions(self, versions):
+        roots, links = self.code_paths()
+        # A wrapper started through current may have loaded any earlier release. Never guess which.
+        aliases = tuple(r + b'current/' for r in roots) + tuple(
+            link for link in links if os.path.basename(link) != os.fsencode(self.PROG))
+        paths = re.compile(b'(?:' + b'|'.join(map(re.escape, roots)) + rb')versions/([a-f0-9]{40})')
+        busy = set()
+        for text in self._live_paths():
+            if any(alias in text for alias in aliases):
+                return set(versions)
+            busy.update(x.decode() for x in paths.findall(text))
+        return busy
+
+    def _whole_version(self, folder):
+        """Never remove an unrecognised tree, including a modified or pre-manifest copy."""
+        def failed(error):
+            raise error
+        dev = os.stat(self.p(self.VERSIONS)).st_dev
+        for parent, dirs, files in os.walk(folder, onerror=failed):
+            for name in ['.'] + dirs + files:
+                st = os.lstat(os.path.join(parent, name))
+                if st.st_uid != self.ROOT_UID or st.st_dev != dev or st.st_mode & 0o022 or not (
+                        stat.S_ISREG(st.st_mode) if name in files else stat.S_ISDIR(st.st_mode)):
+                    return False
+        return bool(read_manifest(folder)) and not self.tree_problems(folder)
+
+    def _check_prune_folders(self):
+        for directory in (self.ETC, self.LIBEXEC, self.VERSIONS):
+            st = os.lstat(self.p(directory))
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.ROOT_UID or st.st_mode & 0o022:
+                raise Refused(f'unsafe folder: {directory}')
+
+    def _prune_plan(self, a):
+        self._check_prune_folders()
+        versions = self.p(self.VERSIONS)
+        active, rollback = self._record_versions()
+        if not self.ours(self.CURRENT, f'{self.VERSIONS}/{active}'):
+            raise Refused('current disagrees with the install record: finish the install first')
+        copies, interrupted = {}, []
+        for name in os.listdir(versions):
+            if name.startswith('.tmp-prune-') and SHA_RE.fullmatch(name[11:]):
+                st = os.lstat(os.path.join(versions, name))
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.ROOT_UID or st.st_mode & 0o022:
+                    raise Refused(f'unsafe temporary folder: {name}')
+                interrupted.append(name)
+            if SHA_RE.fullmatch(name):
+                st = os.lstat(os.path.join(versions, name))
+                if not stat.S_ISDIR(st.st_mode):
+                    raise Refused(f'not a version folder: {name}')
+                copies[name] = st.st_mtime_ns
+        keep = set(rollback + a.keep_sha)
+        if active not in copies or not keep.issubset(copies):
+            raise Refused('missing current or rollback folder')
+        if len(copies) > 1 and not keep - {active}:
+            raise Refused('no recorded rollback: supply --keep-sha or wait for the next upgrade')
+        for name in keep | {active}:
+            if not self._whole_version(os.path.join(versions, name)):
+                raise Refused(f'current or rollback is incomplete or modified: {name}')
+        newest = sorted(copies, key=lambda x: (copies[x], x), reverse=True)[:a.keep_newest]
+        keep.update([active, *newest])
+        for name in copies.keys() - keep:
+            folder = os.path.join(versions, name)
+            if not os.path.lexists(os.path.join(folder, 'MANIFEST.sha256')) or not self._whole_version(folder):
+                keep.add(name)
+        if copies.keys() - keep:
+            keep.update(self._busy_versions(copies))
+        return active, sorted(interrupted) + sorted(copies), keep
+
+    def prune_if_configured(self):
+        """Only after a completed Linux install, still under its lock. Cleanup failure never rolls back an upgrade."""
+        setting = self.p(self.ETC + '/keep-newest')
+        try:
+            try:
+                fd = os.open(setting, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return
+            with os.fdopen(fd, 'rb') as f:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != self.ROOT_UID or st.st_mode & 0o022:
+                    raise Refused(f'unsafe setting: {setting}')
+                value = f.read(32)
+            if not re.fullmatch(rb'[1-9][0-9]{0,8}\n?', value):
+                raise Refused(f'{setting} must hold one positive integer')
+            self.prune_versions(argparse.Namespace(keep_newest=int(value), keep_sha=[], apply=True), locked=True)
+        except (OSError, Refused) as e:
+            self.say(f'version cleanup stopped: {e}')
+
+    def prune_versions(self, a, locked=False):
+        if os.geteuid() != self.ROOT_UID or a.keep_newest < 1:
+            raise Refused('run as root with --keep-newest N (N >= 1)')
+        try:
+            # Preview never creates the lock or changes permissions. Apply always computes its own plan.
+            self._check_prune_folders()
+            if not self.plain_file(self.p(self.INSTALLED)):
+                raise Refused('missing install record')
+            with self.install_lock() if a.apply and not locked else contextlib.nullcontext():
+                active, names, keep = self._prune_plan(a)
+                for name in names:
+                    if name in keep:
+                        self.say(f'keep {name}')
+                    elif not a.apply:
+                        self.say(f'would remove {name}')
+                    else:
+                        if not self.ours(self.CURRENT, f'{self.VERSIONS}/{active}'):
+                            raise Refused('current changed while pruning')
+                        # Unpublish a whole copy in one step. Resume an interrupted rmtree on the next apply.
+                        folder = self.p(f'{self.VERSIONS}/{name}')
+                        if SHA_RE.fullmatch(name):
+                            tmp = self.p(f'{self.VERSIONS}/.tmp-prune-{name}')
+                            os.rename(folder, tmp)
+                            folder = tmp
+                        shutil.rmtree(folder)
+                        self.say(f'removed {name}')
+        except (OSError, UnicodeError) as e:
+            raise Refused(f'cannot prune versions: {e}') from None
         return 0
 
     def uninstall(self):
@@ -909,6 +1097,7 @@ class Installer:
         i.add_argument('--source', required=True)
         i.add_argument('--sha', required=True)
         self.add_install_options(i)
+        self.add_prune_options(sub)
         sub.add_parser('uninstall')
         sub.add_parser('self-check')
         a = ap.parse_args(argv)
@@ -916,6 +1105,8 @@ class Installer:
         try:
             if a.cmd == 'install':
                 return self.install(a, stop_after)
+            if a.cmd == 'prune-versions':
+                return self.prune_versions(a)
             if a.cmd == 'uninstall':
                 return self.uninstall()
             return self.self_check()

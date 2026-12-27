@@ -1608,6 +1608,11 @@ To retire it: keep a copy (`mv ~/.local/bin/t3-capacity ~/t3-capacity.wrapper.ba
 anything that names the wrapper's path (a slot filler's `command`, a script) at `/usr/local/bin/t3-capacity`. Its
 `reserve.d` stays where it is: lines without `until=` end 7 days after their file was written.
 
+The Linux root installer keeps old versions by default. Preview with
+`heavy-install prune-versions --keep-newest 3`. The [shared retention policy](../common/README.md#preview-and-limit-installed-versions-on-linux)
+covers one-time cleanup, automatic cleanup via `/etc/heavy/keep-newest`, rollback and running jobs.
+A job launched through the `heavy` link can keep every version until the job exits.
+
 ## macOS, per user (`install-user`)
 
 A Mac has no systemd, so it gets `heavy facts` and `t3-capacity` only (the macos tier, Facts above), installed by

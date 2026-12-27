@@ -555,7 +555,9 @@ class Install(FakeHost):
             json.dump({'version': 1, 'slice': 'heavy.slice', 'grace_seconds': 30}, f)
 
         def self_check(path):
-            env = dict(os.environ, PATH=path, HEAVY_CONFIG=config, HEAVY_SYSTEMCTL='/bin/false')
+            # The self-check also warns about jobs waiting on a different release. Use this fake host's queue.
+            env = dict(os.environ, PATH=path, HEAVY_CONFIG=config, HEAVY_SYSTEMCTL='/bin/false',
+                       HEAVY_QUEUE_ROOT=self.path('/run/heavy-queue'))
             r = subprocess.run([sys.executable, '-I', '-B', os.path.join(version, 'bin', 'heavy'), '--self-check'],
                                capture_output=True, text=True, timeout=60, env=env)
             return r.stdout
@@ -666,6 +668,17 @@ class Install(FakeHost):
         self.assertEqual(os.readlink(self.path('/usr/local/libexec/heavy/current')),
                          f'/usr/local/libexec/heavy/versions/{SHA2}')
         self.assertTrue(os.path.isdir(self.path(f'/usr/local/libexec/heavy/versions/{SHA1}')))
+        # The Linux installer uses the same rollback record and cleanup as the shared kits.
+        versions = self.m.version_manager()
+        versions.PROC, versions.RUN = self.path('/proc'), self.path('/run')
+        os.makedirs(versions.PROC)
+        with mock.patch.object(self.m, 'version_manager', return_value=versions):
+            self.assertEqual(self.install(sha='c' * 40)[0], 0)
+            code, out, err = self.run_main('prune-versions', '--keep-newest', '1')
+            self.assertEqual(code, 0, err)
+            self.assertIn(f'would remove {SHA1}', out)
+            self.assertIn(f'keep {SHA2}', out)
+            self.assertTrue(os.path.isdir(self.path(f'{versions.VERSIONS}/{SHA1}')))
 
     def test_limits_write_the_slice_unit_and_uninstall_removes_it(self):
         code, out, err = self.install('--slice', 'builds.slice', '--memory-high', '5G', '--memory-max', '6G',

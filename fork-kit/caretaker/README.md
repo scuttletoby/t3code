@@ -191,7 +191,8 @@ has a file without a sha256 from GitHub. For families whose names carry a timest
   (or `ref`), e.g. workflows that pin `ci/vNN`;
 - `{"name": "this machine", "globs": ["~/.config/*/pin.json*"], "names": ["/usr/local/libexec/*/versions/*"]}`:
   on the caretaker's machine, the text of each file a `globs` glob matches and the path of each entry a `names`
-  glob matches (an installed kit's `versions/<sha>/` folder keeps that release). Every glob must match something,
+  glob matches (an installed kit's `versions/<sha>/` folder keeps that release). Only whole files count toward the
+  500-file cap. Every glob must match something, every matching folder must be readable during expansion,
   and a `globs` match must be a file (a folder would give only its name, not what it holds); `"maxAgeHours"` also
   refuses a file older than that (pins another machine copies here and stopped updating);
 - `{"name": "other machine", "command": ["ssh", "<host>", "caretaker", "pins", "<globs>", "--names", "<globs>"]}`:
@@ -270,7 +271,7 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   ],
   "pins": [
     { "repo": "OWNER/REPO", "paths": [".github"] },
-    { "name": "this machine", "globs": ["~/.config/*/pin.json*", "/usr/local/libexec/*/versions/*"] },
+    { "name": "this machine", "globs": ["~/.config/*/pin.json*"], "names": ["/usr/local/libexec/*/versions/*"] },
     { "name": "other machine", "command": ["ssh", "<host>", "<prints its pin files>"] },
     { "name": "mac", "report": true, "repos": ["OWNER/REPO"] }
   ]
