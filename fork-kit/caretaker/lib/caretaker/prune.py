@@ -454,13 +454,13 @@ def _machine_pins(s, run_cmd, machines_dir=None, since=None, now=None):
     return local_pin_text(s.get('globs') or [], s.get('names') or [], None if age is None else age * 3600)
 
 
-def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None, since=None, now=None):
+def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None, since=None, now=None, seen=None):
     """(text, notes, unread): the text of every file under each repository pin source's paths (blobs kept by sha
     on disk: a blob never changes), and of each machine source (files here, a command's output, or what a machine
     pushed: a "report" source, fresh only when it arrived after `since`, the previous pass's start). A repository
     source not read raises (nothing is deleted). A required machine source not read goes into unread: {repository
     it pins (its "repos"; '*' for all): why}, and no tag of those repositories is deleted; one with "required":
-    false is left out with a note."""
+    false is left out with a note. seen (a set): the blob shas read, each blob's text once."""
     texts, notes, unread = [], [], {}
     os.makedirs(blob_dir, mode=0o700, exist_ok=True)
     for s in pins:
@@ -474,7 +474,7 @@ def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None,
                 else:
                     notes.append(f'pinned files {s["name"]}: {e} (not required)')
             continue
-        texts.extend(_repo_pins(gh, cg, s['repo'], s['paths'], s.get('ref') or 'HEAD', blob_dir))
+        texts.extend(_repo_pins(gh, cg, s['repo'], s['paths'], s.get('ref') or 'HEAD', blob_dir, seen=seen))
     return '\n'.join(texts), notes, unread
 
 
@@ -482,7 +482,7 @@ def _under(path, paths):
     return any(path == p or path.startswith(p.rstrip('/') + '/') for p in paths)
 
 
-def _repo_pins(gh, cg, repo, paths, ref, blob_dir, immutable=False):
+def _repo_pins(gh, cg, repo, paths, ref, blob_dir, immutable=False, seen=None):
     def select(data):
         if data['truncated'] is not False or not isinstance(data['tree'], list):
             raise GhError(f'{repo}: incomplete file tree')
@@ -498,6 +498,10 @@ def _repo_pins(gh, cg, repo, paths, ref, blob_dir, immutable=False):
 
     files = cg.get(f'repos/{repo}/git/trees/{q(ref)}?recursive=1', select, paths=paths, immutable=immutable)
     for sha, size in files:
+        if seen is not None:
+            if sha in seen:       # its text is in this read already (most PR heads share most blobs)
+                continue
+            seen.add(sha)
         f = os.path.join(blob_dir, sha)
         try:
             with open(f, 'rb') as fh:
@@ -531,15 +535,16 @@ def _changed_paths(data):
     return paths
 
 
-def read_tag_pins(gh, cg, sources, blob_dir, pins, work, agents, names):
+def read_tag_pins(gh, cg, sources, blob_dir, pins, work, agents, names, seen=None):
     """Pinned text, live agent work and the pinned files at each open PR head that changes a pinned path, as one
-    index. Compare immutable commits so a push cannot pair one head's paths with another head's files."""
+    index. seen: the blob shas whose text is in pins already. Compare immutable commits so a push cannot pair one
+    head's paths with another head's files."""
     if agents is None:
         raise GhError('live agents or slot-filler work unknown')
     gaps = getattr(work, 'gaps', None)
     if gaps is None or gaps:
         raise GhError('slot-filler work or live agents read only in part: ' + '; '.join((gaps or ['unknown'])[:3]))
-    names = list(names)
+    names, seen = list(names), set() if seen is None else seen
     texts = []
     for s in sources:
         if 'repo' not in s:
@@ -555,7 +560,7 @@ def read_tag_pins(gh, cg, sources, blob_dir, pins, work, agents, names):
             changed = cg.get(f'repos/{repo}/compare/{base}...{head}?per_page=1', _changed_paths, immutable=True)
             if changed is None or any(_under(path, paths) for path in changed):
                 heads.add(head)
-                texts.extend(_repo_pins(gh, cg, repo, paths, head, blob_dir, immutable=True))
+                texts.extend(_repo_pins(gh, cg, repo, paths, head, blob_dir, immutable=True, seen=seen))
     return TagPins(pins, names).add(TagPins('\n'.join(texts), names, 'named in a pinned file at an open PR head')).add(
         TagPins(agents, names, 'named by live agent work'))
 
@@ -1290,9 +1295,9 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         terrs.append(f'a live agent runs on linked machine {", ".join(sorted(unseen))} and no worktree source lists '
                      'it ("environments"); no branch is deleted this pass')
     blob_dir = os.path.join(sd, 'blobs')
-    pins, perr, pnotes, unread = None, None, [], {}
+    pins, perr, pnotes, unread, blobs = None, None, [], {}, set()
     try:
-        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], blob_dir, run_cmd, machines, since, latest)
+        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], blob_dir, run_cmd, machines, since, latest, blobs)
     except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
@@ -1313,7 +1318,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         started = monotonic()
         try:
             names = (n for tags in refs.values() for n in tags)
-            tag_pins = read_tag_pins(gh, cg, p['pins'], blob_dir, pins, work, live['agents'], names)
+            tag_pins = read_tag_pins(gh, cg, p['pins'], blob_dir, pins, work, live['agents'], names, blobs)
         except (GhError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             tag_error = f'tag use: {e}'
         remaining -= monotonic() - started
@@ -1413,13 +1418,15 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         tag_work = None     # the work read after the archive: a start after it stops a tag delete
         if tags_ready:      # ... and the pins (a deploy or a rollback may have put an old build live meanwhile)
             try:
-                again, _n, unread2 = pin_texts(gh, cg, p['pins'], blob_dir, run_cmd, machines, since, latest)
+                blobs2 = set()
+                again, _n, unread2 = pin_texts(gh, cg, p['pins'], blob_dir, run_cmd, machines, since, latest,
+                                               blobs2)
                 why2 = unread2.get('*') or unread2.get(repo.lower())
                 if not why2:
                     cg.prs.clear()
                     fresh = work.refresh()
                     again = read_tag_pins(gh, cg, p['pins'], blob_dir, again, fresh, agent_text(fresh),
-                                          (c[1] for c in tags_ready))
+                                          (c[1] for c in tags_ready), blobs2)
                     tag_work = fresh
             except (GhError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as e:
                 tag_error = why2 = f'tag use: {e}'
