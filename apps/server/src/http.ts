@@ -89,6 +89,7 @@ import {
 import { matchesConditionalHeaders, matchesIfNoneMatch, weakFileEtag } from "./httpConditional.ts";
 import { allowLongUpload } from "./httpResponseErrorGuard.ts";
 import { requestUrl } from "./requestUrl.ts";
+import { serveLiveWeb } from "./fork/liveWeb.ts"; // Fork: web-only updates
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -1261,6 +1262,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     PlatformError: () =>
       Effect.succeed(HttpServerResponse.text("Internal Server Error", { status: 500 })),
   }),
+  serveLiveWeb(loadImmutableBuildAssets), // Fork: web-only updates
 );
 
 export const layerStaticAndDevRoute = Layer.unwrap(
