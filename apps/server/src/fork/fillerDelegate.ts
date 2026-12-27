@@ -870,6 +870,7 @@ const RoomInput = Schema.Union([
     environmentId: Schema.NullOr(EnvironmentId),
   }),
   Schema.Struct({ action: Schema.Literal("stop"), parentThreadId: ThreadId, taskId: NodeId }),
+  Schema.Struct({ action: Schema.Literal("first-turn"), parentThreadId: ThreadId, taskId: NodeId }),
   Schema.Struct({
     action: Schema.Literal("continue"),
     parentThreadId: ThreadId,
@@ -935,7 +936,7 @@ const handleRoom = Effect.fn("FillerDelegate.handleRoom")(function* (
       state: "refused",
       code: "bad_request",
       message:
-        "body must be { action: status | hold | release, environmentId }, { action: stop, parentThreadId, taskId } or { action: continue, parentThreadId, taskId, requestId, message }",
+        "body must be { action: status | hold | release, environmentId }, { action: stop | first-turn, parentThreadId, taskId } or { action: continue, parentThreadId, taskId, requestId, message }",
     });
   }
   const input = decoded.value;
@@ -956,6 +957,14 @@ const handleRoom = Effect.fn("FillerDelegate.handleRoom")(function* (
     return json(404, { state: "refused", code: "not_found" });
   }
   const environment = task.remoteChild?.environmentId ?? null;
+  if (input.action === "first-turn") {
+    return json(
+      200,
+      task.status === "failed"
+        ? yield* ask(environment, { action: "first-turn", threadId })
+        : { state: "refused" },
+    );
+  }
   if (input.action === "stop") {
     return json(
       200,

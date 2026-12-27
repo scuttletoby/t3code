@@ -34,7 +34,7 @@ export const MACHINE_ROOM_BY = "slot-filler make-room";
 
 export const MachineRoomAsk = Schema.Union([
   Schema.Struct({ action: Schema.Literals(["status", "hold", "release"]) }),
-  Schema.Struct({ action: Schema.Literal("stop"), threadId: ThreadId }),
+  Schema.Struct({ action: Schema.Literals(["stop", "first-turn"]), threadId: ThreadId }),
 ]);
 export type MachineRoomAsk = typeof MachineRoomAsk.Type;
 
@@ -49,7 +49,16 @@ export const MachineRoomAnswer = Schema.Struct({
    * `held` / `open`: whether new work starts there. `stopped`: the child's turn and process ended.
    * `not_running`: nothing to stop. `kept`: it runs on, `why` says why. `refused`: nothing was done.
    */
-  state: Schema.Literals(["held", "open", "stopped", "not_running", "kept", "refused"]),
+  state: Schema.Literals([
+    "held",
+    "open",
+    "stopped",
+    "not_running",
+    "kept",
+    "refused",
+    "started",
+    "unstarted",
+  ]),
   /** `held`: who drained it (`MACHINE_ROOM_BY`, or someone else's drain, which `release` leaves). */
   by: Schema.optional(Schema.String),
   /** Every thread there with a live run. */
@@ -104,7 +113,10 @@ function whyKept(projection: RecoveryState): string | null {
 export const makeMachineRoom = (deps: {
   readonly gate: WorkAdmissionGate;
   readonly projections: Projections;
-  readonly threads: Pick<ThreadManagement.ThreadManagementService["Service"], "forceStopThread">;
+  readonly threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "forceStopThread" | "getThreadRecords"
+  >;
 }) => {
   const { gate, projections, threads } = deps;
   const machine = makeMachineDrain({ gate, projections });
@@ -154,6 +166,15 @@ export const makeMachineRoom = (deps: {
   return Effect.fn("fork.machineRoom.ask")(
     function* (ask: MachineRoomAsk) {
       switch (ask.action) {
+        case "first-turn": {
+          // The parent's task starts at delegation, before the child opens a provider session.
+          const { runs } = yield* threads.getThreadRecords(ask.threadId, ["runs"]);
+          if (runs.some((run) => run.startedAt !== null)) return { state: "started" } as const;
+          if (runs.length > 0 && runs.every((run) => run.status === "failed")) {
+            return { state: "unstarted" } as const;
+          }
+          return refused("no confirmed first-turn failure");
+        }
         case "status":
           return yield* here;
         case "hold": {
@@ -278,9 +299,9 @@ export const askLinked = (
         ? refusedBy("older", "its T3 has no machine-room route: update T3 there")
         : folded(answer.value);
     },
-    (effect) =>
+    (effect, _environmentId, ask) =>
       effect.pipe(
-        Effect.timeout(ASK_TIMEOUT),
+        Effect.timeout(ask.action === "first-turn" ? Duration.seconds(3) : ASK_TIMEOUT),
         Effect.orElseSucceed(() => refusedBy("unreachable", "it did not answer in time")),
       ),
   );
