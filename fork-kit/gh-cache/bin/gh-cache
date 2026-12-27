@@ -353,7 +353,7 @@ def api_route(argv):
     if path == 'rate_limit':
         return 'rate_limit'
     path = re.sub(r'^repos/[^/]+/[^/]+/', '', path)
-    if re.match(r'actions/runs/[^/]+/jobs', path):
+    if re.fullmatch(r'actions/runs/[^/]+/(?:attempts/[^/]+/)?jobs', path):
         return 'actions/jobs'
     for name in (
         'actions/runs',
@@ -451,17 +451,46 @@ def read_quota(root):
     return found
 
 
+def job_sweep(root, who, reset, now):
+    """Recognize loops over individual runs, with no new state or GitHub probe."""
+    unit = caller()
+    if not unit.endswith('.scope') and unit != os.environ.get('GH_CACHE_CALLER'):
+        return False  # keep automatic detection out of unlabelled services and unidentified shells
+    count = 0
+    # Older file first so an intervening rotation cannot count the same completed response twice.
+    for name in ('stats.jsonl.1', 'stats.jsonl'):
+        try:
+            with open(os.path.join(root, name), 'rb') as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+                tail = (line for line in f if b'actions/jobs' in line)
+                for row in records(tail, now - 60, set()):
+                    if (
+                        row.get('route') == 'actions/jobs'
+                        and row.get('status') == 200
+                        and row.get('u') == unit
+                        and row.get('login') == who
+                        and row.get('resource') == 'core'
+                        and row.get('reset') == reset
+                    ):
+                        count += 1
+                        if count >= 5:
+                            return True
+        except OSError:
+            continue
+    return False
+
+
 def bulk_hold(root, conf, argv, kind, env):
     """Only bulk reads yield. A timer or sweep can mark its own reads. Never gate a write."""
     if kind not in ('read', 'rest') or env.get('GH_CACHE_PRIORITY') == '1' or not argv:
         return False
-    if not (
+    route = api_route(argv) if argv[0] == 'api' else None
+    explicit = (
         (env.get('GH_CACHE_BULK') == '1' and argv[0] in ('api', 'run', 'workflow', 'release'))
         or argv[:2] in (['run', 'view'], ['run', 'watch'])
         or (argv[:1] == ['api'] and '--paginate' in argv)
-    ):
-        return False
-    if argv[:1] == ['api'] and api_route(argv) in ('rate_limit', 'other-host-or-login'):
+    )
+    if route in ('rate_limit', 'other-host-or-login') or not (explicit or route == 'actions/jobs'):
         return False
     try:
         who = login_id(env)
@@ -476,6 +505,14 @@ def bulk_hold(root, conf, argv, kind, env):
             and now < q['reset'] <= q['at'] + 3600
             and q['remaining'] <= int(conf['bulk_reserve'])
         ):
+            if not explicit:
+                if not conf.get('stats', True) or not job_sweep(root, who, q['reset'], now):
+                    return False
+                sys.stderr.write(
+                    'gh-cache: bulk read paused after five job lists in a minute '
+                    '(%d core requests left for priority work)\n' % q['remaining']
+                )
+                return True
             sys.stderr.write(
                 'gh-cache: bulk read paused until %s (%d core requests left for priority work)\n'
                 % (time.strftime('%H:%M:%SZ', time.gmtime(q['reset'])), q['remaining'])
@@ -1052,7 +1089,7 @@ def main(argv):
         passthrough(gh, argv, data)
     info = {}
     if bulk_hold(root, conf, argv, kind, env):
-        stat(root, conf, kind, 'paused', cmd)
+        stat(root, conf, kind, 'paused', cmd, {'route': api_route(argv)} if argv[0] == 'api' else None)
         sys.exit(75)
     if slowed:
         stat(root, conf, 'watch', 'slowed', cmd)

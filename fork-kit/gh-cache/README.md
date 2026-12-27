@@ -111,6 +111,10 @@ own instrumentation. Older kits ignore the extra fields.
 
 At or below `bulk_reserve` (default 1500 core requests), paginated REST reads, `run view`,
 `run watch`, and REST, run, workflow or release reads marked `GH_CACHE_BULK=1` exit 75 with the reset time.
+A sweep can also list one run's jobs at a time. At the same reserve, after five successful job lists
+in the last minute, another list exits 75. The wrapper checks the last 64 KiB of each stats file for
+the same systemd scope or explicit `GH_CACHE_CALLER`, login and reset. Free 304s do not count. Missing
+stats, unlabelled services and unidentified shells cannot trigger this rule.
 Use `GH_CACHE_PRIORITY=1` for a critical start or deployment that needs a bulk read.
 The decision uses a real response for this login before its reset. A missing, old or broken record does not
 block a call. A call in progress finishes. Writes and ordinary single reads continue.
