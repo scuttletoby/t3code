@@ -1,0 +1,13 @@
+{
+  "why": "#3009: a new install of the desktop app is offered at most one update a day (this fork publishes many builds a day); an app that already ran a fork build keeps every offer. One import of the fork file updates/forkUpdatePace.ts, its state made with the service, and in pollForUpdates one question before an automatic check and one note of the build it found. A person's own check never asks it.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import * as ForkUpdatePace from \"./forkUpdatePace.ts\"; // Fork: at most one offer a day",
+      "const forkUpdatePace = yield* ForkUpdatePace.make; // Fork: at most one offer a day",
+      "if (yield* forkUpdatePace.holds(yield* Ref.get(updateStateRef))) return; // Fork: at most one offer a day",
+      "yield* forkUpdatePace.noteOffer(state); // Fork: at most one offer a day"
+    ]
+  }
+}
