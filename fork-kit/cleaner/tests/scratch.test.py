@@ -76,6 +76,39 @@ class Case(fx.Case):
 
 
 class Rule(Case):
+    def test_hourly_temp_batch_resumes_past_live_scratch_without_running_other_rules(self):
+        live = self.session(OTHER)
+        old = self.session(SID)
+        self.words.add(OTHER)
+        self.settle()
+        tmp = self.old_dir('job-one')
+        cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'maxEntries': 1},
+                       agentScratch={'enabled': True, 'root': self.scratch, 'keepFirst': {'archive': self.archive}},
+                       checkpoints={'repos': [self.trees]}, daily={'mode': 'run', 'outDir': self.path('state', 'daily')})
+        untouched = self.mkdir('unrelated')
+        journal = [{'rule': 'idle', 'kind': 'path', 'path': untouched}]
+        os.makedirs(cfg.daily_dir, exist_ok=True)
+        self.c.engine.write_journal(cfg, journal)
+        marker = self.c.daily.CHECKPOINT_FILE
+        today = time.strftime('%Y-%m-%d', time.gmtime(self.now))
+        self.c.daily.write_json(cfg.daily_dir, marker, {'day': today})
+
+        def tick():
+            with mock.patch.object(self.c.rules, 'plan', side_effect=AssertionError('full plan')), \
+                    mock.patch.object(self.c.checkpoints, 'plan_checkpoints', side_effect=AssertionError('checkpoints')):
+                lines = []
+                code = self.c.daily.daily(cfg, lines.append, facts=self.facts, now=lambda: self.now,
+                                          free=lambda path: 1000, hourly=True)
+                self.assertEqual(code, 0, lines)
+        tick()
+        self.assertFalse(os.path.exists(tmp))
+        self.assertTrue(os.path.isdir(old))
+        tick()
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.isdir(live))
+        self.assertEqual(self.c.engine.read_journal(cfg), journal)
+        self.assertEqual(self.c.daily.read_status(cfg), {})
+
     def test_a_gone_idle_session_is_deleted_after_its_reports_are_kept(self):
         path = self.session()
         cfg = self.scfg()
@@ -834,7 +867,7 @@ class KeepFirst(Case):
         self.assertTrue(os.path.islink(os.path.join(self.archive, PROJECT, SID)))
 
     def test_a_different_older_copy_stays_and_the_new_one_gets_the_next_name(self):
-        path = self.session()
+        self.session()
         old = os.path.join(self.archive, PROJECT, SID)
         self.file(os.path.join(old, 'manifest.json'), json.dumps({'files': [{'path': 'scratchpad/notes.md', 'sha256': '0' * 64}]}))
         code, lines = self.run_cleaner(self.scfg())

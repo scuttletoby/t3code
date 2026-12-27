@@ -243,6 +243,8 @@ def _start(cfg, facts, folder):
     """The folder's own check: (stat, None) when it may be walked, (None, Refusal) when it is kept whole, (None,
     None) when it is not there."""
     path = folder.path
+    if guard.foreign(path):
+        return None, Refusal("not this user's", 'skipped')
     try:
         st = os.lstat(path)
     except FileNotFoundError:
