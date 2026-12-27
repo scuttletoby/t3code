@@ -1,0 +1,5 @@
+- Change: a settle no person sent waits while the agent's own background command or monitor still runs in the thread's session: a finished delegate (from this or a linked machine), a quiet run, and an agent's settle of its own thread. It settles once the command or its session ends, or once a local child's parent is settled, archived or deleted. A person's settle, and an ordinary thread's after idle days or a merged pull request, still end it.
+- Why: the settle closed the session in the second the turn ended, so a command the agent had not marked as waited for died without a result or a message.
+- Setting: none
+- Default: always
+- PR: [#2824](https://github.com/scuttletoby/t3code/issues/2824)
