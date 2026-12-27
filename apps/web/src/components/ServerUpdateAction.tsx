@@ -41,6 +41,7 @@ import { useManagedPolicy } from "~/state/managedPolicy";
 import { environmentPresentations } from "~/state/presentation";
 import { ManagedControl } from "./ManagedPolicy";
 import { manualServerUpdateCommand } from "~/versionSkew";
+import { isNothingNewer, sayNothingNewer } from "./fork/perMachineUpdate/newestBuild"; // Fork
 import { crossesReleaseTrack } from "@t3tools/shared/cliRelease";
 import { Button } from "./ui/button";
 import { toastManager } from "./ui/toast";
@@ -200,6 +201,7 @@ export function useServerUpdate() {
       }
       return { status: "failed", message };
     }
+    if (isNothingNewer(result.value)) return sayNothingNewer(target, result.value, quiet); // Fork
     if (!quiet) {
       toastManager.add({
         type: "success",

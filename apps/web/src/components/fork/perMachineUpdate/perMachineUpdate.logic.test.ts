@@ -1,5 +1,8 @@
-import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
+import { EnvironmentId, markRunsNewestBuild, type ServerConfig } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
+
+import { resolveServerConfigVersionMismatch } from "~/versionSkew";
+import { collectServerUpdateTargets } from "../../sidebar/updateEverything.logic";
 
 import {
   buildUiHostConfirmMessage,
@@ -93,7 +96,7 @@ describe("perMachineUpdate.logic", () => {
     ).toBe(false);
   });
 
-  it("resolves a single machine server target and refuses disconnected, current, manual, or denied hosts", () => {
+  it("resolves a single machine server target and refuses disconnected, current, manual, denied, or already newest hosts", () => {
     const remote = makeEnvironment({ id: ENV_REMOTE, label: "Server A" });
     const disconnected = makeEnvironment({
       id: EnvironmentId.make("env-off"),
@@ -121,7 +124,17 @@ describe("perMachineUpdate.logic", () => {
         },
       }),
     });
-    const envs = [remote, disconnected, current, manual, denied];
+    const desktop = makeServerConfig({
+      serverVersion: "0.0.1-nightly.1",
+      serverSelfUpdate: "desktop-managed",
+      desktopAppUpdate: true,
+    });
+    const newest = makeEnvironment({
+      id: ENV_MAC,
+      label: "Mac",
+      config: markRunsNewestBuild(desktop),
+    });
+    const envs = [remote, disconnected, current, manual, denied, newest];
 
     expect(
       resolveRowServerTarget(
@@ -138,7 +151,7 @@ describe("perMachineUpdate.logic", () => {
       targetVersion: "0.1.14-nightly.2",
     });
 
-    for (const env of [disconnected, current, manual, denied]) {
+    for (const env of [disconnected, current, manual, denied, newest]) {
       expect(
         resolveRowServerTarget(
           { environmentId: env.environmentId, label: env.label, app: "server" },
@@ -158,6 +171,30 @@ describe("perMachineUpdate.logic", () => {
         false,
       ),
     ).toBeNull();
+
+    // Upstream's lists offer the same machine nothing either, until it is no longer marked.
+    for (const [serverConfig, offers] of [
+      [markRunsNewestBuild(desktop), 0],
+      [desktop, 1],
+    ] as const) {
+      expect(resolveServerConfigVersionMismatch(serverConfig) === null).toBe(offers === 0);
+      const { targets, skipped } = collectServerUpdateTargets(
+        [
+          {
+            environmentId: ENV_MAC,
+            label: "Mac",
+            serverConfig,
+            connected: true,
+            hostedByThisApp: false,
+            canMaintain: true,
+            updateState: { status: "idle" },
+          },
+        ],
+        "0.1.14-nightly.2",
+      );
+      expect(targets).toHaveLength(offers);
+      expect(skipped).toEqual([]);
+    }
   });
 
   it("surfaces a copy-command target only for connected manual-update skipped rows", () => {

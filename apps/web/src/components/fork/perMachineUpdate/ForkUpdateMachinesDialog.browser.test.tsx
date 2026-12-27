@@ -284,6 +284,7 @@ import { SidebarUpdatePill } from "../../sidebar/SidebarUpdatePill";
 import { setUpdateEverythingRun } from "../../sidebar/updateEverythingRun";
 import { Action as ForkBannerMachineUpdateAction } from "./ForkBannerMachineUpdate";
 import { Dialog as ForkUpdateMachinesDialog } from "./ForkUpdateMachinesDialog";
+import type { NothingNewerOutcome } from "./newestBuild";
 
 function makeConfig(serverVersion = "0.1.14-nightly.1"): ServerConfig {
   return {
@@ -530,6 +531,12 @@ describe("ForkUpdateMachinesDialog", () => {
     await expect.element(updateRemainingButton).toBeEnabled();
     await userEvent.click(updateRemainingButton);
     expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    // A machine with nothing newer to install is finished too, but was not updated.
+    const nothingNewer: NothingNewerOutcome = { status: "updated", nothingNewer: true };
+    mocks.updateServer.mockResolvedValueOnce(nothingNewer);
+    await userEvent.click(page.getByRole("button", { name: "Update Server Beta" }));
+    await expect.element(table.getByText("Up to date")).toBeVisible();
   });
 
   it("warns with live counts and re-checks eligibility before restarting the UI-hosting primary server", async () => {

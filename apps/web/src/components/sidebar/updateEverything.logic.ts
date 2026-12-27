@@ -16,6 +16,7 @@ import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cli
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import { formatConjunctionList } from "@t3tools/client-runtime/list-format";
 import { getLocale, type M, mSource, msg, plural, part } from "gt-react";
+import { runsNewestBuild } from "@t3tools/contracts"; // Fork: a machine with nothing newer
 
 import type { MessageResolver } from "~/i18n/messages";
 import {
@@ -112,6 +113,7 @@ export function collectServerUpdateTargets(
     ) {
       continue;
     }
+    if (runsNewestBuild(config)) continue; // Fork: nothing newer for this machine
     const skip = (reason: string) =>
       skipped.push({ environmentId: machine.environmentId, label: machine.label, reason });
     const reason = serverUpdateSkipReason(machine, targetVersion, resolve);

@@ -431,6 +431,8 @@ function ForkUpdateMachinesDialogContent({
   const [completedServerKeys, setCompletedServerKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  /** Of the completed ones: the machines whose update found nothing newer, so they did not change. */
+  const [nothingNewerKeys, setNothingNewerKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [failedProvidersByKey, setFailedProvidersByKey] = useState<
     ReadonlyMap<string, FailedProviderRetry>
   >(() => new Map());
@@ -826,6 +828,7 @@ function ForkUpdateMachinesDialogContent({
         setRunningServerKeys((prev) => new Set(prev).add(key));
         const outcome = await updateServer(serverTarget);
         if (outcome.status === "updated") {
+          if ("nothingNewer" in outcome) setNothingNewerKeys((prev) => new Set(prev).add(key));
           serverOk = true;
           serverUpdated = true;
           setCompletedServerKeys((prev) => new Set(prev).add(key));
@@ -1428,7 +1431,9 @@ function ForkUpdateMachinesDialogContent({
                           <span className="text-muted-foreground text-xs">Updating…</span>
                         )
                       ) : actionState.kind === "done" ? (
-                        <span className="text-muted-foreground text-xs">Updated</span>
+                        <span className="text-muted-foreground text-xs">
+                          {nothingNewerKeys.has(key) ? "Up to date" : "Updated"}
+                        </span>
                       ) : actionState.buttonLabel !== null ? (
                         <>
                           {actionState.kind === "failed" &&

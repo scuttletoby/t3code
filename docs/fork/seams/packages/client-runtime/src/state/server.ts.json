@@ -1,12 +1,8 @@
 {
   "why": "An update that finds nothing newer for its machine is a normal result, and is not offered again until there is a newer build (fork issue 2828; fork/newestBuild.ts). One import; one step in runServerUpdate's own pipe, before its onExit writes the \"failed\" state no outside code can take back in time; one spread at the end of createServerEnvironmentAtoms' result, which puts the marked server config over upstream's for every client. The logic is in the fork file.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import * as ForkNewestBuild from \"../fork/newestBuild.ts\"; // Fork: nothing newer is no failure",
-      "ForkNewestBuild.settleNothingNewer(setState(IDLE_SERVER_UPDATE_STATE)), // Fork: no failure",
-      "...ForkNewestBuild.holdOffers(runtime, { configValueAtom, updateStateAtom }), // Fork: no offer"
-    ]
-  }
+  "added": [
+    "import * as ForkNewestBuild from \"../fork/newestBuild.ts\"; // Fork: nothing newer is no failure",
+    "ForkNewestBuild.settleNothingNewer(setState(IDLE_SERVER_UPDATE_STATE)), // Fork: no failure",
+    "...ForkNewestBuild.holdOffers(runtime, { configValueAtom, updateStateAtom }), // Fork: no offer"
+  ]
 }

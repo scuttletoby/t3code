@@ -19,6 +19,7 @@ import {
   MachineDrainStatus,
   MachineUndrainAnswer,
 } from "./forkMachineDrain.ts";
+import { NewestBuildRead } from "./forkNewestBuild.ts";
 import { NeedsYouStepDoneAnswer, NeedsYouSteps } from "./forkNeedsYouSteps.ts";
 import { PromptIndex, PromptMirror } from "./forkPromptMirror.ts";
 import {
@@ -47,6 +48,8 @@ export const ForkOwnerReadInput = Schema.Union([
   Schema.Struct({ view: Schema.Literal("guardApprovals") }),
   /** The machine's drain and whether its threads are at a safe point. */
   Schema.Struct({ view: Schema.Literal("machineDrain") }),
+  /** Whether the machine still has no newer build for its system, after it answered so. */
+  Schema.Struct({ view: Schema.Literal("newestBuild") }),
 ]);
 export type ForkOwnerReadInput = typeof ForkOwnerReadInput.Type;
 
@@ -57,6 +60,7 @@ export const ForkOwnerReadAnswer = Schema.Union([
   Schema.Struct({ view: Schema.Literal("roleQuestions"), questions: RoleQuestionsRead }),
   Schema.Struct({ view: Schema.Literal("guardApprovals"), approvals: GuardApprovals }),
   Schema.Struct({ view: Schema.Literal("machineDrain"), status: MachineDrainStatus }),
+  Schema.Struct({ view: Schema.Literal("newestBuild"), read: NewestBuildRead }),
   /**
    * The server cannot answer it: the part does not run there (`not_run`), the thread is not there
    * (`thread_not_here`), or the read failed now (`failed`). Never shown as "nothing waits".

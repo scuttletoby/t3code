@@ -69,6 +69,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { persistQuery, type QueryPersistence } from "./queryPersistence.ts";
+import * as ForkNewestBuild from "../fork/newestBuild.ts"; // Fork: nothing newer is no failure
 import { sameData } from "./sameData.ts";
 import { readWrappedThreadHistory } from "./wrappedThreadHistory.ts";
 import {
@@ -991,6 +992,7 @@ const runServerUpdate = Effect.fn("ServerUpdate.run")(function (options: ServerU
     yield* setState(IDLE_SERVER_UPDATE_STATE);
     return result;
   }).pipe(
+    ForkNewestBuild.settleNothingNewer(setState(IDLE_SERVER_UPDATE_STATE)), // Fork: no failure
     Effect.onExit((exit) => {
       if (Exit.isSuccess(exit)) {
         return Effect.void;
@@ -2390,5 +2392,6 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    ...ForkNewestBuild.holdOffers(runtime, { configValueAtom, updateStateAtom }), // Fork: no offer
   };
 }

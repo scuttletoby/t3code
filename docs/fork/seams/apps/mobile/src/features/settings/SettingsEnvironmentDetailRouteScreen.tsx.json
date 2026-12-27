@@ -1,11 +1,7 @@
 {
   "why": "An update that finds nothing newer says so on the phone (fork issue 2828; fork/newestBuild): one import and one return before upstream's \"Updated to\" notice, which only this screen's own state can hold.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { showNothingNewer } from \"../../fork/newestBuild/newestBuild\"; // Fork",
-      "if (showNothingNewer(result.value, setNotice, checkRelease)) return; // Fork"
-    ]
-  }
+  "added": [
+    "import { showNothingNewer } from \"../../fork/newestBuild/newestBuild\"; // Fork",
+    "if (showNothingNewer(result.value, setNotice, checkRelease)) return; // Fork"
+  ]
 }

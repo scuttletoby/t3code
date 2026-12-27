@@ -1,4 +1,4 @@
-import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
+import { EnvironmentId, markRunsNewestBuild, type ServerConfig } from "@t3tools/contracts";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -66,10 +66,16 @@ describe("serverUpdatesNeedYou", () => {
     });
   });
 
-  it("lists nothing for a server on this app's version or ahead of it", () => {
+  it("lists nothing for a server on this app's version, ahead of it, or with no newer build", () => {
     expect(
       serverUpdatesNeedYou(
-        [machine(server, "Server", APP), machine(laptop, "Laptop", "0.1.15")],
+        [
+          machine(server, "Server", APP),
+          machine(laptop, "Laptop", "0.1.15"),
+          machine(EnvironmentId.make("mac"), "Mac", "0.1.12", {
+            serverConfig: markRunsNewestBuild(config(EnvironmentId.make("mac"), "0.1.12")),
+          }),
+        ],
         APP,
       ).rows,
     ).toEqual([]);
