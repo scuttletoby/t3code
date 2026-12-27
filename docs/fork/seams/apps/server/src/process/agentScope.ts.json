@@ -83,8 +83,9 @@
     "parentCap: reading.cap,",
     "applied = reading;",
     "return limits;",
-    "const limits = yield* applyMemoryLimits;",
     "...limits,",
-    "parentCap: applied?.cap,"
+    "parentCap: applied?.cap,",
+    "const [limits] = yield* Effect.all(",
+    "{ concurrency: 2 },"
   ]
 }

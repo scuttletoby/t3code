@@ -9,8 +9,10 @@
     "\"fork.ownerRead\": (input) => ForkOwnerViews.read(input), // Fork (owner views)",
     "\"fork.ownerAct\": (input) => ForkOwnerViews.act(input), // Fork (owner views)",
     "import * as ForkUpdateCommand from \"./golive/updateCommand.ts\"; // Fork",
-    "Layer.provide(ForkUpdateCommand.layer), // Fork: updates go to updateCommand",
     "import * as ForkConnectionLayers from \"./fork/connectionLayers.ts\"; // Fork",
-    "Layer.provide(ForkConnectionLayers.layer), // Fork: settings saves, weekly cost"
+    "),",
+    "// Fork: settings saves, weekly cost; updates go to updateCommand. One step: the pipe takes 20.",
+    "Layer.provide(",
+    "ForkConnectionLayers.layer.pipe(Layer.provideMerge(ForkUpdateCommand.layer)),"
   ]
 }

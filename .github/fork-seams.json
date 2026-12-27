@@ -20,21 +20,19 @@
     "apps/server/src/provider/ProviderRegistry.ts": 11,
     "apps/server/src/provider/providerMaintenanceRunner.test.ts": 1,
     "apps/server/src/provider/testUtils/providerRegistryMock.ts": 1,
-    "apps/server/src/scheduling/DueHint.ts": 5,
     "apps/server/src/scheduling/Scheduler.test.ts": 24,
     "apps/server/src/scheduling/Scheduler.ts": 13,
     "apps/server/src/serverRuntimeStartup.ts": 54,
     "apps/server/src/serverRuntimeState.test.ts": 21,
     "apps/server/src/serverRuntimeState.ts": 4,
     "apps/server/vite.config.ts": 2,
-    "apps/web/src/cloud/linkEnvironment.test.ts": 34,
     "apps/web/src/components/ChatMarkdown.permissions.browser.test.tsx": 4,
-    "apps/web/src/components/ChatMarkdown.tsx": 17,
-    "apps/web/src/components/chat/MarkdownFileLink.tsx": 23,
+    "apps/web/src/components/ChatMarkdown.tsx": 18,
+    "apps/web/src/components/chat/MarkdownFileLink.tsx": 27,
     "apps/web/src/components/media/mediaContent.ts": 8,
     "apps/web/src/components/settings/scopedSettings.test.ts": 151,
     "apps/web/src/components/settings/scopedSettings.ts": 8,
-    "apps/web/src/components/settings/useScopedSettings.ts": 20,
+    "apps/web/src/components/settings/useScopedSettings.ts": 16,
     "apps/web/src/index.css": 2,
     "apps/web/src/markdown-links.test.ts": 1,
     "apps/web/src/markdownFileHostPath.ts": 1,
@@ -42,11 +40,12 @@
     "apps/web/src/remoteOpen.ts": 13,
     "apps/web/tsconfig.json": 1,
     "apps/web/vite.config.ts": 2,
-    "packages/contracts/package.json": 8,
+    "packages/client-runtime/src/cloudLink.test.ts": 19,
+    "packages/contracts/package.json": 2,
     "packages/contracts/src/editor.ts": 40,
     "packages/provider-core/src/server/managedProvider.ts": 8,
     "packages/provider-core/src/server/snapshot.ts": 2,
-    "packages/shared/package.json": 32,
+    "packages/shared/package.json": 8,
     "packages/shared/src/cliRelease.test.ts": 38,
     "packages/shared/src/cliRelease.ts": 11,
     "vite.config.ts": 4
@@ -120,7 +119,8 @@
     "!.repos/effect/packages/effect/test/utils/forkRegistration.ts",
     "!.repos/effect/packages/effect/src/ui/internal/fork.ts",
     "!scripts/scenarios/fork-pr-checkout-uses-its-own-worktree.e2e.ts",
-    "!scripts/scenarios/fork-request-found-for-local-tracking-branch.e2e.ts"
+    "!scripts/scenarios/fork-request-found-for-local-tracking-branch.e2e.ts",
+    "!.github/actions/fork-test-results/action.yml"
   ],
   "//lost": "Seam and pending files that lost upstream lines, counted from upstream (as fork-follow runs the check): \"lines\", the upstream lines not kept in order and indentation; \"gone\", those whose text is gone. Held exactly, like a ceiling; an unlisted file counts 0. Lower a count when a line comes back, and keep each one small: a count is not a set of lines, so a line counted here may move unseen, and in a pending file a pull request can put back one gone upstream line and delete another with both counts unchanged.",
   "lost": {
@@ -141,8 +141,8 @@
       "gone": 2
     },
     "apps/server/src/serverSettings.ts": {
-      "lines": 6,
-      "gone": 5
+      "lines": 7,
+      "gone": 6
     },
     "apps/server/src/cloud/CloudLink.ts": {
       "lines": 1,
@@ -157,8 +157,8 @@
       "gone": 1
     },
     "apps/server/src/cli/serverCommand.ts": {
-      "lines": 3,
-      "gone": 3
+      "lines": 2,
+      "gone": 2
     },
     "apps/server/src/mcp/McpHttpServer.ts": {
       "lines": 3,
@@ -176,17 +176,9 @@
       "lines": 1,
       "gone": 0
     },
-    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": {
-      "lines": 1,
-      "gone": 1
-    },
     "apps/server/src/processRunner.ts": {
       "lines": 2,
       "gone": 2
-    },
-    "apps/server/src/scheduling/DueHint.ts": {
-      "lines": 1,
-      "gone": 1
     },
     "packages/source-control-github/src/server/GitHubPullRequestApi.test.ts": {
       "lines": 1,
@@ -197,12 +189,12 @@
       "gone": 2
     },
     "packages/source-control-github/src/server/gitHubPullRequestJson.ts": {
-      "lines": 6,
-      "gone": 6
+      "lines": 4,
+      "gone": 4
     },
     "packages/source-control-github/src/server/pullRequestReads.graphql.ts": {
-      "lines": 13,
-      "gone": 12
+      "lines": 27,
+      "gone": 23
     },
     "apps/server/src/server.ts": {
       "lines": 9,
@@ -281,12 +273,12 @@
       "gone": 1
     },
     "apps/server/src/policy/ManagedPolicy.test.ts": {
-      "lines": 1,
-      "gone": 1
+      "lines": 2,
+      "gone": 2
     },
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
-      "lines": 5,
-      "gone": 4
+      "lines": 7,
+      "gone": 6
     },
     "apps/web/src/components/settings/ConnectionsSettings.tsx": {
       "lines": 1,
@@ -301,8 +293,8 @@
       "gone": 6
     },
     "apps/server/src/process/agentScope.ts": {
-      "lines": 25,
-      "gone": 24
+      "lines": 26,
+      "gone": 25
     },
     "apps/web/src/components/chat/QueuedRunsControl.tsx": {
       "lines": 3,
@@ -377,8 +369,8 @@
       "gone": 1
     },
     "pnpm-lock.yaml": {
-      "lines": 477,
-      "gone": 477
+      "lines": 494,
+      "gone": 492
     },
     "pnpm-workspace.yaml": {
       "lines": 20,
@@ -387,6 +379,14 @@
     "scripts/build-desktop-artifact.ts": {
       "lines": 16,
       "gone": 7
+    },
+    "apps/server/src/mcp/McpToolAccess.ts": {
+      "lines": 2,
+      "gone": 2
+    },
+    "apps/web/src/components/settings/ToolsSettingsPanel.tsx": {
+      "lines": 4,
+      "gone": 1
     }
   }
 }

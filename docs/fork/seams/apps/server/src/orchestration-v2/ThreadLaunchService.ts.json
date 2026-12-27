@@ -1,8 +1,6 @@
 {
   "why": "Fork lines in upstream's thread launch, from before every upstream file was counted (pending, ceiling 92): the work gate a worktree preparation waits at (WorkAdmission, #5's automatic update; a preparation still waiting when the server stops stays preparing, and the next startup prepares it), and #2398's plain failure detail (failureDetail: the step that failed and its cause, without internal service names; a project folder that is not a Git repository says so). Moved out of `pending` so its lines are listed, not counted.",
   "added": [
-    "GitCommandError,",
-    "GitManagerError,",
     "import { userFacingDatabaseErrorMessage } from \"./UserFacingErrors.ts\";",
     "import { WorkAdmission } from \"../workAdmission.ts\";",
     "const WORKSPACE_PREPARATION_STEP: Record<ThreadLaunchError[\"operation\"], string> = {",
@@ -93,6 +91,7 @@
     ");",
     "}",
     "yield* admission.register(\"thread-launch\");",
-    "yield* admission.setPreparationResumer(prepareRun);"
+    "yield* admission.setPreparationResumer(prepareRun);",
+    "import { GitCommandError, GitManagerError } from \"@t3tools/contracts/git\";"
   ]
 }

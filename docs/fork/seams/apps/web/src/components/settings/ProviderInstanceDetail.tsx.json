@@ -1,0 +1,7 @@
+{
+  "why": "A Codex provider instance's detail notes, from the fork-owned settings/fork/CodexSharedSignInNotice.tsx, when it shares its sign-in home (auth.json) with another instance. Upstream folded ProviderInstanceCard into this detail in v0.1.19 (232b6e9b7a); the note the fork drew in the card's collapsed header went with it.",
+  "added": [
+    "import { CodexSharedSignInNotice } from \"./fork/CodexSharedSignInNotice\"; // Fork: shared Codex sign-in",
+    "<CodexSharedSignInNotice environmentId={environmentId} instanceId={instanceId} />"
+  ]
+}

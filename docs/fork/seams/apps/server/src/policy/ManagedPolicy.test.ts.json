@@ -4,6 +4,10 @@
     "FORK_SERVER_SETTING_KEYS,",
     "const missingSettings = manageableTopLevelKeys",
     ".filter((key) => !FORK_SERVER_SETTING_KEYS.includes(key)) // Fork: in fixtures/fork-current.json",
-    ".filter((key) => !(key in settings));"
+    ".filter((key) => !(key in settings));",
+    "import {",
+    "DEFAULT_SERVER_SETTINGS,",
+    "ServerSettings,",
+    "} from \"@t3tools/contracts/settings\";"
   ]
 }

@@ -12,14 +12,14 @@
     "const layerWorkAdmission = yield* ForkLayers.makeWorkAdmissionLayer(config);",
     "Layer.provide(ForkLayers.holdWorkCloudLink(CloudLink.layer, ConnectReachability.layer)),",
     "Layer.provide(Layer.merge(layerActivation, layerWorkAdmission)),",
-    "import { flow } from \"effect/Function\"; // Fork: see the runtime layer chain",
     "),",
     "Layer.provideMerge(",
     "// Fork: one owner (fork/handoff). Effect's pipe takes at most 20 steps, upstream's 20 here.",
-    "flow(",
     "Layer.provide(ForkLayers.handoffThreadsSkipIdleCompaction),",
     "ForkLayers.mcpProfileTurnCheck.pipe(",
     "), // Fork: MCP profiles",
-    "Layer.provide(ForkLayers.linkedAttachmentForwarding),"
+    "Layer.provide(ForkLayers.linkedAttachmentForwarding),",
+    "import * as Function from \"effect/Function\"; // Fork: see the runtime layer chain",
+    "Function.flow("
   ]
 }

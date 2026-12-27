@@ -16,6 +16,7 @@
     "providers={providers}",
     "providerEntries={providerEntries}",
     "onOpen={openThread}",
-    "/>"
+    "/>",
+    "environmentId={props.environmentId}"
   ]
 }

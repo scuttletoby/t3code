@@ -2,6 +2,6 @@
   "why": "Adding a Codex provider instance warns, from the fork-owned settings/fork/CodexSharedSignInNotice.tsx, when the new instance would share another instance's sign-in home.",
   "added": [
     "import { CodexHomeWarning } from \"./fork/CodexSharedSignInNotice\";",
-    "<CodexHomeWarning {...{ environmentId, driver, configDraft }} />"
+    "<CodexHomeWarning {...{ environmentId, driver, configDraft: draft.config ?? {} }} />"
   ]
 }

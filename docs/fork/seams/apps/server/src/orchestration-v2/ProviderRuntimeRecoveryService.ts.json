@@ -1,7 +1,6 @@
 {
   "why": "Fork lines in upstream's provider runtime recovery, from before every upstream file was counted (pending, ceiling 127): the runs an automatic update holds (#5). Startup recovery takes them out of its lists (takeRunsHeldForUpdate), so the held queue, restart resend and cancel leave them alone, saves which runs it held, and starts them and their held worktree preparations once the update commits (startHeldWork). Moved out of `pending` so its lines are listed, not counted.",
   "added": [
-    "type RunId,",
     "import * as Ref from \"effect/Ref\";",
     "takeRunsHeldForUpdate,",
     "WorkAdmission,",
@@ -65,11 +64,6 @@
     "yield* admission.setHeldWorkStarter(startHeldWork);",
     "const heldForUpdate = yield* admission.heldForUpdate;",
     "const keptWork: Array<HeldThreadWork> = [];",
-    "const result = yield* reconcileProjection(",
-    "projection,",
-    "trigger,",
-    "enabled,",
-    "stoppedThisPass,",
     "heldForUpdate,",
     "if (result.heldForUpdate.length > 0) {",
     "keptWork.push({",
@@ -125,7 +119,6 @@
     "),",
     ");",
     "}).pipe(",
-    ");",
     "});",
     "});"
   ]

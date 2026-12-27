@@ -19,6 +19,8 @@
     "import { weeklyCappedMember } from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
     "export * from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
     "const weeklyCapped = weeklyCappedMember(account, reported, now); // Fork (weekly cap)",
-    "if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)"
+    "if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)",
+    "// Fork: the fleet usage views read it (upstream's export was removed as unused).",
+    "export { providersWithLimits };"
   ]
 }

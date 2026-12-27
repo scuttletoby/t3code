@@ -13,6 +13,7 @@
     "...(yield* ForkApprovals.listApprovals(input.threadId)), // Fork: task approvals",
     "if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals",
     "import * as RoleThreadSettle from \"../../../fork/roleThreadSettle.ts\"; // Fork: calm sidebar",
-    "yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar"
+    "yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar",
+    "if (input.action === \"settle\")"
   ]
 }

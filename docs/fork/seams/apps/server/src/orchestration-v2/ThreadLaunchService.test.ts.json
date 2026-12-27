@@ -1,8 +1,6 @@
 {
   "why": "Fork tests in upstream's thread launch tests, from before every upstream file was counted (pending, ceiling 142): a worktree preparation waits at a closed work gate, and one held when the server stops is prepared by the next server (#5); workspace preparation failures read in plain language (#2398). Moved out of `pending` so its lines are listed, not counted.",
   "added": [
-    "GitCommandError,",
-    "VcsUnsupportedOperationError,",
     "import * as Scope from \"effect/Scope\";",
     "import { makeWorkAdmissionGate, WorkAdmission } from \"../workAdmission.ts\";",
     "import * as IdAllocator from \"@t3tools/provider-core/server/IdAllocator\"; // Fork: held-at-stop test",
@@ -142,6 +140,8 @@
     "\"Workspace preparation failed while creating the worktree: Branch 'main' is already checked out in another worktree.\",",
     ");",
     "assert.notInclude(gitDetail, \"GitVcsDriver\");",
-    "});"
+    "});",
+    "import { GitCommandError } from \"@t3tools/contracts/git\";",
+    "import { VcsUnsupportedOperationError } from \"@t3tools/contracts/vcs\";"
   ]
 }

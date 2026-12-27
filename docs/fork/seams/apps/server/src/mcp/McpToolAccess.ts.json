@@ -6,7 +6,14 @@
     "LaunchMcpProfile.startsHere(caller); // Fork: MCP profile launch",
     "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch",
     "import * as QueuedRunCaller from \"../fork/queuedRunCaller.ts\"; // Fork: a wake turn waits for its run",
-    "Effect.flatMap(QueuedRunCaller.afterQueuedRun(loadCaller())), // Fork: a wake turn waits",
-    "Effect.flatMap(QueuedRunCaller.afterQueuedRun(readCaller())), // Fork: a wake turn waits"
+    ");",
+    ");",
+    "// Fork: a wake turn waits for its queued run first (queuedRunCaller.ts).",
+    "const afterQueued = <E, R>(load: Effect.Effect<Caller, E, R>) =>",
+    "load.pipe(Effect.flatMap(QueuedRunCaller.afterQueuedRun(load)));",
+    "const writingCaller = refuseReadOnlyClient.pipe(",
+    "Effect.andThen(liveCaller(afterQueued(loadCaller()))),",
+    "const orchestratingCaller = refuseReadOnlyClient.pipe(",
+    "Effect.andThen(liveCaller(afterQueued(readCaller()))),"
   ]
 }

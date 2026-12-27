@@ -6,7 +6,7 @@
     "if (ended.length > 0) return BackgroundWait.result(input.taskIds, matched, ended); // Fork: background wait (F7)",
     "import * as ModelPolicyBackstop from \"../fork/modelPolicyBackstop.ts\"; // Fork: model policy backstop",
     "Effect.andThen(ModelPolicyBackstop.check(command, orchestrator, receipts, serverSettings)), // Fork: model policy backstop",
-    "const forkSettle = { threadId: input.threadId, expectedLatestRunId: latest.id }; // Fork",
-    "yield* ModelPolicyBackstop.settleCheck(forkSettle, orchestrator, receipts, serverSettings);"
+    "yield* ModelPolicyBackstop.settleCheck(forkSettle, orchestrator, receipts, serverSettings);",
+    "const forkSettle = { ...input, expectedLatestRunId: latest.id }; // Fork: judged as that command"
   ]
 }
