@@ -157,8 +157,9 @@ CODE['fork-kit/caretaker/bin/caretaker'] = ('caretaker/bin/caretaker', 0o755)
 CODE['fork-kit/common/t3_api.py'] = ('caretaker/common/t3_api.py', 0o644)
 for _n in CARETAKER_LIB:
     CODE[f'fork-kit/caretaker/lib/caretaker/{_n}.py'] = (f'caretaker/lib/caretaker/{_n}.py', 0o644)
-# checkout-cleanup's own file; it finds alert.py and machine_file.py in the release's lib/
+# checkout-cleanup's own file; it finds its shared modules in the release's lib/
 CODE['fork-kit/checkout-cleanup/bin/checkout-cleanup'] = ('checkout-cleanup/bin/checkout-cleanup', 0o755)
+CODE['fork-kit/common/git_objects.py'] = ('lib/git_objects.py', 0o644)
 CODE['fork-kit/common/alert.py'] = ('lib/alert.py', 0o644)
 CODE['fork-kit/common/pc_in_use.py'] = ('lib/pc_in_use.py', 0o644)
 for _w, _m in (('linux', 0o755), ('wsl2', 0o755), ('linux.fixture.json', 0o644), ('wsl2.fixture.json', 0o644)):
