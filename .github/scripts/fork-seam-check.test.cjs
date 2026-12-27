@@ -3711,7 +3711,7 @@ test("--upstream: an unreachable, empty, unrelated or self-naming upstream is re
   withUpstream(({ dir, git, run, main, move, ref }) => {
     const wrong = move(["a();", "forkA();"]);
     const right = move(["forkA();", "forkB();"]);
-    // An earlier run's fetch (or one stopped half-way) left the ref: it is not judged by.
+    // An older run stopped half-way left the ref in the checkout: never judged by, and deleted.
     git("update-ref", UPSTREAM_REF, main);
     for (const pr of [wrong, right]) {
       const result = run("--config-ref", main, "--upstream", GONE_URL, main, pr);
@@ -3829,8 +3829,9 @@ test("--upstream takes only an https:// URL, as main's upstream file does", () =
 });
 
 // The filter was chosen from extensions.partialClone, which fork-checks' checkout never sets: CI
-// fetched upstream whole (12 s, 35 MB). Now every fetch takes commits only.
-test("the upstream fetch takes commits only (no trees), in a full clone and in fork-checks' partial one, and leaves no remote or ref", () => {
+// fetched upstream whole (12 s, 35 MB). Now every fetch takes commits only, into a throwaway store:
+// fetched into the checkout, they made a clone that is not partial a promisor of upstream.
+test("the upstream fetch works in a full clone and in fork-checks' partial one, and leaves the checkout's objects, config and refs as they were", () => {
   withUpstream(({ dir, git, commit, upDir, main, move, up }) => {
     const right = move(["forkA();", "forkB();"]);
     const wrong = move(["a();", "forkA();"]);
@@ -3855,10 +3856,18 @@ test("the upstream fetch takes commits only (no trees), in a full clone and in f
       cg("fetch", "-q", "--no-tags", "--filter=blob:none", "origin", main, right, wrong);
       cg("checkout", "-q", "--detach", main);
       assert.throws(() => fg("cat-file", "-e", next), undefined, "the full clone predates it");
+      // The objects a repository has, read without fetching any it lacks.
+      const objects = (run) =>
+        new Set(run("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n"));
+      const promisorPacks = (where) =>
+        fs
+          .readdirSync(path.join(where, ".git/objects/pack"))
+          .filter((f) => f.endsWith(".promisor"));
       for (const [where, run] of [
         [clone, cg],
         [full, fg],
       ]) {
+        const config = run("config", "--list");
         const judge = (pr) =>
           spawnSync("node", [SCRIPT, "--config-ref", main, "--upstream", UPSTREAM_URL, main, pr], {
             cwd: where,
@@ -3870,12 +3879,12 @@ test("the upstream fetch takes commits only (no trees), in a full clone and in f
         const bad = judge(wrong);
         assert.equal(bad.status, 1, bad.stdout);
         assert.match(bad.stderr, /lists `a\(\);`, but the fork adds no copy over upstream/);
-        // Upstream's newest commit came (the merge-base was found from it) without its tree.
-        const lazy = { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" }, stdio: "pipe" };
-        execFileSync("git", ["-C", where, "cat-file", "-e", next], lazy);
-        assert.throws(() => execFileSync("git", ["-C", where, "cat-file", "-e", tree], lazy));
-        // No remote registered and no ref left: the next run starts from the same config.
-        assert.doesNotMatch(run("config", "--list"), /fork-seam-upstream/);
+        // Upstream's newest commit was fetched (the merge-base was found from it), but not into
+        // the checkout: no promisor pack and no promisor setting, the next run starts the same.
+        const has = objects(run);
+        assert.ok(!has.has(next) && !has.has(tree), "upstream's commit stays out of the checkout");
+        if (where === full) assert.deepEqual(promisorPacks(full), [], "the full clone stays whole");
+        assert.equal(run("config", "--list"), config);
         assert.equal(run("for-each-ref", "refs/fork-seam-check/"), "");
       }
     } finally {
