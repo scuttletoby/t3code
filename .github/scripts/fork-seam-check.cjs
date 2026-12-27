@@ -1,6 +1,6 @@
 // Usage: [--config-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
-// Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR uses
-// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else .github/fork-follow.json's "upstream").
+// Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR defaults
+// to the base's list. The light lane passes --config-ref HEAD --no-upstream to record lines with the change.
 // --lowered-list writes the list as one JSON text; --write-list <path> writes one back and prints each path.
 
 const { execFileSync } = require("node:child_process");
@@ -1982,8 +1982,16 @@ function check(argv) {
     }
   }
   const configRef = parsed.configRef ?? (upstream ? head : base);
-  const config = readConfigAt(configRef);
-  const removed = parseRemoved(textAt(configRef, REMOVED));
+  const light = parsed.noUpstream && parsed.configRef === head;
+  const policyRef = light ? base : configRef;
+  const policy = readConfigAt(policyRef);
+  // Light PRs can record new seam lines directly. Deltas (pending ceilings, lost lines and
+  // dropped copies) still need the counts before the change, or a reduction is applied twice.
+  const selected = light ? readConfigAt(head) : policy;
+  const config = light
+    ? { ...policy, files: selected.files, forkFiles: selected.forkFiles }
+    : policy;
+  const removed = parseRemoved(textAt(policyRef, REMOVED));
   const atBase = (file) => textAt(mergeBase, file);
   const atHead = (file) => textAt(head, file);
   const changed = git(["diff", "--no-renames", "--name-only", "-z", mergeBase, head])
@@ -2021,7 +2029,7 @@ function check(argv) {
       : own.list !== undefined &&
           !own.list.split &&
           holdsFiles(ownList) &&
-          readList(configRef).split
+          readList(policyRef).split
         ? printable(
             `this change's own ${CONFIG} still holds "files": main keeps each entry in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX}. Update the branch from main first; if ${CONFIG} then conflicts, keep main's copy and write each entry this change added or changed to its own file there (${ENTRIES_README}).`,
           )
@@ -2047,9 +2055,8 @@ function check(argv) {
     }
   }
   const baseFiles = baseList?.files;
-  // A range judged by its tip's list (Fork tests full: --config-ref is the head) may take fork lines
-  // out with their entry: the merge-base's list counts too. Never on a pull request, whose merge-base
-  // is any old main the author picks.
+  // Fork tests full and light PRs can remove lines with their entries. On a light PR the range
+  // starts at the merge commit's first parent, not an arbitrary branch point.
   const rangeBaseFiles =
     parsed.configRef !== undefined &&
     git(["rev-parse", configRef]).trim() === git(["rev-parse", head]).trim()
@@ -2063,8 +2070,7 @@ function check(argv) {
     changed,
     atBase,
     atHead,
-    // The list's commit: main on a pull request (fork-checks), the head from upstream.
-    atMain: (file) => textAt(configRef, file),
+    atMain: (file) => textAt(policyRef, file),
     upstream,
     isForkFile,
     removed,
@@ -2104,7 +2110,7 @@ function check(argv) {
     rangeBaseFiles,
     isForkFile,
   });
-  const spare = findSpareSeamLines(config.files, {
+  const spare = findSpareSeamLines(policy.files, {
     atBase,
     atHead,
     upstream,
@@ -2172,7 +2178,7 @@ function check(argv) {
     if (parsed.noUpstream) {
       console.log(
         printable(
-          `Note: ${what}; --no-upstream: whether each entry lists exactly the fork lines is counted from upstream by the pull request's other run (fork-checks), not here.`,
+          `Note: ${what}; --no-upstream: whether each entry lists exactly the fork lines is checked by Fork checks (at night on main for light runs).`,
         ),
       );
     } else if (named.problem !== undefined) {
@@ -2236,9 +2242,8 @@ function check(argv) {
   // that rose with a rebase names the operator's step in its own text.
   const ceilings = [...unlisted.ceilings, ...lost.ceilings, ...spare.ceilings, ...countedCeilings];
   const rises = [...unlisted.rises, ...lost.rises];
-  // A pull request's run dates an announcement by the commit whose list judges it (main's): its
-  // own author sets its own date, and fork-checks' base can be older than the list's commit.
-  const today = upstream ? undefined : commitDay(configRef);
+  // A PR author sets their own commit date. Date announcements by the policy commit.
+  const today = upstream ? undefined : commitDay(policyRef);
   const late = [];
   const reasons = [
     // A pull request's base is its base branch's tip: a listed copy another change has merged
@@ -2263,7 +2268,7 @@ function check(argv) {
   const listOnly = changed.every(isListFile);
   const dropped =
     editsList && ownFiles !== undefined && !listOnly
-      ? findDroppedAnnouncements(config.files, baseFiles, ownFiles, today)
+      ? findDroppedAnnouncements(policy.files, baseFiles, ownFiles, today)
       : [];
   // Upstream added an announced line: pushed, main's tree fails the stale-list test that
   // fork-checks runs for every pull request (the fix's too). Stop before the push.
@@ -2282,14 +2287,11 @@ function check(argv) {
   ];
   for (const note of notes) console.log(printable(`Note: ${note}`));
   if (editsList) {
-    console.log(
-      `Note: this change edits ${CONFIG}; it is judged by the list in ${from}, not its own. ` +
-        "A new seam or list entry takes effect once the owner merges it.",
-    );
+    console.log(`Note: this change edits ${CONFIG}; it is judged by the list in ${from}.`);
     if (listProblem === undefined) {
       const own = parseConfig(ownList).files;
       const now = new Date().toISOString().slice(0, 10);
-      for (const warning of findAnnouncementWarnings(own, config.files, now)) {
+      for (const warning of findAnnouncementWarnings(own, policy.files, now)) {
         console.log(printable(`Warning: ${warning}`));
       }
     }

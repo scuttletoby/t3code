@@ -119,9 +119,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   one-run      fork-tests.yml starts a pull request run only on opened, synchronize and reopened (no label
                starts a run, #1858, owner 12-19), and a push starts changes and fork_ci_result, named
                fork-ci-result.
-  pr-checks-nightly  every pull request and its head runs check seams. The lints, upstream compares and
-               fork-checks steps skip on the owner's own pull request and its head runs. The nightly audit
-               runs Fork tests full.
+  pr-checks-nightly  pull requests and head runs check seams. The light lane takes the merge commit's
+               list and checks upstream approvals here. The other lanes use the base list and Fork checks.
+               The nightly audit runs Fork tests full.
   light-owner  the light lane is the owner's only (owner 12-18, a public repository): fork-light-lane.py says
                light only when the author and the head's pusher are the owner or a bot of
                .github/fork-light-lane.json (by account id, the list read from a commit the pull request
@@ -6474,6 +6474,7 @@ def head_run_problems(tests, scan):
                       ('if (( ${#prs[@]} != 1 )); then', "needs exactly one open pull request"),
                       ('[[ "$(git rev-parse "$merge^2")" != "$RUN_SHA" ]]', "checks the merge commit is for this head"),
                       ("sha=$merge\n", "tests the merge commit"),
+                      ('echo "pr_number=${prs[0]}" >> "$GITHUB_OUTPUT"', "passes on the resolved pull request number"),
                       ("select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH)",
                        "takes this repository's pull requests of this branch only")):
         if need not in run:
@@ -6708,6 +6709,7 @@ NIGHTLY_STEPS = {"workflows": ["Lint fork workflows (actionlint)", "Lint the fle
 PR_STEPS = {"workflows": ["Fork script tests"]}
 # Only pull requests and their head runs have the merge commit and its first parent.
 SEAM_STEP = "Check pull request seams"
+APPROVAL_STEP = "Check pull request upstream approvals"
 FULL_FILE = "fork-tests-full.yml"
 AUDIT_FILE = root / ".github/nightly-audit.json"
 OWNER_LOGIN = HOME_REPO.split("/")[0]
@@ -6720,7 +6722,8 @@ def tests_ctx(event, head=None, ref_name="main", pr=False, light_step="", resolv
     return {"github": {"event_name": event, "ref_name": ref_name, "event": payload, "repository": HOME_REPO,
                        "repository_owner": OWNER_LOGIN},
             "inputs": {} if head is None else {"head": head, "ref": "f" * 40},
-            "steps": {"light": {"outputs": {"light": light_step}}, "resolve": {"outputs": {"light": resolve_light}}}}
+            "steps": {"light": {"outputs": {"light": light_step}},
+                      "resolve": {"outputs": {"light": resolve_light, "pr_number": "2" if head else ""}}}}
 
 
 def with_light(tests, ctx):
@@ -6758,19 +6761,35 @@ def nightly_suites(audit):
 
 def pr_nightly_problems(tests, full, audit):
     problems, jobs = [], tests.get("jobs") or {}
-    for job_id, name in [(j, n) for steps in (NIGHTLY_STEPS, PR_STEPS, {"workflows": [SEAM_STEP]})
+    for job_id, name in [(j, n) for steps in (NIGHTLY_STEPS, PR_STEPS, {"workflows": [SEAM_STEP, APPROVAL_STEP]})
                          for j, ns in steps.items() for n in ns]:
         st = {s.get("name"): s for s in (jobs.get(job_id) or {}).get("steps") or []}.get(name)
         if st is None:
             problems.append(f"fork-tests.yml: {job_id}: no step {name!r}")
             continue
-        if name == SEAM_STEP and (st.get("run") != "node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD"
-                                  or st.get("continue-on-error", False)):
-            problems.append("fork-tests.yml: the merge commit must pass the seam check against its first parent")
+        if name in (SEAM_STEP, APPROVAL_STEP) and st.get("continue-on-error", False):
+            problems.append(f"fork-tests.yml: {name} must block the merge")
+        command = 'node .github/scripts/fork-upstream-files-check.cjs --light-pr "$PR_NUMBER" "$MAIN_SHA"'
+        if name == APPROVAL_STEP and (not st.get("run", "").strip().endswith(command)
+                                      or st.get("env", {}).get("MAIN_SHA") != "${{ needs.changes.outputs.tested_main }}"):
+            problems.append("fork-tests.yml: guarded files need the PR number and main's approvals")
         for label, ctx, pr_run, light in NIGHTLY_RUNS:
-            want = pr_run if name == SEAM_STEP else name in PR_STEPS.get(job_id, []) or not light
+            want = name in PR_STEPS.get(job_id, []) or not light
+            if name in (SEAM_STEP, APPROVAL_STEP):
+                want = pr_run if name == SEAM_STEP else light
             try:
-                got = bool(gh_eval(expression(st.get("if", "success()")), {**with_light(tests, ctx), "status": "success"}))
+                context = with_light(tests, ctx)
+                if name == SEAM_STEP and pr_run:
+                    ref = rendered(st.get("env", {}).get("SEAM_REF", ""), context)
+                    if ref != ("HEAD" if light else "HEAD^1"):
+                        problems.append(f"fork-tests.yml: wrong seam list on {label}")
+                if name == APPROVAL_STEP and light:
+                    number = rendered(jobs["changes"]["outputs"].get("pr_number", ""), ctx)
+                    context["needs"]["changes"]["outputs"]["pr_number"] = number
+                    expected = "1" if ctx["github"]["event_name"] == "pull_request" else "2"
+                    if rendered(st.get("env", {}).get("PR_NUMBER", ""), context) != expected:
+                        problems.append(f"fork-tests.yml: wrong PR number on {label}")
+                got = bool(gh_eval(expression(st.get("if", "success()")), {**context, "status": "success"}))
             except ValueError as e:
                 got = f"cannot be evaluated ({e})"
             if got is not want:
@@ -6811,6 +6830,10 @@ for label, edit in {
         "if", "${{ " + NOT_LIGHT + " }}"),
     "the seam step skipped on light runs": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__(
         "if", "${{ (" + expression(_nightly_step(t, SEAM_STEP)["if"]) + ") && " + NOT_LIGHT + " }}"),
+    "the base list on a light run": lambda t, d: _nightly_step(t, SEAM_STEP)["env"].update(SEAM_REF="HEAD^1"),
+    "a warning-only approval step": lambda t, d: _nightly_step(t, APPROVAL_STEP).__setitem__("continue-on-error", True),
+    "a head run without an approval check": lambda t, d: _nightly_step(t, APPROVAL_STEP).__setitem__(
+        "if", "${{ github.event_name == 'pull_request' && needs.changes.outputs.light == 'true' }}"),
     "a warning-only seam step": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__("continue-on-error", True),
     "the seam step skipped on another author's pull request": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__(
         "if", "${{ github.event_name == 'pull_request' && github.event_name != 'pull_request' }}"),
