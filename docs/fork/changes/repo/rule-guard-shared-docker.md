@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `rule-guard` rule `sharedDocker` refuses, while other agents work on the machine, quitting or stopping Docker Desktop and deleting an image the machine file pins (also through `docker image prune` or `docker system prune`). It says who works and what to do instead; when it cannot tell, it refuses. An agent's own containers are never judged. On macOS `speed-hooks-user-install` installs `rule-guard` with only this rule.
+- Why: several agents share one Docker Desktop on a Mac; one that quits it or deletes the pinned test database image breaks the test runs of all the others.
+- Setting: the machine file's `agent-guards.ruleGuard.sharedImages` (`["postgres:16"]`); `ruleGuard.off` with `sharedDocker` turns the rule off
+- Default: on for Docker Desktop itself; no image is pinned
+- PR: [#2889](https://github.com/scuttletoby/t3code/pull/2889)

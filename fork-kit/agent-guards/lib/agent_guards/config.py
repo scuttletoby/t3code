@@ -44,6 +44,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "issueCheckedRepos": [{"repo": "owner/name", "use": "proj issue new"}],
                        "wideSearchRoots": ["/", "/home", "/Users"],
                        "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
+                       "sharedImages": ["postgres:16"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...],
@@ -174,6 +175,13 @@ def _units(value):
     return None
 
 
+def _images(value):
+    for v in value:
+        if not isinstance(v, str) or not re.fullmatch(r'[a-z0-9][\w.:/-]{0,254}(?:@sha256:[0-9a-f]{64})?', v):
+            return f'every entry must be a Docker image as NAME:TAG or NAME@sha256:DIGEST (no globs), not {v!r}'
+    return None
+
+
 def _exact_repos(value):
     for v in value:
         if not isinstance(v, str) or not re.fullmatch(r'[\w.-]+/[\w.-]+', v):
@@ -234,7 +242,7 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
 # taken and does nothing, so a machine file that lists it stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker')
 SEARCH_ROOTS = ['/', '/home', '/Users']
 # rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
 # over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
@@ -489,6 +497,7 @@ SPEC = {
         'issueCheckedRepos': (list, [], _issue_checked),
         'wideSearchRoots': (list, SEARCH_ROOTS, _search_roots),
         'sharedUnits': (list, SHARED_UNITS, _units),
+        'sharedImages': (list, [], _images),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),
         'testCommands': (list, TEST_COMMANDS, None),

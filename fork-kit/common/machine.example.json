@@ -168,6 +168,7 @@
       "issueDuplicates": ["example-owner/repo"],
       "issueCheckedRepos": [{ "repo": "example-owner/repo", "use": "example issue new" }],
       "wideSearchRoots": ["/", "/home", "/Users"],
+      "sharedImages": ["postgres:16"],
       "sharedUnits": [
         "ci.slice",
         "heavy.slice",

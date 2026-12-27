@@ -686,6 +686,127 @@ class SharedUnits(unittest.TestCase):
         self.assertIsNone(self.g.decide('systemctl --user freeze example-app.service', '/tmp'))
 
 
+class SharedDocker(unittest.TestCase):
+    """sharedDocker: what takes Docker away from the other agents, while they work."""
+    PIN, DIGEST = 'postgres:16', 'ghcr.io/example/db@sha256:' + 'ab' * 32
+    ME = os.getpid()
+    # this agent (100) runs the hook; T3's server is 50, its other agent 200, an agent in a terminal 300
+    ALONE = {1: (0, 'init', ''), 50: (1, 't3', ''), 100: (50, '/opt/claude/versions/2.1.300', ''), ME: (100, 'python3', ''),
+             110: (100, 'claude', 'claude -p x'), 400: (1, 'vim', 'vim claude')}
+    T3_IDLE = {**ALONE, 200: (50, 'node', 'node /opt/bin/codex app-server')}
+    TERMINAL = {**ALONE, 300: (1, 'claude', 'claude')}
+    QUIT = ('docker desktop stop', 'docker desktop restart --timeout 5', "osascript -e 'quit app \"Docker\"'",
+            "osascript <<'EOF'\ntell application \"Docker Desktop\"\n  quit\nend tell\nEOF",
+            """osascript -l JavaScript -e 'Application("Docker").quit()'""", 'killall Docker', 'pkill -x "Docker Desktop"',
+            'pkill -9 -if docker', 'sudo pkill -f com.docker.backend', 'kill -9 $(pgrep -f Docker.app)',
+            'pgrep com.docker | xargs kill', 'launchctl bootout gui/501/com.docker.helper')
+    DELETE = ('docker rmi postgres:16', 'docker image rm -f mine:1 docker.io/library/postgres:16',
+              f'docker rmi ghcr.io/example/db@sha256:{"ab" * 32}', 'docker rmi "$IMG"', 'docker images -q | xargs docker rmi',
+              'docker image prune -af', 'docker system prune --all --force', 'docker image prune --filter until=24h -a',
+              'docker image prune -f', 'docker system prune', 'docker compose -f x.yml down --rmi all')
+    PASS = ('docker rm -f mine', 'docker rm -f $(docker ps -aq --filter label=me)', 'docker stop mine && docker restart mine',
+            'docker container prune -f', 'docker compose down -v', 'docker compose down --rmi local', 'docker rmi mine:1',
+            'docker rmi postgres:15', 'docker image prune -af --filter label=owner=me', 'docker builder prune -af',
+            'docker desktop status', 'docker desktop stop --help', 'open -a Docker', 'pkill -f "docker compose logs"',
+            'pgrep -f Docker.app', 'kill -0 $(pgrep Docker)', "osascript -e 'quit app \"Safari\"' # docker",
+            "osascript -e 'tell application \"Docker\" to activate'", "echo 'docker desktop stop'",
+            "git commit -m 'refuse docker system prune -a'")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='rule-guard-docker-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        self.g = self.load({'sharedImages': [self.PIN, self.DIGEST]})
+        from agent_guards import shareddocker
+        self.docker = shareddocker
+        self.real = shareddocker.processes, shareddocker.t3_count
+        self.world(self.TERMINAL)
+
+    def load(self, part):
+        return fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+
+    def world(self, table, t3=None):
+        for name, value in (('processes', table), ('t3_count', t3)):
+            p = mock.patch.object(self.docker, name, lambda value=value: value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_quitting_docker_desktop_is_refused_with_the_reason_and_the_other_way(self):
+        from agent_guards import fast
+        for cmd in self.QUIT:
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, '/tmp') or ''
+                self.assertIn('stops Docker Desktop, and another agent runs on this machine (`claude`, process 300)', why)
+                self.assertIn('`docker rm -f NAME`', why)
+                self.assertFalse(fast.rule(json.dumps({'tool_name': 'Bash', 'tool_input': {'command': cmd}}).encode(), {}))
+
+    def test_deleting_a_pinned_image_is_refused_also_by_a_prune(self):
+        for cmd in self.DELETE:
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, '/tmp') or ''
+                self.assertIn('ruleGuard.sharedImages', why)
+                self.assertIn('--filter label=KEY=VALUE', why)
+        tag_only = self.load({'sharedImages': [self.PIN]})
+        self.assertIsNone(tag_only.decide('docker image prune -f', '/tmp'))   # it keeps an image with a tag
+
+    def test_an_agents_own_containers_and_images_and_mentions_pass(self):
+        for cmd in self.PASS:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, '/tmp'))
+
+    def test_an_image_id_is_looked_up(self):
+        tool = os.path.join(self.tmp, 'docker')
+        for answer, cmd, refused in (
+                (f"echo 'sha256:{'c0de' * 16} []'", 'docker rmi c0de', True),
+                (f"echo 'sha256:{'c0de' * 16} []'", 'docker rmi beef', False),
+                ("echo 'Error: No such image: x' >&2; exit 1", 'docker rmi c0de', False),
+                ("echo 'Cannot connect to the Docker daemon' >&2; exit 1", 'docker rmi c0de', True)):   # not to be told
+            with self.subTest(answer=answer, cmd=cmd):
+                with open(tool, 'w') as f:
+                    f.write(f'#!/bin/sh\n{answer}\n')
+                os.chmod(tool, 0o755)
+                with mock.patch.dict(os.environ, PATH=f'{self.tmp}:/usr/bin:/bin'):
+                    self.assertEqual(self.g.decide(cmd, '/tmp') is not None, refused)
+
+    def test_only_while_other_agents_work_and_when_it_cannot_tell(self):
+        for name, table, t3, says in (
+                ('nobody else: its own child and an editor do not count', self.ALONE, None, None),
+                ('T3 counts this agent alone, the other thread is idle', self.T3_IDLE, (1, 50), None),
+                ('T3 counts two', self.T3_IDLE, (2, 50), 'T3 counts 1 other running agent on'),
+                ('an agent outside T3', self.TERMINAL, (1, 50), '`claude`, process 300'),
+                ('T3 gives no count: an idle agent counts too', self.T3_IDLE, None, '`codex`, process 200'),
+                ('no process list', None, (1, 50), 'cannot tell')):
+            with self.subTest(name=name):
+                self.world(table, t3)
+                for cmd in ('docker desktop stop', 'docker rmi postgres:16'):
+                    why = self.g.decide(cmd, '/tmp')
+                    self.assertIn(says, why or '') if says else self.assertIsNone(why)
+        self.world(self.ALONE)   # nobody here says nothing about the other machine
+        self.assertIn('cannot tell', self.g.decide('ssh mac docker desktop stop', '/tmp'))
+
+    def test_the_process_list_and_t3s_count_are_read_from_the_machine(self):
+        processes, t3_count = self.real
+        self.assertEqual(processes()[os.getpid()][0], os.getppid())
+        os.makedirs(os.path.join(self.tmp, 'userdata'))
+        with mock.patch.dict(os.environ, T3CODE_HOME=self.tmp):
+            self.assertIsNone(t3_count())
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            for name, data in (('server-runtime.json', {'pid': 50}), ('agent-slots.json', {
+                    'version': 1, 'pid': 50, 'writtenAt': now, 'slots': {'used': 2, 'max': None}})):
+                with open(os.path.join(self.tmp, 'userdata', name), 'w') as f:
+                    json.dump(data, f)
+            self.assertEqual(t3_count(), (2, 50))
+
+    def test_no_pin_an_old_file_a_bad_pin_and_off(self):
+        for part in ({}, {'off': ['dbVolume']}, {'sharedImages': []}, {'sharedImages': ['post*']}):
+            with self.subTest(part=part):
+                g = self.load(part)
+                self.assertIsNone(g.decide('docker system prune -af', '/tmp'))   # no image is pinned
+                self.assertIsNotNone(g.decide('docker desktop stop', '/tmp'))
+                self.assertEqual(bool(g.SETTINGS_PROBLEM), part.get('sharedImages') == ['post*'])
+        self.assertIsNone(self.load({'off': ['sharedDocker']}).decide('docker desktop stop', '/tmp'))
+
+
 def git(where, *args):
     subprocess.run(['git', '-C', where, *args], check=True, capture_output=True,
                    env=dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1'))

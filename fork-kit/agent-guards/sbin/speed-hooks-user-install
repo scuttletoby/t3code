@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""speed-hooks-user-install: the kit's three speed hooks for one user on macOS or Windows, without root
+"""speed-hooks-user-install: the kit's three speed hooks for one user on macOS or Windows, and on macOS rule-guard's
+sharedDocker (agents share one Docker Desktop there; its other rules do not run), without root
 (fork-kit/agent-guards/README.md, "Install on macOS and Windows").
 
   speed-hooks-user-install [--uninstall] [--file SETTINGS ...]
 
-Copies poll-loop-guard, read-size-guard and batch-nudge with the two modules they read to
+Copies poll-loop-guard, read-size-guard, batch-nudge and rule-guard with the modules they read to
 ~/.local/share/fork-kit/agent-guards, so a moved or switched checkout changes nothing for them, then puts their
 entries in the user's Claude Code settings (--file once per settings folder; default: claude-settings' own) through
 the claude-settings kit (backup first, whole file or old file). Other hooks in the file stay. Run again: updates the
@@ -22,15 +23,21 @@ sys.path.insert(0, os.path.join(KIT, 'lib'))
 from agent_guards import wiring  # noqa: E402
 
 HOOKS = ('poll-loop-guard', 'read-size-guard', 'batch-nudge')
+DOCKER = ('rule-guard', '--only', 'sharedDocker')   # macOS: the hook and its arguments
 # not %LOCALAPPDATA%: Windows gives the Microsoft Store Python a private copy of AppData that no other program sees
 HOME_DIR = ('.local', 'share', 'fork-kit', 'agent-guards')
-FILES = [(f'bin/{h}', os.path.join(KIT, 'bin', h)) for h in HOOKS] + [
-    (f'lib/agent_guards/{m}', os.path.join(KIT, 'lib', 'agent_guards', m)) for m in ('__init__.py', 'config.py')] + [
-    ('common/machine_file.py', os.path.join(os.path.dirname(KIT), 'common', 'machine_file.py'))]
+FILES = [(f'bin/{h}', os.path.join(KIT, 'bin', h)) for h in (*HOOKS, DOCKER[0])] + [
+    (f'lib/agent_guards/{m}', os.path.join(KIT, 'lib', 'agent_guards', m))
+    for m in ('__init__.py', 'config.py', 'shareddocker.py')] + [
+    (f'common/{m}', os.path.join(os.path.dirname(KIT), 'common', m)) for m in ('machine_file.py', 't3_slot_count.py')]
 # Python answers a script that is not there with exit 2, which Claude Code reads as "refuse": every Bash call and
 # every Read would stop. So the entry checks for the file itself and fails open.
 RUN = ("import os, sys; p = sys.argv[1]; os.path.isfile(p) or sys.exit(p + ' is missing: hook skipped'); "
-       "sys.argv = [p]; exec(compile(open(p, 'rb').read(), p, 'exec'), {'__name__': '__main__', '__file__': p})")
+       "sys.argv = sys.argv[1:]; exec(compile(open(p, 'rb').read(), p, 'exec'), {'__name__': '__main__', '__file__': p})")
+
+# rule-guard is big and only a command that says docker concerns it: the others stop here, before it is compiled
+RUN_DOCKER = RUN.replace('sys.argv = ', "import io; d = sys.stdin.read(); 'docker' in d.lower() or sys.exit(); "
+                         'sys.stdin = io.StringIO(d); sys.argv = ', 1)
 
 
 def claude_settings():
@@ -66,22 +73,21 @@ def copy_files(dest):
             raise
 
 
-def handler(hook, dest, timeout):
+def handler(hook, dest, timeout, run=RUN, args=()):
     """One hook's settings entry: the program and its arguments, no shell, so it is the same on each OS."""
     python = getattr(sys, '_base_executable', None) or sys.executable   # not a virtual environment's: that may go
     return {'type': 'command', 'command': python, 'timeout': timeout,
             # utf8: Claude Code sends UTF-8, Windows' Python reads the ANSI code page
-            'args': ['-IB', '-X', 'utf8', '-c', RUN, os.path.join(dest, 'bin', hook)]}
+            'args': ['-IB', '-X', 'utf8', '-c', run, os.path.join(dest, 'bin', hook), *args]}
 
 
 def ours(h):
     args = h.get('args') if isinstance(h, dict) else None
-    last = args[-1] if isinstance(args, list) and args else None
-    return isinstance(last, str) and last.replace('\\', '/').endswith(
-        tuple('/'.join(('', *HOME_DIR, 'bin', h)) for h in HOOKS))
+    return isinstance(args, list) and any(isinstance(a, str) and a.replace('\\', '/').endswith(
+        tuple('/'.join(('', *HOME_DIR, 'bin', h)) for h in (*HOOKS, DOCKER[0]))) for a in args)
 
 
-def wanted(current, dest, install=True):
+def wanted(current, dest, install=True, platform=sys.platform):
     """The "hooks" of a settings file with this kit's entries put in anew (or taken out), all others kept."""
     hooks = current.get('hooks', {})
     if not isinstance(hooks, dict) or not all(isinstance(v, list) for v in hooks.values()):
@@ -104,10 +110,14 @@ def wanted(current, dest, install=True):
                 if hook in HOOKS:
                     entries = out.setdefault(event, list(hooks.get(event, [])))
                     entries.append({'matcher': matcher, 'hooks': [handler(hook, dest, wiring.seconds(hook))]})
+        if platform == 'darwin':
+            hook, *args = DOCKER
+            out['PreToolUse'].append({'matcher': 'Bash|Monitor', 'hooks': [
+                handler(hook, dest, wiring.seconds(hook), RUN_DOCKER, args)]})
     return {'hooks': out} if out else {}
 
 
-def run(files, home, install=True, out=sys.stdout, err=sys.stderr):
+def run(files, home, install=True, out=sys.stdout, err=sys.stderr, platform=sys.platform):
     dest, code = os.path.join(home, *HOME_DIR), 0
     if install:
         try:
@@ -117,7 +127,7 @@ def run(files, home, install=True, out=sys.stdout, err=sys.stderr):
             return 2
     for path in files:
         try:
-            cs.apply_file(path, lambda current: wanted(current, dest, install), out)
+            cs.apply_file(path, lambda current: wanted(current, dest, install, platform), out)
         except (cs.Refused, OSError) as e:
             print(f'speed-hooks-user-install: {path}: {e}', file=err)
             code = 2
