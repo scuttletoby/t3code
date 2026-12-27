@@ -90,7 +90,7 @@ browser request (one with `Origin`) gets a plain `404`.
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 - `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
   `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt,
-  learnedCostMb, capacityTier} |
+  learnedCostMb, capacityTier, fileCacheMb} |
   {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
   the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
   that machine's memory pressure level, `labels` its placement labels, `learnedCostMb` its
@@ -308,6 +308,8 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   The slot gate reads the kit in the background at most once a minute and the read takes its last
   answer, so a slow kit never slows the read. Left out with no kit, or before its first answer.
   Placement never reads it either; the slot filler gets it through the memory route above.
+- `fileCacheMb` (#2855): on Linux, the part of its available memory that holds file cache. Windows counts a WSL
+  distro's cache as used, so the slot filler needs it to judge a start there. Left out elsewhere.
 - `capacityTier` (#2459): the tier of this machine's capacity gate, from the same `heavy facts`
   answers: `full`, `machine` or `macos` (t3-capacity can say OK; `macos`: the kit installed per user
   on a Mac, fork-kit/heavy/README.md "macOS, per user"), `windows` (no capacity kit exists for
