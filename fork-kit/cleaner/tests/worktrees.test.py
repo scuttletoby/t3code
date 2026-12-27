@@ -90,15 +90,18 @@ class Worktrees(Case):
         for n, oid in enumerate(missing, 10):
             self.pr(done, n, oid=oid, branch=f'other-{n}')
         cfg = self.repo_cfg()
-        real, lists = self.c.facts._git, []
+        real, lists, looked = self.c.facts._git, [], []
 
         def watched(cwd, args, bare, stdin):
             for oid in missing:
                 self.assertNotIn(oid, ' '.join(args) + (stdin or ''))
             answer = real(cwd, args, bare, stdin)
             self.assertNotIn('not allowed', answer.stderr)
-            if args[0] == 'cat-file':
-                self.assertIn('--batch-all-objects', args)
+            if fault in ('short', 'no look-up') and args[0] == 'rev-parse' and '--disambiguate' in args[1]:
+                answer.returncode, answer.stdout = (1 if fault == 'no look-up' else 0), ''
+            if args[0] == 'cat-file' and '--batch-all-objects' not in args:
+                looked.append(stdin.split())
+            elif args[0] == 'cat-file':
                 lists.append(cwd)
                 if fault == 'failed':
                     answer.returncode = 1
@@ -108,18 +111,22 @@ class Worktrees(Case):
                     answer.stdout += 'unexpected ' + self.head(clone) + '\n'
                 elif fault == 'empty':
                     answer.stdout = ''
-                elif fault == 'short':
+                elif fault in ('short', 'no look-up', 'stale'):
                     answer.stdout = 'commit ' + self.head(clone) + '\n'
             return answer
 
         with mock.patch.object(self.c.facts, '_git', watched):
-            for fault in ('failed', 'cut', 'invalid', 'empty', 'short'):
+            for fault in ('failed', 'cut', 'invalid', 'empty', 'short', 'no look-up'):
                 with self.subTest(fault=fault):
                     lists.clear()
                     plan = self.plan(cfg)
                     for tree in (done, mine):
-                        self.assertKept(plan, tree, 'could not read', 'cat-file')
-                    self.assertEqual(len(lists), 1)
+                        self.assertKept(plan, tree, 'could not read', 'rev-parse' if fault == 'no look-up' else 'cat-file')
+                    self.assertEqual((len(lists), looked), (1, []))
+            # Tips committed after the list was read: each looked up once, never a head the clone has not.
+            fault = 'stale'
+            self.assertDeletes(self.plan(cfg), done)
+            self.assertEqual(looked, [sorted({self.head(done), self.head(mine)})])
             fault = None
             self.commit(mine, 'unpushed.txt')
             lists.clear()
@@ -470,11 +477,15 @@ class Worktrees(Case):
         self.assertTrue(os.path.isfile(os.path.join(tree, 'written-after-the-plan.txt')))
         self.assertEqual([line.split()[0] for line in lines], ['REFUSED'], lines)
         self.assertIn('uncommitted or untracked', lines[0])
-        self.merged[0]['headRefOid'] = self.commit(tree, 'written-after-the-plan.txt')
+        # A commit made after the object list was read: kept while no pull request holds it, then judged like any other.
+        tip = self.commit(tree, 'written-after-the-plan.txt')
+        self.assertNotIn(tip, facts.local.objects(tree))
         failed, lines = self.delete_all(cfg, facts, plan.items)
-        self.assertIn('local tip missing', lines[0])
-        self.assertTrue(os.path.isdir(tree))
-        self.assertDeletes(self.plan(cfg), tree)      # a new run sees the new commit
+        self.assertIn('commits not in the merged PR', lines[0])
+        self.assertTrue(os.path.isfile(os.path.join(tree, 'written-after-the-plan.txt')))
+        self.merged[0]['headRefOid'] = tip
+        self.assertEqual(self.delete_all(cfg, facts, plan.items)[0], 0)
+        self.assertFalse(os.path.exists(tree))
 
     def test_git_removes_it_without_force(self):
         tree = self.finished()

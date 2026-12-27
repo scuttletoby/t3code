@@ -754,6 +754,62 @@ class Stops(Case):
             self.kept(path, 'its thread has not ended')
         self.assertEqual(os.listdir(self.root), ['one'])
 
+    def test_a_checkout_another_job_removes_during_the_scan_is_no_failure(self):
+        judge, away = tool.Run.judge, self.at('away')
+
+        def run(before):
+            """A run in which `before` happens between the listing and the first judge."""
+            todo = [before]
+
+            def judged(run, checkout, borrowed):
+                if todo:
+                    todo.pop()()
+                judge(run, checkout, borrowed)
+            with mock.patch.object(tool.Run, 'judge', judged):
+                return self.run_tool()
+
+        path = self.clone('one')
+        self.clone('two')
+        code, text = run(lambda: shutil.rmtree(path))
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)       # the next one is still judged and goes
+        self.assertIn(f'gone during the scan: {path}\n', text)
+        self.assertIn('total: deleted 1, kept 0', text)
+
+        path, git = self.clone('one'), tool.run_git
+        # Gone between two git commands: the next one cannot start in it.
+        def vanishes(cwd, *args, **more):
+            shutil.rmtree(path, ignore_errors=True)
+            return git(cwd, *args, **more)
+        with mock.patch.object(tool, 'run_git', vanishes):
+            code, text = self.run_tool()
+        self.assertEqual(code, 0, text)
+        self.assertIn(f'gone during the scan: {path}\n', text)
+
+        path = self.clone('one')
+        code, text = run(lambda: shutil.rmtree(os.path.join(path, '.git')))  # it is there, something inside is not
+        self.assertEqual((code, os.path.isdir(path)), (1, True), text)
+        self.assertIn(f'FAILED {path}: ', text)
+        shutil.rmtree(path)
+
+        for what, after in (('the parent folder is missing', lambda: None),
+                            ('an empty mount point is left', lambda: os.mkdir(self.root))):
+            with self.subTest(what):
+                path = self.clone('one')
+                code, text = run(lambda: (os.rename(self.root, away), after()))
+                self.assertEqual(code, 1, text)
+                self.assertIn(f'FAILED {path}: ', text)
+                self.assertNotIn('gone during the scan', text)
+                if os.path.isdir(self.root):
+                    os.rmdir(self.root)
+                os.rename(away, self.root)
+                shutil.rmtree(path)
+
+        path = self.clone('one')                                             # gone after this run's own delete began
+        with mock.patch.object(tool.Run, 'delete', lambda run, checkout: (shutil.rmtree(path), os.lstat(path))):
+            code, text = self.run_tool()
+        self.assertEqual(code, 1, text)
+        self.assertIn(f'FAILED {path}: ', text)
+
     def test_a_second_run_waits_for_the_first(self):
         import threading
         name, got = self.at('lock'), threading.Event()
