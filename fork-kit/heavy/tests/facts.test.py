@@ -330,6 +330,18 @@ class Ledger(Case):
         self.assertEqual(d['queue']['running'], 2)
         self.assertEqual(d['memory']['owedMb'], self.cost(build) - 1000 + self.cost(RULE['unknownKinds']['job']))
 
+    def test_waiters_of_another_kit_and_with_a_failing_check_are_noted(self):
+        """#2886: `heavy facts` was clean while every waiter of an older kit got an error at each look; it names them."""
+        kit = os.path.dirname(os.path.dirname(os.path.realpath(HEAVY)))
+        for n, more in enumerate(({'kit': kit}, {}, {'kit': kit, 'checkError': 'heavy facts: exit 1 (broken)'}), 1):
+            self.m.job('build', BUILD_MB, state='waiting', seq=n, raw=json.dumps(dict(
+                {'v': 1, 'kind': 'build', 'mb': BUILD_MB, 'pid': n, 'seq': n, 'state': 'waiting',
+                 'scope': f'run-j{n}.scope'}, **more)))
+        notes = [n for n in self.facts('--fresh')[1]['notes'] if n.startswith('waiting job')]
+        self.assertEqual(notes, ['waiting job build (pid 2) runs an older kit, not the one installed now',
+                                 'waiting job build (pid 3): its capacity check gives an error, not an answer: '
+                                 'heavy facts: exit 1 (broken)'])
+
     def test_a_jobs_labelled_containers_count_as_its_demand(self):
         """#2698: Docker runs a job's container outside its scope, so its memory was in the machine's reading and
         in the job's debt too. The cgroups its heavy noted (lib/heavy_queue.py note_containers) count as the job's

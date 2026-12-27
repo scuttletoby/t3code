@@ -47,7 +47,10 @@ crashes frees its place, and nothing in the folder can keep the queue stuck. A l
 count and the MB the capacity rule found short for it (#2742) are in its own ticket, written only by its own heavy
 under the queue lock: a heavy that restarts is a new arrival at the end of the queue, both at 0 (its place goes with
 its ticket); a ticket of an older kit has neither figure (0 passes, and the queue's own figures alone decide whether
-holding helps).
+holding helps). #2886: each look asks the capacity check of the kit installed at that moment (bin/heavy), so a waiter
+keeps its ticket and place while the kit is replaced; a check that gives an error instead of an answer is never a
+yes, and its job holds nobody (aged: no pass limit) while it does. The ticket keeps that error (checkError) and the
+kit that wrote it (kit) for `heavy queue`, `heavy facts` and the self-check.
 
 Waiting polls the real figures every pollSeconds (default 2) and prints the reason and the position when they
 change and once a minute. With --wait, heavy gives up after that many seconds with exit 76; without it, it waits, and a wait
@@ -112,6 +115,7 @@ STALL_ROOM_MB = 64          # roomMb must grow by at least this over the best se
 PRINT_EVERY = 60
 YIELD_SECONDS = 30          # longer than heavy_facts.HOLD_SECONDS: a held job that fits is let in within that
 HELD = 'the capacity check says not now (held: '    # ask_capacity's words for heavy_facts.hold()'s answer
+CHECK_ERROR_MAX = 300       # the error of a waiter's capacity check kept in its ticket (#2886)
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
@@ -805,6 +809,7 @@ class Queue:
         self.row = {}               # what each waits.log row of this call carries too (its id: bin/heavy)
         self.refusals = None        # enter(): what refused the job so far (Refusals)
         self.because = None         # look(): the word for its refusal
+        self.check_error = None     # #2886: ask_capacity's error instead of an answer
         self.lock_fd = None
         self.sigs = None            # the stop signals, while enter() keeps them blocked
 
@@ -941,7 +946,10 @@ class Queue:
     def aged(self, t):
         """#2742: why waiting ticket t is reserved, or None. Reserved: nothing passes it any more while that helps it
         (decide: holding_helps). It has waited passLimitSeconds, or passLimitJobs later jobs have passed it (its own
-        count, 'passed' in its ticket: look())."""
+        count, 'passed' in its ticket: look()). #2886: never while its capacity check gives an error instead of an
+        answer (checkError in its ticket): nobody knows what it waits for, and its own kit may be the cause."""
+        if t.data.get('checkError'):
+            return None
         if t.origin == 'first':
             return 'is reserved by --first'
         if self.waited(t) >= self.cfg['passLimitSeconds']:
@@ -977,7 +985,8 @@ class Queue:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         data = {'v': VERSION, 'kind': kind, 'mb': mb, 'pid': os.getpid(), 'seq': seq, 'since': self.now(),
-                'sinceMono': self.monotonic(), 'state': 'waiting', 'admittedAt': None, 'scope': scope, 'cmd': cmd}
+                'sinceMono': self.monotonic(), 'state': 'waiting', 'admittedAt': None, 'scope': scope, 'cmd': cmd,
+                'kit': KIT}             # #2886: heavy queue, heavy facts and the self-check name an older kit's
         if step is not None:
             data['step'] = step
         if origin in ('first', 'ci'):      # v1 readers ignore an origin they don't know
@@ -1293,8 +1302,9 @@ class Queue:
         broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked.
         #2742: a check may answer a 4th item, the MB it found short (its cost less its free memory; None: not known):
         kept as self.short for look(). A sixth item identifies a budget refusal for restart planning, an eighth is the
-        refusal in one word (self.because, for the wait log)."""
-        self.memory, self.because = {}, None
+        refusal in one word (self.because, for the wait log). #2886: a check that gave an error instead of an answer
+        (the word 'error', or the check raised) is kept as self.check_error."""
+        self.memory, self.because, self.check_error = {}, None, None
         self.short = self.trial_only = None
         self.capacity_memory = False
         if self.capacity is None:
@@ -1311,7 +1321,9 @@ class Queue:
             self.short = short if type(short) is int and short > 0 else None
             self.capacity_memory = level == 'ok' and (len(answer) < 6 or answer[5] is True)
         except Exception as e:          # the check itself failed: never a yes
-            ok, why, level = False, f'{e.__class__.__name__}: {e}', None
+            ok, why, level, self.because = False, f'{e.__class__.__name__}: {e}', None, 'error'
+        if ok is not True and self.because == 'error':
+            self.check_error = _printable(why, CHECK_ERROR_MAX)
         if ok is not True:
             return False, f'the capacity check says not now ({why})', None
         return True, 'fits', (level, why)
@@ -1396,6 +1408,7 @@ class Queue:
         because = fig.pop('because', None)
         refused = False
         short = None
+        self.check_error = None
         if ok or (shortages and self.monotonic() < stop_until):
             free, reason, level = self.ask_capacity(t.kind, t.mb, t.data.get('step'))
             if shortages and (not ok or not free) and self.monotonic() < stop_until:
@@ -1424,7 +1437,7 @@ class Queue:
         if blocked and self.tiny_pass(t, live, facts, blocked):
             ok, why = True, 'fits beside the reservation'
         marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why, 'capShortMb': short,
-                 'passed': len(passers)}
+                 'passed': len(passers), 'checkError': self.check_error if refused else None}
         if self.tiny != 'off':
             budget = bool(short and self.capacity_memory and HELD not in why)
             free = self.memory.get('freeMb')
@@ -1432,7 +1445,7 @@ class Queue:
             marks.update(tinyBudget=budget and type(cost) is int and cost > 0,
                          tinyCost=cost if budget and type(cost) is int else 0,
                          tinyRoom=budget and type(free) is int and free >= TINY_CHARGE_MB)
-        if any(t.data.get(k, None if k == 'capShortMb' else 0 if k == 'passed' else False) != v
+        if any(t.data.get(k, None if k in ('capShortMb', 'checkError') else 0 if k == 'passed' else False) != v
                for k, v in marks.items()):
             t.data.update(marks)
             self.write(t)
@@ -1593,7 +1606,7 @@ class Queue:
 
 class Refusals:
     """What refused a waiting job, for its wait log row: per word (memory, pressure, cpu, cores, queue, class, count,
-    hold, command, lock, unknown) the looks that ended with it and the seconds until the next look."""
+    hold, command, lock, error, unknown) the looks that ended with it and the seconds until the next look."""
 
     def __init__(self, monotonic):
         self.monotonic, self.found, self.last, self.at = monotonic, {}, None, None
@@ -2150,6 +2163,7 @@ def capacity_answer(queue, rule):
 
 def status(queue, rule=None):
     queue.box.refresh()
+    installed = installed_kit()
     with queue:
         live = queue.tickets()
         facts = queue.box.facts(queue.cfg)
@@ -2164,7 +2178,8 @@ def status(queue, rule=None):
             waiting = t.state == 'waiting' and t.note is None
             passed = t.data.get('passed') if waiting and type(t.data.get('passed')) is int else 0
             rows.append({'kind': t.kind, 'step': t.data.get('step'), 'mb': t.mb, 'state': t.state,
-                         'origin': t.origin,
+                         'origin': t.origin, 'olderKit': other_kit(t, installed) if waiting else None,     # #2886
+                         'checkError': t.data.get('checkError') or None if waiting else None,
                          'pid': t.data.get('pid'), 'passed': passed,             # #2742
                          'reserved': queue.aged(t) if waiting else None,
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
@@ -2190,6 +2205,51 @@ def status(queue, rule=None):
             'capacity': capacity_answer(queue, rule), 'jobs': rows,
             # #2732: other users' waiting jobs (None: they cannot be seen, no board)
             'others': board_read(queue.box.board, queue.now(), skip_uid=os.getuid())}
+
+
+def installed_kit():
+    """The kit installed now (kit_load.installed_kit), read again at each call (#2886)."""
+    return kit_load.installed_kit(__file__)
+
+
+def other_kit(t, installed):
+    """#2886: which kit ticket t's heavy runs when it is not the one installed now, else None. A ticket of a kit before
+    #2886 names none: an older kit. A ticket that cannot be read is no job of a kit."""
+    kit = t.data.get('kit')
+    if t.note is not None or kit == installed:
+        return None
+    return f'kit {_printable(os.path.basename(kit), 64)}' if isinstance(kit, str) else 'an older kit'
+
+
+def waiter_notes(root=None):
+    """#2886, for the self-check: (lines, problems) of this user's waiting jobs in every slice's queue: those whose heavy
+    runs another kit than the one installed now, and (problems) those whose capacity check gives an error instead of
+    an answer, which never start while it does. Read only, without the queues' locks."""
+    root = root or f'/run/user/{os.getuid()}/heavy-queue'
+    installed, lines, problems = installed_kit(), [], []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return lines, problems
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            found = live_tickets(path, prune=False)
+        except OSError:
+            continue
+        for t in found:
+            if t.note is not None or t.state != 'waiting':
+                continue
+            what = f'{name}: waiting {t.kind} ({t.mb} MB, pid {t.data.get("pid")})'
+            kit = other_kit(t, installed)
+            if kit:
+                lines.append(f'{what} runs {kit}, not the one installed now')
+            if t.data.get('checkError'):
+                problems.append(f'{what}: its capacity check gives an error, not an answer: {t.data["checkError"]}')
+    return lines, problems
 
 
 def queue_main(queue, argv, rule=None):
@@ -2228,10 +2288,14 @@ def queue_main(queue, argv, rule=None):
             n += 1
             print(f'  waiting #{n}  {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}'
                   f'{origin}{passes_text(r["passed"], r["reserved"])}')
+            if r['checkError']:
+                print(f'    its capacity check gives an error, not an answer: {r["checkError"]}')
         else:
             using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB' + \
                 (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else '')
             print(f'  running     {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}{using}{origin}')
+        if r['olderKit']:
+            print(f'    runs {r["olderKit"]}, not the one installed now')
         if r['note']:
             print(f'    note: {r["note"]}')
     if not st['jobs']:

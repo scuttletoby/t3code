@@ -20,6 +20,18 @@ def kit_of(near):
     return os.path.dirname(os.path.dirname(os.path.realpath(near)))
 
 
+def installed_kit(near):
+    """The kit installed now (#2886): for a kit in an install's version folder (<base>/versions/<sha>), the one
+    <base>/current names, read again at each call, since the kit may be replaced while a job waits; else, or when
+    current is missing or names no kit with a bin/heavy, the kit of near itself."""
+    kit = kit_of(near)
+    versions = os.path.dirname(kit)
+    if os.path.basename(versions) != 'versions':
+        return kit
+    current = os.path.realpath(os.path.join(os.path.dirname(versions), 'current'))
+    return current if os.path.isfile(os.path.join(current, 'bin', 'heavy')) else kit
+
+
 def load(name, rel, near):
     """The module rel of the kit that holds the file near, loaded under name; ImportError when it is in neither
     place."""
