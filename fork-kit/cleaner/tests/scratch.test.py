@@ -624,6 +624,30 @@ class Refusals(Case):
         path = self.session(files={'scratchpad/notes.md': REPORT, 'scratchpad/app/.env': 'A=1'})
         self.assertKept(self.plan(self.scfg()), path, 'credential name')
 
+    def test_only_unchanged_files_in_a_confirmed_commit_pass_the_name_check(self):
+        path = self.session(files={})
+        clone = self.clone('w1', into=path)
+        self.file(os.path.join(clone, 'secret-scan', 'action.yml'))
+        self.file(os.path.join(clone, 'git-credential-helper'))
+        oid = self.commit(clone, '.env.example', 'sample')
+        self.push(clone)
+        cfg = self.scfg()
+        self.age(path, 10)
+        self.assertKept(self.plan(cfg), path, 'credential name')
+        self.github_commits(oid)
+        self.assertDeletes(self.plan(cfg), path)
+        for name in ('.env', 'new-secret', 'secret-scan/debug.log', 'node_modules/.env'):
+            with self.subTest(name=name):
+                extra = self.file(os.path.join(clone, name))
+                self.age(path, 10)
+                self.assertKept(self.plan(cfg), path, 'credential name')
+                os.unlink(extra)
+        self.git(clone, 'update-index', '--assume-unchanged', '.env.example')
+        self.file(os.path.join(clone, '.env.example'), 'private')
+        self.assertEqual(self.git(clone, 'status', '--porcelain'), '')
+        self.age(path, 10)
+        self.assertKept(self.plan(cfg), path, 'credential name')
+
     def test_git_work_that_exists_only_here_is_kept_and_listed(self):
         path = self.session(files={'scratchpad/notes.md': REPORT})
         clone = self.clone('w1', into=os.path.join(path, 'scratchpad'))

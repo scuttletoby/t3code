@@ -7,9 +7,10 @@ delete itself. A path may go only when every check here passes; a check that can
 """
 import fnmatch, os, stat
 
-from .config import REGENERABLE, must_keep_match
-from .facts import (Processes, Unreadable, elsewhere, git, git_code, local_tags, lonely, mount_id_of, orphan_doubt,
-                    orphaned_worktree, own_mounts, present, remote_refs, remote_urls, remotes, worktree_list)
+from .config import must_keep_match
+from .facts import (GITHUB_URL, Processes, Unreadable, elsewhere, git, git_code, github_commit, local_tags, mount_id_of,
+                    origin_url, orphan_doubt, orphaned_worktree, own_mounts, present, remote_refs, remote_urls, remotes,
+                    unconfirmed, worktree_list)
 
 LOCK_NAMES = ('*.lock', 'lock', '.lock', '*.lck')
 # Names that look like they hold a key, a token or a password. Compared without regard to upper and lower case.
@@ -347,7 +348,8 @@ def _unpushed(where, shown, bare):
         has.update(refs.values())
         for ref, oid in refs.items():
             tags.setdefault(ref, set()).add(oid)
-    alone = lonely(where, ['--all', '--reflog'], sorted(present(where, has, bare)), bare)
+    origin = None if bare else GITHUB_URL.fullmatch(origin_url(where))
+    alone = unconfirmed(where, sorted(present(where, has, bare)), origin.group(1) if origin else None, bare)
     if alone:  # tmp
         return Refusal('git: unpushed commits', f'{shown}: {alone[:10]} (git log --all --reflog)')
     missing = sorted(ref[len('refs/tags/'):] for ref, oid in local_tags(where, bare).items() if oid not in tags.get(ref, ()))
@@ -415,6 +417,41 @@ def _git_refusal(path, where, bare):
         return _unpushed(where, shown, bare)
     except Unreadable as ex:
         return Refusal('could not read', f'git in {shown}: {ex}')
+
+
+def _credential_refusal(path, where, entries):
+    """Check the actual bytes, even when git status trusts the index or a clean filter hides a change."""
+    def keep(name):
+        return Refusal('credential name', os.path.relpath(os.path.join(where, name), path))
+
+    if orphaned_worktree(where) is not None:
+        return keep(next(iter(entries)))
+    origin = GITHUB_URL.fullmatch(origin_url(where))
+    if not origin:
+        return keep(next(iter(entries)))
+    head = git(where, 'rev-parse', '--verify', 'HEAD^{commit}').strip()
+    tree = {}
+    for row in git(where, 'ls-tree', '-r', '-t', '-z', head, '--', *entries).split('\0'):
+        if row:
+            info, _, name = row.partition('\t')
+            tree[name] = info.split()
+    files = []
+    for name, folder in entries.items():
+        info = tree.get(name)
+        modes = ('040000',) if folder else ('100644', '100755')
+        if not info or len(info) != 3 or info[0] not in modes:
+            return keep(name)
+        if not folder:
+            files.append(name)
+    if not files:
+        return keep(next(iter(entries)))
+    hashes = git(where, 'hash-object', '--no-filters', '--', *files).splitlines()
+    if len(hashes) != len(files):
+        raise Unreadable('hash-object: missing file hashes')
+    for name, oid in zip(files, hashes):
+        if oid != tree[name][2]:
+            return keep(name)
+    return None if github_commit(origin.group(1), head) else keep(files[0])
 
 
 def _in_use(facts, path, inodes):
@@ -489,12 +526,11 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
     if not stat.S_ISDIR(st.st_mode):
         return _in_use(facts, path, inodes)
 
-    # The whole tree, never through a link. `names`: credential-looking names count (not below a git folder or a
-    # folder of installed packages, where a file called "token.js" is somebody's code). `plain`: not in a git folder.
-    gits, counted = [], set()
-    stack = [(path, kind == 'path', True)]
+    # A credential-looking directory needs proof for every entry under it, including ignored files.
+    gits, counted, credentials = [], set(), {}
+    stack = [(path, True, None, False)]
     while stack:
-        here, names, plain = stack.pop()
+        here, plain, checkout, sensitive = stack.pop()
         try:
             with os.scandir(here) as it:
                 entries = list(it)
@@ -503,7 +539,11 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
         found = {entry.name for entry in entries}
         if plain and {'HEAD', 'objects', 'refs'} <= found:          # a bare repository
             gits.append((here, True))
-            names = plain = False
+            plain = False
+        if sensitive and (not plain or '.git' in found):
+            return Refusal('credential name', os.path.relpath(here, path))
+        if plain and '.git' in found:
+            checkout = here
         for entry in entries:
             shown = os.path.relpath(entry.path, path)
             try:
@@ -518,8 +558,11 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 return Refusal('must keep', shown)
             if plain and entry.name == KEEP_FILE and not stat.S_ISDIR(est.st_mode):
                 return Refusal('KEEP file', f'{_keep_reason(entry.path)} ({shown})' if here != path else _keep_reason(entry.path))
-            if names and matches(entry.name, CREDENTIAL_NAMES):
-                return Refusal('credential name', shown)
+            protected = sensitive or (plain and matches(entry.name, CREDENTIAL_NAMES))
+            if protected:
+                if not checkout or not (stat.S_ISDIR(est.st_mode) or stat.S_ISREG(est.st_mode)):
+                    return Refusal('credential name', shown)
+                credentials.setdefault(checkout, {})[os.path.relpath(entry.path, checkout)] = stat.S_ISDIR(est.st_mode)
             inodes.append((est.st_ino, shown))
             look.seen.add(est.st_ino)
             look.newest = max(look.newest, changed(est))
@@ -540,9 +583,15 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 gits.append((here, False))
             is_git = plain and entry.name == '.git'
             if stat.S_ISDIR(est.st_mode):
-                quiet = is_git or entry.name in REGENERABLE
-                stack.append((entry.path, names and not quiet, plain and not is_git))
+                stack.append((entry.path, plain and not is_git, checkout, protected))
 
+    for where, paths in credentials.items():
+        try:
+            refusal = _credential_refusal(path, where, paths)
+            if refusal is not None:
+                return refusal
+        except Unreadable as ex:
+            return Refusal('could not read', f'git in {os.path.relpath(where, path)}: {ex}')
     if kind == 'path':
         look.gits = [where for where, _ in gits]
         for where, bare in gits:
