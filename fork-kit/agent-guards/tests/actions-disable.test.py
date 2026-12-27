@@ -271,6 +271,9 @@ class ScriptFileTest(unittest.TestCase):
                  'off.sh': '#!/bin/bash\nset -e\necho off\ngh workflow disable ci.yml -R o/r\n',
                  'perm.sh': f'#!/bin/sh\ncurl -X PUT -d x {API}{PERM}\n',
                  'nested.sh': "#!/bin/sh\nbash -c 'gh workflow disable 1'\n",
+                 # files whose text names what the guard refuses (a commit that named them was refused)
+                 'dev/fork-sandbox-probe.sh': '#!/bin/sh\ncodex exec "probe"\ngh workflow disable ci.yml\n',
+                 'dev/install-user-units.sh': '#!/bin/sh\ngh workflow disable ci.yml\nclaude --bare\n',
                  'calls-other.sh': '#!/bin/sh\nbash off.sh\n',   # only one level deep
                  'plain': 'gh workflow disable 1\n',            # no #! line: runs as shell
                  'sub/inner.sh': '#!/bin/sh\ngh workflow disable 1\n',
@@ -310,6 +313,17 @@ class ScriptFileTest(unittest.TestCase):
                 self.assertEqual(why is not None, refused, why)
                 if refused and 'off.sh' in cmd and '-c' not in cmd:
                     self.assertIn('the script off.sh', why)
+
+    def test_a_commit_that_names_such_a_file_passes_and_running_it_is_refused(self):
+        for name in ('dev/fork-sandbox-probe.sh', 'dev/install-user-units.sh'):
+            for cmd in (f"skyrpg commit -m 'probe: stop earlier' {name}", f'skyrpg commit {name} README.md',
+                        f'./skyrpg commit {self.tmp}/{name}', f'git add {name} && git commit -m x -- {name}',
+                        f'git diff {name}', f'cat {name}'):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(G.decide(cmd, self.tmp))
+            for cmd in (f'bash {name}', f'skyrpg commit {name} && gh workflow disable ci.yml'):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNotNone(G.decide(cmd, self.tmp))
 
     def test_relative_paths_need_the_folder(self):
         self.assertIsNotNone(G.decide('bash off.sh', self.tmp))
