@@ -598,13 +598,16 @@ The new session's first message has these parts:
      their reasons, open promises and the next step), then the facts T3 adds itself (part 1), so the
      notes leave them out, then "start your reply with this line, alone: `[T3 handoff notes]`" and a
      size of 6 KB. In a session that began from a handoff it asks for that one's notes, updated: the new
-     notes stand alone. The 6 KB is only asked for; a reply up to 32 KB counts. It runs on the old session as it is (no
+     notes stand alone. The 6 KB is only asked for; a longer reply
+     counts too, cut at 32 KB. It runs on the old session as it is (no
      model change, no fresh context), so its cache is still warm, with the same check before it as
      the handoff (a thread that moved on drops it) and an agent slot when the server has a gate.
      Its ids are fixed per source run (`server:handoff-write:<thread>:<run>`), so a second trigger
      does not send a second one. The reply, after the marker line, is the handoff, fenced as the
      old session's notes (every reply that starts with the marker, joined, as a stop hook can make the
-     session add to its notes in a second one; the last alone when they are over 32 KB together). **The fence:** part 2 goes, as written, between a begin and an end line that carry
+     session add to its notes in a second one). Over 32 KB in UTF-8 they are cut, not dropped: the
+     newest reply goes first, the cut is at a line's end, and a first line says so and that the
+     thread has the rest. **The fence:** part 2 goes, as written, between a begin and an end line that carry
      a token of 128 random bits drawn for this message (`----- end handoff from the old session
      <token> -----`), after a line saying the notes end only at the end line with that token. The
      notes were written before the token was drawn, so no line of theirs (a copy of the end line,
@@ -621,8 +624,8 @@ The new session's first message has these parts:
      - **A write turn that does not count**, which fails as below: it failed; it did not end within
        4 minutes of its request (the idle window it starts in), so T3 stops it (`run.interrupt`
        with T3's own reason, which tells it from a person's Stop) and waits up to a minute more
-       for it to end; or its reply has no marker on the first line, is over 32 KB in UTF-8, is
-       empty, or is only the marker.
+       for it to end; or its reply has no marker on the first line, is empty, or is only the
+       marker.
      - **Bounded.** At the size backstop and for the account (the reason `account`), when the
        last write turn or handoff of the thread is a write turn T3 had to stop, the next handoff
        skips the write turn and sends parts 1, 3 and 4 at once, so a slow provider cannot keep a

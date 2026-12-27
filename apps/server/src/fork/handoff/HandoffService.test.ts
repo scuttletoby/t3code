@@ -61,7 +61,6 @@ import * as ThreadQueueGate from "../threadQueueGate.ts";
 import * as CleanPauseWaits from "./cleanPauseWaits.ts";
 import type { CleanPauseHold } from "../cleanPause.ts";
 import * as HandoffCommand from "./handoffCommand.ts";
-import { HANDOFF_COMMAND_MAX_BYTES } from "./handoffCommand.ts";
 import {
   adapterRegistry,
   at,
@@ -3629,12 +3628,6 @@ describe("HandoffService, agent source", () => {
   it.effect.each([
     ["no marker line", "size", "Goal: ship X.", "its reply does not start with the marker line"],
     ["no marker line", "idle", "Goal: ship X.", ""],
-    [
-      "over the cap",
-      "size",
-      `${HANDOFF_AGENT_MARKER}\n${"x".repeat(HANDOFF_COMMAND_MAX_BYTES)}`,
-      "its reply is over 32 KB",
-    ],
     ["no reply", "size", "", "it wrote no reply"],
   ] as const)("a reply with %s at the %s trigger falls back", ([, trigger, reply, reason]) =>
     Effect.gen(function* () {
