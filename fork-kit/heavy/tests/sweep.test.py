@@ -888,6 +888,24 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(s.note_folders(), (os.path.join(self.root, 'run', str(UID), 'heavy', 'labelled'),
                                                 os.path.join(self.root, '.local', 'state', 'heavy', 'labelled')))
 
+    def test_delegated_sweep_stops_only_its_orphan_and_removes_the_empty_group(self):
+        sweep = self.sweep(docker=False)
+        group = '/work.slice/build.service'
+        folder = os.path.join(self.root, 'heavy.slice')
+        unit = 'heavy-test-abcd.scope'
+        os.makedirs(os.path.join(folder, unit))
+        sweep.service = types.SimpleNamespace(group=group + '/heavy.slice', folder=folder,
+                                              remove=lambda u: os.rmdir(os.path.join(folder, u)))
+        self.host.add(3002, 1, 'sleep', 'sleep 9', sweep.service.group + '/' + unit, 1200)
+        self.host.add(3003, 1, 'pytest', 'pytest', group + '/heavy-agents', 10000)
+        self.host.add(3004, 1, 'sleep', 'sleep 9', '/other.service/heavy.slice/' + unit, 1200)
+        code, out, err = self.run_sweep(sweep=sweep)
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(self.host.exists(3002))
+        self.assertTrue(self.host.exists(3003) and self.host.exists(3004))
+        self.assertEqual(os.listdir(folder), [])
+        self.assertFalse(self.host.calls('systemctl'))
+
     def test_scope_whose_heavy_is_gone_is_stopped_as_a_whole(self):
         self.orphan(3002, 'node worker.js', unit=self.scope(), age=1200, cpu=0)      # not test-shaped, not busy
         self.host.add(3003, 3002, 'sleep', 'sleep 9', f'{CG}/{self.scope()}', 1200)

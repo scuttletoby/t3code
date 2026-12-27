@@ -686,6 +686,29 @@ class Ledger(Case):
             self.assertIsNone(ready())
         self.assertIsNone(ready(None), 'no slice named (another caller): no box to list')
 
+    def test_delegated_service_counts_its_jobs_and_caps_the_whole_unit(self):
+        shutil.rmtree(self.m.root + '/sys/fs/cgroup/user.slice')
+        service = '/work.slice/build.service'
+        root = '/sys/fs/cgroup' + service
+        self.m.write('/proc/self/cgroup', f'0::{service}/heavy-agents\n')
+        self.m.write(root + '/cgroup.procs', '')
+        self.m.write(root + '/heavy-agents/cgroup.procs', '123\n')
+        self.m.write(root + '/memory.max', str(8192 * MB))
+        self.m.write(root + '/memory.current', str(1024 * MB))
+        self.m.write(root + '/memory.stat', f'anon {1024 * MB}\ninactive_file 0\nshmem 0\n')
+        self.m.write(root + '/cgroup.controllers', 'memory pids\n')
+        self.m.write(root + '/cgroup.subtree_control', 'memory\n')
+        scope = 'heavy-compile-a1.scope'
+        self.m.write(root + '/heavy.slice/' + scope + '/memory.stat', f'anon {256 * MB}\nshmem 0\n')
+        self.m.write(root + '/heavy.slice/memory.pressure', CALM)
+        d = self.facts('--fresh')[1]
+        self.assertEqual((d['tier'], d['queue']['running'], d['memory']['availableMb']), ('full', 1, 7168))
+        self.m.write('/proc/self/cgroup', f'0::{service}/heavy.slice/{scope}\n')
+        with mock.patch.object(hf, 'ROOT', self.m.root):
+            self.assertEqual(hf.own_job('heavy.slice'), scope)
+        self.m.write(root + '/memory.max', 'max')
+        self.assertEqual(self.facts('--fresh')[1]['tier'], 'basic')
+
     def test_no_user_manager_gets_the_machine_wide_answer(self):
         # #844: a CI runner's user (no lingering, no login session) has no user manager; every other user's agents
         # and heavy jobs are still read from user.slice, so it gets the answer a caller with a manager gets
