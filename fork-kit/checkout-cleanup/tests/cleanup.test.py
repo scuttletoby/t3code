@@ -227,15 +227,27 @@ class Deletes(Case):
         self.assertFalse([e for e in said if 'not allowed' in e or 'lazy fetch' in e], text)
 
     def test_a_dry_run_names_it_and_changes_nothing(self):
-        path = self.clone()
+        path = self.clone('owner')
+        # The worktree sorts first. Once it goes the clone can go in the same run.
+        tree = os.path.join(self.root, 'first')
+        self.git(path, 'worktree', 'add', '-q', '--detach', tree)
+        self.thread(tree, self.now)
+        code, text = self.event(really=False, path=[path])
+        self.assertEqual(code, 0, text)
+        self.assertIn('a worktree hangs off it', text)
         cfg = self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section}))
         os.chmod(cfg, 0o600)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(tool.time, 'time', return_value=self.now):
             self.assertEqual(tool.main(['run', '--dry-run', '--config', cfg]), 0)
+        self.assertIn(f'would delete {tree}', out.getvalue())
         self.assertIn(f'would delete {path}', out.getvalue())
+        self.assertTrue(os.path.isdir(tree))
+        self.assertIn(tree, self.git(path, 'worktree', 'list'))
         self.assertTrue(os.path.isdir(path))
         self.assertFalse(os.path.exists(self.at('home', '.local')))
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
 
     def test_nested_unreadable_directories_and_windows_paths_in_remove_tree(self):
         # Nested 0o000 directories inside a 0o000 directory must keep the error handler on retry (#2083).
@@ -376,16 +388,48 @@ class Deletes(Case):
 
 
     def test_a_tool_folder_that_ignores_its_own_files_counts_as_made_again(self):
-        # `vp config` writes .vite-hooks/_ with a .gitignore of `*`: git then lists each file in it, not the folder.
-        path = self.clone()
-        self.write(os.path.join(path, '.gitignore'), 'node_modules\n')
-        self.git(path, 'commit', '-q', '-am', 'no _ in the ignore list')
-        self.git(path, 'push', '-q', 'origin', 'HEAD:main')
-        self.write(os.path.join(path, '.vite-hooks', '_', '.gitignore'), '*')
-        self.write(os.path.join(path, '.vite-hooks', '_', 'pre-commit'), 'x')
-        self.assertIn('!! .vite-hooks/_/pre-commit', self.git(path, 'status', '--porcelain', '--ignored=matching'))
-        code, text = self.run_tool()
-        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+        seed = self.at('seed')
+        self.write(os.path.join(seed, '.gitignore'), '.env\n')
+        self.git(seed, 'commit', '-q', '-am', 'no _ in the ignore list')
+        self.git(seed, 'push', '-q', 'origin', 'HEAD:main')
+        for folder in ('.vite-hooks/_', '.ruff_cache', 'pkg/.pytest_cache', 'pkg/.mypy_cache'):
+            with self.subTest(folder):
+                path = self.clone(folder.split('/')[-1])
+                cache = os.path.join(path, folder)
+                self.write(os.path.join(cache, '.gitignore'), '*')
+                self.write(os.path.join(cache, 'entry'), 'x')
+                self.write(os.path.join(cache, 'version', 'data'), 'x')
+                self.assertIn(f'!! {folder}/entry', self.git(path, 'status', '--porcelain', '--ignored=matching'))
+                neighbor = self.write(os.path.join(os.path.dirname(cache), '.env'), 'mine')
+                self.kept(path, '.env')
+                os.unlink(neighbor)
+                code, text = self.run_tool()
+                self.assertEqual((code, os.path.exists(path)), (0, False), text)
+
+    def test_build_folders_belong_only_to_the_configured_repository(self):
+        folders = ['apps/marketing/.astro', 'apps/mobile/.generated']
+        for folder in folders:
+            with self.subTest(folder):
+                path = self.clone(os.path.basename(folder))
+                self.github(path, [])
+                self.write(os.path.join(path, '.git', 'info', 'exclude'), f'/{folder}/\n/{folder}-local\n')
+                self.write(os.path.join(path, folder, 'output'), 'x')
+                self.section.pop('regenerableByRepository', None)
+                self.kept(path, folder)
+                self.section['regenerableByRepository'] = {'other/r': folders}
+                self.kept(path, folder)
+                self.section['regenerableByRepository'] = {'o/r': folders}
+                self.git(path, 'config', '--add', 'remote.origin.url', 'https://github.com/other/r.git')
+                self.kept(path, 'expected one origin URL', code=1)
+                self.git(path, 'config', '--replace-all', 'remote.origin.url', 'https://github.com/o/r.git')
+                local = self.write(os.path.join(path, folder + '-local'), 'mine')
+                self.kept(path, folder + '-local')
+                os.unlink(local)
+                neighbor = self.write(os.path.join(path, os.path.dirname(folder), '.env'), 'mine')
+                self.kept(path, '.env')
+                os.unlink(neighbor)
+                code, text = self.run_tool()
+                self.assertEqual((code, os.path.exists(path)), (0, False), text)
 
     def test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays(self):
         os.rmdir(self.root)                 # the root a subvolume too
