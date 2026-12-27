@@ -452,7 +452,7 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False):
     return 1 if unread_journal or unread or failed else 0
 
 
-def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=False):
+def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=False, day=None):
     """One plan (really=False) or one run. Returns the exit code. `budget` (a Budget, a run only): when it runs out,
     the run starts no new delete and says what it left (budget.left); stopping early is no failure."""
     if not really:
@@ -472,7 +472,18 @@ def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=Fals
         say(f'fork-cleaner: cannot open the log {cfg.log_file} or its lock ({ex.strerror}): nothing deleted')
         return 1
     try:
-        return _execute(cfg, facts, really, say, log, budget, checkpoints_only)
+        code = _execute(cfg, facts, really, say, log, budget, checkpoints_only)
+        if really and cfg.checkpoint_repos and not code and not (budget and budget.left):
+            # Record both full and checkpoint-only runs under the run lock. Plans and partial runs never count.
+            from . import daily
+            try:
+                os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
+                day = day or time.strftime('%Y-%m-%d', time.gmtime(facts.now))
+                daily.write_json(cfg.daily_dir, daily.CHECKPOINT_FILE, {'day': day})
+            except OSError as ex:
+                say(f'fork-cleaner: could not record checkpoint retention ({ex.strerror})')
+                return 1
+        return code
     except LogError as ex:
         say(f'fork-cleaner: stopped, cannot write {ex}: nothing more deleted')
         return 1
