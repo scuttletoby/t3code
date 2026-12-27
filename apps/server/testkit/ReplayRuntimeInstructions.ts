@@ -3,11 +3,13 @@ import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { materializeMuseReplayRuntimeInstructions } from "./forkMuseReplayRuntimeInstructions.ts";
+import { withTypedSteerNote } from "./forkTypedSteerReplay.ts"; // Fork (typed steer)
 
 export function materializeReplayTranscriptRuntimeInstructions(
   transcript: ProviderReplayTranscript,
   runtime: { readonly driver: ProviderDriverKind; readonly model: string },
 ): ProviderReplayTranscript {
+  transcript = withTypedSteerNote(transcript); // Fork (typed steer)
   if (runtime.driver === "muse") return materializeMuseReplayRuntimeInstructions(transcript);
   const harness =
     runtime.driver === "cursor"

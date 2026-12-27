@@ -1388,6 +1388,28 @@ it.effect(
         );
         assert.equal(queuedWake?.status, "queued");
         assert.equal(queuedCron?.status, "queued");
+        // A person's typed steer waits for the new session too, then goes into its run.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`typed:${tid}`),
+          threadId: tid,
+          messageId: MessageId.make(`message:typed:${label}`),
+          text: "Use the other branch",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "steer",
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const typed = yield* orchestrator.getThreadProjection(tid);
+        assert.equal(
+          typed.runs.find((r) => r.userMessageId === `message:typed:${label}`)?.status,
+          label === "write" ? "queued" : undefined,
+        );
+        assert.lengthOf(
+          typed.messages.filter((message) => message.id === `message:typed:${label}`),
+          1,
+        );
         // An unattended promotion of the queued scheduled send is also refused.
         const promoted = yield* orchestrator
           .dispatch({

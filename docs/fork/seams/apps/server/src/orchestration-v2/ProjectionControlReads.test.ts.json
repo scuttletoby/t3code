@@ -1,11 +1,7 @@
 {
   "why": "Typed messages steer (#3062): this check compares the stored text of a steered message, without the note a typed steer carries.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { withoutTypedSteerNote } from \"../fork/typedSteer.ts\"; // Fork (typed steer)",
-      "calls[1] = withoutTypedSteerNote(calls[1]!).text!; // Fork (typed steer)"
-    ]
-  }
+  "added": [
+    "import { withoutTypedSteerNote } from \"../fork/typedSteer.ts\"; // Fork (typed steer)",
+    "calls[1] = withoutTypedSteerNote(calls[1]!).text!; // Fork (typed steer)"
+  ]
 }

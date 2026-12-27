@@ -8,13 +8,8 @@
     "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
     "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
     "return { ...entry, frame: { ...frame, params: refreshedParams } };",
-    "} // Fork: retain wildcard patterns for intentionally partial recordings."
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { withTypedSteerNote } from \"./forkTypedSteerReplay.ts\"; // Fork (typed steer)",
-      "transcript = withTypedSteerNote(transcript); // Fork (typed steer)"
-    ]
-  }
+    "} // Fork: retain wildcard patterns for intentionally partial recordings.",
+    "import { withTypedSteerNote } from \"./forkTypedSteerReplay.ts\"; // Fork (typed steer)",
+    "transcript = withTypedSteerNote(transcript); // Fork (typed steer)"
+  ]
 }

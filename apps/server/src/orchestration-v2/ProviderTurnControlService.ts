@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { typedSteerText } from "../fork/typedSteer.ts"; // Fork (typed steer)
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import { isLaunchCompletion, withMessageReferences } from "./NotificationMailbox.ts";
@@ -456,6 +457,7 @@ export const layer: Layer.Layer<
                     records: message.context?.records ?? [],
                   }),
                 ),
+                ...typedSteerText(message), // Fork (typed steer)
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,

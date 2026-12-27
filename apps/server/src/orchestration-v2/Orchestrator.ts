@@ -9813,6 +9813,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         dispatchMode = { type: "queue_after_active" };
       }
     }
+    const wait = TypedQueue.waitsForTurn(providerAdapters, command, dispatchMode, projection);
+    if (goalCommand === null && (yield* wait)) dispatchMode = { type: "queue_after_active" };
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);

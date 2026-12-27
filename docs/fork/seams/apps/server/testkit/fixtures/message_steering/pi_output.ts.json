@@ -1,11 +1,7 @@
 {
   "why": "Typed messages steer (#3062): Pi's check reads the recording's prompts as they were recorded.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { withRecordedSteer } from \"../../forkTypedSteerReplay.ts\"; // Fork (typed steer)",
-      "transcript = withRecordedSteer(transcript); // Fork (typed steer)"
-    ]
-  }
+  "added": [
+    "import { withRecordedSteer } from \"../../forkTypedSteerReplay.ts\"; // Fork (typed steer)",
+    "transcript = withRecordedSteer(transcript); // Fork (typed steer)"
+  ]
 }

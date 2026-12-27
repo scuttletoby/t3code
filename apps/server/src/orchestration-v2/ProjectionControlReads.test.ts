@@ -34,6 +34,7 @@ import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import { makeProviderSession } from "../../testkit/PersistenceFixtures.ts";
 import { makePersistenceLayers } from "../../testkit/PersistenceLayers.ts";
+import { withoutTypedSteerNote } from "../fork/typedSteer.ts"; // Fork (typed steer)
 
 const threadId = ThreadId.make("thread:control-reads");
 const providerThreadId = ProviderThreadId.make("provider-thread:control-reads");
@@ -413,6 +414,7 @@ it.effect("controls and replies read only their exact durable targets", () =>
         messageId,
       });
       yield* reply.respond({ threadId, providerSessionId, requestId, decision: "accept" });
+      calls[1] = withoutTypedSteerNote(calls[1]!).text!; // Fork (typed steer)
       assert.deepEqual(calls, ["interrupt", "Use the smaller fix.", "reply"]);
       const wrongSession = ProviderSessionId.make("session:wrong");
       assert.equal(
