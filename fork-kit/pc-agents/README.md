@@ -531,6 +531,26 @@ Instead, while [`slot-filler make-room`](../slot-filler/README.md#make-room) hol
 and nothing is lost; the next reads come from the disk. It needs no setting and does nothing on a plain Linux box. How
 much Windows then has back shows in `make-room`'s last line, which reads the Windows side.
 
+## Memory for wsl.exe
+
+Every `wsl.exe` call from Windows opens a new Hyper-V socket into the VM, and the VM's kernel needs one 512 KB
+contiguous block (order 7) for it. Agents fill the VM's memory cap with file cache; with only the kernel's default
+reserve free (about 0.1 % of memory) compaction often cannot make such a block, the socket is not opened and
+`wsl.exe` fails after 30 s (`Wsl/Service/0x8007274c`; the VM's `dmesg` shows `page allocation failure: order:7` in
+`vmbus_alloc_ring`). On WSL2 the kit therefore writes `/etc/sysctl.d/60-pc-agents-vm-memory.conf`:
+
+| Setting                       | Kernel default | Kit | What                                                           |
+| ----------------------------- | -------------- | --- | -------------------------------------------------------------- |
+| `vm.watermark_scale_factor`   | 10             | 200 | kswapd keeps about 2 % of memory free (file cache goes sooner) |
+| `vm.compaction_proactiveness` | 20             | 50  | background compaction keeps large free blocks                  |
+
+`vm.*` is one setting for the whole VM (every distro). systemd-sysctl applies the file at each start of this
+distro, and setup sets both values in the running kernel on every run (so a run stopped after the write, or a value
+another distro's root changed, is right again after the next run). T3 does not restart for it. A later file in
+`/etc/sysctl.d` (by name; `99-sysctl.conf` is `/etc/sysctl.conf`) that sets the same key wins at boot until setup runs
+again. The file is the kit's like the others: an edit fails the walls check, and setup refuses a file of that name
+it did not write (move it away to go on). A plain Linux box gets neither (its memory is the owner's).
+
 ## Plain Linux box (`"platform": "linux"`)
 
 A machine of its own (a spare PC or laptop, a VM) with systemd and Debian 12 or Ubuntu 22.04 or newer. Here no
@@ -632,7 +652,8 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
 ## Runs again, stops half-way, meets old or empty state
 
 - **Again:** every file is compared before it is written; an unchanged file is not touched, and T3 restarts only
-  when a file, the release or the T3 version changed. The tests run the setup twice and find no change.
+  when a file, the release or the T3 version changed (not the reporter's, the cleanup's or the VM memory file, which T3 does not run with). The VM
+  memory values are set in the running kernel on every run. The tests run the setup twice and find no change.
 - **Stopped half-way:** each file is written whole (a new file, then one rename). Before and after every change
   (and after a T3 install, and once more right before its restart), setup writes the root-owned marker
   `/etc/pc-agents/restart-pending` with this boot's id and the time (`CLOCK_MONOTONIC`, the clock of systemd's
@@ -747,7 +768,8 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   agent's `localhost` is its own network namespace's, so other distros' localhost servers are out of its reach, and
   WSL forwards nothing the agent serves to Windows' `localhost`, and Windows' own connections to the distro come
   from a blocked range: T3 is reached over Tailscale and from `peers`.
-  Global kernel switches (user namespaces, sysctls) are left alone: the unit closes them for T3 instead. Another
+  Global kernel switches (user namespaces, sysctls) are left alone: the unit closes them for T3 instead (except
+  the two memory settings in [Memory for wsl.exe](#memory-for-wslexe), which are the VM's own). Another
   distro's root can drop or change the global nft table: the check sees it within 2 minutes and stops T3, and the
   unit's own `IPAddressDeny=` (per cgroup, not global) holds meanwhile. Abstract unix sockets belong to the network
   namespace, so the agent's are its own too.
