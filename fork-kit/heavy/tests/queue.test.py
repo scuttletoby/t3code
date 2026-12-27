@@ -788,6 +788,18 @@ class QueueTests(unittest.TestCase):
                 job.data['admittedAt'] = None if age is None else self.clock.now() - age
                 self.assertEqual(real.owed([job]), 3071 * MB)
 
+        # A booking can exit successfully too. Even five small successes from before --hold must not
+        # give the room to someone else while the actual work runs in another slice.
+        self.measured('build.holder', [(900, 20)] * 5)
+        hq = self.hq()
+        hq.release(real, job)
+        held = real.enter('build.holder', 3072, 'heavy-book.scope', 'book', 0, hold=True)
+        self.addCleanup(hq.release, real, held)
+        self.host.set_scope(held.scope, 1)
+        for age in (10, 1200):
+            self.clock.t = held.data['admittedAt'] + age
+            self.assertEqual(real.owed(self.live()), 3071 * MB)
+
     def test_mode_real_only_successful_runs_count_toward_five(self):
         self.measured('test', [(300, 100)] * 4, step='unit')
         self.measured('test', [(300, 100)], step='unit', code=1)
@@ -2771,6 +2783,10 @@ class CommandLine(unittest.TestCase):
     def test_job_options(self):
         jo = self.heavy.job_options
         self.assertEqual(jo(['ls']), (None, ['ls']))
+        hold = ['--hold', '--kind=build.holder']
+        self.assertTrue(jo([*hold, '--mb=3072', 'cmd'])[0]['hold'])
+        for args in ([], ['--mb=3072', '--step=one'], ['--mb=3072', '--measure=test'], ['--mb=3072', '--restartable']):
+            self.assertEqual(jo([*hold, *args, 'cmd'])[0], 'usage')
         self.assertEqual(jo(['--kind', 'gradle', '--mb', '2048', '--', 'gw']),
                          ({'kind': 'gradle', 'mb': 2048, 'wait': math.inf}, ['--', 'gw']))
         self.assertEqual(jo(['--kind=tsc', '--wait=60', 'tsc'])[0], {'kind': 'tsc', 'mb': None, 'wait': 60.0})
@@ -2958,8 +2974,8 @@ class CommandLine(unittest.TestCase):
                 return 384, 'learned for this step'
 
             def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, origin=None,
-                      restart=False):
-                got.append(('enter', kind, mb, step))
+                      restart=False, hold=False):
+                got.append(('hold' if hold else 'enter', kind, mb, step))
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None, settings=None: FakeQueue()
         hq = load_module('heavy_queue_steps', QUEUE)
@@ -2975,6 +2991,10 @@ class CommandLine(unittest.TestCase):
             self.started(['node', script], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10})
         self.assertEqual(got, [('reservation', 'ci-light', 1536, derived), ('enter', 'ci-light', 384, derived)],
                          'no --step: the key is the script it runs')
+        got.clear()
+        with self.assertRaises(Stop):
+            self.started(['node', script], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'hold': True})
+        self.assertEqual(got, [('hold', 'ci-light', 1536, None)])
         got.clear()
         with self.assertRaises(Stop):
             self.started(['node', 'engine.js'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'step': 'engine'})
