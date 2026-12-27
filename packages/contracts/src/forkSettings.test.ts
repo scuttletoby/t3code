@@ -249,8 +249,9 @@ describe("fork settings seam", () => {
     const lines = SETTINGS_SOURCE.split("\n");
     // The import, `export *`, six spreads and the removed-instance check.
     expect(lines.filter((line) => /forkSettings|ForkSettings/.test(line))).toHaveLength(9);
-    // The inline `automaticUpdates` comment and the removed-instance scope line.
-    expect(lines.filter((line) => line.includes("Fork:"))).toHaveLength(2);
+    // The inline `automaticUpdates` comment, the removed-instance scope line and the new-install
+    // permission default.
+    expect(lines.filter((line) => line.includes("Fork:"))).toHaveLength(3);
     expect(lines.filter((line) => /^ {2}automaticUpdates:/.test(line))).toHaveLength(2);
     // forkSettings.ts never imports settings.ts, so upstream's file stays the only one with seams.
     expect(FORK_SOURCE).not.toMatch(/from "\.\/settings(\.ts)?"/);

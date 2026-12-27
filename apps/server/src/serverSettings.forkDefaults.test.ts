@@ -1,7 +1,3 @@
-// Fork: a machine whose settings file says nothing about a fork setting runs it at its pinned
-// default (packages/contracts/src/forkDefaults.ts), whatever state the file is in. One exception:
-// a file that does not parse may hold an enforced model policy, so the policy fails closed.
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MODEL_POLICY_FAIL_CLOSED } from "@t3tools/contracts/settings";
@@ -16,9 +12,11 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ServerConfig from "./config.ts";
+import { defaultsMarker } from "./fork/installDefaults.ts";
 import {
   SETTINGS_FILE_UNPARSEABLE,
   SETTINGS_FILE_UNPARSEABLE_WARNING,
@@ -57,6 +55,13 @@ const loadedForkSettings = (contents: string | undefined) =>
 
 const PINNED = Object.fromEntries(SERVER_ROWS.map((row) => [row.key, row.default]));
 
+const LEGACY = {
+  ...PINNED,
+  activityProbe: true,
+  reviewRules: { preset: "recommended" },
+  handoff: { mode: "off", roles: "handoff", source: "agent" },
+};
+
 /** As PINNED, but the model policy fails closed (fork/modelPolicyFile.ts). */
 const UNPARSEABLE = Object.fromEntries(
   SERVER_ROWS.map((row) => [
@@ -79,12 +84,13 @@ const STATES: ReadonlyArray<{
   readonly expected?: Readonly<Record<string, unknown>>;
 }> = [
   { state: "no settings file", contents: undefined },
-  { state: "an empty settings object", contents: "{}" },
+  { state: "an empty settings object", contents: "{}", expected: LEGACY },
   // Upstream writes only values that differ from its defaults, and its automatic updates default
   // on: a machine that ran an upstream build in between has no key and comes back off.
   {
     state: "a file an upstream build wrote",
     contents: JSON.stringify({ enableAgentBrowserAccess: false }),
+    expected: LEGACY,
   },
   { state: "a file cut off half-way", contents: '{ "automaticUpdates": tr', expected: UNPARSEABLE },
   {
@@ -94,11 +100,60 @@ const STATES: ReadonlyArray<{
 ];
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting defaults", (it) => {
-  it.effect.each(STATES)(
-    "loads every fork setting at its pinned default with $state",
-    ({ contents, expected }) =>
+  it.effect.each(STATES)("uses the correct defaults with $state", ({ contents, expected }) =>
+    Effect.gen(function* () {
+      assert.deepStrictEqual(yield* loadedForkSettings(contents), expected ?? PINNED);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each([true, false])(
+    "preserves the first decision across restarts with prior threads = %s",
+    (prior) =>
       Effect.gen(function* () {
-        assert.deepStrictEqual(yield* loadedForkSettings(contents), expected ?? PINNED);
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const sql = yield* SqlClient.SqlClient;
+        const thread = sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, payload_json
+        ) VALUES ('old', 'project', 'Thread', 'codex', 'full-access', 'default',
+          '2026-01-01', '2026-01-01', '{}')
+      `;
+        if (prior) yield* thread;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        assert.deepStrictEqual(yield* loadedForkSettings(undefined), prior ? LEGACY : PINNED);
+        const mode = prior ? "full-access" : "approval-required";
+        assert.strictEqual((yield* service.getSettings).defaultRuntimeMode, mode);
+        const marker = defaultsMarker(settingsPath);
+        assert.isTrue(yield* fs.exists(marker));
+        if (prior) {
+          const saved = JSON.parse(yield* fs.readFileString(settingsPath));
+          assert.strictEqual(saved.defaultRuntimeMode, mode);
+          assert.strictEqual(saved.handoff.source, "agent");
+          // Simulate interruption between the two renames.
+          yield* fs.remove(marker);
+        } else {
+          yield* thread;
+        }
+        yield* service.updateSettings({ enableAgentBrowserAccess: false });
+        assert.strictEqual((yield* service.getSettings).defaultRuntimeMode, mode);
+        assert.isTrue(yield* fs.exists(marker));
+        yield* service.updateSettings({
+          defaultRuntimeMode: "approval-required",
+          activityProbe: false,
+          handoff: { ...(yield* service.getSettings).handoff, roles: "handoff", source: "none" },
+          reviewRules: { preset: "off", minors: "issue" },
+        });
+        const saved = yield* fs.readFileString(settingsPath);
+        const reloaded = ServerSettingsModule.decodeSettingsFileText(saved);
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.strictEqual(reloaded.value.defaultRuntimeMode, "approval-required");
+          assert.isFalse(reloaded.value.activityProbe);
+          assert.strictEqual(reloaded.value.handoff.source, "none");
+          assert.deepStrictEqual(reloaded.value.reviewRules, { preset: "off", minors: "issue" });
+        }
       }).pipe(Effect.provide(layerServerSettings())),
   );
 

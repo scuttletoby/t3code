@@ -264,6 +264,7 @@ const serveBox = (thread: BoxThread, options?: BoxOptions) =>
         ? Effect.void
         : peer.settings.updateSettings({ defaultThreadEnvMode: options.defaultThreadEnvMode }),
     ),
+    Effect.tap((peer) => peer.settings.updateSettings({ defaultRuntimeMode: "full-access" })), // Fork: an upgraded box
   );
 
 const boxRunId = RunId.make("run:box");

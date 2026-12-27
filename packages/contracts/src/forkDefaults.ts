@@ -1,5 +1,5 @@
-// Fork: every setting this fork adds, with its default, the reason and where it was decided. A
-// machine whose file never names one must behave as upstream's T3 Code: nothing changes unasked.
+// Fork: every setting this fork adds, with its default, the reason and where it was decided. Fresh
+// installs use these values. The server preserves earlier choices on upgrade.
 // forkDefaults.test.ts fails while a fork setting in forkSettings.ts (or the inline
 // `automaticUpdates`) has no row here, or a row's default is not the code's. See docs/fork/updates.md.
 
@@ -60,11 +60,10 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "activityProbe",
-    default: true,
-    off: false,
-    reason:
-      "On by default: loopback read-only busy check (`GET /api/fork/activity`) matches the working setup; ignores remote, proxied and browser callers.",
-    decidedIn: "#1556",
+    default: false,
+    off: true,
+    reason: "Local programs need permission to read running thread titles and commands.",
+    decidedIn: "#2955",
   },
   {
     scope: "server",
@@ -147,21 +146,20 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "handoff",
-    default: { mode: "off", roles: "handoff", source: "agent" },
+    default: { mode: "off", roles: "handoff", source: "none" },
     fields: true,
     off: false,
     reason:
-      "On fresh installs, ordinary threads stay off (upstream compaction) while role threads (assistant and orchestrators) hand off automatically with the old session writing the note; saved sparse profiles keep legacy role fallback and `source: none`.",
-    decidedIn: "#1556",
+      "Role threads hand off with recent context and state. Writing a note costs an extra model turn and requires opt-in.",
+    decidedIn: "#2955",
   },
   {
     scope: "server",
     key: "reviewRules",
-    default: { preset: "recommended" },
-    off: false,
-    reason:
-      "On with the recommended preset by default, matching the working setup; the repo's CI gate stays the guarantee.",
-    decidedIn: "#1556",
+    default: { preset: "off" },
+    off: true,
+    reason: "Enable the review tools after setting up GitHub and choosing a reviewer.",
+    decidedIn: "#2955",
   },
   {
     scope: "server",

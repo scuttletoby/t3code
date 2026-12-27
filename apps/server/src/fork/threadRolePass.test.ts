@@ -29,6 +29,7 @@ import {
   threadRolePassSaveProblem,
 } from "./threadRolePass.ts";
 import { type ThreadRoleTarget, ThreadRoleTargets } from "./threadRoleTargets.ts";
+import { defaultsMarker } from "./installDefaults.ts";
 
 const id = (value: string) => value as ThreadId;
 const P1 = "project-1" as ProjectId;
@@ -378,6 +379,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
+        // An install past its first start, so the file is saved over as written.
+        yield* fs.writeFileString(defaultsMarker(config.settingsPath), "new\n");
         yield* fs.writeFileString(config.settingsPath, JSON.stringify(start));
         const service = yield* ServerSettingsModule.ServerSettingsService;
         yield* service.getSettings;

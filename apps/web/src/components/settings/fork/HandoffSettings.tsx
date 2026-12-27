@@ -50,7 +50,7 @@ const MIXED =
 
 const SOURCE_LABELS: Record<HandoffSource, string> = {
   none: "No one",
-  agent: "The old session",
+  agent: "Agent (paid turn)",
   command: "A command",
 };
 
@@ -195,7 +195,7 @@ export function HandoffPrimaryRows({ isProjectScope }: { readonly isProjectScope
             />
           ) : null)
         }
-        description={`Mode for threads that run for a long time: the Assistant, and a project's orchestrator (a thread you give that role from its menu). A thread's own choice still wins. ${defaultIs("handoffRoles")}`}
+        description={`Mode for threads that run for a long time: the Assistant, and a project's orchestrator (a thread you give that role from its menu). A thread's own choice still wins. Choose who writes notes under Advanced → Who writes the handoff note. Agent uses an extra paid turn. ${defaultIs("handoffRoles")}`}
         control={
           <RolesSelect
             value={shown.roles ?? "inherit"}
@@ -367,7 +367,7 @@ export function HandoffAdvancedRows({ isProjectScope }: { readonly isProjectScop
           ["source", "command"],
           "Reset the handoff writer to the environment's",
         )}
-        description="Who writes the note: no one (the new session gets T3's state and the recent conversation only), the old session in one last turn, or a read-only program (one argument per line, its full path first)."
+        description="Choose No one to pass along only recent messages and T3 state. Agent uses one paid model turn per handoff, even while idle. The Assistant skips that turn. For a read-only command, enter its full path and each argument on a separate line."
         control={
           <Select
             value={shown.source}

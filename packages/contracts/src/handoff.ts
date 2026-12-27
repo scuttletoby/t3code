@@ -107,11 +107,11 @@ export const HandoffSettings = HandoffSettingsStruct.check(
 );
 export type HandoffSettings = typeof HandoffSettings.Type;
 
-/** Ordinary threads off, role threads handoff, agent writer, 150K backstop, 75K idle. */
+/** Ordinary threads off, role threads handoff, no writing turn, 150K backstop, 75K idle. */
 export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({
   mode: "off",
   roles: "handoff",
-  source: "agent",
+  source: "none",
 });
 
 /** Fail-safe off value used when a settings file's `handoff` entry is invalid or unreadable. */

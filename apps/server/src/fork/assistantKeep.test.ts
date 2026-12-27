@@ -62,6 +62,7 @@ function fakeServer(input: {
     settings: decodeSettings({ assistant: { enabled: true }, ...(input.settings as object) }),
     threads: new Map(Object.entries(input.threads ?? {})),
     steps: [] as Array<string>,
+    modes: [] as Array<ServerSettings["defaultRuntimeMode"]>,
   };
   const ports: AssistantKeeperPorts = {
     settings: Effect.sync(() => state.settings),
@@ -99,13 +100,14 @@ function fakeServer(input: {
       return SCRATCH;
     }),
     modelSelection: Effect.succeed(input.model === undefined ? MODEL : input.model),
-    create: (threadId: ThreadId) =>
+    create: (threadId, _project, _model, runtimeMode) =>
       Effect.sync(() => {
         if (threadId === input.racing) state.threads.set(threadId, top());
         if (state.threads.has(threadId)) {
           state.steps.push(`used ${threadId}`);
           return "used" as const;
         }
+        state.modes.push(runtimeMode);
         state.steps.push(`create ${threadId}`);
         state.threads.set(threadId, top());
         return "made" as const;
@@ -160,6 +162,10 @@ describe("assistant keeper", () => {
       const again = yield* server.run;
       assert.strictEqual(again._tag === "Some" && again.value._tag, "Kept");
       assert.strictEqual(server.state.steps.length, 4);
+      assert.deepStrictEqual(server.state.modes, ["approval-required"]);
+      const upgraded = fakeServer({ settings: { defaultRuntimeMode: "full-access" } });
+      yield* upgraded.run;
+      assert.deepStrictEqual(upgraded.state.modes, ["full-access"]);
     }),
   );
 

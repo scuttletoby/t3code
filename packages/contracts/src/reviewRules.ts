@@ -129,7 +129,7 @@ const ReviewRulesFields = {
   ),
 };
 
-/** As the settings file holds it: `preset` defaults to `recommended`, as the writer saves sparse. */
+/** As the settings file holds it: `preset` defaults to `recommended`, in legacy sparse blocks. */
 const ReviewRulesStored = Schema.Struct({
   ...ReviewRulesFields,
   preset: ReviewRulesPreset.pipe(Schema.withDecodingDefault(Effect.succeed("recommended"))),
@@ -146,7 +146,7 @@ export const ReviewRules = Schema.Struct({
 });
 export type ReviewRules = typeof ReviewRules.Type;
 
-export const DEFAULT_REVIEW_RULES: ReviewRules = { preset: "recommended" };
+export const DEFAULT_REVIEW_RULES: ReviewRules = { preset: "off" };
 
 /** Every field a preset fills in. */
 export interface ReviewRulesValues {

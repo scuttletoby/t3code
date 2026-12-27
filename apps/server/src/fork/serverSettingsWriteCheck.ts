@@ -23,9 +23,14 @@ import { handoffCommandSaveProblem } from "./handoff/handoffCommandSaveCheck.ts"
 import { threadRolePassSaveProblem } from "./threadRolePass.ts";
 import { threadRolesSaveProblem } from "./threadRoleTargets.ts";
 
-const SPARSE_DEFAULT_KEYS = ["handoff", "agentSlots"] as const;
+export { prepareDefaults } from "./installDefaults.ts";
+
+const SPARSE_DEFAULT_KEYS = ["handoff", "agentSlots", "reviewRules"] as const;
 type SparseDefaultKey = (typeof SPARSE_DEFAULT_KEYS)[number];
 
+const decodeSparseReviewRules = Schema.decodeUnknownSync(
+  Schema.Struct({ reviewRules: ServerSettings.fields.reviewRules }),
+);
 const decodeSparseHandoff = Schema.decodeUnknownSync(
   Schema.Struct({ handoff: ServerSettings.fields.handoff }),
 );
@@ -36,6 +41,7 @@ const decodeSparseAgentSlots = Schema.decodeUnknownSync(
 const SPARSE_FIELD_DECODERS: {
   readonly [K in SparseDefaultKey]: (input: unknown) => ServerSettings[K];
 } = {
+  reviewRules: (input) => decodeSparseReviewRules(input).reviewRules,
   handoff: (input) => decodeSparseHandoff(input).handoff,
   agentSlots: (input) => decodeSparseAgentSlots(input).agentSlots,
 };
@@ -62,7 +68,7 @@ const jsonEqual = (left: unknown, right: unknown): boolean => {
 /**
  * Re-attaches only fields stripped by `stripDefaultServerSettings` whose omission would decode to
  * a different value on reload under `managed.withDefaults` (for fork blocks whose fresh absent-key
- * defaults differ from their legacy sparse-object field defaults: `handoff` and `agentSlots`).
+ * defaults differ from their legacy sparse-object field defaults: `handoff`, `reviewRules` and `agentSlots`).
  * Inherited managed policy defaults stay omitted, and schema encoders stay pure identity functions.
  */
 export const keepSparse = Effect.fn("ForkSettingsWrite.keepSparse")(function* (
@@ -83,6 +89,7 @@ export const keepSparse = Effect.fn("ForkSettingsWrite.keepSparse")(function* (
   if (!isRecord(effective)) return;
 
   for (const key of SPARSE_DEFAULT_KEYS) {
+    if (key === "reviewRules" && "unreadable" in settings.reviewRules) continue;
     const target = settings[key] as unknown as Record<string, unknown>;
     const candidate = effective[key];
     const probe = candidate === undefined ? {} : { [key]: candidate };

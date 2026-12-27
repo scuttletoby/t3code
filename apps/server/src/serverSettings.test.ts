@@ -36,6 +36,7 @@ import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
+import { defaultsMarker } from "./fork/installDefaults.ts"; // Fork: new-install defaults
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
@@ -1698,6 +1699,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             "project-a": { mcpServers: { tracker: { command: "tracker-mcp" } } },
           },
         });
+        yield* fileSystem.writeFileString(defaultsMarker(serverConfig.settingsPath), "new\n"); // Fork: started before
         yield* fileSystem.writeFileString(serverConfig.settingsPath, file);
 
         const settings = yield* serverSettings.getSettings;

@@ -6,9 +6,10 @@ anything, how a test keeps it that way, and the steps for the upstream sync that
 ## The rule: defaults pinned in one table
 
 Every fork setting, its default, the reason and where it was decided are listed in one place:
-[`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). Non-personal
-defaults match the working setup ([#1556](https://github.com/scuttletoby/t3code/issues/1556)), while
-per-machine and personal settings stay unset by default. In particular, `automaticUpdates` stays
+[`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). New installs use the
+[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955).
+Upgrades keep the earlier defaults from [#1556](https://github.com/scuttletoby/t3code/issues/1556).
+Personal and machine-specific settings stay unset. In particular, `automaticUpdates` stays
 `false` unless its owner turned it on (owner decision [#41](https://github.com/scuttletoby/t3code/issues/41);
 upstream's pending updater uses the same setting name with default `true`, and changing it requires a
 separate seam announcement on `packages/contracts/src/settings.ts`).
@@ -359,6 +360,22 @@ are announced.
 A key written straight into `settings.ts` is refused by the seam check, whatever its comment says.
 
 ### State: runs again, stops half-way, old or empty state
+
+The first settings load looks for a saved settings file (including `{}`) or a project or thread
+in the database, including imported, archived and deleted records. Any of these means an upgrade.
+An empty folder or database alone counts as new. A first start can create the database and stop
+before it saves anything.
+
+On upgrade the server fills only missing choices with Full access, activity on, recommended reviews
+and role handoffs with an agent writer. A saved handoff block without a writer keeps **No one**.
+Policy defaults and locks still apply. The server writes the settings atomically, then records
+`settings.json.defaults-2955` beside them. A new install writes the marker before ordinary saves
+or thread creation. Keep that file with the data folder. A stop before the marker leaves the
+decision repeatable. Once it exists, changing a setting back to the new default sticks.
+
+An empty, truncated or invalid settings file stays untouched. The server uses its safe fallback
+and retries the upgrade after repair. Restore the file from a backup or use `{}` to accept the
+previous defaults on an unmarked installation.
 
 | State on the machine                                                          | Result                                                                                                                                                                                                                                                                                                             |
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

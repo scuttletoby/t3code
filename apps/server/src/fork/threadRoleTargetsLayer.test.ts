@@ -33,6 +33,7 @@ import * as ServerSettingsModule from "../serverSettings.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import { ThreadRoleTargets } from "./threadRoleTargets.ts";
 import * as ThreadRoleTargetsLayer from "./threadRoleTargetsLayer.ts";
+import { defaultsMarker } from "./installDefaults.ts";
 
 /** Only the fields the lookup reads; the rest of a shell is never touched. */
 const shell = (
@@ -132,6 +133,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
+        // An install past its first start, so the file is saved over as written.
+        yield* fs.writeFileString(defaultsMarker(config.settingsPath), "new\n");
         yield* fs.writeFileString(config.settingsPath, JSON.stringify(INITIAL_SETTINGS));
         const service = yield* ServerSettingsModule.ServerSettingsService;
         yield* service.getSettings;

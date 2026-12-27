@@ -80,10 +80,12 @@ describe("activity probe in the server's router", () => {
       const get = (headers: Record<string, string> = {}) =>
         client.execute(HttpClientRequest.get(ACTIVITY_PROBE_PATH, { headers }));
 
-      // On by default: the loopback route answers with running activity.
-      const onByDefault = yield* get();
-      expect(onByDefault.status).toBe(200);
-      expect(yield* onByDefault.json).toMatchObject({
+      expect((yield* get()).status).toBe(404);
+      expect(yield* read()).toMatchObject({ quiet: false, state: "off" });
+      yield* settings.updateSettings({ activityProbe: true });
+      const enabled = yield* get();
+      expect(enabled.status).toBe(200);
+      expect(yield* enabled.json).toMatchObject({
         quiet: true,
         state: "running",
         pid: process.pid,
@@ -135,7 +137,9 @@ describe("activity probe in the server's router", () => {
         const services = yield* Layer.build(
           HttpRouter.serve(layerApp, { disableListenLog: true, disableLogger: true }).pipe(
             Layer.provideMerge(layerFakeState),
-            Layer.provideMerge(ServerSettings.ServerSettingsService.layerTest()),
+            Layer.provideMerge(
+              ServerSettings.ServerSettingsService.layerTest({ activityProbe: true }),
+            ),
             Layer.provideMerge(ServerConfig.layer({ ...config, host: boundHost, staticDir })),
             Layer.provideMerge(
               NodeHttpServer.layer(NodeHttp.createServer, { host: boundHost, port: 0 }),

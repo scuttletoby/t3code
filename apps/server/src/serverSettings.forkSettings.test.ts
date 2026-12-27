@@ -124,8 +124,16 @@ const savedCheck = (argv: ReadonlyArray<string>, fields: Record<string, unknown>
 const without = (file: Record<string, unknown>, ...keys: ReadonlyArray<string>) =>
   Object.fromEntries(Object.entries(file).filter(([key]) => !keys.includes(key)));
 
+const UPGRADED = {
+  defaultRuntimeMode: "full-access",
+  activityProbe: true,
+  reviewRules: { preset: "recommended" },
+  handoff: { roles: "handoff", source: "agent" },
+};
+
 /** FULL_FILE as saved sparsely with current defaults. */
 const SAVED_FULL_FILE: Record<string, unknown> = {
+  ...UPGRADED,
   automaticUpdates: true,
   automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
   enableAgentBrowserAccess: false,
@@ -172,6 +180,7 @@ const CASES: ReadonlyArray<{
     start: {},
     patch: { waitFor: { enabled: false }, usagePacing: { "claude-a": { reservePercent: 10 } } },
     file: {
+      ...UPGRADED,
       usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
       waitFor: { enabled: false },
       idleCompaction: "onReturn",
@@ -183,6 +192,7 @@ const CASES: ReadonlyArray<{
     start: { autoUpdateServer: true, autoUpdateQuietCommand: "/usr/local/bin/quiet-check" },
     patch: { usagePacingGate: "enforce" },
     file: {
+      ...UPGRADED,
       automaticUpdates: true,
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
       usagePacingGate: "enforce",
@@ -559,10 +569,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
   it.effect("saves a value, and the same save again leaves the same file", () =>
     Effect.gen(function* () {
       const once = yield* loadThenPatch(FULL_FILE, { handoff: ON });
-      assert.deepStrictEqual((once as { handoff?: unknown }).handoff, {
-        ...ON,
-        source: "none",
-      });
+      assert.deepStrictEqual((once as { handoff?: unknown }).handoff, ON);
       const service = yield* ServerSettingsModule.ServerSettingsService;
       yield* service.updateSettings(decodePatch({ handoff: ON }));
       assert.deepStrictEqual(yield* readFile, once);
@@ -590,10 +597,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
       );
       assert.strictEqual(settings.waitFor.maxPerThread, 7);
       yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: true }));
-      // Invalid handoff fails safe to off (`mode: "off"`, omitted `roles`, `source: "none"`).
-      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {
-        source: "none",
-      });
+      // Keeping the empty block prevents the role default from coming back on reload.
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {});
+      assert.strictEqual((yield* service.getSettings).handoff.source, "none");
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -716,7 +722,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
           );
         }
 
-        // Saving fresh defaults with a single edited field keeps roles: "handoff" and source: "agent" on reload.
+        // An explicit paid writer survives a size edit and reload.
         yield* service.updateSettings(
           decodePatch({
             handoff: { mode: "off", roles: "handoff", source: "agent", sizeTokens: 100_000 },
@@ -836,7 +842,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
         assert.strictEqual(loaded.handoff.source, "none");
         assert.strictEqual(loaded.handoff.sizeTokens, 100_000);
 
-        // Unrelated save must not write built-in roles:"handoff" or source:"agent" into the file.
+        // Unrelated save must not write roles:"handoff" or source:"agent" into the file.
         yield* service.updateSettings(decodePatch({ defaultAutoPull: true }));
         const raw = yield* fs.readFileString(config.settingsPath);
         const written = JSON.parse(raw) as { handoff?: Record<string, unknown> };
@@ -1052,12 +1058,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
   };
 
   it.effect(
-    "writes nothing for reviewRules when the file never had it, or held an empty value",
+    "records the previous review preset for an old file without rules or with empty rules",
     () =>
       Effect.gen(function* () {
         for (const start of [{}, { reviewRules: {} }]) {
           const file = yield* loadThenPatch(start, { enableAgentBrowserAccess: false });
-          assert.isFalse("reviewRules" in (file as Record<string, unknown>), JSON.stringify(start));
+          assert.deepStrictEqual((file as Record<string, unknown>).reviewRules, ON);
           const service = yield* ServerSettingsModule.ServerSettingsService;
           assert.deepStrictEqual((yield* service.getSettings).reviewRules, {
             preset: "recommended",
@@ -1073,7 +1079,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
         { ...FULL_FILE, reviewRules: CUSTOM },
         { reviewRules: OFF },
       );
-      assert.deepStrictEqual((once as Record<string, unknown>).reviewRules, OFF);
+      assert.isFalse("reviewRules" in (once as Record<string, unknown>));
       const service = yield* ServerSettingsModule.ServerSettingsService;
       yield* service.updateSettings(decodePatch({ reviewRules: OFF }));
       assert.deepStrictEqual(yield* readFile, once);
@@ -1122,9 +1128,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
           "off",
         );
       }
-      // The person's own save of the key replaces it (default `recommended` is written sparsely as omitted).
+      // The person's own save of the key replaces the unreadable value.
       yield* service.updateSettings(decodePatch({ reviewRules: ON }));
-      assert.isFalse("reviewRules" in ((yield* readFile) as Record<string, unknown>));
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).reviewRules, ON);
       assert.deepStrictEqual((yield* service.getSettings).reviewRules, ON);
     }).pipe(Effect.provide(layerServerSettings())),
   );

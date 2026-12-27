@@ -27,10 +27,10 @@ describe("forkFeatureStatuses", () => {
       "Watch pull requests with auto-merge: Off",
       "Models agents may use: Off",
       "Fresh session instead of compaction: Off",
-      "Review rules: On",
+      "Review rules: Off",
       "Playtest sessions: Off",
       "Automatic updates: Off",
-      "Tell local programs what is running (settings file only): On",
+      "Tell local programs what is running (settings file only): Off",
     ]);
   });
 

@@ -4,10 +4,7 @@
  * Failures are logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
  */
 import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
-import {
-  DEFAULT_PROVIDER_INTERACTION_MODE,
-  DEFAULT_RUNTIME_MODE,
-} from "@t3tools/contracts/providerPolicy";
+import { DEFAULT_PROVIDER_INTERACTION_MODE } from "@t3tools/contracts/providerPolicy";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -106,7 +103,7 @@ export const layer = Layer.effectDiscard(
         failed("scratch project"),
       ),
       modelSelection: registry.getProviders.pipe(Effect.map(assistantModelSelection)),
-      create: (threadId, projectId, modelSelection) =>
+      create: (threadId, projectId, modelSelection, runtimeMode) =>
         Effect.flatMap(commandId("create", threadId), (id) =>
           threads.dispatch({
             type: "thread.create",
@@ -118,16 +115,16 @@ export const layer = Layer.effectDiscard(
             title: ASSISTANT_THREAD_TITLE,
             titleRenamed: true,
             modelSelection,
-            runtimeMode: DEFAULT_RUNTIME_MODE,
+            runtimeMode,
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             branch: null,
             worktreePath: null,
           }),
         ).pipe(
           Effect.as("made" as const),
-          Effect.catchTags({
-            OrchestratorThreadAlreadyExistsError: () => Effect.succeed("used" as const),
-          }),
+          Effect.catchTag("OrchestratorThreadAlreadyExistsError", () =>
+            Effect.succeed("used" as const),
+          ),
           failed("create thread"),
         ),
       unarchive: (threadId) =>

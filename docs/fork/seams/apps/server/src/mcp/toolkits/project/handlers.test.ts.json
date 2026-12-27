@@ -38,10 +38,7 @@
     "\"agentSlots\",",
     "\"projectSettingsOverrides\",",
     "\"/bin/sh\",",
-    "expect(text).not.toContain(key);"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": ["defaultRuntimeMode: \"full-access\", // Fork: a saved default above the ceiling"]
-  }
+    "expect(text).not.toContain(key);",
+    "defaultRuntimeMode: \"full-access\", // Fork: a saved default above the ceiling"
+  ]
 }
