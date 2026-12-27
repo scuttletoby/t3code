@@ -4,7 +4,7 @@ copy of `sleep` placed at the home's runtime path, so /proc shows it like the re
 SHA256SUMS, an archive and its extracted runtime (a stub `t3` that prints a report and records how it was run),
 and a machine file. Nothing here touches a real T3 home, a real unit or ~/.t3; PATH holds only the stubs.
 """
-import fcntl, hashlib, http.server, io, json, os, shutil, signal, socket, socketserver, subprocess, sys, tarfile, \
+import base64, fcntl, hashlib, http.server, io, json, os, shutil, signal, socket, socketserver, subprocess, sys, tarfile, \
     tempfile, threading
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -108,6 +108,7 @@ class Machine:
         self.backups = self.path('backups')
         self.bin = self.path('bin')
         self.server, self.http, self.loopback_hold = None, None, None
+        self.barrier = None  # FakeBarrier: a live build that has one (None: an older build, 404)
         self.listen()
         self.strays = []  # stray servers a test started (spawn_stray)
         self.serving = None  # the fd by which the fake launcher holds the serving lock (LAUNCHER_SERVES)
@@ -195,7 +196,7 @@ class Machine:
         self._stop_listening()
         self.host = host
         for _ in range(100):
-            self.http = listener(host or '127.0.0.1', says)
+            self.http = listener(host or '127.0.0.1', says, barrier=self.barrier)
             self.port = self.http.server_address[1]
             if not host or ':' in host or host in ('127.0.0.1', '0.0.0.0'):
                 return
@@ -414,8 +415,63 @@ class FakeAdapter(osadapter.SystemdUser):
         return self.guard_alive
 
 
+class FakeBarrier:
+    """The update barrier of the live T3 (barrier.py): what its three routes answer, and the calls in the adapter's
+    log. It outlives the fake server, as the real one's marker does. busy(): the runs not paused, asked while it is up."""
+
+    def __init__(self, machine):
+        self.machine, self.barrier, self.busy, self.refuse = machine, None, lambda: [], None
+        self.token = b'\xfb\xff token'
+        machine.write('home/userdata/secrets/update-barrier-token.bin', self.token)
+        machine.barrier = self
+        machine.listen(machine.host)
+
+    def raise_as(self, by):
+        self.barrier = {'by': by, 'targetVersion': TARGET, 'raisedAt': '2026-12-27T00:00:00.000Z'}
+
+    def answer(self, method, path, headers, body):
+        if headers.get('authorization') != 'Bearer ' + base64.urlsafe_b64encode(self.token).decode().rstrip('='):
+            return 401, {'error': 'update barrier token missing or wrong'}
+        if (method, path) == ('GET', ''):
+            busy = self.busy() if self.barrier else []
+            return 200, {'raised': self.barrier is not None, 'barrier': self.barrier, 'startingWork': 0,
+                         'paused': self.barrier is not None and not busy, 'notPaused': busy}
+        self._log(path[1:])
+        if self.refuse:
+            return 409, {'state': 'refused', 'reason': self.refuse}
+        was = self.barrier
+        if path == '/raise':
+            if was is None:
+                self.raise_as(body['by'])
+            return 200, {'state': 'raised', 'alreadyRaised': was is not None, 'barrier': self.barrier}
+        self.barrier = None
+        return 200, {'state': 'none'} if was is None else {'state': 'lifted', 'heldRuns': [], 'runs': [
+            {'threadId': 't', 'runId': 'r1', 'outcome': 'continues'}]}
+
+    def _log(self, call):
+        with open(self.machine.path('fake-adapter-calls.jsonl'), 'a') as f:
+            f.write(json.dumps([call]) + '\n')
+
+
 class Answers(http.server.BaseHTTPRequestHandler):
+    def _barrier(self, method):
+        path = self.path.removeprefix('/api/fork/update-barrier')
+        if path == self.path:
+            return False
+        body = self.rfile.read(int(self.headers.get('content-length') or 0))
+        code, said = (404, None) if self.server.barrier is None else self.server.barrier.answer(
+            method, path, self.headers, json.loads(body or b'null'))
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(b'Not Found' if said is None else json.dumps(said).encode())
+        return True
+
+    def do_POST(self):
+        self._barrier('POST')
+
     def do_GET(self):
+        if self._barrier('GET'):
+            return
         said = self.server.says  # None: any HTTP answer counts (T3 asks for a login first)
         self.send_response(401 if said is None else 200)
         self.end_headers()
@@ -429,11 +485,11 @@ class Listener(socketserver.TCPServer):
     allow_reuse_address = True
 
 
-def listener(host, says=None, port=0):
+def listener(host, says=None, port=0, barrier=None):
     """An HTTP listener of this test process; says: the JSON it answers with."""
     cls = type('Listener6', (Listener,), {'address_family': socket.AF_INET6}) if ':' in host else Listener
     found = cls((host, port), Answers)
-    found.says = says
+    found.says, found.barrier = says, barrier
     threading.Thread(target=found.serve_forever, args=(0.02,), daemon=True).start()
     return found
 

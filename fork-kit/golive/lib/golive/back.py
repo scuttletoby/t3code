@@ -28,7 +28,8 @@ back` lists the ways by the same rule its `--way` goes by (possible, _follow).
 """
 import functools, json, os, re, sys
 
-from golive import check as check_mod, coldcopy, handoff, journal, keptruntime, launchers, live, osadapter, strays
+from golive import barrier, check as check_mod, coldcopy, handoff, journal, keptruntime, launchers, live, osadapter, \
+    strays
 from golive.config import EXACT_VERSION
 from golive.keptruntime import installed_t3
 
@@ -382,7 +383,8 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
         verified.append(_update(run, cfg, adapter, t3, old, say))
         return verified[0]
     try:
-        return _hooked(run, cfg, hooks, stop_restore_update, post_on_failure=lambda: not stopped, rerun=W1_RERUN)
+        return _hooked(run, cfg, adapter, hooks, stop_restore_update, post_on_failure=lambda: not stopped,
+                       rerun=W1_RERUN)
     except Exception as e:
         if verified:  # only a post hook failed: T3 runs (said in the error)
             pass
@@ -479,7 +481,7 @@ def _follow_note(cfg, version):
     return _not_yet(fails)
 
 
-def _hooked(run, cfg, hooks, body, *, pre=True, post_on_failure=lambda: True, rerun=''):
+def _hooked(run, cfg, adapter, hooks, body, *, pre=True, post_on_failure=lambda: True, rerun=''):
     """body (it stops or restarts T3) between the machine's pre hooks and post hooks, as the copy run runs them
     (coldcopy.run_copy): a failed pre hook runs the post hooks and refuses before T3 is touched; the post hooks run
     after body, and after a failure only while post_on_failure() (W1: T3 was never stopped; once W1 stopped T3, the
@@ -507,6 +509,9 @@ def _hooked(run, cfg, hooks, body, *, pre=True, post_on_failure=lambda: True, re
                 e.add_note(f'then: {type(later).__name__}: {later}')
         raise
     if hooks:
+        if line := barrier.told(barrier.release(cfg, adapter)):  # one a stopped switch left up, on the T3 it left
+            with run.step('barrier-lift', said=line):
+                pass
         again = coldcopy._hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
         if again:
             raise RuntimeError(f't3 {result["version"]} runs, verified, and starts at boot, but a post hook failed: '
@@ -745,7 +750,7 @@ def _resume_w1(run, cfg, adapter, plan, got, say):
         say(f'the stopped W1 got past its update: verifying t3 {version} (the copy is not restored again)')
         return _verify(run, cfg, adapter, version, 0, say)
     try:
-        return _hooked(run, cfg, True, finish, pre=False, post_on_failure=lambda: False, rerun=W1_RERUN)
+        return _hooked(run, cfg, adapter, True, finish, pre=False, post_on_failure=lambda: False, rerun=W1_RERUN)
     except Exception as e:
         if run._broken == 'verify':
             e.add_note(f't3 {version} is still not verified; {_follow_note(cfg, version)}')
@@ -807,7 +812,7 @@ def _run_back(cfg, adapter, way, lose_work_since, automatic, say):
         if stuck:
             say(f'following the W1 to t3 {stuck["version"]} that is stuck on its verify: {way.upper()} goes to t3 '
                 f'{plan["version"]} on the data as that W1 left it; nothing is restored again')
-        return _hooked(run, cfg, True, lambda: _update(run, cfg, adapter, plan['t3'], plan['version'], say),
+        return _hooked(run, cfg, adapter, True, lambda: _update(run, cfg, adapter, plan['t3'], plan['version'], say),
                        pre=not held, post_on_failure=lambda: not held)
 
 
