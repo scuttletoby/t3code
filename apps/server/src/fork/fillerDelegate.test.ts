@@ -709,6 +709,26 @@ const operate = { authorization: "Bearer operate" };
 describe("a machine's memory from its t3_environment_read answer", () => {
   const answer = (structuredContent: unknown) =>
     ({ content: [], structuredContent }) as unknown as McpSchema.CallToolResult;
+  it("fills a missing system label from the linked platform and keeps the facts authoritative", () => {
+    const machine = { memoryAvailableGb: 4 };
+    for (const [os, label] of [
+      ["linux", "os:linux"],
+      ["darwin", "os:macos"],
+      ["windows", "os:windows"],
+    ]) {
+      const reading = FillerDelegate.memoryOf("e", answer({ machine, platform: { os } }));
+      expect(reading.labels).toEqual([label]);
+    }
+    const placement = { labels: ["github-scope:workflow", "os:linux"] };
+    expect(
+      FillerDelegate.memoryOf("e", answer({ machine, placement, platform: { os: "windows" } }))
+        .labels,
+    ).toEqual(placement.labels);
+    expect(
+      FillerDelegate.memoryOf("e", answer({ machine, platform: { os: "unknown" } })).labels,
+    ).toBeUndefined();
+  });
+
   it("reads bytes first, else an older build's GB, and marks an answer without either as no memory", () => {
     const bytes = { hostResources: { availableMemoryBytes: 2048 * 1024 * 1024 } };
     expect(FillerDelegate.memoryOf("e", answer(bytes))).toEqual({

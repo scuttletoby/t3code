@@ -120,9 +120,10 @@ without printing it).
   is skipped for it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a
   workflow change. `["os:linux"]` (or `os:macos`, `os:windows`; one at most): the machine runs that system, so an
   item whose brief says "a Linux machine" can say so here instead of naming machines. Measured, never listed by
-  hand: this machine's system is the running filler's, a linked machine's is the `os:` label its T3 reports (its
-  placement facts; the [example scripts](../placement-facts/README.md) print it). A machine that does not say is
-  skipped ("does not say its system"), like one that runs another ("north runs macos; the item needs linux"); when
+  hand. The filler reads its own system locally. For a linked machine, T3 uses the `os:` label from its
+  [placement facts](../placement-facts/README.md) first, then the environment's `platform.os` (`darwin` becomes
+  `os:macos`). Older versions that supply neither leave the system unknown. The filler skips a machine that does
+  not say its system or runs another ("north runs macos; the item needs linux"). When
   none fits, the item waits. `add` refuses one whose allowed machines are all this one and it runs another system.
   `status` shows each machine's system.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.

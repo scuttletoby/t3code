@@ -751,7 +751,7 @@ export interface MachineMemory {
   readonly totalMb?: number;
   /** That machine's memory pressure level (`none`, `elevated`, `severe`), when it reads one. */
   readonly pressure?: string;
-  /** Its placement labels (placement.labels and its factsCommand lines): e.g. a token scope it reports. */
+  /** Placement facts plus the linked system from platform.os when the facts omit it. */
   readonly labels?: ReadonlyArray<string>;
   readonly sampledAt?: number;
   /**
@@ -814,7 +814,17 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
   const totalBytes = count(host?.totalMemoryBytes);
   const totalGb = count(machine?.memoryTotalGb);
   const pressure = record(machine?.pressure)?.memory;
-  const labels = record(content.placement)?.labels;
+  const facts = record(content.placement)?.labels;
+  const labels = Array.isArray(facts)
+    ? facts.filter((label): label is string => typeof label === "string")
+    : [];
+  const os = record(content.platform)?.os;
+  if (
+    !labels.some((label) => label.startsWith("os:")) &&
+    (os === "linux" || os === "darwin" || os === "windows")
+  ) {
+    labels.push(os === "darwin" ? "os:macos" : `os:${os}`);
+  }
   const sampledAt = count(host?.sampledAt);
   const fileCacheMb = count(content.fileCacheMb);
   const learned = Object.entries(record(content.agentCostMb) ?? {}).filter(
@@ -830,9 +840,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
         ? { totalMb: Math.floor(totalGb * 1000) }
         : {}),
     ...(typeof pressure === "string" ? { pressure } : {}),
-    ...(Array.isArray(labels)
-      ? { labels: labels.filter((label): label is string => typeof label === "string") }
-      : {}),
+    ...(labels.length > 0 || Array.isArray(facts) ? { labels } : {}),
     ...(sampledAt === undefined ? {} : { sampledAt }),
     ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
     ...capacityTier,
