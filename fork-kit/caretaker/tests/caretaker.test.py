@@ -228,6 +228,11 @@ class Nobody:
 
     def __init__(self, busy=(), unknown=False):
         self.busy, self.unknown, self.live = set(busy), unknown, None if unknown else set()
+        self.parents, self.live_titles, self.live_envs = ['t1'], [], set()
+        self.items, self.started, self.gaps = [], [], []
+
+    def refresh(self):
+        return self
 
     def names(self, repo, n):
         if self.unknown:
@@ -790,7 +795,7 @@ class Cycle(unittest.TestCase):
         def fetch(path, etag):
             if path.count('/') == 2:
                 return 200, None, {'full_name': path[6:], 'default_branch': 'main'}
-            return 200, None, []
+            return 200, None, {'workflow_runs': []} if '/actions/runs' in path else []
 
         def fake(cfg, gh, work, now, write, save=True, **k):
             calls.append((write, save))

@@ -45,11 +45,14 @@ class Hub:
         self.runs = ['running']
         self.up_prs = ['to-upstream']       # open PRs from o:<branch> into the parent repository
         self.pinned = {'.github/workflows/a.yml': 'uses: o/r/x.yml@v3\nref: refs/heads/pinned-br\n'}
+        self.pin_prs = []     # open PRs in another repository read by prune.pins
+        self.changes, self.trees, self.reads = {}, {}, []
         self.calls = {'rest': 0, 'graphql': 0, 'writes': 0}
         self.deletes, self.fail = [], set()
 
     # CachedGet's fetch: (status, etag, body)
     def fetch(self, path, etag):
+        self.reads.append(path)
         if path in self.fail:
             raise GhError(f'gh api {path}: HTTP 502')
         data = self.answer(path)
@@ -76,17 +79,22 @@ class Hub:
         if base == f'repos/{REPO}/actions/runs':
             return {'workflow_runs': [{'head_branch': b} for b in self.runs] if args['status'] == 'in_progress'
                     and page == 1 else []}
-        if base == f'repos/{REPO}/pulls':
-            sel = [p for p in self.prs if args['state'] == 'all' or p[3] == 'open']
+        if base in (f'repos/{REPO}/pulls', 'repos/o/pins/pulls'):
+            prs = self.prs if base == f'repos/{REPO}/pulls' else self.pin_prs
+            sel = [p for p in prs if args['state'] == 'all' or p[3] == 'open']
             if 'head' in args:
                 sel = [p for p in sel if 'o:' + p[1] == args['head'].replace('%3A', ':')]
             if 'base' in args:
                 sel = [p for p in sel if p[5] == args['base']]
-            return [{'number': n, 'head': {'ref': h, 'sha': s, 'repo': {'full_name': REPO}}, 'base': {'ref': b},
+            return [{'number': n, 'head': {'ref': h, 'sha': s, 'repo': {'full_name': REPO}}, 'base': {'ref': b, 'sha': sha(b)},
                      'state': st, 'merged_at': 'x' if m else None} for n, h, s, st, m, b in sel] if page == 1 else []
-        if base == f'repos/{REPO}/git/trees/HEAD':
-            return {'truncated': False, 'tree': [{'path': p, 'type': 'blob', 'sha': sha(t), 'size': len(t)}
-                                                 for p, t in self.pinned.items()]}
+        if '/compare/' in base:
+            return {'files': self.changes.get(base.split('...')[-1], [{'filename': 'readme'}])}
+        if '/git/trees/' in base:
+            ref = base.rsplit('/', 1)[1]
+            files = self.trees[ref] if ref != 'HEAD' else (self.pinned if base.startswith(f'repos/{REPO}/') else {})
+            return {'truncated': False, 'tree': [{'path': p, 'type': 'blob', 'sha': sha(t), 'size': len(t.encode())}
+                                                 for p, t in files.items()]}
         raise AssertionError(f'unexpected read {path}')
 
     # Gh.rest: the uncached reads and the writes
@@ -126,9 +134,12 @@ class Hub:
                     'message': self.messages.get(s, 'notes\n')} \
                 if '/git/tags/' in base else {'committer': {'date': when}}
         if '/git/blobs/' in base:
+            if path in self.fail:
+                return {'content': ''}
             s = base.rsplit('/', 1)[1]
             import base64
-            text = next(t for t in self.pinned.values() if sha(t) == s)
+            self.reads.append(path)
+            text = next(t for files in [self.pinned, *self.trees.values()] for t in files.values() if sha(t) == s)
             return {'content': base64.b64encode(text.encode()).decode()}
         raise AssertionError(f'unexpected {method} {path}')
 
@@ -140,6 +151,10 @@ class Work:
         self.live_titles = [text]
         self.live_envs = set()
         self.items, self.started = [], []
+        self.gaps = []
+
+    def refresh(self):
+        return self
 
     def _brief(self, p):
         return ''
@@ -268,7 +283,7 @@ class Prune(unittest.TestCase):
         os.makedirs(os.path.join(queue, 'started'), exist_ok=True)
         brief = os.path.join(self.sd, 'brief')
         with open(brief, 'w') as f:
-            f.write('Read origin/lonely before working on PR #44.')
+            f.write('Read origin/lonely and v2 before working on PR #44.')
         for task in ('job', 'other'):
             with open(os.path.join(queue, 'started', task + '.json'), 'w') as f:
                 json.dump({'parentThreadId': 'extra', 'taskId': task, 'brief': brief, 'pr': 42}, f)
@@ -277,7 +292,7 @@ class Prune(unittest.TestCase):
         t3.c._call.side_effect = lambda method, path: response if path.endswith('=extra') else (200, {'children': []})
         return cli.Work(queue, REPO, ['configured'], t3).load()
 
-    def test_started_brief_keeps_branch_under_an_unconfigured_parent(self):
+    def test_started_brief_keeps_branch_and_tag_under_an_unconfigured_parent(self):
         self.run_pass()
         work = self.started_work(
             (200, {'children': [{'taskId': 'job', 'live': True, 'title': 'PR #43', 'environmentId': 'linked'}]})
@@ -286,10 +301,120 @@ class Prune(unittest.TestCase):
         s = self.run_pass(cfg=self.cfg(worktrees=trees), work=work)
         self.assertNotIn('heads/lonely', self.hub.deletes)
         self.assertEqual(s['kept']['lonely'], 'named by live agent work')
+        self.assertIn('tag v2', s['kept'])
+        self.run_pass(work=self.started_work((200, {'children': []})))
+        self.run_pass(work=self.started_work((200, {'children': []})))
+        self.assertIn('tags/v2', self.hub.deletes)
         for n in (42, 43, 44):
             self.assertTrue(work.names(REPO, n))
         self.assertEqual(work.live_envs, {'linked'})
         self.assertEqual(work.t3.c._call.call_count, 2)
+
+    def test_tag_used_only_by_queue_or_live_title(self):
+        self.run_pass()
+        work = Work(text='pin o/r@' + sha('t2').upper())
+        self.assertIn('tag v2', self.run_pass(work=work)['kept'])
+        work.live_titles = []
+        work.items = [('queue', 'job', {'prompt': 'move to ci/v2'})]
+        self.assertIn('tag v2', self.run_pass(work=work)['kept'])
+        work.items = []
+        self.run_pass(work=work)
+        self.assertIn('v2', self.hub.tags)
+        self.run_pass(work=work)
+        self.assertNotIn('v2', self.hub.tags)
+
+    def test_unreadable_work_keeps_tags(self):
+        self.run_pass()
+        work = self.started_work((200, {'children': []}))
+        job = os.path.join(work.queue_dir, 'job.json')
+
+        def enqueue(*args):
+            with open(job, 'w') as f:
+                json.dump({'title': 'pin v2'}, f)
+            return fake_archive(*args)
+
+        s = self.run_pass(work=work, archive_fn=enqueue)
+        self.assertIn('tags/v2', [x['ref'] for x in s['skipped']])
+        for data in ('{', json.dumps({'brief': os.path.join(self.sd, 'missing')})):
+            with open(job, 'w') as f:
+                f.write(data)
+            s = self.run_pass(work=work.refresh())
+            self.assertTrue(any('no tag is deleted' in e and ('job.json' in e or 'brief missing' in e)
+                                for e in s['errors']), s['errors'])
+            self.assertFalse(any(x['ref'].startswith('tags/') for x in s['planned']))
+        self.assertIn('v2', self.hub.tags)
+        # a started record without a task id (made by hand): T3 cannot say it ended, so it holds only what it names
+        os.remove(job)
+        with open(os.path.join(work.queue_dir, 'started', 'old.json'), 'w') as f:
+            json.dump({'title': 'pin v2'}, f)
+        s = self.run_pass(work=work.refresh())
+        self.assertEqual((s['errors'], s['kept'].get('tag v2')), ([], 'named by live agent work'))
+
+    def test_tag_pinned_at_open_pr_head(self):
+        cfg = self.cfg()
+        cfg['prune']['pins'].append({'repo': 'o/pins', 'paths': ['pins']})
+        self.run_pass(cfg)
+        head = sha('unmerged')
+        tree = f'repos/o/pins/git/trees/{head}?recursive=1'
+
+        def opens(*args):
+            self.hub.pin_prs = [(8, 'topic', head, 'open', False, 'main')]
+            self.hub.changes[head] = [{'filename': 'pins/new'}]
+            self.hub.trees[head] = {'pins/new': 'other', 'pins/versions': 'ci/v2'}
+            return fake_archive(*args)
+
+        s = self.run_pass(cfg, archive_fn=opens)
+        self.assertIn('tags/v2', [x['ref'] for x in s['skipped']])
+        self.assertIn('tag v2', self.run_pass(cfg)['kept'])
+        self.assertEqual(self.hub.reads.count(tree), 1)
+        self.assertEqual(sum('/compare/' in x for x in self.hub.reads), 3)  # two unrelated heads and one pin
+        new = sha('pushed')
+        self.hub.pin_prs = [(8, 'topic', new, 'open', False, 'main')]
+        self.hub.changes[new] = [{'filename': 'pins/new'}]
+        self.hub.trees[new] = {'pins/new': sha('t2').upper()}
+        self.assertIn('tag v2', self.run_pass(cfg)['kept'])
+        self.hub.pin_prs = []
+        self.run_pass(cfg)
+        self.assertIn('v2', self.hub.tags)
+        self.run_pass(cfg)
+        self.assertNotIn('v2', self.hub.tags)
+        self.hub.tags['v2'] = (sha('t2'), 'commit')
+        self.assertIn('put back', self.run_pass(cfg)['kept']['tag v2'])
+
+    def test_unreadable_pr_prevents_tag_delete(self):
+        cfg = self.cfg()
+        cfg['prune']['pins'].append({'repo': 'o/pins', 'paths': ['pins']})
+        self.run_pass(cfg)
+        head = sha('topic')
+        self.hub.pin_prs = [(8, 'topic', head, 'open', False, 'main')]
+        self.hub.changes[head] = [{'filename': 'pins/file'}]
+        self.hub.trees[head] = {'pins/file': 'v2'}
+
+        for path in ('pulls?state=open&per_page=100&page=1', f'compare/{sha("main")}...{head}?per_page=1',
+                     f'git/trees/{head}?recursive=1', f'git/blobs/{sha("v2")}'):
+            self.hub.fail = {'repos/o/pins/' + path}
+            s = self.run_pass(cfg)
+            self.assertTrue(any('no tag is deleted' in e for e in s['errors']))
+            self.assertFalse(any(x['ref'].startswith('tags/') for x in s['planned']))
+        self.hub.fail.clear()
+        # GitHub lists at most 300 changed files: such a PR counts as touching the pinned paths, and only it is read
+        large = sha('large')
+        self.hub.pin_prs = [(8, 'topic', large, 'open', False, 'main')]
+        self.hub.changes[large] = [{'filename': f'other/{i}'} for i in range(300)]
+        self.hub.trees[large] = {'pins/file': 'v2'}
+        s = self.run_pass(cfg)
+        self.assertEqual(s['kept'].get('tag v2'), 'named in a pinned file at an open PR head')
+        self.assertFalse(any('tag' in e for e in s['errors']), s['errors'])
+        self.hub.pin_prs = []
+        self.run_pass(cfg)
+
+        def unavailable(*args):
+            self.hub.fail.add('repos/o/pins/pulls?state=open&per_page=100&page=1')
+            return fake_archive(*args)
+
+        s = self.run_pass(cfg, archive_fn=unavailable)
+        self.assertIn('tags/v2', [x['ref'] for x in s['skipped']])
+        self.assertIn('v2', self.hub.tags)
 
     def test_missing_parent_can_still_have_running_children(self):
         work = self.started_work(
@@ -329,7 +454,7 @@ class Prune(unittest.TestCase):
             return fake_archive(*args)
 
         s = self.run_pass(cfg=cfg, work=work, archive_fn=start)
-        self.assertEqual(self.hub.deletes, ['tags/v2'])
+        self.assertEqual(self.hub.deletes, ['tags/v2'], 'a tag delete checks the work read after the archive')
         self.assertTrue(any('slot filler' in x['why'] for x in s['skipped']))
         self.run_pass(cfg=cfg, work=cli.Work(work.queue_dir, REPO, ['configured'], work.t3).load())
         self.assertIn('heads/lonely', self.hub.deletes, 'the next pass can confirm the job has ended')
@@ -337,7 +462,7 @@ class Prune(unittest.TestCase):
     def test_unknown_live_use_or_partial_read_deletes_nothing(self):
         self.run_pass()
         s = self.run_pass(work=Work(live=False))
-        self.assertEqual(self.hub.deletes, ['tags/v2'], 'agents unknown: no branch goes, tags still do')
+        self.assertEqual(self.hub.deletes, [], 'agents unknown: neither branches nor tags go')
         self.assertTrue(any('unknown' in e for e in s['errors']))
         no_parents = Work()
         no_parents.parents = []

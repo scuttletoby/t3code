@@ -2,10 +2,10 @@
 
 No ages: a ref goes as soon as nothing keeps it. Kept is the default branch, a protected branch, a name the config
 keeps, an open PR's head or base, a branch checked out in a live worktree, the branch of an active Actions run, a
-branch a live agent's task or a queued item names, a tag a GitHub Release uses (unless its family says
+branch or tag a live agent's task or a queued item names, a tag a GitHub Release uses (unless its family says
 "releases": "delete": then the Release goes with the tag), a tag in the newest N of its family, and a tag that a
 pinned file names by name, by sha (its own or its commit's) or by the sha256 of a file of its Release. Pinned
-files are read from repositories, from files
+files are read from repositories (for tags, including open PR heads that touch the paths), from files
 on this machine and from commands (another machine's files over ssh): a repository one not read stops every
 delete, a machine one not read (or read only in part) stops every tag delete in the repositories it pins. A tag
 outside every configured family is never touched.
@@ -25,9 +25,10 @@ from time import monotonic
 from .gh import GhError
 
 ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
-CACHE_V = 'v4 '          # bump when a projection below changes: a 304 must never return an old shape
+CACHE_V = 'v5 '          # bump when a projection below changes: a 304 must never return an old shape
 MAX_PAGES = 30
 MAX_PIN_FILES = 500
+COMPARE_FILES = 300       # GitHub's compare lists at most this many files
 TAG_PLAN_SECONDS = 120    # shared across repositories, checked between reads (each has its own timeout)
 MAX_BLOB = 1_000_000
 FAIL_LIMIT = 3            # GitHub refused a delete this often at one commit: stop trying until it moves
@@ -200,6 +201,7 @@ class CachedGet:
         self.fetch = fetch or self._gh_fetch
         self.used = {}
         self.hits = 0
+        self.prs = {}
 
     def _gh_fetch(self, path, etag):
         """(HTTP status, etag, JSON body) through `gh api --include`."""
@@ -229,12 +231,19 @@ class CachedGet:
                 tag = line.split(':', 1)[1].strip()
         return 200, tag, data
 
-    def get(self, path, project=lambda x: x):
+    def get(self, path, project=lambda x: x, *, immutable=False, paths=None):
         key = CACHE_V + path
         if hasattr(self.gh, 'reader') and self.gh.reader(path)[0] == 'gh-as':
             key = CACHE_V + 'app ' + path
-        old = self.cache.get(key) if isinstance(self.cache.get(key), dict) else None
-        if old is not None and ('value' not in old or not isinstance(old.get('etag'), str)):
+        if paths is not None:
+            key += ' ' + json.dumps(paths)
+        old = self.used.get(key, self.cache.get(key))
+        if not isinstance(old, dict) or 'value' not in old:
+            old = None
+        if immutable and old is not None:
+            self.used[key] = old
+            return old['value']
+        if old and not isinstance(old.get('etag'), str):
             old = None
         code, etag, data = self.fetch(path, (old or {}).get('etag'))
         if code == 304:
@@ -252,15 +261,28 @@ class CachedGet:
         """Every page of a list endpoint (per_page=100); a page that does not come is an error (never half)."""
         out = []
         sep = '&' if '?' in path else '?'
+
+        def page_items(data):
+            rows = data[key] if key else data
+            if not isinstance(rows, list):
+                raise GhError(f'{path}: missing list')
+            return len(rows), project(rows)
+
         for page in range(1, MAX_PAGES + 1):
-            data = self.get(f'{path}{sep}per_page=100&page={page}',
-                            lambda d: (len((d or {}).get(key) or []) if key else len(d or []),
-                                       project((d or {}).get(key) or [] if key else d or [])))
+            data = self.get(f'{path}{sep}per_page=100&page={page}', page_items)
             n, items = data
             out += items
             if n < 100:
                 return out
         raise GhError(f'{path}: more than {MAX_PAGES} pages')
+
+    def open_prs(self, repo):
+        if repo not in self.prs:
+            self.prs[repo] = self.pages(f'repos/{repo}/pulls?state=open', lambda d: [
+                {'n': x['number'], 'head': x['head']['ref'], 'base': x['base']['ref'],
+                 'headSha': x['head'].get('sha'), 'baseSha': x['base'].get('sha'),
+                 'same': ((x['head'].get('repo') or {}).get('full_name') or '').lower() == repo.lower()} for x in d])
+        return self.prs[repo]
 
     def kept(self):
         return self.used
@@ -284,9 +306,7 @@ def read_repo(cg, repo, rp, tags):
         raise GhError(f'GitHub calls it {info.get("name")}: fix "repo" in the config')
     heads = cg.get(f'repos/{repo}/git/matching-refs/heads/', lambda d: _refs(d, 'refs/heads/'))
     protected = set(cg.pages(f'repos/{repo}/branches?protected=true', lambda d: [x['name'] for x in d]))
-    prs = cg.pages(f'repos/{repo}/pulls?state=open', lambda d: [
-        {'n': x['number'], 'head': x['head']['ref'], 'base': x['base']['ref'],
-         'same': ((x['head'].get('repo') or {}).get('full_name') or '').lower() == repo.lower()} for x in d])
+    prs = cg.open_prs(repo)
     runs = set()
     for got in par(lambda st: cg.pages(f'repos/{repo}/actions/runs?status={st}', lambda d: [
             x.get('head_branch') for x in d if x.get('head_branch')], key='workflow_runs'), ACTIVE_RUNS):
@@ -454,32 +474,90 @@ def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None,
                 else:
                     notes.append(f'pinned files {s["name"]}: {e} (not required)')
             continue
-        ref = s.get('ref') or 'HEAD'
-        tree = cg.get(f'repos/{s["repo"]}/git/trees/{q(ref)}?recursive=1', lambda d: {
-            'truncated': bool(d.get('truncated')),
-            'blobs': [[x['path'], x['sha'], x.get('size') or 0] for x in d.get('tree') or [] if x.get('type') == 'blob']})
-        if tree['truncated']:
-            raise GhError(f'{s["repo"]}: the file tree came truncated')
-        files = [b for b in tree['blobs'] if any(b[0] == p or b[0].startswith(p.rstrip('/') + '/') for p in s['paths'])]
-        if len(files) > MAX_PIN_FILES:
-            raise GhError(f'{s["repo"]}: more than {MAX_PIN_FILES} pinned files')
-        for path, sha, size in files:
-            if size > MAX_BLOB:        # unread text could name a tag or branch: nothing is deleted
-                raise GhError(f'{s["repo"]}: {path} is over {MAX_BLOB} bytes; leave it out of "paths"')
-            f = os.path.join(blob_dir, sha)
-            try:
-                with open(f, encoding='utf-8', errors='replace') as fh:
-                    texts.append(fh.read())
-                continue
-            except OSError:
-                pass
-            d = gh.rest('GET', f'repos/{s["repo"]}/git/blobs/{sha}')
-            text = base64.b64decode((d or {}).get('content') or '').decode('utf-8', 'replace')
-            with open(f + '.part', 'w', encoding='utf-8') as fh:
-                fh.write(text)
-            os.replace(f + '.part', f)
-            texts.append(text)
+        texts.extend(_repo_pins(gh, cg, s['repo'], s['paths'], s.get('ref') or 'HEAD', blob_dir))
     return '\n'.join(texts), notes, unread
+
+
+def _under(path, paths):
+    return any(path == p or path.startswith(p.rstrip('/') + '/') for p in paths)
+
+
+def _repo_pins(gh, cg, repo, paths, ref, blob_dir, immutable=False):
+    def select(data):
+        if data['truncated'] is not False or not isinstance(data['tree'], list):
+            raise GhError(f'{repo}: incomplete file tree')
+        files = []
+        for x in data['tree']:
+            if x['type'] == 'blob' and _under(x['path'], paths):
+                if not re.fullmatch('[0-9a-f]{40}', x['sha']) or not 0 <= x['size'] <= MAX_BLOB:
+                    raise GhError(f'{repo}: invalid or oversized pinned file {x["path"]}')
+                files.append([x['sha'], x['size']])
+        if len(files) > MAX_PIN_FILES:
+            raise GhError(f'{repo}: more than {MAX_PIN_FILES} pinned files')
+        return files
+
+    files = cg.get(f'repos/{repo}/git/trees/{q(ref)}?recursive=1', select, paths=paths, immutable=immutable)
+    for sha, size in files:
+        f = os.path.join(blob_dir, sha)
+        try:
+            with open(f, 'rb') as fh:
+                raw = fh.read()
+        except OSError:
+            raw = None
+        if raw is None or len(raw) != size:
+            d = gh.rest('GET', f'repos/{repo}/git/blobs/{sha}')
+            if not isinstance(d, dict) or not isinstance(d.get('content'), str):
+                raise GhError(f'{repo}: missing pinned blob {sha}')
+            raw = base64.b64decode(''.join(d['content'].split()), validate=True)
+            if len(raw) != size:
+                raise GhError(f'{repo}: incomplete pinned blob {sha}')
+            with open(f + '.part', 'wb') as fh:
+                fh.write(raw)
+            os.replace(f + '.part', f)
+        yield raw.decode('utf-8', 'replace')
+
+
+def _changed_paths(data):
+    """The paths a comparison changes, or None when GitHub may have left some out (it lists at most 300 files):
+    such a pull request counts as touching every pinned path, it never stops other tag deletes."""
+    files = data['files']
+    if not isinstance(files, list):
+        raise GhError('PR file comparison without a file list')
+    if len(files) >= COMPARE_FILES:
+        return None
+    paths = [f['filename'] for f in files] + [f['previous_filename'] for f in files if 'previous_filename' in f]
+    if not all(isinstance(path, str) and path for path in paths):
+        raise GhError('invalid PR file path')
+    return paths
+
+
+def read_tag_pins(gh, cg, sources, blob_dir, pins, work, agents, names):
+    """Pinned text, live agent work and the pinned files at each open PR head that changes a pinned path, as one
+    index. Compare immutable commits so a push cannot pair one head's paths with another head's files."""
+    if agents is None:
+        raise GhError('live agents or slot-filler work unknown')
+    gaps = getattr(work, 'gaps', None)
+    if gaps is None or gaps:
+        raise GhError('slot-filler work or live agents read only in part: ' + '; '.join((gaps or ['unknown'])[:3]))
+    names = list(names)
+    texts = []
+    for s in sources:
+        if 'repo' not in s:
+            continue
+        repo, paths = s['repo'], s['paths']
+        heads = set()
+        for pr in cg.open_prs(repo):
+            base, head = pr['baseSha'], pr['headSha']
+            if not all(re.fullmatch('[0-9a-f]{40}', v or '') for v in (base, head)):
+                raise GhError(f'{repo}: missing PR base or head sha')
+            if head in heads:
+                continue
+            changed = cg.get(f'repos/{repo}/compare/{base}...{head}?per_page=1', _changed_paths, immutable=True)
+            if changed is None or any(_under(path, paths) for path in changed):
+                heads.add(head)
+                texts.extend(_repo_pins(gh, cg, repo, paths, head, blob_dir, immutable=True))
+    return TagPins(pins, names).add(TagPins('\n'.join(texts), names, 'named in a pinned file at an open PR head')).add(
+        TagPins(agents, names, 'named by live agent work'))
 
 
 # --------------------------------------------------------------------------------------------- live use
@@ -782,7 +860,7 @@ def worktree_branches(sources, cached, run_cmd=subprocess.run, machines_dir=None
 
 def agent_text(work):
     """The text of what agents work on now: live children's titles, queued items, live started items. None when T3
-    could not be asked (nothing is known: no branch is deleted)."""
+    could not be asked (nothing is known: no branch or tag is deleted)."""
     if work is None or work.live is None or not getattr(work, 'parents', None):
         return None
     qd = getattr(work, 'queue_dir', None)
@@ -792,7 +870,7 @@ def agent_text(work):
     for _where, _p, it in work.items:
         parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
     for it in work.started:
-        if it.get('taskId') in work.live:
+        if not it.get('taskId') or it.get('taskId') in work.live:    # no task id: T3 cannot say it ended
             parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
     return '\n'.join(parts)
 
@@ -831,9 +909,10 @@ PIN_HEX = re.compile(r'(?<![0-9a-fA-F])(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?![0-
 class TagPins:
     """One index per read of the pinned files, including the fresh read after an archive."""
 
-    def __init__(self, text, names):
+    def __init__(self, text, names, why='named in a pinned file'):
         self.hashes = {m[0].lower() for m in PIN_HEX.finditer(text)}
         self.names = set()
+        self.why = {}         # name -> which kind of source named it first
         # A name may start anywhere, even inside another name. Walk backwards from each possible end
         # through a tree of reversed names, recording every match (e.g. both v1 and kit/v1).
         ends = {}
@@ -851,10 +930,18 @@ class TagPins:
             while node:
                 if None in node:
                     self.names.add(node[None])
+                    self.why.setdefault(node[None], why)
                 if not i:
                     break
                 i -= 1
                 node = node.get(text[i])
+
+    def add(self, other):
+        self.hashes |= other.hashes
+        self.names |= other.names
+        for n, why in other.why.items():
+            self.why.setdefault(n, why)
+        return self
 
     def has_sha(self, sha):
         if not PIN_HEX.fullmatch(sha):
@@ -891,7 +978,7 @@ def pin_why(pins, gh, repo, name, sha, typ, peeled, files):
     """Why pinned text keeps this tag, or None: its name, its sha or its commit's, the sha256 of a file of its
     Release, or a sha256 its tag message names. Raises when its commit is not read (a sha pin could hold it)."""
     if name in pins.names:
-        return 'named in a pinned file'
+        return pins.why[name]
     hashes = set()
     commit = peel(gh, repo, sha, typ, peeled, hashes)
     if pins.has_sha(sha) or pins.has_sha(commit):
@@ -1071,7 +1158,7 @@ def plan_tags(gh, r, seen, pins, dates, deadline, held=None, peeled=None):
             elif pins is None:
                 kept[name] = 'pinned files not read'
             elif name in pins.names:
-                kept[name] = 'named in a pinned file'
+                kept[name] = pins.why[name]
             elif hold:
                 kept[name] = hold
             else:
@@ -1202,10 +1289,10 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         trees = None
         terrs.append(f'a live agent runs on linked machine {", ".join(sorted(unseen))} and no worktree source lists '
                      'it ("environments"); no branch is deleted this pass')
+    blob_dir = os.path.join(sd, 'blobs')
     pins, perr, pnotes, unread = None, None, [], {}
     try:
-        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines, since,
-                                           latest)
+        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], blob_dir, run_cmd, machines, since, latest)
     except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
@@ -1220,8 +1307,16 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             refs[repo] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
         except (GhError, ValueError, KeyError, TypeError) as e:
             ref_errors[repo] = e
-    tag_pins = None
+    tag_pins, tag_error = None, None
     remaining = TAG_PLAN_SECONDS
+    if refs and pins is not None:
+        started = monotonic()
+        try:
+            names = (n for tags in refs.values() for n in tags)
+            tag_pins = read_tag_pins(gh, cg, p['pins'], blob_dir, pins, work, live['agents'], names)
+        except (GhError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            tag_error = f'tag use: {e}'
+        remaining -= monotonic() - started
     out, tag_shas, read_all = {}, set(), only is None
     for r in cfg['repos']:
         if not r.get('prune') or (only and r['name'] != only):
@@ -1266,14 +1361,12 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 s['errors'].append(f'branches: {e}; no branch planned')
         elif rp['branches']:
             s['errors'].append('live worktrees, agents or pinned files unknown: no branch is deleted this pass')
-        why_unread = unread.get('*') or unread.get(repo.lower())
+        why_unread = '; '.join(filter(None, (unread.get('*') or unread.get(repo.lower()), tag_error)))
         if rp['tags'] and why_unread:
             s['errors'].append(f'{why_unread}; no tag is deleted this pass')
         elif rp['tags'] and pins is not None:
             started = monotonic()
             try:
-                if tag_pins is None:
-                    tag_pins = TagPins(pins, (n for tags in refs.values() for n in tags))
                 t, kept = plan_tags(gh, r, seen, tag_pins, st['dates'], started + remaining, held, st['peeled'])
                 cands += [('tags', n, sha, why) for n, sha, why in t]
                 s['kept'].update({f'tag {k}': v for k, v in kept.items()})
@@ -1317,15 +1410,19 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 s['skipped'].append({'ref': f'heads/{c[1]}',
                                      'why': 'checked out (or worktrees unknown) after the plan'})
         tags_ready = [c for c in ready if c[0] == 'tags']
+        tag_work = None     # the work read after the archive: a start after it stops a tag delete
         if tags_ready:      # ... and the pins (a deploy or a rollback may have put an old build live meanwhile)
             try:
-                again, _n, unread2 = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines,
-                                               since, latest)    # pushed pins too
+                again, _n, unread2 = pin_texts(gh, cg, p['pins'], blob_dir, run_cmd, machines, since, latest)
                 why2 = unread2.get('*') or unread2.get(repo.lower())
                 if not why2:
-                    again = TagPins(again, (c[1] for c in tags_ready))
-            except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
-                again, why2 = None, f'pinned files: {e}'
+                    cg.prs.clear()
+                    fresh = work.refresh()
+                    again = read_tag_pins(gh, cg, p['pins'], blob_dir, again, fresh, agent_text(fresh),
+                                          (c[1] for c in tags_ready))
+                    tag_work = fresh
+            except (GhError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as e:
+                tag_error = why2 = f'tag use: {e}'
             for c in tags_ready:
                 try:
                     w = why2 or pin_why(again, gh, repo, c[1], c[2], seen['tags'][c[1]][1], st['peeled'],
@@ -1362,7 +1459,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             fam = tag_family(rp, n)[1] if kind == 'tags' else None
             try:
                 res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now,
-                              work=work, filler=cfg.get('filler'),
+                              work=tag_work if kind == 'tags' else work, filler=cfg.get('filler'),
                               with_release=bool(fam and fam['releases'] == 'delete'),
                               planned=((seen.get('releaseIds') or {}).get(n) or [],
                                        (seen.get('files') or {}).get(n) or []))
@@ -1450,7 +1547,9 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
         return 'an Actions run uses it now (or GitHub did not say)'
     gone = [_release_record(gh, repo, rid) for rid in rels]
     with ExitStack() as stack:
-        if kind == 'heads' and filler:
+        if filler and work is None:
+            return 'slot filler work not read'
+        if filler:
             # Slot filler holds this lock from before launch until the start is on disk. Take it only
             # for the final check and DELETE, never for a network read or while archiving.
             import fcntl
