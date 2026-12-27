@@ -2662,6 +2662,19 @@ export const make = Effect.gen(function* () {
         }
         const workUntilMs = decision.kind === "wait" ? decision.untilMs : undefined;
         if (workUntilMs !== undefined) waitedSince.set(threadId, work.since);
+        // The limit for background work also counts while the old session runs on with a message
+        // that was queued or has started. A run under way hides the work: read it as at its end.
+        else if (
+          trigger === "turn-end" &&
+          (decision.kind === "wait" ||
+            (decision.kind === "skip" && decision.reason === "newer-run")) &&
+          sizeDue(handoffThreadFacts(withoutQueued(read.records)), read.settings.sizeTokens)
+        ) {
+          const started = withoutQueued(read.records);
+          const underWay = latestStartedRun(started.runs);
+          const atItsEnd = underWay === undefined ? started : recordsAtRunEnd(started, underWay.id);
+          waitedSince.set(threadId, backgroundWait(atItsEnd, nowMs).since);
+        }
         if (decision.kind !== "handoff") yield* endSettle;
         // Not due now: it needs no slot, so it holds no place from the waiters behind it.
         if (decision.kind !== "handoff") yield* leavePlace(waiting);
