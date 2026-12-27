@@ -693,7 +693,7 @@ case "${1-}" in *[!0-9]*) echo "NOT OK: '$1' is not a number of MB (a kind needs
 - **A job killed before it records** (heavy killed with -9): no line, and the history is as before; the guard
   still stops the scope. A job stopped by a signal to heavy is recorded as `stopped` and counts.
 - **Runs again forever:** rows go by age ([The log files](#the-log-files)). A reader takes the newest pieces that
-  hold 2,500 lines, at most the last MiB of each, so 60 days of rows cost a start nothing.
+  hold 2,000 lines, at most the last MiB of each, so 60 days of rows cost a start nothing.
 - **A read during a rotation:** the reader opens the current file, then the older ones, then checks the current
   name is still the file it opened; if a rotation came in between it reads again (at most 5 times, then the
   history is not trusted: fallback), so it never sees one file twice or misses one.

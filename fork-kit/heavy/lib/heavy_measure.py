@@ -57,7 +57,7 @@ LEGACY_KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 WHOLE_RE = re.compile(r'^[0-9]+\Z')
 HISTORY = 'measured.jsonl'
 READ_MAX = 1 << 20              # a reader reads at most the last MiB of each piece
-READ_LINES = 2500               # ... of the newest pieces that hold this many lines together, never the 60 days
+READ_LINES = 2000               # ... of the newest pieces that hold this many lines together, never the 60 days
 MAX_LINE = 4000                 # one record is far smaller; one write of it is never split by another writer
 SAMPLE_SECONDS = 1              # look at the scope this often while the job runs (two small reads)
 FIRST_LOOK = 0.2                # until the scope's memory.peak is open, look this often (a short job is caught)
@@ -168,11 +168,25 @@ def _read_recent(path):
             os.close(fd)
 
 
-def _record(raw):
+def _parsed(lines):
+    """Each line's JSON value, None where it is none. All in one go when every line is good: half the time."""
     try:
-        r = json.loads(raw)
+        out = json.loads(b'[' + b','.join(lines) + b']')
+        if len(out) == len(lines):
+            return out
     except ValueError:
-        return None
+        pass
+    out = []
+    for raw in lines:
+        try:
+            out.append(json.loads(raw))
+        except ValueError:
+            out.append(None)
+    return out
+
+
+def _record(r):
+    """r when it is a record of this version, else None."""
     if not (isinstance(r, dict) and r.get('v') == VERSION and isinstance(r.get('kind'), str)
             and LEGACY_KIND_RE.match(r['kind']) and r.get('end') in ('exited', 'stopped')):
         return None
@@ -199,10 +213,7 @@ def read_history(folder):
     if data is None:
         return None, f'the history {path} kept rotating while it was read: every kind uses its fallback'
     good, bad = [], 0
-    for raw in data.split(b'\n'):
-        if not raw.strip():
-            continue
-        r = _record(raw)
+    for r in map(_record, _parsed([raw for raw in data.split(b'\n') if raw.strip()])):
         if r is None:
             bad += 1
         else:
