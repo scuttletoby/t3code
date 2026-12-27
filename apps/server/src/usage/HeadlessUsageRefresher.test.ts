@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   AuthSessionId,
@@ -13,6 +14,8 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -232,6 +235,66 @@ describe("HeadlessUsageRefresher", () => {
       MINUTE,
     );
   });
+
+  it.effect("recovers a timed-out status check without a client or a usage window", () =>
+    Effect.gen(function* () {
+      yield* startAt(NOW_MS);
+      const timeout = provider(NOW_MS, {
+        status: "error",
+        auth: { status: "unknown" },
+        message:
+          "Claude Agent CLI is installed but failed to run. Timed out while running command.",
+        usageLimits: undefined,
+      });
+      let checks = 0;
+      let answer = timeout;
+      const snapshot = yield* makeManagedServerProvider({
+        resolveMaintenance: () =>
+          Effect.succeed({ provider: CLAUDE, packageName: null, update: null }),
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () =>
+          Effect.succeed({ ...timeout, status: "warning", message: "Checking" }),
+        checkProvider: Effect.sync(() => {
+          checks++;
+          return answer;
+        }),
+      });
+      yield* Stream.runHead(snapshot.streamChanges);
+      const { sweep } = yield* make(deps([{ instanceId: INSTANCE, enabled: true, snapshot }]));
+      answer = provider(NOW_MS + MINUTE);
+      yield* TestClock.adjust(MINUTE);
+      yield* sweep;
+      assert.equal((yield* snapshot.getSnapshot).status, "ready");
+      assert.equal(checks, 2);
+
+      answer = timeout;
+      const warning = yield* snapshot.refresh;
+      assert.equal(warning.status, "warning");
+      assert.include(warning.message ?? "", iso(NOW_MS + MINUTE));
+      yield* TestClock.adjust(MINUTE);
+      yield* sweep;
+      assert.equal(checks, 4);
+      yield* TestClock.adjust(20_000);
+      yield* sweep;
+      assert.equal(checks, 4);
+      answer = provider(NOW_MS, { status: "error", auth: { status: "unauthenticated" } });
+      yield* TestClock.adjust(2 * MINUTE);
+      yield* sweep;
+      assert.equal(checks, 5);
+      yield* TestClock.adjust(HOUR);
+      yield* sweep;
+      assert.equal(checks, 5);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        TestProviderHost.layer({ runBackgroundWork: false }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
 
   it.effect("refreshes a stale signed-in instance once, then waits a full interval", () =>
     Effect.gen(function* () {

@@ -5,10 +5,13 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
 import { makeManagedServerProvider } from "./managedProvider.ts";
@@ -81,6 +84,46 @@ const layerAlwaysRunTest = Layer.succeed(
 );
 
 describe("makeManagedServerProvider (fork)", () => {
+  it.effect("a manual Codex check takes precedence over a due timeout retry", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let checks = 0;
+      const provider = yield* makeManagedServerProvider({
+        resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+        getSettings: Effect.succeed({ enabled: true }),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(initialSnapshot),
+        refreshInterval: "5 seconds",
+        checkProvider: Effect.gen(function* () {
+          if (++checks === 1)
+            return {
+              ...initialSnapshot,
+              status: "error" as const,
+              message: "Timed out while checking Codex app-server provider status.",
+            };
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(release);
+          return refreshedSnapshot;
+        }),
+      });
+      yield* Stream.runHead(provider.streamChanges);
+      assert.equal((yield* provider.getSnapshot).status, "warning");
+      yield* TestClock.adjust("1 minute");
+      assert.equal(checks, 1);
+      const manual = yield* Effect.forkChild(provider.refresh);
+      yield* Deferred.await(started);
+      const retry = provider.retryTimedOutCheck!(Effect.succeed(true));
+      yield* retry;
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(manual);
+      yield* retry;
+      assert.equal(checks, 2);
+      assert.equal((yield* provider.getSnapshot).status, "ready");
+    }).pipe(Effect.scoped, Effect.provide(layerAlwaysRunTest)),
+  );
+
   it.effect("tells whether the interval loop would check the instance now", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -1,7 +1,7 @@
 /**
  * Fork: refreshes usage limits through upstream's `refreshUsage` while no client lease would,
- * so the usage history gets readings on a headless server. Never more often than upstream's
- * loop, only signed-in instances (no logins), backs off on failures and logs a streak once.
+ * so the usage history gets readings on a headless server. Only signed-in instances get usage
+ * reads. Timed-out health probes use the same serial sweep to retry without a client lease.
  */
 import type {
   ProviderInstanceId,
@@ -39,7 +39,11 @@ export interface RefreshTarget {
   readonly enabled: boolean;
   readonly snapshot: Pick<
     ManagedServerProvider,
-    "getSnapshot" | "isAwaitingFirstCheck" | "checksOnInterval" | "refreshUsage"
+    | "getSnapshot"
+    | "isAwaitingFirstCheck"
+    | "checksOnInterval"
+    | "refreshUsage"
+    | "retryTimedOutCheck"
   >;
 }
 
@@ -173,7 +177,14 @@ export const make = Effect.fn("HeadlessUsageRefresher.make")(function* (deps: Re
     const settings = yield* deps.getSettings.pipe(Effect.option);
     if (Option.isNone(settings)) return;
     const intervalMs = effectiveIntervalMs(settings.value);
-    if (intervalMs === null) return;
+    const health = resolveServerBackgroundActivitySettings(
+      settings.value,
+    ).providerHealthRefreshInterval;
+    if (Duration.toMillis(health) <= 0) return;
+    const hostAvailable = Effect.map(
+      deps.hostConstrained(settings.value),
+      (constrained) => !constrained,
+    );
     const targets = yield* deps.listTargets;
     const live = new Set(targets.map((target) => target.instanceId));
     for (const id of failing.keys()) if (!live.has(id)) failing.delete(id);
@@ -183,6 +194,14 @@ export const make = Effect.fn("HeadlessUsageRefresher.make")(function* (deps: Re
       if (target.snapshot.isAwaitingFirstCheck && (yield* target.snapshot.isAwaitingFirstCheck)) {
         continue;
       }
+      // A timed-out status check has neither verified auth nor usage. The same sweep
+      // handles watched instances too, so simultaneous timeouts never fan out across CLIs.
+      if (target.snapshot.retryTimedOutCheck) {
+        yield* target.snapshot.retryTimedOutCheck(
+          intervalMs === null ? deps.clientRefreshes(target.instanceId) : hostAvailable,
+        );
+      }
+      if (intervalMs === null) continue;
       // Upstream's loop skips some healthy instances: a check of a healthy OpenCode one
       // starts an OpenCode server. Skip them too. It also skips signed-out, missing and
       // disabled ones, so only a skip with a usable reading ends a failure streak; then the
