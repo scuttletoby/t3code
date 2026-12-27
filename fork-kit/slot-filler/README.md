@@ -29,7 +29,7 @@ uses):
   the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
   result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
   run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
-  can take a child) T3 gives an idle parent one short message and starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  can take a child) T3 holds a parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet, `orchestration_error` when

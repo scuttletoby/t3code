@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -10,6 +11,14 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import { watchSection } from "../fork/busyNotices.ts";
+import {
+  pullRequestWatchEndMessage,
+  pullRequestWatchMessage,
+  type PullRequestWatchReport,
+} from "../orchestration-v2/pullRequestWatch.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -148,6 +157,161 @@ const wake = (threadId: ThreadId, messageId: string, attempt = 0) => ({
   commandId: `${messageId}:${attempt}`,
   text: `[wait ${messageId.slice(5)}] file /x: exists.`,
 });
+
+it.effect("a busy thread keeps one line for the latest PR state and one for the failed wait", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("busy-watches");
+    yield* createThread(threadId);
+    yield* userSend(threadId, "working");
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const delivery = yield* WaitDelivery.make();
+    const key = { host: "github.com", repository: "acme/widgets", number: 7 };
+    const url = "https://github.com/acme/widgets/pull/7";
+    yield* orchestrator.dispatch({
+      type: "thread.pull-request.watch",
+      commandId: CommandId.make("watch"),
+      threadId,
+      ...key,
+      watching: true,
+      link: { url, source: "agent" },
+    });
+    const watch = (yield* orchestrator.getThreadShell(threadId))!.pullRequests![0]!.watch!;
+    const queued = () =>
+      orchestrator
+        .getThreadProjection(threadId)
+        .pipe(
+          Effect.map(({ runs, messages }) =>
+            runs
+              .filter((run) => run.status === "queued")
+              .map((run) => messages.find((m) => m.id === run.userMessageId)!),
+          ),
+        );
+    const ended = pullRequestWatchEndMessage({
+      number: 7,
+      url,
+      detail: { state: "merged", baseBranch: "main" },
+    });
+    const wait = {
+      ...wake(threadId, "wait:w_abcdefghij"),
+      text: "[wait w_abcdefghij] check lint: failed. Fix lint.",
+    };
+    const comment = {
+      id: "review",
+      kind: "review-comment" as const,
+      author: null,
+      createdAt: watch.startedAt,
+      body: "Please update the docs.",
+      url: null,
+      path: null,
+      reviewState: null,
+    };
+    for (const state of ["lint", "build", "conflict", "green", "merged"]) {
+      const green = state === "green";
+      const check = {
+        name: state === "conflict" ? "build" : state,
+        status: "failure" as const,
+        description: null,
+        url: null,
+      };
+      const next = {
+        ...watch,
+        headSha: "abc1234",
+        checksPending: false,
+        passed: green,
+        failedChecks: green ? [] : [check.name],
+        conflicting: state === "conflict",
+      };
+      const report: PullRequestWatchReport = {
+        next,
+        exhausted: false,
+        changes: green
+          ? [{ kind: "checks-passed", count: 1, required: true }]
+          : state === "conflict"
+            ? [{ kind: "conflicting" }, { kind: "remarks", remarks: [comment] }]
+            : [{ kind: "checks-failed", failed: [check] }],
+      };
+      const input = { number: 7, url, baseBranch: "main", headSha: next.headSha, report };
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request-watch.sync",
+        commandId: CommandId.make(state),
+        threadId,
+        ...key,
+        startedAt: watch.startedAt,
+        watch: state === "merged" ? null : next,
+        wake: {
+          messageId: MessageId.make("watch-" + state),
+          ...(state === "merged"
+            ? ended
+            : {
+                ...pullRequestWatchMessage(input),
+                sections: [
+                  watchSection(input, { baseBranch: "main", checks: green ? [] : [check] }, report),
+                ],
+                includesRemarks: state === "conflict",
+              }),
+        },
+      });
+      if (state === "conflict")
+        assert.deepEqual(yield* delivery.deliver(wait), { type: "delivered" });
+      const messages = yield* queued();
+      assert.deepEqual(
+        messages.map((m) => m.id),
+        ["watch-lint"],
+      );
+      assert.include(
+        messages[0]!.text,
+        green ? "passed" : state === "conflict" ? "Conflicts" : state,
+      );
+      if (green) assert.notMatch(messages[0]!.text, /Conflicts|Checks failed/);
+    }
+    assert.deepEqual(yield* (yield* WaitDelivery.make()).deliver(wait), { type: "delivered" });
+    const lines = (yield* queued())[0]!.text.split("\n");
+    assert.lengthOf(lines, 2);
+    assert.include(lines[0]!, ended.text);
+    assert.include(lines[0]!, comment.body);
+    assert.notMatch(lines[0]!, /Conflicts|Checks failed|passed/);
+    assert.equal(lines[1], wait.text);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a message sent after an automatic notice starts first", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("busy-order");
+    yield* createThread(threadId);
+    yield* userSend(threadId, "working");
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const delivery = yield* WaitDelivery.make();
+    const notice = wake(threadId, "wait:w_abcdefghij");
+    assert.deepEqual(yield* delivery.deliver(notice), { type: "delivered" });
+    yield* userSend(threadId, "answer me");
+    const now = yield* DateTime.now;
+    const sink = yield* EventSink.EventSinkV2;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("end-working"),
+          type: "run.updated",
+          threadId,
+          runId: first.id,
+          occurredAt: now,
+          payload: { ...first, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      threadId,
+      commandId: CommandId.make("resume"),
+    });
+    const { runs } = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(
+      runs.find((run) => run.status === "starting")?.userMessageId,
+      `message:${threadId}:answer me`,
+    );
+    assert.equal(runs.find((run) => run.status === "queued")?.userMessageId, notice.messageId);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("U2: the same message sent twice, or with a new command id, is one message", () =>
   Effect.gen(function* () {
