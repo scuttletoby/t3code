@@ -637,6 +637,22 @@ class GiveWay(Case):
                 self.assertRaises(k.machine_file.MachineFileError, k.config)
 
 
+class CacheBack(Case):
+    def test_the_file_cache_goes_back_to_windows_only_while_make_room_holds_t3(self):
+        self.walled()
+        drop, drain = '/proc/sys/vm/drop_caches', k.HOME + k.ROOM
+        held = '{"by":"slot-filler make-room","trigger":"owner","since":"2026-12-27T00:00:00Z"}'
+        for drained, want in ((None, ''), ('{"by":"owner"}', ''), ('[' * 4000, ''), (held, '1')):
+            with self.subTest(drained):
+                self.write(drop, '')
+                if drained:
+                    self.write(drain, drained)
+                self.assertEqual(self.check('--enforce')[0], 0)
+                self.assertEqual(self.read(drop).strip(), want)
+        self.write(drop, '')
+        self.assertEqual((self.check()[0], self.read(drop).strip()), (0, ''))    # a look changes nothing
+
+
 class Run(Case):
     def test_timeout_kills_the_whole_group(self):
         self.write('/x', {'text': f'#!/bin/sh\nsleep 60 &\necho $! >{self.root}/pid\nwait\n', 'mode': '755'})

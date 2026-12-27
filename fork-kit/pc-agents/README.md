@@ -495,6 +495,18 @@ walls stay as they are. The 2-minute walls check sets it too: for a T3 that star
 silent (`unknown` caps too). So with `giveWay` on and no reporter, T3 stays capped. Take the key out and the
 next check gives the full share back.
 
+## The file cache goes back to Windows while make-room holds the PC
+
+A WSL distro keeps the files it read in memory. Linux calls that memory free, but Windows does not have it. WSL's
+`autoMemoryReclaim` (`[experimental]` in `.wslconfig`: `dropCache`, the default, `gradual` or `disabled`) gives it back
+only once the distro is idle, and one with agents hardly ever is. A change to that setting works only after WSL has
+stopped completely (`wsl --shutdown`, which ends every distro), so the kit neither sets nor needs it.
+
+Instead, while [`slot-filler make-room`](../slot-filler/README.md#make-room) holds this T3 (its drain file says so), the
+2-minute walls check drops the clean file cache (`drop_caches`, all distros of the PC share it). No job stops for that
+and nothing is lost; the next reads come from the disk. It needs no setting and does nothing on a plain Linux box. How
+much Windows then has back shows in `make-room`'s last line, which reads the Windows side.
+
 ## Plain Linux box (`"platform": "linux"`)
 
 A machine of its own (a spare PC or laptop, a VM) with systemd and Debian 12 or Ubuntu 22.04 or newer. Here no

@@ -1138,6 +1138,8 @@ def check(enforce, before_enable=False):
         c = k.config()
         if enforce and (why := k.give_way(c)):     # every 2 minutes: a reporter that went silent, a T3 that started since
             say(why)
+        if enforce and (why := k.give_cache_back(c)):
+            say(why)
         results = fleet_walls(c) + own_walls(c, before_enable)
     except Exception as e:   # a wall that cannot be told does not hold
         results = [('check', 'the walls can be read', f'{e.__class__.__name__}: {e}')]

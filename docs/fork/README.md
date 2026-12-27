@@ -260,6 +260,15 @@ nothing (the token is not in its state folder). Moving the drained threads (S4) 
   sends `{"onlyTrigger": "sleep"}`, which leaves an owner's drain on (`state: "none"` with that
   drain). `409` when the file cannot be removed: the machine stays drained.
 
+**Machine room** (`POST /api/fork/machine-room`, [#2855](https://github.com/scuttletoby/t3code/issues/2855)) lets a
+linked machine do this for the [slot filler's make-room](../../fork-kit/slot-filler/README.md#make-room). Only a peer link
+with full access may call it; everyone else gets a 404. `hold` drains as an owner's drain named `slot-filler make-room`,
+`release` ends only a drain of that name, `status` lists the running threads, and `stop` ends one delegated child's turn
+and process with upstream's force stop. An interrupt would not do: its effect waits at the gate the drain closed. `stop`
+answers `kept` where a later message could not bring the work back. The filler asks its own T3
+(`POST /api/fork/delegate/room`), which asks the linked one; there `continue` sends the stopped child its message as a
+`t3_thread_send` of its parent.
+
 **State.** A drain has no time limit. A restart boots drained, as long as the file is there:
 continuations and held work start at the undrain. A file that cannot be read boots drained too,
 since one was written only for a drain. A machine that drops while drained stays drained when it

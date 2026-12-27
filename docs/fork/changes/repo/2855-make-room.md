@@ -1,0 +1,5 @@
+- Change: `slot-filler make-room HOST` frees a shared computer's memory for its people: nothing new starts on any of its machines, WSL hands its file cache back to Windows, and running jobs stop, newest first, until enough is free. `slot-filler give-back HOST` undoes it and the stopped jobs go on where they were.
+- Why: the PC's people had to ask an orchestrator to pause and stop things by hand, on each T3 of the PC.
+- Setting: none
+- Default: nothing happens until someone runs it; how much to free is `hosts.<host>.roomFloorMb` in the slot filler's config or `--floor-mb`
+- PR: [#2868](https://github.com/scuttletoby/t3code/pull/2868)

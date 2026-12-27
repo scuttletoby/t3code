@@ -64,6 +64,9 @@ the queue (never over a file), so a bad field is refused when the item is added,
 start marker changed, or the time its last run worked out has come (README, Wake).
 `slot-filler probe-workflows` measures whether this machine can push workflow files (`--label`: its facts labels);
 `slot-filler restore ID` pushes the work a writer saved in recovery/ID after a refused push (README.md).
+`slot-filler make-room HOST` frees a shared computer's memory for its people: nothing new starts on any machine of
+that `host`, and running jobs stop, newest first, until enough is free; `slot-filler give-back HOST` undoes it and the
+stopped jobs go on where they were (README.md, "Make room").
 Every decision is one log line; a waiting item is logged again only when its reason changes, so a run with nothing
 new writes nothing. A broken, empty or incomplete queue file is refused (logged) and kept where it is.
 
@@ -172,6 +175,11 @@ BACKOFF_MAX_S = 15 * 60
 CLAIM_S = 15 * 60       # how long after its last ask an unanswered start whose item left the queue is kept
 MALFORMED_MARKER = 'malformed_marker'   # the `stopped` code of a marker whose request can never be looked up
 REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
+ROOM_FILE = 'room.json'    # the hosts make-room keeps free, and the jobs it stopped there
+ROOM_BY = 'slot-filler make-room'    # the server's MACHINE_ROOM_BY (apps/server/src/fork/machineRoom.ts)
+ROOM_POLL_S = 10
+ROOM_CACHE_S = 150    # pc-agents hands a WSL distro's file cache back in its 2-minute check
+ROOM_SETTLE_S = 30    # how long a stopped job's memory may take to show as free
 WAKE_FILE = 'wake.json'
 WAKE_WAIT_S, WAKE_RECONCILE_S = 60, 300   # `run --if-due`: the longest gap while something waits, and while nothing does
 KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
@@ -1312,10 +1320,14 @@ def load_config(path):
     for host, caps in (hosts or {}).items():
         if host not in {m.get('host') for m in c['machines'].values()}:
             raise ConfigError(f'config {path}: "hosts.{host}": no machine has this "host"')
-        if not isinstance(caps, dict) or set(caps) - {'maxAgents', 'maxWriters', 'inUse'} or any(
-                whole_mb(v) is None or v < 0 for k, v in caps.items() if k != 'inUse'):
-            raise ConfigError(f'config {path}: "hosts.{host}" takes "maxAgents" and "maxWriters", whole numbers, 0 '
-                              'or more, and "inUse"')
+        if not isinstance(caps, dict) or set(caps) - {'maxAgents', 'maxWriters', 'roomFloorMb', 'inUse', 'memoryOf'} \
+                or any(whole_mb(v) is None or v < 0 for k, v in caps.items() if k not in ('inUse', 'memoryOf')):
+            raise ConfigError(f'config {path}: "hosts.{host}" takes "maxAgents", "maxWriters" and "roomFloorMb", whole '
+                              'numbers, 0 or more, "inUse" and "memoryOf"')
+        if 'memoryOf' in caps and caps['memoryOf'] not in [n for n, m in c['machines'].items()
+                                                           if m.get('host') == host]:
+            raise ConfigError(f'config {path}: "hosts.{host}.memoryOf" must name the machine of that host whose T3 '
+                              'reads the whole computer\'s memory (the Windows side, not a WSL distro)')
         use = caps.get('inUse')
         if 'inUse' in caps and not (isinstance(use, dict) and set(use) <= {'file', 'lightAgents', 'alsoStartWhen'}
                                     and isinstance(use.get('file'), str) and os.path.isabs(expand(use['file']))
@@ -1454,6 +1466,10 @@ class Api(t3_api.Client):
         """Each open pull request's next step (POST /api/fork/pr-steps): {'state': 'ok', 'steps': [...]} or a
         refusal; a GitHub failure (502) raises ApiError."""
         return self._call('POST', '/api/fork/pr-steps', body)[1]
+
+    def room(self, body):
+        """One machine's part of make-room and give-back (POST /api/fork/delegate/room)."""
+        return self._call('POST', '/api/fork/delegate/room', body)[1]
 
     def links(self):
         """{environmentId: 'reachable' | 'unreachable' | 'expired'}, as T3 lists its links (t3_environment_links)."""
@@ -1906,6 +1922,7 @@ class World:
         self.cfg = cfg
         self.api = Api(cfg)
         self.now = utc_now
+        self.sleep = time.sleep
         self.gh = lambda args: gh_json(cfg, args)
         self.gh_fresh = lambda args: gh_json(cfg, args, fresh=True)
         self.gh_partial = lambda args: gh_json(cfg, args, partial=True)
@@ -1965,6 +1982,8 @@ class Filler:
         self.unvisited_queue = set() # queue filenames skipped because fill() broke early (all machines full/offline)
         self.autostep_path = os.path.join(self.state, 'autostep.json')
         self.told_path = os.path.join(self.state, 'told.json')
+        self.room_path = os.path.join(self.state, ROOM_FILE)
+        self.rooms_read = None       # room.json, read once (rooms)
         try:
             self.notes = read_json(self.notes_path)
             if not isinstance(self.notes, dict):
@@ -2307,7 +2326,11 @@ class Filler:
                 if e.code != 'parent_missing':
                     raise
                 a = {'gone': True, 'children': e.children}
-            self.parents[parent] = {'children': a.get('children') or [], 'settled': a.get('parentSettled') is True,
+            # A job make-room stopped goes on later: until then it is live, so nothing starts a second one for its work.
+            stopped = {r['taskId'] for e in self.rooms().values() for r in e['stopped']}
+            kids = [dict(c, live=True, status='waiting') if c.get('taskId') in stopped else c
+                    for c in a.get('children') or []]
+            self.parents[parent] = {'children': kids, 'settled': a.get('parentSettled') is True,
                                     'gone': a.get('gone') is True}
         return self.parents[parent]
 
@@ -4769,7 +4792,9 @@ class Filler:
     def floor_mb(self, name):
         """The free memory (and swap) a start must leave there: the machine's memoryFloorMb, else memory.floorMb."""
         m = self.cfg['machines'][name]
-        return int(m['memoryFloorMb']) if 'memoryFloorMb' in m else self.mem_cfg('floorMb', FLOOR_MB)
+        floor = int(m['memoryFloorMb']) if 'memoryFloorMb' in m else self.mem_cfg('floorMb', FLOOR_MB)
+        room = self.rooms().get(m.get('host'))
+        return max(floor, room['floorMb']) if room and room['held'] else floor
 
     def cost_mb(self, it, name):
         """What one start of the item on machine `name` costs: its kind's cost (writer, or light for every other
@@ -5251,6 +5276,9 @@ class Filler:
         capabilities.json (workflow_record), on a linked machine the label LABEL_WORKFLOW its T3 reports (its
         placement facts, which `slot-filler probe-workflows --label` prints there)."""
         _, why = self.project_on(name, it)
+        if why:
+            return why
+        why = self.room_holds(name)
         if why:
             return why
         why = self.pc_refuses(name, it) or self.lacks_system(name, it) or self.lacks_gate(name, it)
@@ -6286,7 +6314,7 @@ class Filler:
                 intent['tierChoice'] = tier_choice
         parent = intent.get('parentThreadId') or current
         machine, rid = intent['machine'], intent['requestId']
-        in_use = None if hold else self.pc_refuses(machine, intent['item'])
+        in_use = None if hold else self.room_holds(machine) or self.pc_refuses(machine, intent['item'])
         if in_use and not retry:
             return 'in_use'         # someone sat down since the pass looked: nothing was asked, no marker
         if in_use:                  # its first try may have started it: looked up, never started now
@@ -7436,6 +7464,8 @@ class Filler:
             if wanted.get(name):
                 continue                                    # an item fits there or waits (writers too, for a writer
                                                             # slot): its leftover lens or other slots are not idle
+            if self.room_holds(name):
+                continue
             if self.pc_refuses(name, {'kind': 'other'}):
                 continue                                    # its people use the computer: nothing may start there
             if self.capacity(name, 'other') or self.startable(name):
@@ -7529,7 +7559,7 @@ class Filler:
     def wake_marks(self):
         """{path: mtime} of what makes a run worth it when it changes: queue, backlog and lens-watch files, holds,
         start markers (a person deletes a stopped one), the config and its `wake.files`."""
-        paths = [self.cfg.get('configPath')] + list((self.cfg.get('wake') or {}).get('files') or [])
+        paths = [self.cfg.get('configPath'), self.room_path] + list((self.cfg.get('wake') or {}).get('files') or [])
         for d in (self.q, self.backlog_dir, os.path.join(self.q, 'lens-watch'), os.path.join(self.state, 'holds'),
                   self.inflight_dir):
             paths += self.queue_files(d)
@@ -7560,7 +7590,7 @@ class Filler:
         idle = self.read_idle().get('machines')
         _, passes, _ = self.alarm_cfg()
         if (self.queue_files() or self.pinned(stopped=False) or self.queue_files(os.path.join(self.q, 'lens-watch'))
-                or self.backlog_waits - self.began
+                or self.backlog_waits - self.began or any(not e['held'] for e in self.rooms().values())
                 or any(v.get('passes', 0) < passes for v in (idle or {}).values())):
             at, why = now + cfg.get('waitSeconds', WAKE_WAIT_S), 'something waits'
         else:
@@ -7570,6 +7600,150 @@ class Filler:
             at, why = min((at, why), (now + a['everyMinutes'] * 60, 'autostep'))
         at, why = min([(at, why)] + self.wakes)      # one that came while it ran: due now
         write_json(os.path.join(self.state, WAKE_FILE), {'at': now, 'nextAt': at, 'why': why, 'marks': marks})
+
+    # --- a shared computer kept free (make-room, give-back) --------------------------------------------------------
+    def rooms(self):
+        """{host: {'held', 'floorMb', 'at', 'release': [machines whose T3 still holds new work], 'stopped': [the jobs
+        that go on after give-back]}} of room.json. No file: none. One that cannot be read stops the run: it may name
+        stopped jobs, which would then count as ended and start a second time."""
+        if self.rooms_read is None:
+            try:
+                got = read_json(self.room_path)
+                for e in got.values():
+                    e['held'], e['release'], int(e['floorMb'])
+                    for r in e['stopped']:
+                        r['taskId'], r['parentThreadId'], r['machine'], r['title']
+            except FileNotFoundError:
+                got = {}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                raise ApiError(f'{self.room_path} is unreadable ({type(e).__name__}: {e}): it names the jobs make-room '
+                               'stopped; mend it, or delete it if there are none') from None
+            self.rooms_read = got
+        return self.rooms_read
+
+    def save_room(self, host, room):
+        """Keeps the host's room, or drops it once nothing is left to undo."""
+        self.rooms()[host] = room
+        if not (room['held'] or room['release'] or room['stopped']):
+            del self.rooms()[host]
+        write_json(self.room_path, self.rooms())
+
+    def room_holds(self, name):
+        """Why make-room lets nothing start on the machine, or None."""
+        host = self.cfg['machines'].get(name, {}).get('host')
+        room = self.rooms().get(host)
+        return f'{name}: make-room keeps its host {host} free since {room["at"]}' if room and room['held'] else None
+
+    def room_ask(self, body):
+        """T3's answer; one that gave none is {'state': 'refused', 'code', 'why'} too."""
+        try:
+            return self.w.api.room(body)
+        except ApiError as e:
+            if str(e).endswith('HTTP 404'):
+                return {'state': 'refused', 'code': 'older', 'why': 'this T3 has no room route: update it'}
+            return {'state': 'refused', 'code': 'no_answer', 'why': str(e)}
+
+    def room_machine(self, name, action):
+        return self.room_ask({'action': action, 'environmentId': self.cfg['machines'][name].get('environmentId')})
+
+    def host_memory(self, host):
+        """(MB free on the computer, None) or (None, why unknown), read again: from `memoryOf`, else from its machine
+        with the most memory (a WSL distro sees less than the Windows it runs in)."""
+        mates = [n for n, m in self.cfg['machines'].items() if m.get('host') == host]
+        of = [n for n in mates if n == ((self.cfg.get('hosts') or {}).get(host) or {}).get('memoryOf')]
+        self.readings, self.offline = {}, {n: 'not asked' for n in self.cfg['machines'] if n not in (of or mates)}
+        got = {n: self.reading(n) for n in (of or mates)}
+        bad = [n for n, r in got.items() if not isinstance(r, dict) or whole_mb(r.get('totalMb')) is None]
+        if bad:
+            return None, f'{bad[0]} gives no memory reading' + ('' if of or len(mates) == 1 else
+                                                               f' (set "hosts.{host}.memoryOf" to read one machine)')
+        return int(max(got.values(), key=lambda r: r['totalMb'])['availableMb']), None
+
+    def tell_room(self, host, room):
+        """Tells each parent once about its jobs that make-room stopped: T3 only says they were interrupted."""
+        untold = [r for r in room['stopped'] if r.get('done') and not r.get('told')]
+        for parent in dict.fromkeys(r['parentThreadId'] for r in untold):
+            rows = [r for r in untold if r['parentThreadId'] == parent]
+            text = (f'[slot filler] make-room stopped {len(rows)} job(s) on {host}, whose people need its memory: '
+                    + '; '.join(r['title'][:80] for r in rows)[:900]
+                    + '. Their branches, files and threads stay. Each goes on by itself in its own thread after '
+                    f'`slot-filler give-back {host}`: do not start them again.')
+            if self.tell(f'room-{rows[0]["taskId"]}', parent, text):
+                for r in rows:
+                    r['told'] = True
+                self.save_room(host, room)
+
+    def continue_job(self, host, rec):
+        """None when the stopped job goes on (or has nothing left to do), else why it waits. T3 records the message as
+        a new task of the parent, so the started record moves to that task."""
+        old, parent = rec['taskId'], rec['parentThreadId']
+        try:
+            kids = self.w.api.children(parent).get('children') or []
+        except ApiError as e:
+            if e.code != 'parent_missing':
+                return str(e)
+            kids = []
+        kid = next((c for c in kids if c.get('taskId') == old), None)
+        if kid is not None:
+            if kid.get('live', kid.get('status') not in SETTLED):
+                return 'T3 still ends it' if rec.get('done') else None      # None: make-room died before its stop
+            if kid.get('status') == 'completed':
+                return None                                                 # it ended by itself before the stop
+            ans = self.room_ask({'action': 'continue', 'parentThreadId': parent, 'taskId': old,
+                                 'requestId': f'room-{old}', 'message': ROOM_CONTINUE})
+            if ans.get('state') == 'continued' and ans.get('taskId'):
+                for n in os.listdir(self.started_dir) if os.path.isdir(self.started_dir) else ():
+                    path = os.path.join(self.started_dir, n)
+                    with contextlib.suppress(OSError, ValueError, AttributeError):
+                        started = read_json(path) if n.endswith('.json') else {}
+                        if started.get('taskId') == old:
+                            write_json(path, dict(started, taskId=ans['taskId']))
+                self.log(f'give-back: "{rec["title"]}" goes on on {rec["machine"]} as task {ans["taskId"]}')
+                return None
+            if ans.get('code') not in ('not_found', 'parent_missing'):
+                return str(ans.get('message') or ans.get('why') or ans.get('code'))[:200]
+        self.tell(f'room-lost-{old}', self.cfg['parentThreadId'],
+                  f'[slot filler] "{rec["title"]}", which make-room stopped on {host}, cannot go on: its parent thread '
+                  f'{parent} is gone. Its thread and worktree on {rec["machine"]} keep the work: queue it again there.')
+        return None
+
+    def give_back(self, host, room):
+        """Undoes a make-room as far as it goes now, each step saved: [what is still open]. Every run tries that
+        again, so a machine that sleeps gets its part once it answers. While the host is really in use its T3s stay
+        drained, since a release starts at once what waited there; a stopped job goes on when a start of it may."""
+        left, recs = [], self.started_records()
+        for name in list(room['release']):
+            use = self.pc_use(name)
+            if use and use[1] == pc_in_use.IN_USE:
+                left.append(f'{name} still starts nothing new: its host {host} is in use')
+                continue
+            ans = self.room_machine(name, 'release') if name in self.cfg['machines'] else {}
+            if ans.get('state') == 'refused' and ans.get('code') != 'older':     # an older T3 was never held
+                left.append(f'{name} still starts nothing new: {ans.get("why")}')
+                continue
+            if ans.get('state') == 'held':
+                self.log(f'give-back: {name} stays drained by {ans.get("by")}, not by make-room')
+            room['release'].remove(name)
+            self.save_room(host, room)
+        for rec in list(room['stopped']):
+            why = (f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
+                   self.pc_refuses(rec['machine'], recs.get(rec['taskId']) or {'kind': 'writer'})
+                   or self.continue_job(host, rec))
+            if why:
+                left.append(f'"{rec["title"]}" waits to go on: {why}')
+                continue
+            room['stopped'].remove(rec)
+            self.save_room(host, room)
+        self.save_room(host, room)
+        return left
+
+    def settle_rooms(self):
+        """What a make-room or give-back could not finish yet."""
+        for host, room in list(self.rooms().items()):
+            self.tell_room(host, room)
+            for why in [] if room['held'] else self.give_back(host, room):
+                self.note(f'room/{host}/{why[:60]}', f'give-back {host}: {why}; tried again each run')
+        self.parents = {}       # read before these jobs went on
 
     # --- one run ---------------------------------------------------------------------------------------------
     def children(self):
@@ -7582,6 +7756,7 @@ class Filler:
             self.note('modelTiers/config', f'modelTiers config invalid: {self.model_tiers_error}')
         for jk, err in sorted(self.tier_errors.items()):
             self.note(f'modelTiers/{jk}', f'modelTiers.{jk} invalid ({err}); items using it will be refused')
+        self.settle_rooms()
         self.children_now = children = self.children()
         self.read_offline(self.pinned())
         if self.recover():
@@ -7642,6 +7817,142 @@ class Filler:
         self.save_blocked()
         self.idle_check(counts, wanted)
         self.save_areas()
+
+
+ROOM_CONTINUE = ('You were stopped in the middle of your work because the people at this computer needed its memory. '
+                 'It is free again: go on where you left off, with the same task and the same report at the end. Your '
+                 'files, branch and worktree are as you left them. Commands and servers you had running are gone, and '
+                 'the command that was running may have done only part of its work: check the state (git status, the '
+                 'last steps) before you repeat anything.')
+
+
+@contextlib.contextmanager
+def filler_lock(cfg):
+    """The lock of a run, waited for."""
+    os.makedirs(cfg['stateDir'], exist_ok=True)
+    fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def make_room(cfg, host, floor_mb=None, world=None, out=None):
+    """Keeps the computer `host` free for its people: holds new work in every T3 on it, then stops running jobs, newest
+    first, until floor_mb is free. Each step is saved before it is taken, so it can be run again at any point. 0; 1 when
+    something is not held or not free (said); 2 for a bad call."""
+    out = out or sys.stdout
+    world = world or World(cfg)
+    mates = [n for n, m in cfg['machines'].items() if m.get('host') == host]
+    floor = floor_mb if floor_mb is not None else ((cfg.get('hosts') or {}).get(host) or {}).get('roomFloorMb')
+    if not mates or whole_mb(floor) is None or floor < 0:
+        print(f'slot-filler: no machine has "host": "{host}"' if not mates else
+              f'slot-filler: say how much must be free: --floor-mb N, or "roomFloorMb" in "hosts.{host}"',
+              file=sys.stderr)
+        return 2
+    f, ok = Filler(cfg, world), True
+    for name in mates:          # first, and without the lock: a run under way may take minutes
+        ans = f.room_machine(name, 'hold')
+        if ans.get('state') == 'held':
+            whose = '' if ans.get('by') == ROOM_BY else f' (drained by {ans.get("by")}: give-back leaves that on)'
+            print(f'{name}: nothing new starts{whose}', file=out)
+        else:
+            ok = False
+            print(f'{name}: NOT held, only this filler starts nothing there: {ans.get("why")}', file=out)
+    with filler_lock(cfg):
+        f = Filler(cfg, world)
+        try:
+            old = f.rooms().get(host) or {}
+            room = {'held': True, 'floorMb': floor, 'release': list(mates), 'stopped': old.get('stopped') or [],
+                    'at': old['at'] if old.get('held') else iso(world.now())}
+            f.save_room(host, room)
+            free = free_host_memory(f, host, room, len(mates) > 1, out)
+        except ApiError as e:
+            print(f'T3 did not answer, so no (more) jobs were stopped: {e}', file=out)
+            free = None
+        f.save_notes()
+    stopped = [r for r in room['stopped'] if r.get('done')]
+    print(f'stopped, to go on after give-back: {"; ".join(r["title"] for r in stopped) or "nothing"}', file=out)
+    for name in mates:
+        for t in f.room_machine(name, 'status').get('running') or []:
+            print(f'still runs on {name}: {t.get("title")} ({t.get("why")})', file=out)
+    print(f'{host}: {"free memory unknown" if free is None else f"{free} MB free"}, {floor} MB asked for; undo with '
+          f'`slot-filler give-back {host}`', file=out)
+    return 0 if ok and free is not None and free >= floor else 1
+
+
+def free_host_memory(f, host, room, has_guests, out):
+    """The MB free on the host after stopping as few jobs as it takes (None: unknown, then none is stopped)."""
+    def wait(seconds):
+        while True:
+            free, why = f.host_memory(host)
+            if (free is not None and free >= room['floorMb']) or seconds <= 0:
+                if why:
+                    print(f'{host}: {why}', file=out)
+                return free
+            f.w.sleep(min(ROOM_POLL_S, seconds))
+            seconds -= ROOM_POLL_S
+    # A WSL distro keeps its file cache from Windows until pc-agents hands it back, which costs no job its turn.
+    held_for = (f.w.now() - parse_time(room['at'])).total_seconds()
+    free = wait(max(0, ROOM_CACHE_S - max(0, held_for)) if has_guests else 0)
+    ours = {r['taskId']: r for r in room['stopped']}
+    recs = f.started_records()
+    jobs = [(str(c.get('startedAt') or (recs.get(c.get('taskId')) or {}).get('startedAt') or ''), parent, c)
+            for parent in f.known_parents() for c in f.ask_parent(parent)['children']
+            if c.get('live', c.get('status') not in SETTLED) and not (ours.get(c.get('taskId')) or {}).get('done')
+            and f.machine_of_env(c.get('environmentId')) in room['release']]
+    for _, parent, c in sorted(jobs, key=lambda x: x[0], reverse=True):
+        if free is None or free >= room['floorMb']:
+            break
+        rec = ours.get(c['taskId'])
+        new = rec is None
+        if new:
+            rec = {'taskId': c['taskId'], 'parentThreadId': parent, 'title': str(c.get('title') or c['taskId']),
+                   'machine': f.machine_of_env(c.get('environmentId'))}
+            room['stopped'].append(rec)
+            f.save_room(host, room)         # before the stop: a job nobody remembers would never go on
+        ans = f.room_ask({'action': 'stop', 'parentThreadId': parent, 'taskId': c['taskId']})
+        if ans.get('state') == 'stopped':
+            rec['done'] = True
+            f.save_room(host, room)
+            f.log(f'make-room {host}: stopped "{rec["title"]}" on {rec["machine"]}')
+            free = wait(ROOM_SETTLE_S)
+            continue
+        if new and ans.get('state') in ('kept', 'not_running'):
+            room['stopped'].remove(rec)
+            f.save_room(host, room)
+        if ans.get('state') != 'not_running':
+            print(f'left running on {rec["machine"]}: {rec["title"]}: {ans.get("why") or ans.get("code")}', file=out)
+    f.tell_room(host, room)
+    return free
+
+
+def give_back(cfg, host, world=None, out=None):
+    """Undoes make-room: 0 when all of it is undone, 1 when some of it waits (each run goes on with that), 2 for a bad
+    call. Asked again, or with nothing held, it only makes sure."""
+    out = out or sys.stdout
+    mates = [n for n, m in cfg['machines'].items() if m.get('host') == host]
+    if not mates:
+        print(f'slot-filler: no machine has "host": "{host}"', file=sys.stderr)
+        return 2
+    with filler_lock(cfg):
+        f = Filler(cfg, world or World(cfg))
+        try:
+            room = f.rooms().get(host) or {'floorMb': 0, 'at': iso(f.w.now()), 'stopped': []}
+            jobs = [r['title'] for r in room['stopped']]
+            room.update(held=False, release=list(mates))
+            f.save_room(host, room)
+            left = f.give_back(host, room)
+        except ApiError as e:
+            print(f'slot-filler: {e}', file=out)
+            return 1
+        f.save_notes()
+    print(f'{host}: {"not all" if room["release"] else "all"} machines given back; the floor is the config\'s again; '
+          f'stopped jobs: {"; ".join(jobs) or "none"}', file=out)
+    for why in left:
+        print(f'{why}; each run of the filler tries again', file=out)
+    return 1 if left else 0
 
 
 def run_once(cfg, world=None, if_due=False):
@@ -7770,6 +8081,11 @@ def status(cfg, world=None, out=None):
     if f.past_cap:
         print(f'run cap: last start sent although the cap was reached: {f.past_cap["id"]} at {f.past_cap["at"]}',
               file=out)
+    with contextlib.suppress(ApiError):      # said above
+        for host, room in f.rooms().items():
+            jobs = '; '.join(r['title'] for r in room['stopped']) or 'none'
+            print(f'make-room: {host} ' + (f'kept free since {room["at"]} ({room["floorMb"]} MB)' if room['held'] else
+                                           'is being given back') + f'; stopped jobs that go on: {jobs}', file=out)
     held = [os.path.basename(p)[:-5] for p in f.queue_files(f.held_dir)]
     if cfg.get('focus') or held:
         print(f'focus: {", ".join(cfg.get("focus") or []) or "none (everything)"}; held outside it: '
@@ -8545,8 +8861,12 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows', 'restore'))
-    ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id')
+                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows', 'restore', 'make-room',
+                             'give-back'))
+    ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id; make-room '
+                                            'and give-back: the host')
+    ap.add_argument('--floor-mb', type=int, help='make-room: the MB that must be free (default: the host\'s '
+                                                 'roomFloorMb)')
     ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
@@ -8573,7 +8893,13 @@ def main(argv=None):
         if not (a.file and ID_RE.match(a.file)):
             ap.error('restore takes one item id')
         return restore(a.repo_dir, a.file, on_refused=lambda: mark_push_refused(expand(a.config)))
-    if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check or a.json)):
+    rooms = a.command in ('make-room', 'give-back')
+    if rooms and not a.file:
+        ap.error(f'{a.command} takes one host')
+    if a.floor_mb is not None and a.command != 'make-room':
+        ap.error('--floor-mb is for make-room')
+    if ((a.command == 'add' or rooms) != (a.file is not None)
+            or (a.command != 'add' and (a.backlog or a.check or a.json))):
         ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog, --check or '
                  '--json')
     if a.if_due and a.command != 'run':
@@ -8592,6 +8918,10 @@ def main(argv=None):
     except ConfigError as e:
         receipt(sys.stdout, sys.stderr, a.json, 'refused', None, f'slot-filler: {e}', why=str(e))
         return 2
+    if a.command == 'make-room':
+        return make_room(cfg, a.file, a.floor_mb)
+    if a.command == 'give-back':
+        return give_back(cfg, a.file)
     if a.command == 'record-finding':
         try:
             entry = record_finding(cfg, run_id=a.run_id, task_id=a.task_id, pr=a.pr, severity=a.severity,
