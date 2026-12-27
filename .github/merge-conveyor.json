@@ -32,7 +32,7 @@
     "testJobs": "Test|Typecheck|Build|Lint",
     "never": "^(Secret|Outside pull request|Changes$)",
     "night": "^(No database schema changes|Issues named)$",
-    "nightSteps": "^(Fork lines in upstream files|Refuse schema and migration changes|Refuse changes to upstream files the fork leaves alone|Test the check|Lint fork workflows \\(actionlint\\)|Lint the fleet launcher \\(shellcheck\\)|Compare upstream.s test jobs with the recorded copy|Compare upstream.s setup-ci-deps with the fork.s copy|Require fork-checks to pass on the head commit|Check that app code reads no fork-owned path)$",
+    "nightSteps": "^(Refuse schema and migration changes|Test the check|Lint fork workflows \\(actionlint\\)|Lint the fleet launcher \\(shellcheck\\)|Compare upstream.s test jobs with the recorded copy|Compare upstream.s setup-ci-deps with the fork.s copy|Require fork-checks to pass on the head commit|Check that app code reads no fork-owned path)$",
     "nightTestSteps": "^Fork script tests$",
     "nightTests": "^[.]github/scripts/fork-seam-check[.]test[.]cjs$"
   }

@@ -1,10 +1,10 @@
 name: Fork checks
 
 # Rules for this fork's own changes: no schema or migration change, no change to the upstream files the fork leaves
-# alone, fork lines in upstream files only where .github/fork-seams.json pins them. Since owner 12-18 (a dev
-# environment: a pull request blocks only on build and typecheck, the tests of the changed code and the secret scan)
-# they check none of the owner's own pull requests: Fork tests full (fork-tests-full.yml) calls this file on main
-# when the nightly audit dispatches it, and the check job judges the main commits since that workflow's last run whose
+# alone, fork lines in upstream files only where .github/fork-seams.json pins them. The light lane skips these steps.
+# Fork tests checks those pull requests' seams and guarded files on the merge commit.
+# The nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on main.
+# The check job judges the main commits since that workflow's last run whose
 # fork checks passed. A finding fails that run, and the nightly audit queues its fix. The repository is public, so
 # that light lane is the owner's only (owner 12-18): a pull request whose author is the owner or one of the owner's App bots, and whose head
 # commit one of them pushed (by account id: .github/fork-light-lane.json, .github/scripts/fork-light-lane.py).
@@ -15,7 +15,7 @@ name: Fork checks
 #   These events must not skip by the author alone: the queue reads a check's newest run, so a skipped run after a
 #   collaborator's push (a red check) would clear that red.
 # - Known gap (#2215): light asks only who pushed the HEAD commit. A collaborator's commit with the owner's or a bot's
-#   push on top is light too, and nothing checks it before the merge; Fork tests full finds it on main afterwards.
+#   push on top also takes the light lane.
 # Any other pull request is checked here on every event, over its own commits. "No database schema changes" is a
 # required check of the queue (.github/fork-pr-queue.json; a skip counts as passed), and fork-tests.yml's
 # fork_ci_result requires it too off the light lane (fork-checks-ran.py). A pull request from another fork gets
@@ -308,7 +308,7 @@ jobs:
           DEFAULT_SHA: ${{ github.sha }}
           BASE_SHA: ${{ steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
-          # The list, separated by spaces. To guard one more file, add its path here.
+          # The one UPSTREAM_FILES line also supplies the light lane. Separate paths with spaces.
           UPSTREAM_FILES: apps/server/src/orchestration-v2/Orchestrator.ts apps/server/src/provider/agentContextBudget.json
         run: node .github/scripts/fork-upstream-files-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"
 
