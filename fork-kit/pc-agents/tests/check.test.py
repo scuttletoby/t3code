@@ -581,13 +581,14 @@ class Unit(Case):
 
 class GiveWay(Case):
     """giveWay: T3's unit is capped while the PC's people use it (fork-kit/pc-in-use), with a faked reporter."""
-    CPU = '/sys/fs/cgroup/system.slice/%s/cpu.max'
+    CPU = '/sys/fs/cgroup/%s/cpu.max'
 
     def setUp(self):
         super().setUp()
         self.machine({**CONFIG, 'giveWay': {'cpuQuota': '50%'}})
         self.walled()
-        self.units = (k.UNIT, k.AS_AGENT + '-7.service')
+        # T3, and an as-agent unit that an older kit started before the update
+        self.units = (k.SLICE + '/' + k.UNIT, 'system.slice/' + k.AS_AGENT + '-7.service')
         for unit in self.units:
             self.write(self.CPU % unit, '400000 100000\n')
 
@@ -617,17 +618,24 @@ class GiveWay(Case):
         self.assertEqual([x for x in self.log() if x.startswith(('stop', 'restart'))], [])
         self.assertEqual(self.check()[0], 0)                 # the walls still hold: no drop-in, the unit is the kit's
 
-    def test_the_two_minute_check_caps_when_nobody_reports_and_undoes_it_when_turned_off(self):
-        self.check('--enforce')                              # no reporter yet, or T3 started since: unknown
+    def test_no_cap_and_a_word_of_it_while_no_reporter_ever_connected(self):
+        self.write(self.CPU % self.units[0], '50000 100000\n')         # an older kit capped it then
+        self.assertIn('no reporter has connected', self.check('--enforce')[1])
+        self.assertEqual(self.caps(), ['400000'] * 2)
+
+    def test_the_two_minute_check_caps_a_t3_started_since_and_undoes_it_when_turned_off(self):
+        self.report('in use')                                # and its connection ends: unknown
+        for unit in self.units:
+            self.write(self.CPU % unit, '400000 100000\n')
+        self.check('--enforce')
         self.assertEqual(self.caps(), ['50000'] * 2)
-        self.report('in use')
         self.machine(CONFIG)
         self.check('--enforce')
         self.assertEqual(self.caps(), ['400000'] * 2)
         self.assertFalse(os.path.exists(self.path(k.IN_USE)))
-        self.write(self.CPU % k.UNIT, '123 100000\n')       # off: the kit touches no cap
+        self.write(self.CPU % self.units[0], 'max 100000\n')   # another distro's systemd took CPUQuota away
         self.check('--enforce')
-        self.assertEqual(self.caps()[0], '123')
+        self.assertEqual(self.caps()[0], '400000')
         self.assertEqual(self.call(cli.main, ['give-way'])[0], 1)
 
     def test_a_cap_that_is_no_cap_is_refused(self):

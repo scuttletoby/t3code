@@ -121,7 +121,18 @@ $parents = [System.Collections.Generic.Dictionary[int, int]]::new(); $names = [S
 foreach ($x in @(@(1, 0, 'explorer', 1), @(10, 1, 't3 code', 5), @(11, 10, 't3 code', 6), @(12, 10, 'bash', 7), @(13, 12, 'java', 8), @(20, 1, 'bash', 9), @(30, 12, 'old', 2))) { $parents[$x[0]] = $x[1]; $names[$x[0]] = $x[2] }
 $started = [Func[int, long]] { param($p) @{ 1 = 1; 10 = 5; 11 = 6; 12 = 7; 13 = 8; 20 = 9; 30 = 2 }[$p] }
 $out.below = @([PcInUse]::Below($parents, $names, $c.Slow, $started) | Sort-Object)
+$env:PATH = "$($args[1]):$env:PATH"
+$out.distros = @('0', '1' | ForEach-Object { $env:WSL_UTF8 = $_; "$([PcInUse]::NotRunning('Agents'))|$([PcInUse]::NotRunning('gone'))" })
+$env:FAILS = '1'; $out.listFails = [PcInUse]::NotRunning('gone')
 $out | ConvertTo-Json -Depth 4
+'''
+
+# wsl.exe's own lines: UTF-16, or UTF-8 when the user's environment has WSL_UTF8=1.
+WSL = r'''#!/bin/sh
+[ "$*" = '--list --running --quiet' ] || exit 9
+[ -z "$FAILS" ] || exit 255
+if [ "$WSL_UTF8" = 1 ]; then printf 'other\r\nagents\r\n'
+else printf 'o\0t\0h\0e\0r\0\r\0\n\0a\0g\0e\0n\0t\0s\0\r\0\n\0'; fi
 '''
 
 
@@ -183,7 +194,11 @@ def pwsh(text, *args):
 class Reporter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.got = pwsh(RULES, SOURCE)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'wsl.exe'), 'w') as f:
+                f.write(WSL)
+            os.chmod(os.path.join(d, 'wsl.exe'), 0o755)
+            cls.got = pwsh(RULES, SOURCE, d)
 
     def test_the_rules_as_windows_compiler_takes_them(self):
         got = self.got
@@ -199,6 +214,10 @@ class Reporter(unittest.TestCase):
         self.assertTrue(ssh[0] == 'ssh.exe' and 'BatchMode=yes' in ssh[1] and ssh[1].endswith(' -p 2222 me@host'))
         self.assertEqual(got['refused'], ['refused'] * 4)
         self.assertEqual(got['below'], [12, 13])          # never T3 itself, its window, or another program's
+
+    def test_a_running_distro_is_found_whatever_wsl_utf8_says_and_a_missing_one_has_a_reason(self):
+        self.assertEqual(self.got['distros'], ['|the distro is not one of the 2 that run for this Windows user'] * 2)
+        self.assertEqual(self.got['listFails'], 'listing the distros ended with code 255')
 
     def test_the_log_says_when_the_last_one_was_killed_and_has_a_limit(self):
         self.assertEqual(self.got['log'], ['start, version v1', 'end: sign-out', 'start, version v2',

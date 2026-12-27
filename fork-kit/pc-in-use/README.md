@@ -156,8 +156,22 @@ restart-on-failure is not used: it stops after a number of tries.
 
 `%LOCALAPPDATA%\pc-in-use\pc-in-use.log` (UTC) has each start with the version (the first 8 digits of the SHA-256 of
 `PcInUse.cs`), each normal end with its reason (sign-out, shutdown, setup, an error), and each connection that is up or
-lost, by number. It never has a program name, window title or address. At 64 KB it becomes `pc-in-use.old.log`, over the
+lost, by number, with the reason. It never has a program name, window title, distro name or address. At 64 KB it becomes `pc-in-use.old.log`, over the
 one before. After a kill or a power cut the next start says `the last one did not end normally`.
+
+### When WSL is not capped
+
+Look for the `(wsl)` connection in the log. Each reason is written once, until it changes; the next try comes after 15
+seconds to 2 minutes.
+
+| The log says                                                    | Meaning                                                                                                                    |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| no line with `(wsl)` since the last `start`                     | the reporter read `config.txt` before the `wsl` line was in it: run setup again                                            |
+| `the distro is not one of the N that run for this Windows user` | it is off, its name is another one, or it belongs to another Windows account: `wsl --list --running` as this user          |
+| `wsl.exe did not list the distros in 5 s`, `listing ... code N` | WSL itself does not answer                                                                                                 |
+| `its command did not start, Windows error N`                    | Windows did not start `wsl.exe`                                                                                            |
+| `its command ended with code N`                                 | 1: `giveWay` is off in the distro's machine file; 2: that file is wrong; others: run the command of the `wsl` line by hand |
+| `up`                                                            | `pc-agents give-way` runs: go on in the distro, with `journalctl -u pc-agents-walls`                                       |
 
 ### Exceptions
 
@@ -191,8 +205,9 @@ use `lockedfree off` to restore the default.
    `lockedfree on`. Repeat with a paused game and expect `in use`. Unlock with a full-screen window and check
    the next reading. Sign out, stop the reporter or disconnect the network and expect `unknown` within a minute.
 4. Frame times and Task Manager with a game running: no visible difference, no lost focus.
-5. In the agents' distro, `cat /sys/fs/cgroup/system.slice/t3code-agents.service/cpu.max` drops with a game and comes
-   back; `pc-agents check` still passes.
+5. In the agents' distro, `cat /sys/fs/cgroup/pcagents.slice/t3code-agents.service/cpu.max` drops with a game and comes
+   back; `pc-agents check` still passes. Start another distro (`wsl -d <other> true`): the file is still there, with
+   the same number.
 6. A build below the Windows T3 shows priority Low in Task Manager while a game runs, Normal 2 minutes after.
 7. `wsl --terminate` the distro: the reporter does not start it again.
 8. The task, in PowerShell without administrator rights, with no game open:
@@ -231,6 +246,8 @@ use `lockedfree off` to restore the default.
   reporters omit `why`. Missing or unfamiliar rule names leave the state unchanged. Older receivers ignore the extra
   field. Update the shared reader on both the receiver and the filler to see the rule in status. A delayed line from a
   stalled link counts as `unknown`.
+- **Never installed, or it cannot connect:** without a record in the distro there is no cap (`pc-agents`), while a
+  slot filler or runner that has no record reads `unknown`.
 - **Turned off:** without `inUse` the filler asks nothing. Without `giveWay` the next walls check gives T3 its own CPU
   share back.
 

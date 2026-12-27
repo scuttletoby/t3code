@@ -331,7 +331,8 @@ class OldMachineFile(Case):
 # #1047 changed it on purpose by the exit 130 lines alone (setup.test.py EXIT_130): without them, OLD_LINUX_UNIT_SHA.
 # #2132 changed it on purpose by fake_distro.OWN_NETNS alone: without them, BEFORE_NETNS_LINUX_SHA.
 # The T3CODE_LAN fix changed it on purpose by fake_distro.HOST_BIND alone: without them, BEFORE_HOST_BIND_LINUX_SHA.
-LINUX_UNIT_SHA = '5a34eafdd92b79a4bb0c66f035b1047f2ef6c3f685f6aa653f7da7d31ea79f51'
+# #2856 changed it on purpose by fake_distro.OWN_SLICE alone (undone together with HOST_BIND).
+LINUX_UNIT_SHA = '30141c6b5cf78d2efe84d8221c646ae7bd53957022d180a5097492de03dd099b'
 BEFORE_HOST_BIND_LINUX_SHA = '64590597ace012e085977d75800fcfae241c23d835ff3e1f96b78306f44dfb40'
 BEFORE_NETNS_LINUX_SHA = '537093869000c3344819ea49606b0dbc36c28e8ebc4553d6ed4d4318ffb790f3'
 OLD_LINUX_UNIT_SHA = '6cb2a94d01fbb9b59c0b4c614c297a18591e6b236e4e8ee74a9f27e821519141'
