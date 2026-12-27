@@ -415,9 +415,10 @@ hash matches. Stop if your computer reports malware or damage, or your administr
   [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
   may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
 - **Mac with Apple silicon** — Choose `-arm64.dmg`. Check with `shasum -a 256 filename.dmg`.
-  Open the disk image, drag the app to Applications and open it there. The fork uses its own
+  Open the disk image, drag **T3 Code (Beta)** to Applications and open it there. The fork uses its own
   signature. If Apple can't verify the developer, try opening it once, then use
-  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445).
+  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445)
+  and confirm **Open**.
 - **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
   then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
   for updates.
@@ -457,6 +458,29 @@ same release. From its folder, run `./t3 serve` on Linux or `.\t3.exe serve` in 
 Use `--base-dir` with a separate absolute folder for an isolated server. Keep pairing details private.
 If Linux warns that browser previews are blocked, see [browser setup](../user/remote-access.md).
 For a machine that already runs a boot service, use the [switch and rollback guide](go-live.md).
+
+### Reach a server from other devices
+
+You can pair directly without a T3 Connect account. The fork's Mac build may have no T3 Connect
+sign-in. Keep the host awake and set up your provider on the machine that runs the agents.
+
+1. On a **trusted private network**, run `./t3 serve --lan` on Linux or `.\t3.exe serve --lan`
+   on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
+   behind a firewall and don't forward its port from the internet.
+2. In a second terminal in that folder, run `./t3 pair` or `.\t3.exe pair`. In the Mac app, choose
+   **Settings → Environments → Add environment → Remote link** and use the server's reachable
+   private address and pairing code. Use a fresh code for each device. The default code gives
+   broad access, including terminal and file access, and expires in five minutes.
+3. For an [unattended host](../user/background-service.md#platform-support), stop the foreground
+   server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
+   systemd user services and lingering to stay up after logout. Windows uses Task Scheduler and
+   needs a signed-in user. Lock the session instead of signing out. Windows Server editions
+   haven't been verified here.
+
+Pairing lets **you** use the server's projects and threads. Only if **agents** on one machine
+should reach another, use [Settings → Environments → Linked environments → Link](../user/remote-access.md#link-another-environment)
+on the source machine. Start with read-only access. Links are one-way unless you also link back.
+Each machine keeps its own data folder and provider logins.
 
 **From source.** Same as upstream's [development setup](../operations/00_development.md#first-checkout),
 with this repository:
