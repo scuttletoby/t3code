@@ -592,6 +592,8 @@ class GitFolders(GuardCase):
         self.git(self.origin(), 'branch', '-q', '-D', 'side')
         self.assertEqual(self.git(repo, 'rev-parse', 'origin/side'), lost)
         self.refused(d, 'git: unpushed commits', lost[:10])
+        self.github_commits(lost)
+        self.allowed(d)
 
     def test_a_remote_on_this_machine_does_not_count(self):
         src = self.mkdir('tmp', 'job-1', 'src')
@@ -833,6 +835,18 @@ class GitFolders(GuardCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def earlier_ctime(self, folder):
+        # On coarse filesystems both renames can land in one tick. Give the first read an older ctime.
+        real = os.stat
+
+        def earlier(path, *args, **kw):
+            st = real(path, *args, **kw)
+            if path != folder:
+                return st
+            return os.stat_result(st, dict(st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns - 10**10))
+
+        return mock.patch.object(self.c.facts.os, 'stat', earlier)
+
     def test_the_folders_beside_are_read_once_a_run(self):
         """#1736 review: about 60k entries in /tmp, read again for each of about 730 orphaned worktrees and again
         before each delete, took minutes. Each entry beside the gone repository is read once a run."""
@@ -861,7 +875,8 @@ class GitFolders(GuardCase):
         self.settle()
         cfg = self.tmp_cfg({'agent-*': 7})
         facts = self.facts(cfg)
-        self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
+        with self.earlier_ctime(os.path.dirname(clone)):
+            self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
         os.rename(self.path('aside'), clone + '-moved')
         self.assertKept(self.c.rules.plan(cfg, facts), tree, 'unknown parent', 'was moved or renamed')
 
@@ -917,7 +932,8 @@ class GitFolders(GuardCase):
         self.settle()
         cfg = self.tmp_cfg({'agent-*': 7})
         facts = self.facts(cfg)
-        self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
+        with self.earlier_ctime(os.path.dirname(clone)):
+            self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
         there = os.stat(os.path.dirname(clone))
         os.rename(self.path('aside'), clone + '-moved')
         os.utime(os.path.dirname(clone), ns=(there.st_atime_ns, there.st_mtime_ns))
@@ -1133,7 +1149,7 @@ MUTATIONS = {
     'another owner': ('guard', 'if owner(st) != uid:', 'if False:', PathSafety, 'test_another_owner'),
     'another owner inside': ('guard', 'if owner(est) != uid:', 'if False:', PathSafety, 'test_another_owner'),
     'credential name': ('guard', 'if matches(name, CREDENTIAL_NAMES):', 'if False:', PathSafety, 'test_credential_looking_names'),
-    'credential name inside': ('guard', 'if names and matches(entry.name, CREDENTIAL_NAMES):', 'if False:',
+    'credential name inside': ('guard', 'protected = sensitive or (names and matches(entry.name, CREDENTIAL_NAMES))', 'protected = False',
                                PathSafety, 'test_credential_looking_names'),
     'only plain files and folders': ('guard', 'if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):', 'if False:',
                                      PathSafety, 'test_only_plain_files_and_folders'),
@@ -1200,10 +1216,10 @@ MUTATIONS = {
                                    'test_another_filesystem_keeps_the_worktree'),
     'orphan: unreadable means keep': ('guard', "return Refusal('could not read', f'{shown}: whether its git folder {gone} is gone ({ex})')",
                                       'doubt = None', GitFolders, 'test_a_folder_it_cannot_search_means_keep'),
-    'git: reflog commits': ('guard', "lonely(where, ['--all', '--reflog'], sorted(", "lonely(where, ['--all'], sorted(",
+    'git: reflog commits': ('facts', "lonely(cwd, ['--all', '--reflog'], has, bare)", "lonely(cwd, ['--all'], has, bare)",
                             GitFolders, 'test_a_commit_only_the_reflog_still_has'),
-    'git: a live answer, not tracking refs': ('guard', "lonely(where, ['--all', '--reflog'], sorted(here), bare)",
-                                              "lonely(where, ['--all', '--reflog'], ['--remotes'], bare)",
+    'git: a live answer, not tracking refs': ('guard', "sorted(here)",
+                                              "['--remotes']",
                                               GitFolders, 'test_a_commit_only_a_stale_tracking_ref_names'),
     'git: a remote on this machine': ('guard', 'if not all(elsewhere(url) for url in remote_urls(where, name, bare)):', 'if False:',
                                       GitFolders, 'test_a_remote_on_this_machine_does_not_count'),

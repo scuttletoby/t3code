@@ -70,6 +70,13 @@ if state.get('fail'):
 if 'raw' in state:
     sys.stdout.write(state['raw'])
     sys.exit(0)
+if sys.argv[1] == 'api':
+    oid = sys.argv[-1].split('/')[-1]
+    if oid in state.get('commits', []):
+        print(json.dumps(dict(sha=oid)))
+        sys.exit(0)
+    print(json.dumps(dict(status='404')))
+    sys.exit(1)
 which = sys.argv[sys.argv.index('--state') + 1]
 print(json.dumps(state[which]))
 '''
@@ -204,6 +211,10 @@ class Case(unittest.TestCase):
             del os.environ[name]
         self.section = {'logFile': self.path('state', 'cleaner.log'), 'daily': {'outDir': self.path('state', 'daily')}}
         self.merged, self.closed, self.open = [], [], []
+        exe, self.commit_state = self.stub('gh-commits', STUB_GH, {})
+        api = mock.patch.object(self.c.facts, 'GH', exe)
+        api.start()
+        self.addCleanup(api.stop)
         self.busy, self.unit_names, self.locks, self.texts = set(), set(), set(), []
         self.words, self.transcript_times = set(), {}     # process environments' words; {session id: time}
         self.mount_points = {'/'}
@@ -388,6 +399,10 @@ class Case(unittest.TestCase):
         self.git(clone, 'worktree', 'add', '-q', '-b', branch or name, path)
         return path
 
+    def installed_packages(self, tree):
+        self.file(os.path.join(tree, 'node_modules', 'js-tokens', 'index.js'))
+        self.file(os.path.join(tree, 'node_modules', '.pnpm', 'js-tokens@4.0.0', 'package.json'), '{}')
+
     def commit(self, tree, name='work.txt', text=None):
         self.file(os.path.join(tree, name), text or f'{name} {next(_count)}\n')
         self.git(tree, 'add', '-A')
@@ -433,6 +448,10 @@ class Case(unittest.TestCase):
             f.write(template.format(python=sys.executable, state=state_path))
         os.chmod(exe, 0o755)
         return exe, state_path
+
+    def github_commits(self, *oids, **response):
+        with open(self.commit_state, 'w') as f:
+            json.dump({'commits': oids, **response}, f)
 
     def calls(self, state_path):
         if not os.path.exists(state_path + '.calls'):

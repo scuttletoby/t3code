@@ -17,8 +17,8 @@
   "inputs": [
     {
       "test": "fork-kit/cleaner/**",
-      "reads": ["fork-kit/cleaner/**"],
-      "why": "its own folder (bounded by what the kit_tests job checks out)"
+      "reads": ["fork-kit/cleaner/**", "fork-kit/common/checkout_files.py"],
+      "why": "its own folder and the shared checkout rules"
     }
   ]
 }

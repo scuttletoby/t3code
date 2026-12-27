@@ -64,6 +64,7 @@ class Case(fx.Case):
 class Worktrees(Case):
     def test_a_finished_worktree_is_removed(self):
         tree = self.finished()
+        self.installed_packages(tree)
         cfg = self.repo_cfg()
         item = self.assertDeletes(self.plan(cfg), tree, 'worktrees')
         self.assertEqual(item.kind, 'worktree')
@@ -1325,6 +1326,7 @@ class Clones(Case):
 
     def test_a_finished_clone_is_removed(self):
         clone = self.finished_clone()
+        self.installed_packages(clone)
         cfg = self.repo_cfg()
         item = self.assertDeletes(self.plan(cfg), clone, 'worktrees')
         self.assertEqual(item.kind, 'clone')
@@ -1341,6 +1343,7 @@ class Clones(Case):
         self.push(clone)
         self.pr(clone, 20, state='closed')
         self.git(self.origin(), 'branch', '-q', '-D', 'base-work')
+        self.github_commits(self.head(clone))
         item = self.assertDeletes(self.planned(), clone, 'worktrees')
         self.assertEqual(item.kind, 'clone')
         self.assertIn('#20 closed 2 days ago', item.why)
@@ -1447,7 +1450,9 @@ class Clones(Case):
         self.git(clone, 'checkout', '-q', work)
         self.assertKept(self.planned(), clone, 'commits GitHub does not have', lonely[:10])
         self.merged.append({**self.merged[0], 'number': 30, 'headRefName': 'idea', 'headRefOid': lonely})
-        self.assertDeletes(self.planned(), clone)               # it is a pull request's head: GitHub has it
+        self.assertKept(self.planned(), clone, 'commits GitHub does not have', lonely[:10])
+        self.github_commits(lonely)
+        self.assertDeletes(self.planned(), clone)
 
     def test_a_commit_only_a_reflog_still_has_keeps_the_clone(self):
         clone = self.finished_clone()
@@ -1619,7 +1624,7 @@ MUTATIONS = {
                                      Worktrees, 'test_commits_the_merged_pull_request_does_not_have_keep_it'),
     'a PR head that is not here': ('rules', 'if oid not in here:', 'if False:', Worktrees, 'test_a_pull_request_head_it_cannot_compare_with_keeps_it'),
     'a process inside': ('rules', 'look = guard.examine(cfg, facts, path, kind)', 'look = guard.Look()', Worktrees, 'test_a_process_inside_keeps_it'),
-    'GitHub down': ('rules', "return kind, Refusal('could not read', str(ex)), '', None  # GitHub", 'prs = EMPTY_PRS', Worktrees, 'test_github_down_keeps_everything'),
+    'GitHub down': ('rules', "return kind, Refusal('could not read', str(ex)), '', None  # GitHub", "prs = {'merged': [], 'closed': [], 'open': []}", Worktrees, 'test_github_down_keeps_everything'),
     'git cannot answer': ('rules', "return kind, Refusal('could not read', f'git: {ex}'), '', None  # whose it is", 'return None',
                           Worktrees, 'test_git_that_cannot_answer_keeps_it'),
     'git stops answering half-way': ('rules', "refusal = Refusal('could not read', f'git: {ex}')", 'refusal = None',
@@ -1662,14 +1667,13 @@ MUTATIONS = {
     'clone: a locked worktree whose folder is gone': ('rules', "there.\n        others = [e['worktree'] for e in entries[1:] if e.get('locked') is not None or os.path.lexists",
                                                       "there.\n        others = [e['worktree'] for e in entries[1:] if os.path.lexists",
                                                       Clones, 'test_a_locked_worktree_whose_folder_is_gone_keeps_the_clone'),
-    'clone: a live answer, not tracking refs': ('rules', 'has = sorted(here | facts.present(path, refs.values()))',
-                                                "has = sorted(here | facts.present(path, refs.values())) + ['--remotes']",
+    'clone: a live answer, not tracking refs': ('rules', 'has = sorted(facts.present(path, refs.values()))',
+                                                "has = sorted(facts.present(path, refs.values())) + ['--remotes']",
                                                 Clones, 'test_a_commit_only_a_stale_tracking_ref_names_keeps_the_clone'),
-    'clone: a closed PR head is on GitHub': ('rules', "for row in prs['merged'] + prs['closed'] + prs['open']]",
-                                             "for row in prs['merged'] + prs['open']]", Clones,
+    'clone: a closed PR head is on GitHub': ('facts', 'or not github_commit(github, alone)', 'or True', Clones,
                                              'test_a_closed_pull_request_whose_branch_github_deleted_finishes_the_clone'),
     'clone: tags': ('rules', 'if missing:', 'if False:', Clones, 'test_tags_github_does_not_have_keep_the_clone'),
-    'clone: reflog commits': ('rules', "lonely(path, ['--all', '--reflog'], has)", "lonely(path, ['--all'], has)", Clones, 'test_a_commit_only_a_reflog_still_has_keeps_the_clone'),
+    'clone: reflog commits': ('facts', "lonely(cwd, ['--all', '--reflog'], has, bare)", "lonely(cwd, ['--all'], has, bare)", Clones, 'test_a_commit_only_a_reflog_still_has_keeps_the_clone'),
     'delete: a worktree still the one the last check judged': ('rules', 'if item.look is None or (st.st_dev, st.st_ino) != item.look.ident:',
                                                                 'if False:', Worktrees, 'test_a_worktree_swapped_after_the_last_check_is_never_followed'),
     'delete: a clone still the one the last check judged': ('rules', 'if (st.st_dev, st.st_ino) != look.ident:  # ident', 'if False:',
