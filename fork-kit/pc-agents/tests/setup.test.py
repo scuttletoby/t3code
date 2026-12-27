@@ -109,6 +109,22 @@ class Setup(Case):
         self.assertFalse([line for line in self.log() if line.startswith('restart')])
         self.assertEqual(len(self.log('install')), 1)   # T3 downloaded once
 
+    def test_vm_memory_settings_are_set_on_every_run_without_a_t3_restart(self):   # wsl.exe timed out (order-7 blocks)
+        self.ready()
+        self.assertEqual(self.read(k.VM_SYSCTL).splitlines()[-2:],
+                         ['vm.watermark_scale_factor = 200', 'vm.compaction_proactiveness = 50'])
+        vm = ('/proc/sys/vm/watermark_scale_factor', '/proc/sys/vm/compaction_proactiveness')
+        self.assertEqual([self.read(p) for p in vm], ['200\n', '50\n'])
+        # a value put back since (another distro's root) and the file gone (a run of a kit without it): set again
+        self.write(vm[0], '10\n')
+        os.unlink(self.path(k.VM_SYSCTL))
+        os.unlink(self.path('/log/systemctl'))
+        code, out = self.setup_run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual([self.read(p) for p in vm], ['200\n', '50\n'])
+        self.assertTrue(os.path.exists(self.path(k.VM_SYSCTL)))
+        self.assertFalse([line for line in self.log() if line.startswith('restart')])
+
     def test_new_release_or_config_restarts_t3(self):
         self.ready()
         os.unlink(self.path('/log/systemctl'))
