@@ -11,7 +11,7 @@ forward), errors (wait, never a tight loop), the API budget, and which runs coun
 authByOwner (AuthByOwner): runs again, one owner's login failing, an old config or an empty map, a bad token file.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
-import contextlib, datetime, http.server, io, json, os, re, shutil, stat, subprocess, sys, tempfile, threading
+import datetime, http.server, io, json, os, re, shutil, stat, subprocess, sys, tempfile, threading
 import unittest
 from unittest import mock
 
@@ -831,6 +831,23 @@ class Transports(Temp):
         self.assertEqual(TokenServer.seen[2][1], f'/repos/{R1}/actions/runs?per_page=30&page=1')
         with self.assertRaises(github.ApiError):
             api.get_json(R1, 'repos/other/repo/actions/runs')
+
+    def test_rest_journal_names_responses_and_cannot_interrupt_the_tick(self):
+        base = self.server()
+        path = f'/repos/{R1}/actions/runs'
+        TokenServer.answers = {('GET', path): (200, {'x-ratelimit-remaining': '4000'}, {})}
+        api = github.TokenApi('private', base=base)
+        with mock.patch.dict(os.environ, JOURNAL_STREAM='service'), mock.patch.object(github, 'socket') as sockets:
+            send = sockets.socket.return_value.__enter__.return_value.sendto
+            self.assertEqual(api._call('GET', path), {})
+            with self.assertRaises(github.ApiError):
+                api._call('GET', path + '/other')
+            rows = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list]
+            self.assertEqual([r['status'] for r in rows], [200, 404])
+            self.assertEqual(rows[0]['remaining'], 4000)
+            self.assertNotIn('private', str(rows))
+            send.side_effect = OSError('offline')
+            self.assertEqual(api._call('GET', path), {})
 
     def test_token_api_reads_a_rate_limit(self):
         base = self.server()
