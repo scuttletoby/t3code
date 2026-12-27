@@ -29,7 +29,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
-import * as McpHttpServer from "../../McpHttpServer.ts";
+import * as ForkToolsTestkit from "./forkTools.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import { ORPHAN_PAGES, REMOTE_READ_TIMEOUT } from "./taskList.ts";
@@ -266,10 +266,7 @@ const toolsLayer = (world: World) => {
                   })) as never,
     }),
   ).pipe(Layer.provideMerge(NodeServices.layer));
-  return McpHttpServer.layerForkTools.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(services),
-  );
+  return ForkToolsTestkit.layer.pipe(Layer.provideMerge(services));
 };
 
 const callTaskList = (args: Record<string, unknown>) =>

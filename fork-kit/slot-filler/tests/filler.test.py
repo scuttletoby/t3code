@@ -384,13 +384,13 @@ class Base(unittest.TestCase):
         self.meter('claude-north', 40)
 
     # --- helpers ---
-    def pc_says(self, state, settled=True):
+    def pc_says(self, state, settled=True, **extra):
         """The record `pc-in-use receive` would hold now for the host `desk`, whose two machines the config has."""
         path = os.path.join(self.tmp, 'desk.json')
         r = sf.pc_in_use.Receiver(path)
         if settled:
             r.free_since = r.boot() - 9999
-        r.line(json.dumps({'v': 1, 'state': state, 'up': 1000}))
+        r.line(json.dumps({'v': 1, 'state': state, 'up': 1000, **extra}))
         for m in self.cfg['machines'].values():
             m['host'] = 'desk'
         return path
@@ -620,8 +620,8 @@ class Caps(Base):
     def test_starts_by_priority_until_every_machine_is_full(self):
         for i, p in enumerate((5, 9, 1, 7)):
             self.item(f'w{i}', priority=p, mtime=1000 + i)
-        self.item('l0', kind='lens', priority=0)
-        self.item('l1', kind='lens', priority=0)
+        self.item('l0', kind='lens', priority=0, mtime=1000)
+        self.item('l1', kind='lens', priority=0, mtime=1001)
         self.run_filler()
         starts = [(b['task']['title'], b['task']['target'].get('environmentId')) for b in self.w.api.starts]
         # local: 2 writers (9, 7) + 1 lens; north: 1 writer (5) + 1 lens; the writer with priority 1 waits
@@ -799,8 +799,8 @@ class Caps(Base):
     def test_a_failed_count_holds_writers_but_the_longest_held_still_goes(self):
         # #2438: a count that keeps failing neither holds writers for good nor opens the cap
         self.w.runs_down = True
-        self.item('w1')
-        self.item('w2')
+        self.item('w1', mtime=1000)
+        self.item('w2', mtime=1001)
         self.run_filler()
         self.busy(29)
         self.run_filler()
@@ -1143,6 +1143,105 @@ class Usage(Base):
         }] * 4)
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['codex-item'])
+
+    def codex_cache(self, home, instance, used, age_min=5, workspace='ws-1', email='dev@example.com', **limits):
+        """One machine's T3 cache file of a Codex instance, below `home`/caches."""
+        checked = (NOW - datetime.timedelta(minutes=age_min)).isoformat()
+        week = {'id': 'primary', 'kind': 'weekly', 'label': 'Weekly', 'usedPercent': used,
+                'windowDurationMins': 10080, 'resetsAt': '2026-11-27T12:00:00Z'}
+        self.write(f'{home}/caches/{instance}.json', json.dumps({
+            'driver': 'codex', 'auth': {'status': 'authenticated', 'email': email, 'workspaceId': workspace},
+            'usageLimits': {'checkedAt': checked, 'windows': [week], **limits}}))
+
+    def codex_reader(self, home, *drop):
+        """The reader command of the machine at `home`; `drop`: answer keys an older copy does not send."""
+        wrap = self.write('old-reader.py', (
+            'import json, subprocess, sys\n'
+            'out = json.loads(subprocess.run(sys.argv[2:], input=sys.stdin.read(), capture_output=True, text=True,'
+            ' check=True).stdout)\n'
+            'print(json.dumps({k: v for k, v in out.items() if k not in sys.argv[1].split(",")}))\n'))
+        reader = [sys.executable, '-I', '-B', sf.t3_codex_usage.__file__, '--t3-home', os.path.join(self.tmp, home)]
+        return [sys.executable, '-I', wrap, ','.join(drop), *reader] if drop else reader
+
+    def shared_usage(self, **readers):
+        """What one pass answers for `codex` on this machine (None) and on each machine in `readers`."""
+        cfg = {**self.cfg['usage'], 'remoteCodexUsage': readers}
+        shared = sf.t3_codex_usage.SharedUsage()
+        return {env: shared.problem(cfg, env, 'codex', NOW) for env in (None, *readers)}
+
+    def test_the_newest_reading_of_a_codex_account_decides_on_every_machine(self):
+        """An early reset is seen first by the machine that reads the account; the others hold an old 97%."""
+        self.codex_cache('.', 'codex', 97, age_min=60)
+        self.codex_cache('north', 'codex_other_name', 1, age_min=2, email=' Dev@Example.com')
+        self.codex_cache('north', 'codex', 97, age_min=80)
+        north = self.codex_reader('north')
+        self.assertEqual(self.shared_usage(north=north), {None: None, 'north': None})
+        self.codex_cache('north', 'codex_other_name', 98, age_min=2)     # and a newer full reading holds them all
+        self.codex_cache('.', 'codex', 1, age_min=60)
+        full = 'codex is full (Weekly 98%)'
+        self.assertEqual(self.shared_usage(north=north), {None: full, 'north': full})
+        self.assertEqual(self.shared_usage(north=north), {None: full, 'north': full})   # runs again: the same
+
+    def test_the_filler_starts_codex_where_only_the_machines_old_reading_is_full(self):
+        self.codex_cache('.', 'codex', 1, age_min=2)
+        self.codex_cache('north', 'codex', 97, age_min=60)
+        self.cfg['usage']['remoteCodexUsage'] = {'env-north': self.codex_reader('north')}
+        self.cfg['machines']['north']['providers'] = {'codex': 'codex'}
+        self.item('codex-item', machines=['north'], provider='codex', model='test-model')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['codex-item'])
+
+    def test_codex_readings_not_shown_to_be_one_account_stay_per_machine(self):
+        self.codex_cache('.', 'codex', 97, age_min=60)
+        for label, login in (('another workspace', {'workspace': 'ws-2'}), ('no workspace', {'workspace': None}),
+                             ('another email', {'email': 'ops@example.com'}), ('no email', {'email': None})):
+            with self.subTest(label):
+                self.codex_cache('north', 'codex', 1, age_min=2, **login)
+                self.assertEqual(self.shared_usage(north=self.codex_reader('north')),
+                                 {None: 'codex is full (Weekly 97%)', 'north': None})
+
+    def test_an_unusable_codex_reading_holds_its_machine_and_decides_for_no_other(self):
+        north = self.codex_reader('north')
+        for label, limits, why in (
+                ('future', {'checkedAt': '2026-11-21T12:10:00Z'}, 'ahead of clock'),
+                ('no windows', {'windows': []}, 'no usage reading'),
+                ('corrupt', {'windows': [{'id': 'primary', 'usedPercent': '1'}]}, 'corrupt usage reading'),
+                ('failed probe', {'windows': [], 'unavailable': {'reason': 'probeFailed'}}, 'no usage reading')):
+            with self.subTest(label):
+                self.codex_cache('.', 'codex', 97, age_min=60)
+                self.codex_cache('north', 'codex', 1, age_min=2, **limits)
+                got = self.shared_usage(north=north)
+                self.assertEqual(got[None], 'codex is full (Weekly 97%)')
+                self.assertIn(why, got['north'])
+                self.codex_cache('.', 'codex', 1, age_min=2)             # another machine's good one lifts no hold
+                self.assertIn(why, self.shared_usage(north=north)['north'])
+        for label, text in (('half-written', '{"driver": "codex", "usageLi'), ('empty', ''), ('missing', None)):
+            with self.subTest(label):
+                path = self.write('north/caches/codex.json', text or '')
+                if text is None:
+                    os.remove(path)
+                got = self.shared_usage(north=north)
+                self.assertEqual((got[None], got['north']), (None, 'no usage reading for codex'))
+
+    def test_a_codex_reader_of_another_version_keeps_the_per_machine_answer(self):
+        self.codex_cache('.', 'codex', 1, age_min=2)
+        self.codex_cache('north', 'codex', 97, age_min=60)
+        full = 'codex is full (Weekly 97%)'
+        self.assertEqual(self.shared_usage(north=self.codex_reader('north', 'readings')), {None: None, 'north': full})
+        # an old filler reads only `hold` of a new reader's answer
+        self.assertEqual(sf.t3_codex_usage.usage_problem({'remoteCodexUsage': {'north': self.codex_reader('north')}},
+                                                         'north', 'codex', NOW), full)
+
+    def test_a_machine_that_does_not_answer_is_asked_once_and_changes_no_other_answer(self):
+        self.codex_cache('.', 'codex', 1, age_min=2)
+        self.codex_cache('.', 'codex_b', 2, age_min=2)
+        asked = os.path.join(self.tmp, 'asked')
+        down = self.write('down.py', 'import sys\nopen(sys.argv[1], "a").write("x")\nsys.exit(255)\n')
+        cfg = {**self.cfg['usage'], 'remoteCodexUsage': {'down': [sys.executable, '-I', down, asked]}}
+        shared = sf.t3_codex_usage.SharedUsage()
+        self.assertEqual([shared.problem(cfg, None, i, NOW) for i in ('codex', 'codex_b')], [None, None])
+        with open(asked) as f:
+            self.assertEqual(f.read(), 'x')
 
     def test_full_or_old_meters_skip_the_machine(self):
         self.meter('claudeAgent', 95)
@@ -1943,9 +2042,9 @@ class PickTime(Base):
         self.w.prs[8] = green()
         self.w.api.live = [{'taskId': 'x1', 'status': 'running', 'live': True, 'environmentId': None,
                             'title': 'Fix review findings on #7'}]
-        self.item('care-7', pr=7, head=HEAD)
+        self.item('care-7', pr=7, head=HEAD, mtime=NOW.timestamp() - 1)
         self.item('care-8', pr=8, head=HEAD, priority=1)
-        self.item('rebase-8', pr=8, head=HEAD)    # care-8 may have started in this run: not two writers on #8
+        self.item('rebase-8', pr=8, head=HEAD, mtime=NOW.timestamp())    # care-8 may have started in this run
         self.w.api.refuse_next = [('orchestration_error', 'local did not answer.')]   # no clear answer for care-8
         self.run_filler()
         self.assertTrue(any('no clear answer for care-8' in l for l in self.log_lines()))
@@ -2807,8 +2906,8 @@ class Quiet(Base):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.cfg['machines']['local']['maxAgents'] = 1
         self.w.prs[7] = {'state': 'OPEN', 'headRefOid': HEAD, 'checks': []}
-        self.item('w1')
-        self.item('w2')
+        self.item('w1', mtime=1000)
+        self.item('w2', mtime=1001)
         self.item('w3', readyWhen={'type': 'pr-green', 'pr': 7})
         self.write('queue/bad.json', '{')
         self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
@@ -3657,8 +3756,8 @@ class ItemCapacity(Base):
         self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
         self.w.capacity[('cap',)] = (0, 'available=1500MB swapfree=1100MB\nOK\n')
         self.item('big', capacityMb=3072, priority=2)
-        self.item('l1', kind='lens', priority=1)
-        self.item('l2', kind='lens', priority=1)
+        self.item('l1', kind='lens', priority=1, mtime=1000)
+        self.item('l2', kind='lens', priority=1, mtime=1001)
         self.item('w9', capacityMb=1536)                          # 1536 < 3072: asked as before, and starts
         with self.frees_after(4, ('cap', '3072')):                # big, l1 and its look at 3072, l2
             self.run_filler()
@@ -3746,8 +3845,8 @@ class ItemCapacity(Base):
     def test_a_smaller_capacity_mb_never_lowers_the_rule_number(self):
         self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
         self.w.capacity[('cap',)] = (1, 'available=600MB swapfree=1100MB\nNOT OK\n')
-        self.item('w1', capacityMb=256)
-        self.item('l1', kind='lens', capacityMb=512)
+        self.item('w1', capacityMb=256, mtime=1000)
+        self.item('l1', kind='lens', capacityMb=512, mtime=1001)
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])                   # the rule's 1536 and 1024 are the floor
         self.assertIn(['cap', '1536'], self.w.ran)
@@ -5627,10 +5726,10 @@ class AnyMachine(Base):
         self.assertNotIn(self.rules, task['task'])
 
     def test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can(self):
-        self.item('w1', machines=['north', 'local'])
+        self.item('w1', machines=['north', 'local'], mtime=1000)
         with open(os.path.join(self.tmp, 'briefs', 'w1.md'), 'w') as fh:
             fh.write(f'Read {self.rules}, then go.\n')
-        self.item('w2', machines=['north'])
+        self.item('w2', machines=['north'], mtime=1001)
         with open(os.path.join(self.tmp, 'briefs', 'w2.md'), 'w') as fh:   # no file here: fine there
             fh.write(f'Clone into {self.tmp}/work/<name>, see https://example.com/a/b and /no/such/file.md.\n')
         self.run_filler()
@@ -7642,6 +7741,10 @@ MUTATIONS = {
     'the readyWhen refusal names pr-red': (
         '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',
         'FixRed.test_the_ready_when_refusal_names_pr_red'),
+    'the newest reading of a Codex account decides': (
+        'self.shared_codex_usage.problem(u, env, account, self.w.now())',
+        't3_codex_usage.usage_problem(u, env, account, self.w.now())',
+        'Usage.test_the_filler_starts_codex_where_only_the_machines_old_reading_is_full'),
 }
 
 
@@ -7669,7 +7772,7 @@ class Memory(Base):
 
     def test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start(self):
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # writer 1536 MB, 1024 MB kept free: local 8000 MB, north 6000 MB, each start pending on its machine
         self.assertEqual([self.machine_of(f'w{i}') for i in range(1, 8)],
@@ -7685,7 +7788,7 @@ class Memory(Base):
             m['host'] = 'desk'
         self.w.api.mem['env-north']['availableMb'] = 8000     # both read the one computer's memory
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1', 'w2', 'w3', 'w4'])      # (8000 - 1024) / 1536, not twice that
         self.assertTrue(any('waiting w5' in l and 'local low on memory' in l and 'north low on memory' in l
@@ -7700,10 +7803,17 @@ class Memory(Base):
         self.item('w1')
         self.item('w2', priority=-1)
         for i in (1, 2):
-            self.item(f'o{i}', kind='other', priority=-2)
+            self.item(f'o{i}', kind='other', priority=-2, mtime=1000 + i)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['o1', 'r0', 'w1'])            # 3 agents there, 1 of them a writer
         self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
+
+    def test_status_shows_which_rule_holds_the_host(self):
+        path = self.pc_says('in use', why='GameWindow')
+        self.cfg['hosts'] = {'desk': {'inUse': {'file': path}}}
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('host desk in use (GameWindow)', out.getvalue())
 
     def test_a_pc_in_use_takes_no_writer_on_any_of_its_machines_and_light_agents_only_by_its_config(self):
         path = self.pc_says('in use')
@@ -7785,7 +7895,7 @@ class Memory(Base):
         self.w.learned = {'writer': 2048}
         self.w.api.mem['env-north']['learnedCostMb'] = {'agent-writer': 2400}
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # local: 8000 - 1024 kept free fits 3 x 2048 (its kit); north: 6000 - 1024 fits 2 x 2400 (its reading),
         # its first start pending at 2400 too, not at the cold 1536
@@ -7890,7 +8000,7 @@ class Memory(Base):
     def test_a_local_reading_that_fails_skips_only_this_machine_for_the_pass(self):
         self.w.local_memory = OSError('/proc/meminfo: no such file')
         for i in range(1, 5):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         self.assertEqual([self.machine_of(i) for i in self.started_ids()], ['north'] * 3)
         self.assertTrue(any('waiting w4: no machine has room (local memory unreadable' in l for l in self.log_lines()))
@@ -7962,7 +8072,7 @@ class Memory(Base):
             self.w.api.live.append({'taskId': f't-old{i}', 'status': 'running', 'live': True,
                                     'environmentId': None})
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # 8000 MB available, 4 x 1536 MB still to come, 1024 MB kept free: no room for a fifth writer
         new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
@@ -8015,7 +8125,7 @@ class Memory(Base):
             old.append({'taskId': f't-old{i}', 'status': 'running', 'live': True, 'environmentId': None})
         self.w.api.others = {'old-parent': old}
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # the same as under the current parent: 8000 MB, 4 x 1536 MB still to come, 1024 MB kept free
         new = lambda: [i for i in self.started_ids() if not i.startswith('old')]

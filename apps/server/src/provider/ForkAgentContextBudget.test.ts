@@ -14,7 +14,8 @@ import { McpServer } from "effect/ai";
 import { bytesInRuntime } from "../fork/forkAgentWorkflowBudget.ts";
 import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
-import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as ForkToolsTestkit from "../mcp/toolkits/waits/forkTools.testkit.ts";
+import { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
@@ -51,10 +52,7 @@ const toolHandlerServices = Layer.mergeAll(
 
 const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
-const layerForkTools = McpHttpServer.layerForkTools.pipe(
-  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provide(toolHandlerServices),
-);
+const layerForkTools = ForkToolsTestkit.layer.pipe(Layer.provide(toolHandlerServices));
 
 it.effect("fork tool context matches the fork's committed budget", () =>
   Effect.gen(function* () {
@@ -78,15 +76,17 @@ it.effect("fork tool context matches the fork's committed budget", () =>
     // the T3 tool rule leaves them out of tools/list (hostToolsVisibility.ts), so they are counted apart.
     const host = mcp.tools.filter(({ tool }) => HOST_READ_TOOLS.has(tool.name));
     expect(host.map(({ tool }) => tool.name).toSorted()).toEqual([...HOST_READ_TOOLS].toSorted());
-    // Codex's update barrier hook is never listed (mcpT3ToolRule.ts), so no model sees it.
+    // The safe-point hook and the peer-only receiver are never listed to models.
     expect(mcp.tools.some(({ tool }) => tool.name === CODEX_SAFE_POINT_TOOL)).toBe(true);
+    expect(mcp.tools.some(({ tool }) => tool.name === "t3_thread_receive_attachments")).toBe(true);
     const measured = {
       mcpToolListJsonBytes: bytesOf(
         mcp.tools.filter(
           ({ tool }) =>
             !LANE_TOOLS.has(tool.name) &&
             !HOST_READ_TOOLS.has(tool.name) &&
-            tool.name !== CODEX_SAFE_POINT_TOOL,
+            tool.name !== CODEX_SAFE_POINT_TOOL &&
+            tool.name !== "t3_thread_receive_attachments",
         ),
       ),
       laneToolsJsonBytesWhenLanesOn: bytesOf(lanes),
@@ -107,6 +107,7 @@ it.effect("fork tool context matches the fork's committed budget", () =>
 /** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
 const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
   [
+    ...Object.values(AttachmentToolkit.tools),
     ...Object.values(OrchestratorToolkit.tools),
     ...Object.values(ThreadToolkit.tools),
     ...Object.values(ProjectToolkit.tools),

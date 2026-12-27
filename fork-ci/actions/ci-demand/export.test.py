@@ -1,9 +1,9 @@
-"""export.py: the released, verified and accepted rows of the scorecard (#2740). Every case runs the real command
+"""export.py: the released, verified and accepted rows of the scorecard (#2740). The export cases run the command
 over a git repository made in a temporary folder, a fake `gh` on PATH for the release list, and synthetic install,
 smoke and launch records: no network.
 Run: python3 fork-ci/actions/ci-demand/export.test.py
 """
-import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True   # leave no __pycache__ in the action folder
@@ -153,6 +153,99 @@ class Export(unittest.TestCase):
     def calls(self):
         with open(self.log) as f:
             return [json.loads(line) for line in f]
+
+    # --- the history scan ---
+
+    def fake_log(self, script):
+        """Replace only git log with a child writing the same byte stream, including failures Git rarely produces."""
+        start = subprocess.Popen
+
+        def run(args, **kwargs):
+            if args[:4] == ['git', '-C', self.repo, 'log']:
+                self.child = start([sys.executable, '-c', 'import os, sys\n' + script], **kwargs)
+                return self.child
+            return start(args, **kwargs)
+
+        patch = mock.patch.object(subprocess, 'Popen', run)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_excluding_all_history_leaves_no_changes(self):
+        self.commit('first (#1)', t(1))
+        self.git('tag', 'up-1')
+        self.assertEqual(M.History(self.repo, [], re.compile('^up-'), 60).commits, {})
+
+    def test_a_rewritten_tag_changes_the_next_exports_ranges(self):
+        self.history()
+        self.assertEqual(self.run_main()[0], 0, self.err)
+        self.git('tag', '-f', 'v1.1', 'v1.2')
+        self.assertEqual(self.run_main()[0], 0, self.err)
+        self.assertEqual([(r['release'], r['changes']) for r in self.rows('released')], [('1.1', [6, 8, 9])])
+
+    def test_invalid_utf8_is_replaced_without_merging_different_raw_messages(self):
+        self.fake_log(r"""
+for sha, bad in [(b'a', b'\xff'), (b'b', b'\xfe'), (b'c', b'\xff')]:
+    os.write(1, sha + b'\x1f2026-11-02T00:00:00Z\x1ffix (#6)\nFixes' + bad + b' #5\nCloses #7\x1e\n')
+""")
+        with mock.patch.object(M, 'change_of', wraps=M.change_of) as parse:
+            history = M.History(self.repo, [], None, 60)
+        self.assertEqual(parse.call_count, 2)
+        self.assertEqual(history.commits, {s: (6, {7}, M.when(t(2))) for s in 'abc'})
+
+    def test_cr_and_crlf_separate_the_subject_and_issue_lines(self):
+        self.fake_log(r"os.write(1, b'\r\na\x1f2026-11-02T00:00:00Z\x1ffix (#6)\rFixes #7\r\nCloses #8\r\n\x1e')")
+        self.assertEqual(M.History(self.repo, [], None, 60).commits, {'a': (6, {7, 8}, M.when(t(2)))})
+
+    def test_a_record_separator_and_its_newline_can_straddle_reads(self):
+        with mock.patch.object(M, 'LOG_CHUNK', 4):
+            self.assertEqual(list(M.records(io.BytesIO(b'abc\x1e\nlong record\x1e\ntail'))),
+                             [b'abc', b'\nlong record', b'\ntail'])
+
+    def test_a_message_larger_than_the_cache_is_parsed_without_evicting_smaller_ones(self):
+        for day in (1, 2, 3, 4):
+            self.commit('small (#5)' if day % 2 else 'long (#6)', t(day), '' if day % 2 else 'Fixes #7')
+        with mock.patch.object(M, 'MESSAGE_BYTES', 10), mock.patch.object(M, 'change_of', wraps=M.change_of) as parse:
+            history = M.History(self.repo, [], None, 60)
+        self.assertEqual(parse.call_count, 3)
+        self.assertEqual(history.merged(), {5: (M.when(t(1)), {5}), 6: (M.when(t(2)), {6, 7})})
+
+    def test_either_cache_limit_evicts_the_least_recently_used_message(self):
+        # Git reads newest first. Hitting 1 a second time makes 2 the one to evict for 3.
+        for day, pr in enumerate(reversed([1, 2, 1, 3, 1, 2]), 1):
+            self.commit(f'fix (#{pr})', t(day))
+        for limit, value in [('MESSAGE_COUNT', 2), ('MESSAGE_BYTES', 16)]:
+            with self.subTest(limit=limit), mock.patch.object(M, limit, value):
+                with mock.patch.object(M, 'change_of', wraps=M.change_of) as parse:
+                    history = M.History(self.repo, [], None, 60)
+                self.assertEqual(len(history.commits), 6)
+                self.assertEqual([c.args[0] for c in parse.call_args_list], [f'fix (#{n})' for n in (1, 2, 3, 2)])
+
+    def test_git_failing_after_a_commit_keeps_the_previous_export_and_reports_stderr(self):
+        self.history()
+        self.assertEqual(self.run_main()[0], 0, self.err)
+        before = self.rows('released')
+        self.fake_log(r"""
+os.write(1, b'a\x1f2026-11-02T00:00:00Z\x1ffix (#6)\x1e\n')
+os.write(2, b'  fatal: bad\r\n' + b'x' * 100000)
+sys.exit(1)
+""")
+        self.assertEqual(self.run_main(), (2, None))
+        self.assertEqual(self.err, 'export: git log in --git: fatal: bad\\n' + 'x' * 289 + '\n')
+        self.assertEqual(self.rows('released'), before)
+
+    def test_interrupting_the_scan_kills_and_reaps_git(self):
+        self.fake_log(r"""
+os.write(1, b'a\x1f2026-11-02T00:00:00Z\x1ffix (#6)\x1e\n')
+import signal
+signal.alarm(10)
+signal.pause()
+""")
+        with mock.patch.object(M, 'LOG_CHUNK', 1), mock.patch.object(M, 'change_of', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                M.History(self.repo, [], None, 60)
+        self.assertLess(self.child.returncode, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(self.child.pid, os.WNOHANG)
 
     # --- released (S1) ---
 
