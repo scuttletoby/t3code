@@ -40,7 +40,7 @@
                                   object with per-kind "fits" (lib/heavy_facts.py; exit 0 free, 75 busy); --step:
                                   a job of that step, charged its learned peak
   heavy waits [--days N] [--json] [--growth | --tiny] daily waits or trial report
-  heavy -- <command> [args...]    run a command named like one of the words above
+  heavy -- <command> [args...]    run a program named like a heavy command, status or a flag
 
 The command runs with the same folder, environment, stdin, stdout, stderr and open files, and heavy exits with
 its exit code (or dies of the same signal). When the command ends, every process it left in its scope is stopped
@@ -84,7 +84,7 @@ HEAVY_SLICE and HEAVY_GRACE override single values (HEAVY_SYSTEMCTL: another sys
 folder for the memory queue's state, HEAVY_STATE_DIR: another folder for the measured history, HEAVY_DOCKER:
 another docker; all for tests). Standard library only; Linux with systemd and cgroup v2.
 """
-import hashlib, json, math, os, pwd, re, secrets, select, signal, stat, subprocess, sys, time
+import hashlib, json, math, os, pwd, re, secrets, select, shutil, signal, stat, subprocess, sys, time
 
 CONFIG = '/etc/heavy/config.json'
 INSTALLED = '/etc/heavy/installed.tsv'
@@ -1866,7 +1866,6 @@ def sha256_file(path):
 def capacity_on_path():
     """None when the `t3-capacity` found on PATH is this kit's bin/t3-capacity (links resolved), else why not. Only a
     warning: a host may wire the command in itself, but another copy's readings can differ from the kit's."""
-    import shutil
     kit = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'bin', 't3-capacity')
     found = shutil.which('t3-capacity')
     if found is None:
@@ -2078,10 +2077,16 @@ def main(argv):
         if not argv:
             print('usage: heavy <command> [args...]', file=sys.stderr)
             return 2
-    if not argv or argv[:1] in (['-h'], ['--help']):
+    elif not argv or argv[:1] in (['-h'], ['--help']):
         print(__doc__.split('\n\n')[1] if argv else 'usage: heavy <command> [args...]',
               file=sys.stdout if argv else sys.stderr)
         return 0 if argv else 2
+    elif argv[0] == 'status' or argv[0].startswith('-'):
+        say(f'unknown command or option {argv[0]!r}. Use heavy queue for status or heavy -- <command> to run a job.')
+        return 2
+    elif '/' not in argv[0] and shutil.which(argv[0]) is None:
+        say(f'{argv[0]!r} is not a heavy command or a program on PATH. Use heavy queue for status.')
+        return 127
     try:
         return run(argv, load_config(), job)
     except (ImportError, SyntaxError) as e:
