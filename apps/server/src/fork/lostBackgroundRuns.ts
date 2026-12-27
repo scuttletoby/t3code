@@ -179,13 +179,13 @@ const whyOf = (ending: Ending) => {
 };
 
 /** What told the waiting thread on another machine. */
-export type LinkedSend = (input: {
+type LinkedSend = (input: {
   readonly to: OrchestrationV2DelegatedFrom;
   readonly requestId: string;
   readonly text: string;
 }) => Effect.Effect<"told" | "unreachable" | "retry">;
 
-export interface Cursor {
+interface Cursor {
   /** Undefined at the first start with this service: nothing from before it is told. */
   readonly read: Effect.Effect<number | undefined>;
   readonly write: (sequence: number) => Effect.Effect<void>;
@@ -678,7 +678,7 @@ export const make = Effect.fn("LostBackgroundRuns.make")(function* (
 });
 
 /** The cursor's file in the server's state folder. */
-export const CURSOR_FILE = "lost-background-runs.json";
+const CURSOR_FILE = "lost-background-runs.json";
 
 const makeCursor = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
