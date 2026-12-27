@@ -52,6 +52,7 @@
         "fork-kit/caretaker/**",
         "fork-kit/checkout-cleanup/bin/checkout-cleanup",
         "fork-kit/common/alert.py",
+        "fork-kit/common/checkout_files.py",
         "fork-kit/common/git_objects.py",
         "fork-kit/common/pc_in_use.py",
         "fork-kit/common/t3_api.py",

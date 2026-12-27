@@ -8,12 +8,13 @@ delete. `delete` is the only code in the kit that removes anything.
 import bisect, calendar, errno, fnmatch, hashlib, heapq, json, os, re, shutil, stat, sys, tempfile, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
+from checkout_files import GENERATED_HOOKS, made_again
 
 from . import checkpoints, compress, dedupe, guard, idle, pack
 from .config import matches, must_keep_match
-from .facts import (DELETED, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
+from .facts import (DELETED, GITHUB_URL, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
                     lonely, merged_seconds, origin_url, orphaned_worktree, reflog, remote_refs, remote_urls,
-                    remove_branch, remove_volume, remove_worktree, symbolic_refs, worktree_list)
+                    remove_branch, remove_volume, remove_worktree, symbolic_refs, unconfirmed, worktree_list)
 from .guard import CREDENTIAL_NAMES, Refusal
 
 DAY = 86400
@@ -21,7 +22,6 @@ DAY = 86400
 # login session owns, and agent scratch folders (the agent-scratch rule's, never the tmp rule's).
 TMP_NEVER = ('.*', 'claude-*', 'tmux-*', 'ssh-*', 'systemd-private-*', 'snap-private-tmp', 'snap.*', 'lost+found')
 ANONYMOUS = re.compile(r'^[0-9a-f]{64}$')       # the name Docker gives a volume nobody named
-EMPTY_PRS = {'merged': [], 'closed': [], 'open': []}
 # A URL as git uses it for a fetch that is GitHub's: its own host exactly (no gist., no ssh., no port), https or
 # ssh (no remote helper such as persistent-https://, no plain http), and a path that is only <owner>/<name>.
 GITHUB_USED = re.compile(r'^(?:(?:https|ssh)://(?:[^@/?#]*@)?github\.com/|(?:[^@/:]*@)?github\.com:)'
@@ -29,7 +29,6 @@ GITHUB_USED = re.compile(r'^(?:(?:https|ssh)://(?:[^@/?#]*@)?github\.com/|(?:[^@
 # The test hook: a URL root that stands for https://github.com/ (the test fixture's `github.invalid` stand-in). None
 # outside the tests: nothing a user configures sets it.
 TEST_GITHUB_ROOT = None
-GITHUB_URL = re.compile(r'^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+?)(?:\.git)?/?$')
 # In a worktree's own git folder: files the commands of somebody working in it write (`fetch` writes FETCH_HEAD).
 USE_MARKS = ('HEAD', 'index', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG')
 REFLOG_LINE = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) (?:[0-9a-f]{40}|[0-9a-f]{64}) [^<>\n]*<[^<>\n]*> (\d+) [+-]\d{4}(?:\t[^\n]*)?')
@@ -1161,7 +1160,7 @@ def regenerable(repo, path, name):
     if os.path.islink(os.path.join(path, name.rstrip('/'))):
         return True
     folders = parts if name.endswith('/') else parts[:-1]
-    return any(part in repo.regenerable for part in folders)
+    return any(part in repo.regenerable for part in folders) or made_again(name, GENERATED_HOOKS)
 
 
 def tree_kind(path):
@@ -1357,7 +1356,7 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         if refusal is not None:
             return refusal
 
-    refusal, git_dir = only_here(cfg, facts, repo, path, kind, here)
+    refusal, git_dir = only_here(facts, repo, path, kind, repo.github)
     if refusal is not None:
         return refusal
 
@@ -1374,12 +1373,11 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     return None
 
 
-def only_here(cfg, facts, repo, path, kind, here):
+def only_here(facts, repo, path, kind, github):
     """(refusal, git_dir): why the folder holds something that is only here (a change, an ignored file that is no
     build output, a hidden change, an unfinished git operation, refs of its own, a submodule's history; for a clone
     also a stash, a local origin, a commit or tag GitHub does not have); refusal None when it holds nothing of that.
-    `here`: the pull request heads this folder has as objects (they count as on GitHub). `repo.regenerable` names
-    its build output. Raises Unreadable when git cannot answer. The worktrees rule and the clones rule share it."""
+    `repo.regenerable` names its build output. Raises Unreadable when git cannot answer."""
     changed, ignored = [], []
     fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching').split('\0')
     while fields:
@@ -1423,15 +1421,15 @@ def only_here(cfg, facts, repo, path, kind, here):
     else:
         if git_code(path, 'rev-parse', '-q', '--verify', 'refs/stash') == 0:
             return Refusal('stash entries', 'git stash list'), git_dir
-        # Removing a clone removes every branch, tag and log in it. GitHub has a commit when a branch or tag there
-        # holds it right now (`git ls-remote`) or a pull request does; the clone's own remote-tracking refs may be
-        # stale and do not count.
+        # A PR row can name a commit that is no longer readable. Only live refs or the commit API count.
         here_refusal = origin_here(path)
         if here_refusal is not None:  # origin here
             return here_refusal, git_dir
+        if not on_github(git(path, 'remote', 'get-url', 'origin'), github):
+            return Refusal('origin not this repository', 'origin does not fetch from this repository on GitHub'), git_dir
         refs = remote_refs(path, 'origin', '--heads', '--tags')
-        has = sorted(here | facts.present(path, refs.values()))
-        alone = lonely(path, ['--all', '--reflog'], has)
+        has = sorted(facts.present(path, refs.values()))
+        alone = unconfirmed(path, has, github)
         if alone:  # clone
             return Refusal('commits GitHub does not have', f'{alone[:10]} (git log --all --reflog)'), git_dir
         # A tag is more than its commit: an annotated tag has its own message and signature.
@@ -1888,13 +1886,12 @@ def clone_finished(path, branch, head, prs, github, here):
     Unreadable when git cannot answer."""
     if not branch:
         return ''
-    if prs is not None:
-        rows = [(row, word) for word in ('merged', 'closed') for row in prs[word]
-                if row['headRefName'] == branch and not row['isCrossRepository']]
-        for row, word in rows:
-            oid = row['headRefOid']
-            if oid == head or (oid in here and git_code(path, 'merge-base', '--is-ancestor', head, oid) == 0):
-                return f'#{row["number"]} of {github} {word}'
+    rows = [(row, word) for word in ('merged', 'closed') for row in prs[word]
+            if row['headRefName'] == branch and not row['isCrossRepository']]
+    for row, word in rows:
+        oid = row['headRefOid']
+        if oid == head or (oid in here and git_code(path, 'merge-base', '--is-ancestor', head, oid) == 0):
+            return f'#{row["number"]} of {github} {word}'
     upstream = git_code(path, 'config', '--local', '--get', f'branch.{branch}.merge')
     if upstream != 0:
         return ''                   # it never tracked a remote branch: "gone" cannot be told
@@ -1948,13 +1945,10 @@ def clone_answer(cfg, facts, croot, path):
         branch = branch[len('refs/heads/'):] if branch.startswith('refs/heads/') else ''
         if not head.strip('0'):
             return Refusal('no commit', 'HEAD has no commit: what is in it is in no commit anywhere'), '', None
-        try:
-            prs = facts.prs(github)
-        except Unreadable:
-            prs = None              # GitHub cannot say: not finished, and only the long wait can take it
-        heads = [row['headRefOid'] for word in ('merged', 'closed', 'open') for row in (prs or EMPTY_PRS)[word]]
+        prs = facts.prs(github)
+        heads = [row['headRefOid'] for word in ('merged', 'closed') for row in prs[word]]
         here = facts.present(path, heads, required=[head])
-        refusal, git_dir = only_here(cfg, facts, croot, path, 'clone', here)
+        refusal, git_dir = only_here(facts, croot, path, 'clone', github)
         if refusal is not None:
             return refusal, '', None
         finished = clone_finished(path, branch, head, prs, github, here)
