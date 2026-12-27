@@ -172,6 +172,7 @@ const queuedThread = Effect.fn(function* (name: string) {
         createdBy: "agent",
         creationSource: "server",
         text: "Older agent report",
+        modelSelection,
         attachments: [],
         dispatchMode: { type },
       });
@@ -314,7 +315,8 @@ describe("QueuedRunsAtReady", () => {
           Stream.filter(
             ({ event }) =>
               event.type === "run.updated" &&
-              event.payload.id === idle.queued.id &&
+              (event.payload.id === idle.queued.id ||
+                event.payload.userMessageId === "older-agent") &&
               event.payload.status === "starting",
           ),
           Stream.runHead,

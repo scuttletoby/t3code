@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import { isHandoffSend } from "./handoff/handoffFacts.ts";
 import type { ProviderAdapterRegistryV2Shape } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { isActiveRun, providerTurnCapabilities } from "../orchestration-v2/CommandPolicy.ts";
@@ -39,11 +40,13 @@ export function typedSend(command: OrchestrationV2ServerCommand) {
 export const beforeSend = { latestRunEnded: true, beforeTypedSend: true };
 
 export function automatic(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages">,
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
   run: Run | undefined,
 ) {
   return (
     run !== undefined &&
+    // The handoff owns the gate and must be allowed to finish or release it on failure.
+    !isHandoffSend(run.threadId, run, projection.runs) &&
     !typed(projection.messages.find((message) => message.id === run.userMessageId))
   );
 }
