@@ -5,7 +5,11 @@ import type {
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { isHandoffSend } from "./handoff/handoffFacts.ts";
+import {
+  handoffWriteChain,
+  isHandoffSend,
+  parseHandoffWriteMessageId,
+} from "./handoff/handoffFacts.ts";
 import type { ProviderAdapterRegistryV2Shape } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { isActiveRun, providerTurnCapabilities } from "../orchestration-v2/CommandPolicy.ts";
@@ -77,6 +81,39 @@ export const parkOnStart = Effect.fn("TypedQueue.parkOnStart")(function* (
       ({ turns }) => turns.supportsActiveSteering && turns.activeSteeringInterruptsTools !== true,
     ),
     Effect.orElseSucceed(() => false),
+  );
+});
+
+// A typed message never stops or restarts a turn by itself. A provider that cannot read it between
+// steps (no steering, a steer that interrupts tools, or attachments it would restart for) gets it as
+// the next turn, ahead of automatic work. "Send now" and "Restart" stay the person's own choice.
+export const waitsForTurn = Effect.fn("TypedQueue.waitsForTurn")(function* (
+  adapters: ProviderAdapterRegistryV2Shape,
+  command: Send,
+  mode: Send["dispatchMode"],
+  projection: OrchestrationV2ThreadProjection,
+) {
+  if (mode.type !== "steer_active" || !typedSend(command)) return false;
+  const target = projection.runs.find((run) => run.id === mode.targetRunId);
+  if (target === undefined || !isActiveRun(target)) return false;
+  // A handoff's write turn ends the old session: the new one gets the message (docs/fork/handoff.md).
+  if (
+    parseHandoffWriteMessageId(command.threadId, target.userMessageId) !== null ||
+    handoffWriteChain(command.threadId, target, projection.runs) !== null
+  )
+    return true;
+  const turns =
+    providerTurnCapabilities(projection, target) ??
+    (yield* adapters.get(target.providerInstanceId).pipe(
+      Effect.flatMap((adapter) => adapter.getCapabilities()),
+      Effect.map((capabilities) => capabilities.turns),
+      Effect.orElseSucceed(() => undefined),
+    ));
+  return (
+    turns !== undefined &&
+    (!turns.supportsActiveSteering ||
+      turns.activeSteeringInterruptsTools === true ||
+      (command.attachments.length > 0 && turns.activeSteeringAcceptsAttachments === false))
   );
 });
 
