@@ -2902,6 +2902,28 @@ class AgentCosts(Case):
         self.assertEqual(self.shadow_log('mode', 'event', 'chargeMb', 'availableMb', 'marginMb', 'severeMb'),
                          [('shadow', 'start', 1600, 9128, 1572, 786)], 'one job, one start')
 
+    def test_mode_real_charges_a_running_job_only_what_it_can_still_grow(self):
+        """#2850: a build charged 4992 that uses 1000; its kind has 5 runs that peaked at 2000 MB by 300 s."""
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 9128))
+        state = os.path.dirname(self.state())
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, 'measured.jsonl'), 'w') as f:
+            f.writelines(json.dumps({'v': 1, 'kind': 'build', 'end': 'exited', 'code': 0, 'needMb': 2000,
+                                     'seconds': 300}) + '\n' for _ in range(5))
+
+        def owed(mode, age_s):
+            for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
+                os.unlink(os.path.join(self.m.queue, 'heavy.slice', name))
+            ticket = {'v': 1, 'kind': 'build', 'mb': 4992, 'pid': os.getpid(), 'seq': 1, 'state': 'admitted',
+                      'scope': 'run-j1.scope', 'admittedAt': NOW.timestamp() - age_s}
+            self.m.job('build', 4992, demand_mb=1000, raw=json.dumps(ticket), seq=1)
+            if os.path.exists(self.m.cache):        # a new job: read again (heavy asks with --fresh)
+                os.unlink(self.m.cache)
+            return self.ask_mode(mode)[1]
+        # at 100 s it can still reach 2000 x 1.15 (2304): 1304 more; past every run's peak, unknown: 20 minutes
+        self.assertEqual([owed('real', 100), owed('real', 400), owed('real', 1200)], [1304, 3992, 0])
+        self.assertEqual([owed(mode, 1200) for mode in (None, 'shadow', 'reserve')], [3992] * 3, 'only mode real')
+
     def test_shadow_counts_the_starts_it_would_have_made_against_the_free_memory(self):
         """Free 6288 by the new rule: three jobs of 1600 fit, the fourth does not until one of them is over."""
         state = self.shadow_machine()
