@@ -419,6 +419,13 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "desktop-updates-daily",
+    title: "Offer app updates once a day",
+    to: FORK_PAGE,
+    searchTerms: ["desktop app update daily every release desktopUpdatesOncePerDay download"],
+    desktopOnly: true,
+  },
+  {
     id: "sidebar-memory",
     title: "Sidebar memory",
     to: FORK_PAGE,

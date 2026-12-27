@@ -484,6 +484,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "client",
+    key: "desktopUpdatesOncePerDay",
+    default: true,
+    off: false,
+    reason:
+      "This fork publishes many builds a day, so a new install's desktop app is offered at most one in 24 hours. An app that already ran a fork build saves it off and keeps being offered every build.",
+    decidedIn: "#3009",
+  },
+  {
+    scope: "client",
     key: "ownerQuestionsPage",
     default: true,
     off: false,

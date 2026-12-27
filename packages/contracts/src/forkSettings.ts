@@ -472,6 +472,11 @@ export const ForkClientSettingsFields = {
   assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Sidebar Memory section: memory used on each connected machine and in total; off. */
   sidebarMemoryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Desktop app: automatic checks offer at most one update in 24 hours; on for a new install. The
+   * desktop app saves it off for an install that already ran a fork build (forkUpdatePace.ts).
+   */
+  desktopUpdatesOncePerDay: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */
