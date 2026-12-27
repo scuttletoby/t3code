@@ -125,6 +125,7 @@ Keep the configuration private, outside the checkout. For example, with invented
 ```json
 {
   "maxAgeSeconds": 90000,
+  "fullReadSeconds": 604800,
   "sources": [
     {
       "kind": "claude",
@@ -196,15 +197,43 @@ config="$HOME/.config/provider-archive.json"
 
 Initialize once in a trusted parent. An interrupted init leaves a directory that
 must be inspected and moved aside before another init. Capture refuses a missing
-store, wrong key, old schema or insufficient free space (default 8 GiB reserve,
-configurable with `reserveBytes`). It commits compressed blocks, revision records
-and the keyed inventory seal together. A failed transaction rolls back. Retry
-rereads sources including unchanged names and sizes. Missing and shorter files
-never discard prior bytes. A partial scan preserves readable originals and reports
-gaps. Run capture after source changes and on a catch-up schedule. Run check separately
-from the collector and monitor both exit codes as well as a missed schedule.
-Both perform full reads. Budget for source growth, old revisions, scratch space and
-a separate restore. Files created and erased between observations cannot be proven.
+store, wrong key, unknown schema or insufficient free space (default 8 GiB reserve,
+configurable with `reserveBytes`). Run capture after source changes and on a catch-up
+schedule. Run check separately and monitor both exit codes as well as a missed schedule.
+Both commands need write access to the private store and should run one at a time.
+Check records scan progress and retries. Only capture saves source bytes and advances
+the capture time used by `maxAgeSeconds`.
+
+### Short and full scans
+
+- A short scan walks the roots again. It reuses a verified revision only at the
+  same relative path with matching device, inode, size, ctime and mtime. Neon checks
+  the database and WAL together. Changes, missing signatures, a clock rollback and
+  files modified within two seconds of the previous read force a reread. T3 and
+  history queries and verification of every stored revision still run every time.
+- A full scan reads all sources. The first scan and the first scan due after
+  `fullReadSeconds` (default seven days, zero for every scan) are full. Capture and
+  check share this schedule. A short scan cannot detect silent source corruption
+  that leaves the signature unchanged. Neither scan can prove coverage of files
+  created and erased between observations.
+
+The first scan of a version 1 store reads everything and upgrades the inventory
+in place. Use the updated tool for that store afterward. The keyed seal covers
+scan state and revisions. A transaction commits them together with any new blocks
+after verification. An interruption rolls the transaction back. A partial scan
+keeps readable originals and reports gaps. Empty input, missing and shorter files
+remain failures. Earlier revisions survive and returning files are read again.
+
+`filesRead` and `filesUnchanged` count provider files read and reused respectively
+(a Neon database with its WAL counts once). Reuse contributes no `sourceBytes`.
+`changedWhileRead` counts files that changed during a completed read. Capture keeps
+the bytes and the next scan reads the file again. The third consecutive change and
+each further change also count as `unverified`, as does disappearance before a
+verified read. Other gaps such as torn records, pending bytes or an unstable database
+snapshot still fail immediately. Older receipts have no breakdown. Treat an absent
+`changedWhileRead` as zero and keep any reported failures.
+
+Budget for source growth, old revisions, scratch space and a separate restore.
 
 Only coverage counts go to stdout on a scan. Exit 1 means incomplete (including
 unavailable, skipped, pending, stale or unresolved data), 2 means failure. Unbound
