@@ -3085,6 +3085,46 @@ class AgentCosts(Case):
             self.assertEqual(x['usedMb'], self.cost(WRITER) + 3 * usual + 140)
             self.assertIsInstance(x['availableMb'], int)
 
+    def test_growth_sees_the_same_other_users_agents_as_capacity_without_learning_their_costs(self):
+        folder = AGENTS.replace(MANAGER, OTHER)
+        usual = RULE['kinds'][WRITER]['usualMb']
+        for unit, mb in ((self.unit(1), usual + 20), ('t3code-codex-00000002.scope', usual + 40)):
+            self.m.write(f'{folder}/{unit}/memory.stat', f'anon {mb * MB}\nshmem 0\n')
+        state = os.path.dirname(self.state())
+        os.makedirs(state)
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 2)
+        self.assertEqual(d['memory']['owedMb'], 2 * (self.cost(WRITER) - usual) - 60)
+        row = read_json(os.path.join(state, hf.AGENT_GROWTH_FILE))
+        self.assertEqual((row['agents'], row['tagged'], row['untagged']), (2, 1, 1))
+        self.assertEqual((row['growMb'], row['otherGrowMb']), ([20], [40]))
+        self.assertEqual((row['agentsMb'], row['usedMb']), (2 * usual + 60,) * 2)
+        self.assertFalse(self.file())
+        self.assertFalse(os.path.exists(os.path.join(state, hf.AGENT_RUNS_OTHER_FILE)))
+
+    def test_growth_distinguishes_an_unreadable_agent_tree_from_an_idle_machine(self):
+        path = os.path.join(os.path.dirname(self.state()), hf.AGENT_GROWTH_FILE)
+        os.makedirs(os.path.dirname(path))
+        self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(read_json(path)['agents'], 0)
+        os.unlink(path)
+        self.m.write(OTHER + '/app.slice/app-t3code.slice/t3code-codex-00000002.scope/memory.stat',
+                     f'anon {100 * MB}\nshmem 0\n')
+        scandir = os.scandir
+
+        def denied(folder):
+            if folder == self.m.root + OTHER + '/app.slice':
+                raise PermissionError(13, 'Permission denied', folder)
+            return scandir(folder)
+
+        with mock.patch('os.scandir', denied):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertTrue(any('cannot list all agent scopes' in note for note in d['notes']))
+        row = read_json(path)
+        self.assertIn('cannot', row['agentError'])
+        for key in ('agents', 'tagged', 'untagged', 'agentsMb', 'usedMb'):
+            self.assertIsNone(row[key])
+
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
         # Either way its folder is still there, so it is no finished run and its last good reading stays.

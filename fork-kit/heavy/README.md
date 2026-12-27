@@ -1128,7 +1128,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
   "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
-  growth was not seen), the demand of T3's agents slice and the machine's MemAvailable. What agents start outside
+  growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
+  user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
+  the slice reading is missing. Only this user's own agents teach the kit their costs. An incomplete reading
+  has an `agentError` and null measurements, so it breaks the growth history until readings resume. A successful
+  scan with no agents records zero. What agents start outside
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
@@ -1501,7 +1505,7 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   Proportion is the safe side (growth that is not all at once adds up to less), and it ends by itself once the
   machine has run that many agents for 2 hours.
 - **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents
-  (#2841), agents that never grew, or a user whose own agents this is not (a CI user reads its own log). `heavy facts`
+  (#2841), or agents that never grew. Each user reads their own log. `heavy facts`
   and `t3-capacity --long` say so in a note.
 - **The shadow log** `capacity-shadow.jsonl`: a line when today's rule refuses a job (again every 10 minutes), when the
   new rule would have started it, and when it later started for real. In mode `shadow` the kit keeps the starts it
