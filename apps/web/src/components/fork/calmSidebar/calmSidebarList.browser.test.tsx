@@ -299,6 +299,14 @@ describe("calm role rows in the sidebar's own order", () => {
     await userEvent.keyboard("{/Control}");
   });
 
+  it("with every other thread folded away, the list does not say there are no threads", async () => {
+    using _drafts = emptyDraftStore();
+    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, FOLDED]);
+    await expect.element(sidebar.screen.getByText("Thread lead").first()).toBeInTheDocument();
+    expect(sidebar.screen.container.textContent).toContain("Other threads (1)");
+    expect(sidebar.screen.container.textContent).not.toContain("No threads yet");
+  });
+
   it("a newer draft left from elsewhere sits above, and the role rows still follow the draft", async () => {
     using _drafts = emptyDraftStore();
     // A draft newer than this test's own, like one another browser test file left in the shared store.
