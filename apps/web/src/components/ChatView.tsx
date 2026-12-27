@@ -3229,7 +3229,7 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
-  const forkNoEffortItems = useForkNoEffortItems(routeThreadRef); // Fork (model policy)
+  const forkNoEffortItems = useForkNoEffortItems(routeThreadRef, draftModelNowMs); // Fork (model policy)
   const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];

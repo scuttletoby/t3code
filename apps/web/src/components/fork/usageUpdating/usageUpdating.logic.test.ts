@@ -1,4 +1,4 @@
-import type { UsageProviderKind } from "@t3tools/contracts";
+import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import { describe, expect, it } from "vite-plus/test";
 
 import { fadeOnlyUnanswered } from "./usageUpdating.logic";

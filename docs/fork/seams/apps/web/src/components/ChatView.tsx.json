@@ -6,7 +6,7 @@
     "...forkPlaytestItems, // Fork (playtest)",
     "...forkPlaytestItems, // Fork (playtest)",
     "import { useForkNoEffortItems } from \"./fork/modelPolicy/useForkNoEffortItems\"; // Fork (model policy)",
-    "const forkNoEffortItems = useForkNoEffortItems(routeThreadRef); // Fork (model policy)",
+    "const forkNoEffortItems = useForkNoEffortItems(routeThreadRef, draftModelNowMs); // Fork (model policy)",
     "...forkNoEffortItems, // Fork (model policy)",
     "...forkNoEffortItems, // Fork (model policy)",
     "import { useForkHandoffWaitingItems } from \"./fork/handoff/useForkHandoffWaitingItems\"; // Fork (HO5)",

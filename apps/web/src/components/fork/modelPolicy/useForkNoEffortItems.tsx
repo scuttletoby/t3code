@@ -17,7 +17,6 @@ import { projectScriptCwd } from "@t3tools/shared/projectScripts";
 import { TriangleAlertIcon } from "lucide-react";
 
 import { useComposerDraftModelState, useComposerDraftStore } from "../../../composerDraftStore";
-import { useNowMinute } from "../../../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../../../hooks/useSettings";
 import { draftModelSelectionApplies, threadHasStarted } from "../../../lib/chatThreadActions";
 import {
@@ -46,7 +45,10 @@ const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
  * pick, else the thread's selection, else a new draft's project default (or fallback model).
  * A draft's fan-out sends each of its models, the composer's own one as the composer has it now.
  */
-function useNextTurnSelections(threadRef: ScopedThreadRef): {
+function useNextTurnSelections(
+  threadRef: ScopedThreadRef,
+  nowMs: number,
+): {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly known: boolean;
@@ -54,7 +56,6 @@ function useNextTurnSelections(threadRef: ScopedThreadRef): {
   const { environmentId } = threadRef;
   const settings = useEnvironmentSettings(environmentId);
   const providersByEnvironment = useEnvironmentProviders();
-  const nowMinute = useNowMinute();
   const draftThread = useComposerDraftStore((store) => store.getDraftSessionByRef(threadRef));
   const serverThread = useQuietThreadShell(threadRef);
   // The outline, as upstream's ChatView reads it: a tool's progress does not render the screen.
@@ -76,7 +77,7 @@ function useNextTurnSelections(threadRef: ScopedThreadRef): {
           project,
           projectId: draftThread.projectId,
           providers: providersByEnvironment.get(draftThread.environmentId) ?? NO_PROVIDERS,
-          now: Date.parse(`${nowMinute}:00Z`),
+          now: nowMs,
         })
       : null;
   const threadModelSelection = serverThread?.modelSelection ?? draftSelections?.thread;
@@ -144,12 +145,14 @@ function useNextTurnSelections(threadRef: ScopedThreadRef): {
 /** Zero or one banner: the thread's next turn names no effort while the model policy is on. */
 export function useForkNoEffortItems(
   threadRef: ScopedThreadRef,
+  /** ChatView's clock for a draft's model, which moves only at a usage window's reset. */
+  nowMs: number,
 ): ReadonlyArray<ComposerBannerStackItem> {
   const mode = useEnvironmentSettings(
     threadRef.environmentId,
     (settings) => settings.modelPolicy.mode,
   );
-  const { selections, providers, known } = useNextTurnSelections(threadRef);
+  const { selections, providers, known } = useNextTurnSelections(threadRef, nowMs);
   const warning = known ? noEffortWarning({ mode, selections, providers }) : null;
   if (warning === null) return NO_ITEMS;
   return [

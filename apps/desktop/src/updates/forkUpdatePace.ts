@@ -1,11 +1,8 @@
 // Fork: the fork publishes many builds a day, so a new install is offered at most one a day
 // (`desktopUpdatesOncePerDay`, a client setting). A person's own "Check for updates" always checks.
 // An app that already ran a fork build before this setting existed keeps being offered every build.
-import {
-  ClientSettingsSchema,
-  type ClientSettings,
-  type DesktopUpdateState,
-} from "@t3tools/contracts";
+import { type DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
