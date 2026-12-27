@@ -1,0 +1,12 @@
+{
+  "why": "Typed messages steer (#3062): the badge of a steered message the agent read.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { readBadge } from \"./forkTypedSteer\"; // Fork (typed steer)",
+      "read = false, // Fork (typed steer)",
+      "if (read && intent !== undefined && intent !== \"turn_start\") return readBadge; // Fork"
+    ]
+  }
+}

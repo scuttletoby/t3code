@@ -1,0 +1,13 @@
+{
+  "why": "Typed messages steer (#3062): the send menu says Send now and Wait until done, and a line says when the message goes in at the turn's end.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { forkFollowUpText } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
+      "import { ForkTurnEndNote } from \"./forkTypedSteer\"; // Fork (typed steer)",
+      "...forkFollowUpText(action), // Fork (typed steer)",
+      "{!showStopAction && <ForkTurnEndNote presentation={sendPresentation} />}"
+    ]
+  }
+}

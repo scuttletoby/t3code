@@ -1,5 +1,5 @@
 {
-  "why": "The queued list shows only what a person typed (fork issue 2107): messages an agent, the system or a scheduled task sent stay queued and the server delivers them in order, but they are left out of the visible list, as upstream does for delegated completions and notifications. One import and one call that adds those message ids to upstream's hidden set (forkThreadQueue.ts). Tested in forkThreadQueue.test.ts. Drop it if upstream hides machine-sent messages itself. Also #2689 (part of #2333 list-only seam sync): derives promoteEndsFinishedRun when the active running run's attempt or provider turn already ended so the client offers Send now.",
+  "why": "The queued list shows only what a person typed (fork issue 2107): messages an agent, the system or a scheduled task sent stay queued and the server delivers them in order, but they are left out of the visible list, as upstream does for delegated completions and notifications. One import and one call that adds those message ids to upstream's hidden set (forkThreadQueue.ts). Tested in forkThreadQueue.test.ts. Drop it if upstream hides machine-sent messages itself. Also #2689 (part of #2333 list-only seam sync): derives promoteEndsFinishedRun when the active running run's attempt or provider turn already ended so the client offers Send now. Typed messages steer (#3062): whether the provider takes a typed message without stopping work, for every client.",
   "added": [
     "import { addMachineSentMessageIds } from \"./forkThreadQueue.ts\"; // Fork (queued list)",
     "addMachineSentMessageIds(automaticCompletionMessageIds, projection.messages); // Fork (queued list)",
@@ -25,5 +25,18 @@
     "));",
     "promoteEndsFinishedRun ||",
     "promoteEndsFinishedRun,"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { steersWithoutStopping } from \"./forkTypedSteer.ts\"; // Fork (typed steer)",
+      "export * from \"./forkTypedSteer.ts\"; // Fork (typed steer)",
+      "/** Fork: a typed message reaches the agent between steps; else it goes in when the turn ends. */",
+      "readonly steersWithoutStopping: boolean;",
+      "/** Fork: false where a typed message would stop the agent's work instead of waiting its step. */",
+      "readonly withoutStopping?: boolean;",
+      "if (input.withoutStopping && turns && !steersWithoutStopping(turns)) return false; // Fork",
+      "steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork"
+    ]
+  }
 }
