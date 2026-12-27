@@ -176,23 +176,18 @@
     "});",
     "updateDelegatedCompletionOnlyRunId = yield* dispatchRemoteDelegatedTaskComplete(",
     "command,",
-    "events,"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import * as Notices from \"../fork/busyNotices.ts\";",
-      "if (Notices.hasWaits(projection, run)) return false;",
-      "if (Notices.hasWaits(projection, run)) return false;",
-      "if (Notices.grouped(message))",
-      "return Notices.refresh(message, projection, isStalePullRequestWatchStamp);",
-      "...(sections?.[index]?.facts && { section: sections[index] }),",
-      "!Notices.isWatch(command.notification) &&",
-      "if (Notices.silentStart(command)) return;",
-      "...Notices.queued(notification, dispatchText),",
-      "if (yield* Notices.fold(projection, message, emit(events, command))) return;",
-      "if (yield* Notices.finishStart(state, now, emit(events, command))) return;",
-      "(command.type === \"message.dispatch\" && Notices.silentStart(command)) ||"
-    ]
-  }
+    "events,",
+    "import * as Notices from \"../fork/busyNotices.ts\";",
+    "if (Notices.hasWaits(projection, run)) return false;",
+    "if (Notices.hasWaits(projection, run)) return false;",
+    "if (Notices.grouped(message))",
+    "return Notices.refresh(message, projection, isStalePullRequestWatchStamp);",
+    "...(sections?.[index]?.facts && { section: sections[index] }),",
+    "!Notices.isWatch(command.notification) &&",
+    "if (Notices.silentStart(command)) return;",
+    "...Notices.queued(notification, dispatchText),",
+    "if (yield* Notices.fold(projection, message, emit(events, command))) return;",
+    "if (yield* Notices.finishStart(state, now, emit(events, command))) return;",
+    "(command.type === \"message.dispatch\" && Notices.silentStart(command)) ||"
+  ]
 }

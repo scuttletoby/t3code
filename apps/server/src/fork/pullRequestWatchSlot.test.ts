@@ -49,6 +49,7 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { evaluatePullRequestWatch } from "../orchestration-v2/pullRequestWatch.ts";
 import * as PullRequestWatchReactor from "../orchestration-v2/PullRequestWatchReactor.ts";
 import { layerNoTaskFolders } from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
@@ -564,6 +565,38 @@ const noActivity = () =>
   });
 
 it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it) => {
+  it.effect("a marked bot report advances the watch without waking anyone", () =>
+    Effect.gen(function* () {
+      const { projectId, watch } = yield* watchedThread("reports", 33);
+      const initial = (yield* watch)!;
+      const detail = pullRequestDetail({ projectId, number: 33, passed: false });
+      const report = {
+        id: "report",
+        kind: "issue-comment" as const,
+        author: { login: "ci[bot]", isBot: true, name: null, avatarUrl: null },
+        createdAt: initial.remarksThrough,
+        body: "<!-- check -->\n<!-- t3:report-only -->\nInformational",
+        url: null,
+        path: null,
+        reviewState: null,
+      };
+      const read = evaluatePullRequestWatch(
+        initial,
+        detail,
+        [report],
+        Date.parse(report.createdAt),
+      );
+      assert.deepEqual(read.changes, []);
+      assert.deepEqual(read.next.remarkIds, ["report"]);
+      const action = { ...report, id: "action", body: "Please approve the job." };
+      assert.deepEqual(
+        evaluatePullRequestWatch(read.next, detail, [report, action], Date.parse(report.createdAt))
+          .changes,
+        [{ kind: "remarks", remarks: [action] }],
+      );
+    }),
+  );
+
   it.effect(
     "a wake into an idle thread waits for a slot, survives a restart, and is sent once",
     () =>

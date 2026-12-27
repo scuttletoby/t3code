@@ -4,6 +4,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { noticesLast } from "../fork/busyNotices.ts";
 import * as DateTime from "effect/DateTime";
 
 // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
@@ -66,6 +67,7 @@ export function queuedRunsInDeliveryOrder(
         next = { lane, run };
       }
     }
+    if (next === undefined) noticesLast(ordered, projection.messages);
     if (next === undefined) return ordered;
     ordered.push(next.run);
     next.lane.index += 1;

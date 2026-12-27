@@ -6,6 +6,7 @@ import type {
   PullRequestDetail,
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
+import { isReportOnly } from "../fork/reportOnly.ts";
 import * as DateTime from "effect/DateTime";
 
 /** Bounds consecutive comment-only wakes to stop bot reply loops; check, conflict, or push news resets it. */
@@ -44,6 +45,7 @@ const workflowRunOf = (url: string | null) => url?.match(/^.*\/actions\/runs\/\d
 const approvalKey = (check: PullRequestCheck) => workflowRunOf(check.url) ?? check.name;
 
 function isReviewAcknowledgement(remark: PullRequestComment): boolean {
+  if (isReportOnly(remark)) return true;
   return (
     remark.author?.login.toLowerCase().replace(/\[bot\]$/, "") === "coderabbitai" &&
     /<!-- This is an auto-generated reply by CodeRabbit -->[\s\S]*?<summary>[^\p{L}<]*Actions? performed<\/summary>\s*(?:<dl>\s*<dd>\s*<br>\s*)?(?:Full review|Review) triggered\./u.test(
@@ -473,6 +475,8 @@ const WATCHING_CLOSING =
   "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.";
 const WATCHING_CLOSING_PLURAL =
   "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox.";
+
+export { changeLines, WATCHING_CLOSING }; // Fork: reuse the watch formatter for queued notices
 
 export interface PullRequestWatchWake {
   readonly text: string;

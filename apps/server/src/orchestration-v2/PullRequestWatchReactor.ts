@@ -1,3 +1,4 @@
+import { watchSection } from "../fork/busyNotices.ts";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
@@ -152,6 +153,7 @@ interface ReadPlan {
 }
 
 interface Wake {
+  readonly sections?: ReadonlyArray<ReturnType<typeof watchSection>>;
   readonly text: string;
   readonly notification: OrchestrationV2Notification;
   readonly includesRemarks?: boolean;
@@ -580,6 +582,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
           text: wake.text,
           outcome: wake.notification.outcome,
           summary: wake.notification.summary,
+          ...wake.sections?.[0],
         })),
         messageId: MessageId.make(`message:pr-watch:${uuid}`),
       },
@@ -895,6 +898,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             headSha: report.next.headSha,
             report,
           }),
+          sections: [watchSection(target.link, detail, report)],
           includesRemarks: report.changes.some((change) => change.kind === "remarks"),
         };
         // An ending watch keeps what this pass saw, so watching again starts from it.
