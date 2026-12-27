@@ -2,16 +2,18 @@
 // Built by setup.ps1 with the C# compiler that ships with Windows (.NET Framework 4, C# 5) into
 //   pc-in-use.exe        no window; looks every LookMs and sends one line to each `send` of config.txt
 //   pc-in-use-look.exe   the same source as a console program: prints once what it sees here, sends nothing
-// It opens no window, hooks nothing, reads no window title and asks for no administrator right. What it sends is one of
-// three states, a fixed rule and uptime in ms. Program names never leave the PC.
+// It shows no window, hooks nothing, reads no window title and asks for no administrator right. What it sends is one of
+// three states, a fixed rule and uptime in ms. Program names never leave the PC, and are not in its log either.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 public static class PcInUse
 {
@@ -211,6 +213,52 @@ public static class PcInUse
             }
         }
         return found;
+    }
+
+    // ---- the log (pc-in-use.log): starts, normal ends and connections ------------------------------------------------
+    // `pc-in-use.running` is there from a start to its normal end; setup.ps1 writes the end of one that it stops.
+    public class Journal
+    {
+        public const int Most = 64 * 1024;      // then it becomes pc-in-use.old.log, over the one before
+        readonly string log, old, running;
+        readonly object one = new object();
+
+        public Journal(string folder)
+        {
+            log = Path.Combine(folder, "pc-in-use.log");
+            old = Path.Combine(folder, "pc-in-use.old.log");
+            running = Path.Combine(folder, "pc-in-use.running");
+        }
+
+        public void Say(string what)
+        {
+            try
+            {
+                lock (one)
+                {
+                    if (File.Exists(log) && new FileInfo(log).Length > Most)
+                    {
+                        File.Delete(old);
+                        File.Move(log, old);
+                    }
+                    File.AppendAllText(log, DateTime.UtcNow.ToString("s") + "Z " + what + "\r\n");
+                }
+            }
+            catch (Exception) { }       // a full disk stops no report
+        }
+
+        public void Start(string version)
+        {
+            bool cut = File.Exists(running);
+            try { File.WriteAllText(running, ""); } catch (Exception) { }
+            Say("start, version " + version + (cut ? "; the last one did not end normally" : ""));
+        }
+
+        public void End(string reason)
+        {
+            try { File.Delete(running); } catch (Exception) { }
+            Say("end: " + reason);
+        }
     }
 
     // ---- Windows ---------------------------------------------------------------------------------------------------
@@ -510,9 +558,19 @@ public static class PcInUse
     class Sender
     {
         readonly string[] to;
+        readonly string name;
+        readonly Journal journal;
         Process process;
-        ulong next = 0, wait = 0;
-        public Sender(string[] to) { this.to = to; }
+        ulong next = 0, wait = 0, began = 0;
+        bool? up = null;
+        public Sender(string[] to, string name, Journal journal) { this.to = to; this.name = name; this.journal = journal; }
+
+        void Holds(bool now)
+        {
+            if (up == now) return;
+            journal.Say(name + (now ? ": up" : up == null ? ": not up yet" : ": lost"));
+            up = now;
+        }
 
         static Process Start(string program, string arguments, bool output)
         {
@@ -543,26 +601,32 @@ public static class PcInUse
         {
             try
             {
-                if (process != null && process.HasExited) { process.Dispose(); process = null; }
+                if (process != null && process.HasExited) { process.Dispose(); process = null; Holds(false); }
                 if (process == null)
                 {
                     if (GetTickCount64() < next) return;
                     wait = Math.Min(wait == 0 ? 15000 : wait * 2, 120000);
                     next = GetTickCount64() + wait;
-                    if (to[2] != null && !Running(to[2])) return;
+                    if (to[2] != null && !Running(to[2])) { Holds(false); return; }
                     process = Start(to[0], to[1], false);
                     process.StandardInput.NewLine = "\n";
                     process.StandardInput.AutoFlush = true;
+                    began = GetTickCount64();
                 }
                 process.StandardInput.WriteLine(line);
+                if (GetTickCount64() - began > 30000) Holds(true);             // past ssh's ConnectTimeout
                 if (GetTickCount64() > next + 60000) wait = 0;                 // it holds: the next break starts from 15 s
             }
             catch (Exception)      // the reader's end is gone: it says unknown by itself, and a later look connects again
             {
                 if (process != null) { process.Dispose(); process = null; }
+                Holds(false);
             }
         }
     }
+
+    static Journal journal;            // set once this is the reporter
+    static volatile bool over;
 
     static int Main()
     {
@@ -571,6 +635,7 @@ public static class PcInUse
         catch (Exception e)        // never Windows' crash window over a game: the readers say unknown
         {
             if (look) Console.WriteLine(e.Message);
+            else if (journal != null) journal.End(e is FormatException ? "a wrong line in config.txt" : e.GetType().Name);
             return 2;
         }
     }
@@ -578,25 +643,41 @@ public static class PcInUse
     static int Run(bool onlyLook)
     {
         SetProcessDPIAware();      // window and monitor sizes in the same pixels
-        Config config = Read(File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.txt")));
+        string folder = AppDomain.CurrentDomain.BaseDirectory, settings = Path.Combine(folder, "config.txt");
         if (onlyLook)
         {
-            Look once = Now(config);
+            Look once = Now(Read(File.ReadAllLines(settings)));
             foreach (string why in once.Why) Console.WriteLine("  " + why);
             Console.WriteLine(once.State);
             return 0;
         }
+        if (Process.GetCurrentProcess().SessionId == 0) return 0;      // ssh or a service: no desktop to look at
         bool mine;
         using (Mutex only = new Mutex(true, @"Local\t3-pc-in-use", out mine))
         {
-            if (!mine) return 0;       // one reporter for each signed-in user
+            if (!mine) return 0;       // one reporter for each signed-in user; the task tries every minute, so no word of it
+            journal = new Journal(folder);
+            object[] version = typeof(PcInUse).Assembly.GetCustomAttributes(typeof(AssemblyInformationalVersionAttribute), false);
+            journal.Start(version.Length == 0 ? "unknown" : ((AssemblyInformationalVersionAttribute)version[0]).InformationalVersion);
+            // Needs a Main that is not STA: then .NET gives it a thread and a hidden window of its own.
+            try
+            {
+                SystemEvents.SessionEnded += delegate(object from, SessionEndedEventArgs e)
+                {
+                    over = true;
+                    journal.End(e.Reason == SessionEndReasons.Logoff ? "sign-out" : "shutdown");
+                };
+            }
+            catch (Exception) { journal.Say("a sign-out will not be seen"); }
+            Config config = Read(File.ReadAllLines(settings));
             Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal;
             List<Sender> senders = new List<Sender>();
-            foreach (string[] to in config.Sends) senders.Add(new Sender(to));
+            foreach (string[] to in config.Sends)
+                senders.Add(new Sender(to, "connection " + (senders.Count + 1) + (to[2] == null ? " (ssh)" : " (wsl)"), journal));
             string said = null;
             Rule lastReason = Rule.Clear;
             ulong sent = 0, busy = GetTickCount64();
-            while (true)
+            while (!over)
             {
                 string state = Unknown;
                 Rule reason = Rule.Unreadable;
@@ -618,6 +699,7 @@ public static class PcInUse
                 }
                 Thread.Sleep(LookMs);
             }
+            return 0;
         }
     }
 }

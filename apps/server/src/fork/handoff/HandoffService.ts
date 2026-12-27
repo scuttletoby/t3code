@@ -357,8 +357,9 @@ export const make = Effect.gen(function* () {
   const scheduled = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
   // The `orchestratorState` sources, run again for each handoff (none: no lines).
   const stateSources = yield* Effect.serviceOption(OrchestratorStateSources);
-  // One per waiting thread; any event of that thread completes it, so the wait reads again.
+  // Tag the individual wait, since a different loop may take over the same thread.
   const wakes = new Map<ThreadId, Deferred.Deferred<void>>();
+  const writeWakes = new WeakSet<Deferred.Deferred<void>>();
   // Completed by a request or run change of any thread (a child's request shows on its parent), so
   // a settle checks the relay's view again at once; replaced each time.
   let anyRequestOrRun = Deferred.makeUnsafe<void>();
@@ -2005,6 +2006,7 @@ export const make = Effect.gen(function* () {
       while (true) {
         // Set before the read, so the run's end between the read and the wait is not missed.
         const wake = yield* Deferred.make<void>();
+        writeWakes.add(wake);
         wakes.set(threadId, wake);
         const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {
           runIds: [write.id],
@@ -2013,6 +2015,8 @@ export const make = Effect.gen(function* () {
         if (now === undefined) return;
         write = now;
         if (WRITE_ENDED.has(write.status)) {
+          // Continuation checks also read provider turns and errors.
+          writeWakes.delete(wake);
           // A restart cut it short and upstream continued it: carry on with the continuation.
           const after = CUT_SHORT.has(write.status)
             ? yield* continuationOf(threadId, write)
@@ -2078,7 +2082,7 @@ export const make = Effect.gen(function* () {
           stopAsked = false;
           continue;
         }
-        // Read from what is stored, at every change and in a restart's continuation too. Taken back:
+        // Read the stored messages and stops, including in a restart's continuation. Taken back:
         // the queued handoff goes now, not at the turn's end, where upstream may start it first.
         if (queuesEarly && !takenBack) {
           const items = yield* withStores(readWriteItems(threadId, chain));
@@ -3767,8 +3771,18 @@ export const make = Effect.gen(function* () {
             event.type === "run.updated" && event.payload.restartContinuationOfRunId !== undefined
               ? yield* continuedWrite(event.threadId, event.payload)
               : null;
+          // Read before the wake: the woken loop can end before this event goes on, and a second loop
+          // would send its handoff again.
+          const hadLoop = yield* FiberMap.has(timers, event.threadId);
           const wake = wakes.get(event.threadId);
-          if (wake !== undefined) {
+          if (
+            wake !== undefined &&
+            (!writeWakes.has(wake) ||
+              event.type.startsWith("run.") ||
+              (event.type === "turn-item.updated" &&
+                (event.payload.type === "user_message" ||
+                  event.payload.type === "run_interrupt_request")))
+          ) {
             wakes.delete(event.threadId);
             yield* Deferred.succeed(wake, undefined);
           }
@@ -3830,6 +3844,7 @@ export const make = Effect.gen(function* () {
           // continuation of a write turn after a restart is that write turn.
           const write = parseHandoffWriteMessageId(run.threadId, run.userMessageId) ?? continued;
           if (write !== null) {
+            if (hadLoop) return;
             yield* FiberMap.run(
               timers,
               event.threadId,
