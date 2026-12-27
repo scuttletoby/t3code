@@ -81,10 +81,10 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
 ];
 
 describe("reviewRules in the settings file", () => {
-  it("defaults to recommended when absent or empty, and respects explicit off", () => {
+  it("defaults to off and preserves the recommended preset in older sparse blocks", () => {
     expect(decodeServer({}).reviewRules).toEqual(DEFAULT_REVIEW_RULES);
     expect(decodeServer({ reviewRules: {} }).reviewRules).toEqual({ preset: "recommended" });
-    expect(effectiveReviewRules(decodeServer({}).reviewRules)).toEqual(RECOMMENDED);
+    expect(effectiveReviewRules(decodeServer({}).reviewRules)).toEqual({ preset: "off" });
     expect(decodeServer({ reviewRules: { preset: "off" } }).reviewRules).toEqual({ preset: "off" });
     expect(
       effectiveReviewRules(decodeServer({ reviewRules: { preset: "off" } }).reviewRules),

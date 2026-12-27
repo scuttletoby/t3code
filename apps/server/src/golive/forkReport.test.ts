@@ -547,13 +547,7 @@ describe("__fork-report on old, newer and empty state", () => {
       expect(report.home.exists).toBe(false);
       expect(report.database.state).toBe("missing");
       expect(report.settings.state).toBe("missing");
-      expect(report.fork.featuresOn).toEqual([
-        "agentSlots",
-        "waitFor",
-        "usagePacingGate",
-        "reviewRules",
-        "activityProbe",
-      ]);
+      expect(report.fork.featuresOn).toEqual(["agentSlots", "waitFor", "usagePacingGate"]);
       expect(report.problems.map((problem: { code: string }) => problem.code)).toEqual([
         "home-missing",
       ]);
@@ -665,6 +659,7 @@ describe("__fork-report on old, newer and empty state", () => {
     expect(snapshot(home)).toEqual(before);
     expect(report.database.state).toBe("missing");
     expect(report.database.v1Import).toBe(v1);
+    expect(report.fork.features.activityProbe).toBe("off");
     expect(report.ok).toBe(true);
 
     // A V1 path a start cannot copy from stops the start.
@@ -709,7 +704,20 @@ describe("__fork-report on old, newer and empty state", () => {
     },
   );
 
-  it("reads an empty home as no database and every fork feature off", () => {
+  it("previews the upgrade for a database with only deleted work and no settings", () => {
+    const home = makeHome();
+    NodeFS.unlinkSync(settingsPathOf(home));
+    const db = new NodeSqlite.DatabaseSync(dbPathOf(home));
+    db.exec(
+      "UPDATE projection_projects SET deleted_at = 'x'; UPDATE orchestration_v2_projection_threads SET deleted_at = 'x';",
+    );
+    db.close();
+    const before = snapshot(home);
+    expect(readForkReport(home).fork.features.activityProbe).toBe("on");
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  it("uses new defaults for an empty database without saved settings", () => {
     const home = tempDir();
     NodeFS.mkdirSync(NodePath.join(home, "userdata"));
     NodeFS.writeFileSync(dbPathOf(home), "");
@@ -727,11 +735,11 @@ describe("__fork-report on old, newer and empty state", () => {
       usagePacingGate: "advise",
       accountOrder: "off",
       automaticUpdates: "off",
-      reviewRules: "on",
+      reviewRules: "off",
       handoff: "off",
       playtest: "off",
       modelPolicy: "off",
-      activityProbe: "on",
+      activityProbe: "off",
       stopFinishedChildren: "off",
       childPullRequestWatch: "off",
       armedSweep: "off",
@@ -1384,13 +1392,7 @@ describe("__fork-report settings", () => {
 
     expect(report.settings.parseWarning).not.toBeNull();
     expect(report.problems.map((problem) => problem.code)).toEqual(["settings-unreadable"]);
-    expect(report.fork.featuresOn).toEqual([
-      "agentSlots",
-      "waitFor",
-      "usagePacingGate",
-      "reviewRules",
-      "activityProbe",
-    ]);
+    expect(report.fork.featuresOn).toEqual(["agentSlots", "waitFor", "usagePacingGate"]);
     expect(report.settings.providerInstances).toEqual([]);
 
     // Every interval is then at its default anyway, so none is named, whether the decode or the
@@ -1440,9 +1442,7 @@ describe("__fork-report settings", () => {
         "agentSlots",
         "waitFor",
         "usagePacingGate",
-        "reviewRules",
         "modelPolicy",
-        "activityProbe",
       ]);
       expect(report.ok).toBe(false);
     }

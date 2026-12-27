@@ -27,6 +27,7 @@ import {
   parseSettingsFileText,
   settingsFileLegacyKeysUnreadable,
 } from "../serverSettings.ts";
+import { defaultsMarker, withPreviousDefaults } from "../fork/installDefaults.ts";
 import { afterLoadFailure } from "../fork/modelPolicyFile.ts";
 import { decodeSettingsFileSilently, readSettingsFile } from "../fork/settingsFileRead.ts";
 import { type ManagedSettings, unmanagedSettings } from "../policy/managedSettings.ts";
@@ -225,10 +226,16 @@ const unreadDatabase = (path: string) =>
     counts: null,
   }) as const;
 
-function readDatabase(databasePath: string, problems: Array<Problem>): ForkReport["database"] {
+type DatabaseRead = ForkReport["database"] & { readonly hasSavedWork?: boolean };
+
+function readDatabase(databasePath: string, problems: Array<Problem>): DatabaseRead {
   const empty = unreadDatabase(databasePath);
   if (statOf(databasePath, false) === undefined) {
-    return { ...empty, state: "missing", v1Import: v1ToImport(databasePath, problems) };
+    const v1Import = v1ToImport(databasePath, problems);
+    const hasSavedWork =
+      v1Import !== null &&
+      readOnce(NodeFS.realpathSync(v1Import), empty).database.hasSavedWork === true;
+    return { ...empty, state: "missing", v1Import, hasSavedWork };
   }
   // SQLite keeps -wal, -shm and -journal beside the file a link resolves to, so every check and the
   // open use the real path. A link that leads nowhere is not "no database": the data is elsewhere.
@@ -356,7 +363,7 @@ function v1ToImport(databasePath: string, problems: Array<Problem>): string | nu
 function readOnce(
   realPath: string,
   empty: ReturnType<typeof unreadDatabase>,
-): { database: ForkReport["database"]; problems: Array<Problem> } {
+): { database: DatabaseRead; problems: Array<Problem> } {
   const problems: Array<Problem> = [];
   const opened = openWithoutWriting(realPath);
   if (!("db" in opened)) {
@@ -409,7 +416,11 @@ function readOnce(
     }
 
     const threads = "orchestration_v2_projection_threads";
-    const database: ForkReport["database"] = {
+    const database: DatabaseRead = {
+      hasSavedWork: [threads, "projection_threads", "projection_projects"].some(
+        (table) =>
+          hasTable(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined,
+      ),
       ...empty,
       state: "present",
       openMode: mode,
@@ -454,9 +465,9 @@ function readSettings(
   settingsPath: string,
   problems: Array<Problem>,
   managed: ManagedSettings,
+  hasSavedWork: boolean,
 ): { settings: ForkReport["settings"]; fork: ForkReport["fork"] } {
-  // As the load: a missing file (or a link to nothing) means every default, without a warning; a
-  // file that is there, even empty, goes through the load's own decode.
+  // A file that is there, even empty, goes through the load’s own decode.
   let raw: string | undefined;
   let readError: string | null = null;
   try {
@@ -472,10 +483,20 @@ function readSettings(
       : raw !== undefined && raw.trim() === ""
         ? "empty"
         : "present";
+  const upgrade =
+    readError === null &&
+    !NodeFS.existsSync(defaultsMarker(settingsPath)) &&
+    (raw !== undefined || hasSavedWork);
+  const input = raw ?? (upgrade ? "{}" : undefined);
   const decoded =
-    raw === undefined
+    input === undefined
       ? undefined
-      : decodeSettingsFileSilently(raw, managed.withDefaults, decodePersistedSettings);
+      : decodeSettingsFileSilently(
+          input,
+          (parsed) =>
+            managed.withDefaults(upgrade ? withPreviousDefaults(parsed, managed) : parsed),
+          decodePersistedSettings,
+        );
   let parseWarning: string | null = null;
   if (readError !== null) {
     parseWarning = `settings.json could not be read: ${readError}`;
@@ -727,8 +748,9 @@ export function readForkReport(
   if (homeProblem !== null) problems.push({ code: "home-missing", message: homeProblem });
   const databasePath = NodePath.join(stateDir, "statev2.sqlite");
   let database: ForkReport["database"];
+  let hasSavedWork = false;
   try {
-    database = readDatabase(databasePath, problems);
+    ({ hasSavedWork = false, ...database } = readDatabase(databasePath, problems));
   } catch (cause) {
     problems.push({
       code: "database-unreadable",
@@ -749,6 +771,7 @@ export function readForkReport(
     NodePath.join(stateDir, "settings.json"),
     problems,
     managed,
+    hasSavedWork,
   );
   return {
     reportVersion: FORK_REPORT_VERSION,

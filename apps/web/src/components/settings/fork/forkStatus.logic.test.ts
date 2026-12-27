@@ -27,10 +27,10 @@ describe("forkFeatureStatuses", () => {
       "Armed pull request sweep: Off",
       "Models agents may use: Off",
       "Handoff instead of compaction: Off",
-      "Review rules: On",
+      "Review rules: Off",
       "Playtest sessions: Off",
       "Automatic updates: Off",
-      "Busy check (settings file only): On",
+      "Busy check (settings file only): Off",
     ]);
   });
 

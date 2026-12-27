@@ -10,7 +10,7 @@ today.
 
 The whole list as one table: `node .github/scripts/fork-changes-list.cjs print`.
 
-The rule for every change: a machine that never names a fork setting behaves as upstream's T3 Code.
+New installations use the [first start defaults](docs/fork/README.md#first-start). Upgrades keep previous choices.
 A setting is written as `server.<key>` (the server's `settings.json`) or `projectOverride.<key>`
 (one project's overrides). A test (`.github/scripts/fork-changes-list.test.cjs`) fails when a fork
 setting is missing from the change files or a setting named there does not exist.

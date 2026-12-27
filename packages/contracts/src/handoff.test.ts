@@ -24,12 +24,12 @@ const decodeRepoFile = Schema.decodeUnknownSync(T3ProjectFile);
 const ON = { mode: "handoff" } as const;
 
 describe("handoff settings", () => {
-  it("defaults to off for ordinary threads, handoff for role threads, agent writer, 150K backstop and 75K idle", () => {
+  it("defaults to off for ordinary threads, handoff for role threads, no writing turn, 150K backstop and 75K idle", () => {
     expect(DEFAULT_HANDOFF_SETTINGS).toEqual({
       mode: "off",
       roles: "handoff",
       threads: {},
-      source: "agent",
+      source: "none",
       instructions: "",
       sizeTokens: 150_000,
       idleTokens: 75_000,
@@ -45,7 +45,7 @@ describe("handoff settings", () => {
     // Old settings: `mode: handoff` alone keeps its handoffs (parts 1, 3 and 4), no write turns.
     expect(readFile(ON).source).toBe("none");
     expect(readFile({ ...ON, source: "agent" }).source).toBe("agent");
-    // A save preserves the explicit source; fresh missing key still defaults to `agent`.
+    // A save preserves the explicit source; a missing key defaults to `none`.
     const encode = Schema.encodeSync(HandoffSettings);
     expect(encode(decodeHandoff({ ...ON, source: "agent" }))).toMatchObject({ source: "agent" });
     expect(encode(decodeHandoff({ ...ON, source: "none" }))).toMatchObject({ source: "none" });

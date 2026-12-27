@@ -1,6 +1,9 @@
 # `server.reviewRules`
 
-Default: `{"preset":"recommended"}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
+Default: `{"preset":"off"}`, which leaves the machine as upstream's. Decided in [#2955](https://github.com/scuttletoby/t3code/issues/2955).
+
+Set up GitHub before turning reviews on. Signing in alone leaves them off. An older saved
+review block without a preset still selects the recommended preset.
 
 How this machine runs a review lens on a pull request: which provider driver, model and effort run
 it, and the state question every review asks. The repository's own config file says what a pull
