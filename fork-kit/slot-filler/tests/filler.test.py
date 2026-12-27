@@ -4150,7 +4150,8 @@ class ItemCapacity(Base):
         # #2695, one pass: priority 100 (3072 MB) and 99 (1536 MB) refused NOT OK, then memory came free and the
         # priority 30 writer (3072 MB) took the slot 11 s later
         self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
-        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        # the rule charges a writer its learned peak, more than the 1536 asked: both lines say so (12-27)
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK: writer: budget (free=2970MB need=3072MB available=19483MB)\n')
         self.item('fleet', capacityMb=3072, priority=100)
         self.item('body', capacityMb=1536, priority=99)
         self.item('sweep', capacityMb=3072, priority=30)
@@ -4159,7 +4160,9 @@ class ItemCapacity(Base):
         self.assertEqual(self.w.api.starts, [])
         self.assertEqual(self.w.ran, [['cap', '3072'], ['cap', '1536']])     # sweep is not asked
         self.assertTrue(any('waiting sweep:' in l and 'local keeps its memory for body (refused 1536 MB there this '
-                            'pass)' in l for l in self.log_lines()), self.log_lines())
+                            'pass, the rule charges 3072 MB)' in l for l in self.log_lines()), self.log_lines())
+        self.assertTrue(any('waiting body:' in l and 'local capacity NOT OK (cap 1536; the rule charges 3072 MB)' in l
+                            for l in self.log_lines()), self.log_lines())
         self.run_filler()                                         # the next pass asks in priority order again:
         self.assertEqual(self.started_ids(), ['body', 'fleet'])   # local's two writer slots
 
