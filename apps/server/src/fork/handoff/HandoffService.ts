@@ -2608,9 +2608,6 @@ export const make = Effect.gen(function* () {
         let facts = yield* decisionFacts(read, threadId, runId, nowMs);
         const waits = waitsWhenBusy();
         let decision = decideWithSizeFallback(facts, trigger, waits);
-        // Until when background work holds the handoff, were the queue empty: its limit also counts
-        // while queued messages keep the old session going (they run on under the hard line).
-        let behindQueueUntilMs: number | undefined;
         // A turn end (or agent `handoff_now`) that hands off goes before what queued meanwhile
         // (the decider's view): it then holds the queue, and what queued reaches the fresh session.
         if (
@@ -2629,8 +2626,6 @@ export const make = Effect.gen(function* () {
           if (holdsQueue(alone, aloneFacts)) {
             facts = aloneFacts;
             decision = alone;
-          } else if (alone.kind === "wait") {
-            behindQueueUntilMs = alone.untilMs;
           }
         }
         const sourceStoppedAfterMs =
@@ -2664,9 +2659,21 @@ export const make = Effect.gen(function* () {
           }
           return yield* armWait(heldPause);
         }
-        const workUntilMs =
-          decision.kind === "wait" ? (decision.untilMs ?? behindQueueUntilMs) : undefined;
+        const workUntilMs = decision.kind === "wait" ? decision.untilMs : undefined;
         if (workUntilMs !== undefined) waitedSince.set(threadId, work.since);
+        // The limit for background work also counts while the old session runs on with a message
+        // that was queued or has started. A run under way hides the work: read it as at its end.
+        else if (
+          trigger === "turn-end" &&
+          (decision.kind === "wait" ||
+            (decision.kind === "skip" && decision.reason === "newer-run")) &&
+          sizeDue(handoffThreadFacts(withoutQueued(read.records)), read.settings.sizeTokens)
+        ) {
+          const started = withoutQueued(read.records);
+          const underWay = latestStartedRun(started.runs);
+          const atItsEnd = underWay === undefined ? started : recordsAtRunEnd(started, underWay.id);
+          waitedSince.set(threadId, backgroundWait(atItsEnd, nowMs).since);
+        }
         if (decision.kind !== "handoff") yield* endSettle;
         // Not due now: it needs no slot, so it holds no place from the waiters behind it.
         if (decision.kind !== "handoff") yield* leavePlace(waiting);

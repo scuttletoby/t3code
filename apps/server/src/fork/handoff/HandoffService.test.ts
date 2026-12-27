@@ -7020,37 +7020,44 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       }),
   );
 
-  it.effect("the limit for background work also counts while queued messages run on", () =>
-    Effect.gen(function* () {
-      const waiting = (ordinal: number) =>
-        run({
-          id: RunId.make(`run-${ordinal}`),
-          ordinal,
-          userMessageId: MessageId.make(`queued-${ordinal}`),
-          status: "queued",
-          startedAt: null,
-          completedAt: null,
+  it.effect.each(["queued", "already started"] as const)(
+    "the limit for background work also counts while messages run on: the next is %s",
+    (next) =>
+      Effect.gen(function* () {
+        const waiting = (ordinal: number) =>
+          run({
+            id: RunId.make(`run-${ordinal}`),
+            ordinal,
+            userMessageId: MessageId.make(`queued-${ordinal}`),
+            status: "queued",
+            startedAt: null,
+            completedAt: null,
+          });
+        const running = run({ ...waiting(2), status: "running", startedAt: at() });
+        const data = working(sized(151_000), "command");
+        const { state, events, sent } = yield* gated({
+          data: { ...data, runs: [...data.runs, next === "queued" ? waiting(2) : running] },
         });
-      const data = working(sized(151_000), "command");
-      const { state, events, sent } = yield* gated({
-        data: { ...data, runs: [...data.runs, waiting(2)] },
-      });
-      yield* Queue.offer(events, runUpdated(ended));
-      yield* turns;
-      // The queued message runs on the old session; when it ends, the next one is waiting.
-      const second = run({ id: RunId.make("run-2"), ordinal: 2 });
-      state.data = { ...data, runs: [...data.runs, { ...second, status: "running" }, waiting(3)] };
-      yield* Queue.offer(events, runUpdated({ ...second, status: "running" }));
-      yield* pass(HANDOFF_COMMAND_WAIT_MS);
-      expect(sent).toEqual([]);
-      state.data = { ...data, runs: [...data.runs, second, waiting(3)] };
-      yield* Queue.offer(events, runUpdated(second));
-      yield* turns;
-      yield* pass(HANDOFF_SETTLE_MS);
-      expect(messages(sent).map((message) => message.messageId)).toEqual([
-        `handoff:${threadId}:run-2`,
-      ]);
-    }),
+        yield* Queue.offer(events, runUpdated(ended));
+        yield* turns;
+        // It runs on the old session for the whole limit; when it ends, one more waits.
+        state.data = { ...data, runs: [...data.runs, running, waiting(3)] };
+        yield* Queue.offer(events, runUpdated(running));
+        yield* pass(HANDOFF_COMMAND_WAIT_MS);
+        expect(sent).toEqual([]);
+        const second = run({
+          ...running,
+          status: "completed",
+          completedAt: at(HANDOFF_COMMAND_WAIT_MS),
+        });
+        state.data = { ...data, runs: [...data.runs, second, waiting(3)] };
+        yield* Queue.offer(events, runUpdated(second));
+        yield* turns;
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([
+          `handoff:${threadId}:run-2${HANDOFF_LOUD_SUFFIX}`,
+        ]);
+      }),
   );
 
   it.effect("a usage_limit failed run with a queued wake still moves to an open account", () =>
