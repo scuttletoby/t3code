@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
-from golive import back, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, pause, rehearse, \
+from golive import back, barrier, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, pause, rehearse, \
     stage, strays, switch  # noqa: E402
 
 HOOK = '''#!{python} -I
@@ -2246,6 +2246,136 @@ class Guard(SwitchBase):
         self.guard(run['id'])
         self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
         self.assertEqual(self.calls()[-2:], ['start', 'post'])
+
+
+class Barrier(SwitchBase):
+    """#886 S10: a live build with the update barrier is stopped once every run is paused, never at a quiet point."""
+    BUSY = [{'threadId': 't1', 'title': 'Long build', 'why': 'tool call running: npm test', 'since': None}]
+
+    def setUp(self):
+        super().setUp()
+        self.barrier = fx.FakeBarrier(self.m)
+        self.m.spawn_server(fx.LIVE)  # with the new listener
+        self.configure(quietCommand=None, pauseWaitSeconds=1)
+        patcher = mock.patch.multiple(barrier, POLL=0.01, LIFT_WAIT=0.2)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.rehearsed()
+
+    def own_calls(self):
+        return [c for c in self.calls() if c != 'run_detached']
+
+    def test_it_waits_for_the_busy_run_and_lifts_only_after_the_verify(self):
+        looks = iter([self.BUSY, self.BUSY])
+        self.barrier.busy = lambda: next(looks, [])
+        up = []
+        self.adapter.on['stop'] = lambda: up.append(self.barrier.barrier['by'])
+        self.assertEqual(self.switch()['verified'], fx.TARGET)
+        self.assertEqual(self.own_calls(), ['raise', 'pre', 'stop', 'lift', 'post'])
+        self.assertEqual(up, [f't3-golive {self.last_run()["id"]} switch'])
+        names = self.names()
+        self.assertLess(names.index('pre-copy'), names.index('barrier'))
+        self.assertLess(names.index('verify'), names.index('barrier-lift'))
+        self.assertIn('waiting for: "Long build" (tool call running: npm test)', self.said)
+        n = len(self.calls())  # the same update again: nothing is paused or stopped
+        self.assertEqual(self.switch()['nothing'], 'already-on-target')
+        self.assertEqual(len(self.calls()), n)
+
+    def test_a_run_that_never_pauses_is_named_and_nothing_is_cut(self):
+        self.barrier.busy = lambda: self.BUSY
+        said = self.refused('not every run paused within 1 s', '"Long build" (tool call running: npm test)',
+                            '--owner-says-go', 'T3 was not stopped')
+        self.assertNotIn('settle', said)
+        self.assertEqual(self.own_calls(), ['raise', 'lift'])  # no hook ran
+        self.barrier.busy = lambda: []
+        with mock.patch.object(coldcopy, '_stamp', return_value='20990101T000000Z'):
+            self.assertEqual(self.switch()['verified'], fx.TARGET)
+
+    def test_a_run_busy_again_after_the_pre_hooks_is_not_cut(self):
+        looks = iter([[], []])  # the first look, then paused; busy at the last look
+        self.barrier.busy = lambda: next(looks, self.BUSY)
+        self.refused('not paused any more: "Long build"')
+        self.assertEqual(self.own_calls(), ['raise', 'pre', 'post', 'lift'])
+
+    def test_the_owners_go_names_what_it_cuts_and_does_not_wait(self):
+        self.barrier.busy = lambda: self.BUSY
+        self.assertEqual(self.switch(owner_says_go=True)['verified'], fx.TARGET)
+        self.assertIn('Long build', self.done('barrier')[0]['cut'])
+        self.assertEqual(self.own_calls(), ['raise', 'pre', 'stop', 'lift', 'post'])
+
+    def test_a_barrier_that_cannot_be_raised_or_is_anothers_refuses(self):
+        self.barrier.raise_as('somebody else')
+        self.refused('already up, raised by somebody else')
+        self.assertEqual(self.barrier.barrier['by'], 'somebody else')  # never lifted for them
+        self.barrier.barrier, self.barrier.refuse = None, 'work held by the last update has not all started yet'
+        with mock.patch.object(coldcopy, '_stamp', return_value='20990101T000000Z'):
+            self.refused('could not be raised: work held by the last update')
+
+    def test_one_a_dead_run_left_up_is_raised_anew(self):
+        self.barrier.raise_as('t3-golive an-old-run switch')
+        self.switch()
+        self.assertEqual(self.own_calls(), ['lift', 'raise', 'pre', 'stop', 'lift', 'post'])
+
+    def test_a_kill_at_any_stage_ends_with_the_barrier_down_on_a_verified_t3(self):
+        stages = [('barrier', 'started', fx.LIVE), ('barrier', 'done', fx.LIVE), ('pre-hooks', 'done', fx.LIVE),
+                  ('cold-copy', 'started', fx.LIVE), ('install-target', 'done', fx.LIVE), ('update', 'done', fx.LIVE),
+                  ('verify', 'done', fx.TARGET), ('barrier-lift', 'started', fx.TARGET),
+                  ('barrier-lift', 'done', fx.TARGET)]
+        for step, phase, runs in stages:
+            with self.subTest(step=step, phase=phase):
+                case = type(self)('test_it_waits_for_the_busy_run_and_lifts_only_after_the_verify')
+                case.setUp()
+                try:
+                    run = case.kill_after(step, phase)
+                    case.guard(run['id'], wait=True)
+                    self.assertIsNone(case.barrier.barrier)
+                    self.assertEqual(case.server()['version'], runs)
+                    if step == 'barrier':
+                        self.assertIsNone(journal.unfinished(case.m.state))  # T3 untouched: nothing to settle
+                    calls = case.calls()
+                    case.guard(run['id'])  # the timer's guard: nothing twice
+                    self.assertEqual(case.calls(), calls)
+                finally:
+                    case.doCleanups()
+
+    def test_a_rollback_lifts_on_the_old_build(self):
+        self.mode = 'never'
+        with self.assertRaises(RuntimeError):
+            self.switch()
+        self.assertIsNone(self.barrier.barrier)
+        names = self.names()
+        self.assertLess(names.index('rolled-back'), names.index('barrier-lift'))
+        self.assert_rolled_back()
+
+    def test_a_way_back_that_stops_keeps_it_up_until_a_back_by_hand_ends_ok(self):
+        self.mode = 'never'
+        self.m.write('never-starts', fx.LIVE)
+        with mock.patch.object(coldcopy, 'START_WAIT', 0.3), self.assertRaises(RuntimeError):
+            self.switch()
+        self.assertTrue(switch.w1_holds(self.last_run()['steps']))
+        self.guard(self.last_run()['id'])
+        self.assertIsNotNone(self.barrier.barrier)
+        os.remove(self.m.path('never-starts'))
+        self.adapter.start()
+        back.run_back(config.load(), self.adapter, 'w1', say=self.said.append)
+        self.assertIsNone(self.barrier.barrier)
+
+    def test_a_lift_that_fails_is_told_and_the_guard_lifts_later(self):
+        with mock.patch.object(barrier, 'release', lambda *a: {'state': 'failed', 'why': 'no answer'}), \
+                self.assertRaisesRegex(RuntimeError, 'could not be lifted: no answer'):
+            self.switch()
+        self.assertEqual(self.server()['version'], fx.TARGET)
+        self.assertIsNotNone(self.barrier.barrier)
+        self.guard(self.last_run()['id'])
+        self.assertIsNone(self.barrier.barrier)
+
+    def test_a_press_of_update_uses_the_barrier_too(self):
+        for origin in ('manual', 'automatic'):
+            out = io.StringIO()
+            env = {'T3CODE_UPDATE_TARGET_VERSION': fx.TARGET, 'T3CODE_UPDATE_ORIGIN': origin}
+            self.assertEqual(switch.update_request(config.load(), self.adapter, env, out, out), 0, out.getvalue())
+            argv = [c for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached'][-1][2]
+            self.assertNotIn('--owner-says-go', argv)
 
 
 class Interrupts(SwitchBase):

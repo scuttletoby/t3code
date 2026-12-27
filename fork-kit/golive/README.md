@@ -172,9 +172,10 @@ terminal included; `--here` runs it in the calling process and is refused inside
 1. **Checks** (no change yet): `check` must pass (or say nothing to do: then it refuses), the database must be
    a file, not a link (a copy takes files and would hold only the link), no restore may have stopped half-way
    (`userdata/golive-restore-unfinished.json`, see below), the backup disk must hold the copy plus the floor,
-   the `stateDir` disk must keep the floor (the journal and guard log live there), and a quiet command must be
-   set unless the owner says go.
-2. **Quiet point** (no change yet): `quietCommand` (the fork setting `automaticUpdatesQuietCommand`'s contract:
+   the `stateDir` disk must keep the floor (the journal and guard log live there), and the live build must have the update barrier or a
+   quiet command must be set, unless the owner says go.
+2. **When to stop.** A live build with the update barrier (step 4) needs no quiet point: the run goes straight to the
+   pre-copy. An older one is stopped at a **quiet point** (no change yet): `quietCommand` (the fork setting `automaticUpdatesQuietCommand`'s contract:
    absolute path, no arguments, run in the home with both versions in its environment, exit 0 = quiet) must say
    quiet twice, 60 s apart, within `quietWaitSeconds`; else it refuses. The kit's own
    `/usr/local/libexec/t3-golive/current/bin/t3-golive-quiet` (`t3-golive quiet` with no arguments; see
@@ -210,9 +211,20 @@ terminal included; `--here` runs it in the calling process and is refused inside
    Copy and switch guards wait on a separate flock on `journal.jsonl`, released at the end of the run or on
    process death. After a successful copy with T3 running and no hooks left to run, the guard leaves the kit lock
    free for an immediate rehearsal. Before any recovery it takes the kit lock and checks the journal again.
-4. **Pre hooks** (`preHooks`, in order), then one more quiet sample, the live server read again, and the guard
-   unit checked still active. Any failure runs the post hooks and refuses: T3 was never stopped. If a post
+4. **Pause** (step `barrier`, `lib/golive/barrier.py`, #886). The run raises T3's update barrier: T3 starts no new
+   work, and each agent run stops between two steps. The run goes on as soon as every run is paused. If one is
+   still busy after `pauseWaitSeconds` (default 600), the run lifts the barrier and refuses with the names of the
+   busy runs and what they do: nothing was cut off, T3 was not stopped. `--owner-says-go` names them and does not
+   wait: that cuts them off, and T3 continues them after the restart. Then the **pre hooks** (`preHooks`, in order),
+   one more look that every run is still paused (an older T3: one more quiet sample), the live server read again, and
+   the guard unit checked still active. Any failure runs the post hooks and refuses: T3 was never stopped. If a post
    hook fails there, the run ends "failed" and needs `settle` (jobs may still be paused).
+   **The lift** (step `barrier-lift`) comes once a T3 is verified again: the new build, the same one after a copy, or
+   the old one after a way back. A T3 that starts with the barrier up holds what it would continue until then, so
+   nothing starts on a build that may still go back. A killed run's guard lifts it (only its own run's: the barrier
+   names the run). A W1 that stopped T3 and did not end ok keeps it up, and the `back` that ends ok lifts it. A lift
+   that fails ends the run "failed" and names it; the guard tries again, and T3 lifts it itself after two hours. A
+   barrier a dead run left up is replaced; one somebody else raised is never touched, and the run refuses.
 5. **Stop** the boot service; wait until it is inactive and its server is gone; take upstream's ownership lock
    of the home (`userdata/server-owner.sqlite`), so no server can start on it during the copy; the service
    state must still name the same build, with no update pending. This state check is what keeps a copy from
@@ -492,8 +504,9 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
 
 - **Following newer releases (`golive.releaseBaseUrl` set):** any newer exact version T3 asks for is accepted
   (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
-  live build, `update-request` starts `t3-golive switch` detached (manual: now, SSH clients included, as
-  `--owner-says-go --ssh-clients-ok`; automatic: at the quiet point, which needs `quietCommand`). Otherwise, once
+  live build, `update-request` starts `t3-golive switch` detached (both: once every run is paused at the
+  update barrier; manual: SSH clients included, as `--ssh-clients-ok`. A live build without the barrier: manual goes
+  now, as `--owner-says-go`; automatic waits for the quiet point, which needs `quietCommand`). Otherwise, once
   the release's `SHA256SUMS` at `releaseBaseUrl` lists this machine's archive (else it refuses, so T3 shows why), it
   starts `t3-golive rollout --here --target <version>` detached (exiting 0 to T3 at once), which holds
   `<stateDir>/rollout.lock` across the whole pipeline: downloads and checksum-verifies the release into `stageDir`
@@ -523,8 +536,8 @@ The fork publishes a release on every push to main (`.github/workflows/fork-rele
 on "release published" runs, again on every wake until it exits 0: the caretaker's `onRelease` (its page) passes
 the newest release's tag. It needs `golive.releaseBaseUrl`. **0:** that build or a newer one is live (nothing
 started). **75:** a rollout or another golive run holds the lock, or this call started the move: `update-request`
-as an automatic update (`T3CODE_UPDATE_ORIGIN=automatic`), so the rollout stages, copies, rehearses and switches at
-the quiet point (`quietCommand`: no thread mid-turn), with the verify and W1. **1:** refused, its last line says why:
+as an automatic update (`T3CODE_UPDATE_ORIGIN=automatic`), so the rollout stages, copies, rehearses and switches once
+every run is paused (a live build without the update barrier: at the quiet point, `quietCommand`), with the verify and W1. **1:** refused, its last line says why:
 a run needs settling, or a switch to this build began here and did not end ok (it went back, or stopped). That build
 is not tried again on its own; the next release is, or the owner runs `t3-golive rollout --target <version>`.
 
@@ -1160,10 +1173,12 @@ refuses unknown keys). `stateDir` holds
 the lock and the journal; it is required, and no environment variable moves it, so a detached `switch` and a
 `check` from a shell always find the same lock and journal. `stateDir`, `backupDir` and `stageDir` must be
 outside the T3 home (check writes nothing there). `freeFloorMb` is optional (default 2048). For `copy`:
-`quietCommand` (optional; without it `copy` needs `--owner-says-go`), `alwaysOnThreads` (optional, for the
+`quietCommand` (optional; only a live build without the update barrier uses it, and then needs it or
+`--owner-says-go`), `alwaysOnThreads` (optional, for the
 kit's quiet command: thread ids, see [Quiet command](#quiet-command)), `preHooks` and `postHooks` (optional
 lists of absolute paths, run with no arguments; each must be safe to run twice), `quietWaitSeconds` (default
-7200, at least 60: two samples 60 s apart) and `stopLimitSeconds` (default 1800). For `switch`:
+7200, at least 60: two samples 60 s apart), `pauseWaitSeconds` (default 600: how long to wait for every run to
+pause) and `stopLimitSeconds` (default 1800). For `switch`:
 `rehearsalMaxAgeHours` (default 72) and `keepCopies` (default 1, at least 1: the known-good copies a verified
 switch keeps; 0, a negative number, a fraction, text or `true` is refused by name, never clamped). Optional `keepStaged` controls
 [staged releases](#staged-releases-golivekeepstaged). An unknown key, a
