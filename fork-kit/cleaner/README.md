@@ -33,6 +33,7 @@ delete with what they would, and deletes nothing.
 
 ```
 fork-cleaner plan    # prints what a run would delete and what it keeps; changes nothing
+fork-cleaner list-work /absolute/root --keep 'archive-*'  # read-only TSV, one direct folder per row
 fork-cleaner run     # deletes it; one log line per delete
 fork-cleaner report  # one line for the daily report: GB per class, and what runs freed; deletes nothing
 fork-cleaner report --out FILE   # the same, appended to FILE before the mark moves
@@ -40,6 +41,17 @@ fork-cleaner report --no-mark    # the same, and the mark stays: the next report
 fork-cleaner compare # its plan next to the old tools' dry runs; deletes nothing
 fork-cleaner daily   # what the timer runs (cleaner.daily.mode)
 ```
+
+`list-work` works without adding the root to the machine file. Repeat `--keep` for direct names or shell
+patterns. The TSV gives allocated bytes (hard links counted once per folder), newest file change in UTC
+(the later of content and inode time, blank for no files), GitHub project when known, type, file count,
+common extensions and top names, class and reason. Backslashes, tabs and line breaks are escaped.
+A link is counted without following it. An unreadable row stays, its measurements can be partial and the
+command exits 1. Treat the list as private because it contains local names.
+
+Only an empty folder or a verified clean clone unchanged for seven days can be `may go`. Folder changes also
+restart that wait. Linked worktrees stay with the worktree rule. Unexplained files are `unclear` and stay.
+Listing never writes a log or enables deletion.
 
 `plan` prints each checkout's result as it goes. It writes no file, takes no lock and makes no log. `run` takes
 a lock (one run at a time), plans, then checks each item **again** just before its delete. It rereads the files,
