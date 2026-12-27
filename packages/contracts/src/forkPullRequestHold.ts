@@ -13,7 +13,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 export const DEFAULT_PULL_REQUEST_SKIP_LABELS = ["do-not-touch"] as const;
 
 /** Most project skip labels accepted, matching `/api/fork/pr-steps`. */
-export const PULL_REQUEST_HOLD_LABELS_MAX = 20;
+const PULL_REQUEST_HOLD_LABELS_MAX = 20;
 
 const PullRequestHoldLabel = Schema.String.check(
   Schema.isPattern(/^[^\n\r]{1,50}$/u),

@@ -39,7 +39,7 @@ export function currentPullRequestHoldOf(
   return projectId === undefined ? undefined : currentHolds.get(projectId);
 }
 
-export function setPullRequestHolds(holds: ReadonlyMap<string, EffectivePullRequestHold>): void {
+function setPullRequestHolds(holds: ReadonlyMap<string, EffectivePullRequestHold>): void {
   currentHolds = holds;
 }
 
