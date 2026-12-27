@@ -392,11 +392,16 @@ describe("ForkUsageLimitsView (1, 2, 8, and 32 plans)", () => {
     expect(blocked.width / bar.width).toBeCloseTo(0.68, 1);
     await expect.element(screen.getByText("68% blocked by the weekly limit")).toBeVisible();
 
-    await userEvent.hover(document.querySelector("[data-testid=fork-usage-slice]")!);
-    const popover = screen.getByTestId("fork-weekly-cap-popover");
-    await expect.element(popover).toBeVisible();
-    expect(popover.element().textContent).toContain("3% of its week left");
-    expect(popover.element().textContent).toContain("100% left");
+    const slice = document.querySelector("[data-testid=fork-usage-slice]")!;
+    await userEvent.hover(slice);
+    expect(slice.getAttribute("data-lit")).toBe("true");
+    for (const part of ["slice", "blocked", "blocked-legend"]) {
+      expect(
+        document
+          .querySelector(`[data-fork-ul="${part}"]`)!
+          .matches("button, [tabindex], [aria-haspopup]"),
+      ).toBe(false);
+    }
 
     await screen.rerender(view([capped("plan-1", 97), capped("plan-2", 87)]));
     expect(document.querySelector("[data-testid=fork-usage-blocked]")).toBeNull();

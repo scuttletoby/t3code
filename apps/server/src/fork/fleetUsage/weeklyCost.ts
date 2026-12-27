@@ -60,7 +60,6 @@ const quantile = (sorted: ReadonlyArray<number>, share: number) => {
 
 function steadyCost(runs: ReadonlyArray<Run>): number | undefined {
   const newest = runs.slice(-NEWEST_RUNS);
-  if (newest.length < MIN_RUNS) return undefined;
   const costOf = (some: ReadonlyArray<Run>) =>
     (100 * some.reduce((sum, run) => sum + run.weekly - run.fromWeekly, 0)) /
     some.reduce((sum, run) => sum + run.short - run.fromShort, 0);
@@ -75,16 +74,20 @@ function steadyCost(runs: ReadonlyArray<Run>): number | undefined {
 /**
  * What one full 5-hour window of `provider` costs of its week, per window. A run is one stretch of
  * readings inside one 5-hour and one weekly window, so a reset ends it and never counts as negative
- * use. Too few or unsteady runs, and readings of another account or plan, give no cost.
+ * use. A thin history keeps a previous estimate for this login and plan. Unsteady runs invalidate it.
  */
 export function learnWeeklyCosts(
   provider: ServerProvider,
   readings: ReadonlyArray<HistoryReading>,
+  previous: WeeklyCosts = new Map(),
 ): WeeklyCosts {
   const account = accountOf(provider);
   const plan = planOf(provider);
-  const planChanged = readings.findLastIndex(
-    (reading) => reading.plan !== undefined && plan !== undefined && reading.plan !== plan,
+  const changed = readings.findLastIndex(
+    (reading) =>
+      (reading.account !== undefined && account === undefined) ||
+      isAccountSwap(reading, { account }) ||
+      (reading.plan !== undefined && reading.plan !== plan),
   );
   const open = new Map<string, Run>();
   const closed = new Map<string, Array<Run>>();
@@ -94,12 +97,8 @@ export function learnWeeklyCosts(
     if (run === undefined || run.short - run.fromShort < MIN_RUN_POINTS) return;
     closed.set(id, [...(closed.get(id) ?? []), run]);
   };
-  for (const reading of readings.slice(planChanged + 1)) {
+  for (const reading of readings.slice(changed + 1)) {
     if (reading.unavailable !== undefined) continue;
-    if (isAccountSwap(reading, { account })) {
-      for (const id of open.keys()) close(id);
-      continue;
-    }
     for (const short of reading.windows) {
       if (short.kind !== "session") continue;
       const weekly = findParentWeeklyWindow(provider.driver, reading.windows, short);
@@ -140,12 +139,16 @@ export function learnWeeklyCosts(
     }
   }
   for (const id of open.keys()) close(id);
-  return new Map(
-    [...closed].flatMap(([id, runs]) => {
-      const cost = steadyCost(runs);
-      return cost === undefined ? [] : [[id, Math.round(cost * 10) / 10] as const];
-    }),
-  );
+  // A short or unreadable history is no new evidence. Enough runs with an
+  // unsteady ratio, on the other hand, can signal an unlabelled plan change.
+  const costs = new Map(previous);
+  for (const [id, runs] of closed) {
+    if (runs.length < MIN_RUNS) continue;
+    const cost = steadyCost(runs);
+    if (cost === undefined) costs.delete(id);
+    else costs.set(id, Math.round(cost * 10) / 10);
+  }
+  return costs;
 }
 
 /** `provider` as a client gets it: each 5-hour window with its learned cost, if there is one. */
@@ -166,10 +169,20 @@ function withWeeklyCosts(provider: ServerProvider, costs: WeeklyCosts | undefine
   };
 }
 
-type CostsByInstance = ReadonlyMap<ProviderInstanceId, WeeklyCosts>;
+const ownerOf = (provider: ServerProvider) =>
+  JSON.stringify([provider.driver, accountOf(provider), planOf(provider)]);
+
+type CostsByInstance = ReadonlyMap<
+  ProviderInstanceId,
+  { readonly owner: string; readonly costs: WeeklyCosts }
+>;
 
 const withAllCosts = (providers: ReadonlyArray<ServerProvider>, known: CostsByInstance) =>
-  providers.map((provider) => withWeeklyCosts(provider, known.get(provider.instanceId)));
+  providers.map((provider) => {
+    const entry = known.get(provider.instanceId);
+    // A provider event can reach a connection before the learner sees the new login.
+    return entry?.owner === ownerOf(provider) ? withWeeklyCosts(provider, entry.costs) : provider;
+  });
 
 /** The learned costs, kept in memory only: a restart learns them again from the saved readings. */
 export class WeeklyWindowCosts extends Context.Service<
@@ -193,17 +206,20 @@ export const layer = Layer.effect(
 
     const learn = Effect.fn("WeeklyWindowCosts.learn")(function* (provider: ServerProvider) {
       const nowMs = yield* Clock.currentTimeMillis;
-      const of = `${accountOf(provider) ?? ""}\n${planOf(provider) ?? ""}`;
+      const owner = ownerOf(provider);
       const last = learned.get(provider.instanceId);
-      if (last?.of === of && Math.abs(nowMs - last.atMs) < RELEARN_MS) return;
-      learned.set(provider.instanceId, { of, atMs: nowMs });
-      // No readable history means no cost, so the display stays the provider's own.
+      if (last?.of === owner && Math.abs(nowMs - last.atMs) < RELEARN_MS) return;
+      learned.set(provider.instanceId, { of: owner, atMs: nowMs });
+      const entry = (yield* SubscriptionRef.get(current)).get(provider.instanceId);
+      const previous = entry?.owner === owner ? entry.costs : undefined;
       const readings = yield* history
         .readings(provider.instanceId)
         .pipe(Effect.orElseSucceed(() => []));
-      const costs = learnWeeklyCosts(provider, readings);
-      if (sameCosts((yield* SubscriptionRef.get(current)).get(provider.instanceId), costs)) return;
-      yield* SubscriptionRef.update(current, (all) => new Map(all).set(provider.instanceId, costs));
+      const costs = learnWeeklyCosts(provider, readings, previous);
+      if (sameCosts(previous, costs)) return;
+      yield* SubscriptionRef.update(current, (all) =>
+        new Map(all).set(provider.instanceId, { owner, costs }),
+      );
     });
 
     yield* forkParked(
@@ -249,6 +265,18 @@ export const layerClientRegistry = Layer.effect(
     return ProviderRegistry.of({
       ...registry,
       getProviders: Effect.flatMap(registry.getProviders, attach),
+      refresh: Effect.fn("ProviderRegistry.refresh")((driver) =>
+        Effect.flatMap(registry.refresh(driver), attach),
+      ),
+      refreshInstance: Effect.fn("ProviderRegistry.refreshInstance")((id) =>
+        Effect.flatMap(registry.refreshInstance(id), attach),
+      ),
+      reloadSecretsAndRefresh: Effect.fn("ProviderRegistry.reloadSecretsAndRefresh")((id) =>
+        Effect.flatMap(registry.reloadSecretsAndRefresh(id), attach),
+      ),
+      refreshWorkspaceSnapshot: Effect.fn("ProviderRegistry.refreshWorkspaceSnapshot")((input) =>
+        Effect.flatMap(registry.refreshWorkspaceSnapshot(input), attach),
+      ),
       streamChanges: Stream.merge(registry.streamChanges, relearned).pipe(Stream.mapEffect(attach)),
       subscribeChanges: Effect.map(registry.subscribeChanges, Stream.mapEffect(attach)),
     });
