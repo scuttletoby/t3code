@@ -500,6 +500,31 @@ class Ledger(Case):
 
     LIGHT = {'T3_CAPACITY_BOX': 'ci-light.slice'}
 
+    def test_only_a_live_capped_descendant_can_explain_a_slice_with_room(self):
+        box = MANAGER + '/heavy.slice'
+        child = box + '/run-j1.scope/nested'
+        self.m.job('job-test', 768, 357)
+        self.room(box, 8192, 1024)
+        self.room(child, used=357)
+        self.m.write(child + '/memory.high', str(357 * MB))
+        self.m.write(child + '/memory.pressure', psi(12, 11.5))
+        self.m.write(box + '/memory.pressure', psi(12, 11.5))
+        self.m.write('/proc/pressure/memory', psi(6, 5.85))
+        self.assertEqual(self.facts('--mb', '64')[1]['level'], 'ok')
+        self.assertEqual(self.facts('--mb', '64')[1]['level'], 'ok')  # same cached sample
+        for reason in ('slice full', 'slice unknown', 'child gone', 'other slice'):
+            with self.subTest(reason):
+                self.room(box, 8192, 8192 if reason == 'slice full' else 1024)
+                if reason == 'slice unknown':
+                    os.unlink(self.m.root + box + '/memory.high')
+                if reason == 'child gone':
+                    shutil.rmtree(self.m.root + child)
+                if reason == 'other slice':
+                    self.room(box + '-other', 357, 357)
+                    self.m.write(box + '-other/memory.pressure', psi(12, 11.5))
+                os.unlink(self.m.cache)  # each refusal must stand on its own
+                self.assertEqual(self.facts('--mb', '64')[1]['level'], 'severe')
+
     def test_the_slice_a_job_names_is_its_room_and_its_cpu(self):
         # #1711: a job in a slice of the user manager (full tier: the caps are the manager's and above it) was told OK
         # for what fits the machine, not the slice it runs in. $T3_CAPACITY_BOX names that slice: its memory room and
@@ -1889,6 +1914,26 @@ class State(Case):
         code, d = self.facts('--fresh')
         self.assertEqual(code, 0)
         self.assertTrue(any(n.startswith('cache not written') for n in d['notes']))
+
+    def test_pressure_changes_only_and_the_deciding_reading_survive_a_torn_log(self):
+        log = os.path.join(self.m.home, '.local', 'state', 'heavy', 'pressure.jsonl')
+        self.m.job('job-test', 768, 357)
+        self.facts()
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, 'w') as f:
+            f.write('{"atMs":')
+        self.m.write(MANAGER + '/heavy.slice/memory.pressure', psi(13, 12))
+        for seconds in (6, 12):
+            self.facts(now=NOW + datetime.timedelta(seconds=seconds))
+        self.m.write(MANAGER + '/heavy.slice/memory.pressure', CALM)
+        wait = RULE['pressure']['severeClearSeconds']
+        for seconds in (18, 18 + wait):
+            self.facts(now=NOW + datetime.timedelta(seconds=seconds))
+        rows = list(hf.hist.rows(log))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], {'atMs': int(NOW.timestamp() * 1000) + 6000, 'group': 'job',
+                                   'from': 'ok', 'to': 'severe', 'signal': 'box full 12%'})
+        self.assertEqual(rows[1]['signal'], f'severe clear {wait}s')
 
     def test_pressure_carries_from_the_last_reading(self):
         self.m.write('/proc/pressure/memory', psi(50))
