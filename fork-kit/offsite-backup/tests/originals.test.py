@@ -1,5 +1,6 @@
 """Focused synthetic tests. Run directly with python3 -IB."""
 
+import hmac
 import json
 import os
 import shutil
@@ -46,6 +47,9 @@ class Archive(unittest.TestCase):
     def capture(self):
         return vault.run("capture", self.archive, self.cfg)
 
+    def check(self):
+        return vault.run("check", self.archive, self.cfg)
+
     def restored(self):
         folder = self.root / "restored"
         vault.run("restore", self.archive, output=folder)
@@ -90,23 +94,29 @@ class Archive(unittest.TestCase):
     def test_rollback_replacement_shrink_loss_and_retry(self):
         self.assertTrue(self.capture()["empty"])
         file = self.claude()
+        initial = file.stat()
+        self.enterContext(patch("time.time", return_value=initial.st_ctime + 10))
         self.capture()
         changed = LINE.replace(b"sessionId", b"sessionID")
         mtime = file.stat().st_mtime_ns
         file.write_bytes(changed)
         os.utime(file, ns=(mtime, mtime))
+        self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
         with (
             patch.object(vault.Inventory, "verify", side_effect=OSError),
             self.assertRaises(OSError),
         ):
             self.capture()
-        self.assertEqual(vault.run("check", self.archive, self.cfg)["pending"], 1)
+        check = self.check()
+        self.assertEqual((check["filesRead"], check["pending"]), (1, 1))
         self.assertEqual(self.capture()["replacements"], 1)
         file.write_bytes(b"{}\n")
         self.assertEqual(self.capture()["shortened"], 1)
         self.assertEqual(self.capture()["shortened"], 1)
         file.unlink()
         self.assertEqual(self.capture()["missing"], 1)
+        file.write_bytes(changed)
+        self.assertEqual(self.capture()["filesRead"], 1)
         self.assertEqual(
             {p.read_bytes() for _, p in self.restored()}, {LINE, changed, b"{}\n"}
         )
@@ -114,6 +124,121 @@ class Archive(unittest.TestCase):
             db.execute("DELETE FROM revisions WHERE n=1")
         with self.assertRaises(ValueError):
             vault.run("verify", self.archive)
+
+    def test_verified_files_skip_opens_until_due_or_uncertain(self):
+        file = self.claude()
+        now = file.stat().st_ctime
+        self.cfg["fullReadSeconds"] = 100
+        with (
+            patch("time.time", return_value=now) as clock,
+            patch.object(vault.sources, "opened", wraps=vault.sources.opened) as opened,
+        ):
+            self.capture()
+            clock.return_value += 10
+            # The first capture was too close to the last write.
+            self.assertEqual(self.capture()["filesRead"], 1)
+            self.assertEqual(opened.call_count, 2)
+            opened.reset_mock()
+            for scan in (self.capture, self.check):
+                result = scan()
+                self.assertEqual(
+                    (result["filesRead"], result["filesUnchanged"]), (0, 1)
+                )
+                self.assertEqual(result["sourceBytes"], 0)
+                self.assertEqual(result["nativeSessions"], 1)
+                self.assertEqual(result["verifiedRevisions"], 2)
+                self.assertFalse(any(result[k] for k in vault.FAILURES))
+            opened.assert_not_called()
+            clock.return_value = now + 100
+            self.assertEqual(self.check()["filesRead"], 1)
+            clock.return_value -= 5
+            self.assertEqual(self.capture()["filesRead"], 1)
+            signature = vault.sources.signature
+            with patch.object(
+                vault.sources, "signature", lambda s: [s.st_dev + 1, *signature(s)[1:]]
+            ):
+                self.assertEqual(self.check()["filesRead"], 1)
+            self.assertEqual(opened.call_count, 3)
+            file.write_bytes(b"broken")
+            for scan in (self.capture, self.check):
+                self.assertTrue(scan()["torn"])
+
+    def test_changed_while_read_retries_escalates_and_survives_loss(self):
+        file = self.claude()
+        add = vault.Inventory.add
+
+        def busy(archive, identity, path, stream):
+            matched = add(archive, identity, path, stream)
+            if path:
+                stamp = file.stat().st_mtime_ns + 1_000_000_000
+                os.utime(file, ns=(stamp, stamp))
+            return matched
+
+        with patch("time.time", return_value=file.stat().st_ctime + 60):
+            with patch.object(vault.Inventory, "add", busy):
+                for i, scan in enumerate((self.capture, self.check, self.check)):
+                    result = scan()
+                    self.assertEqual(result["changedWhileRead"], 1)
+                    self.assertEqual(result["filesRead"], 1)
+                    self.assertEqual(result["unverified"], int(i == 2))
+                    self.assertEqual(any(result[k] for k in vault.FAILURES), i == 2)
+            file.unlink()
+            for scan in (self.capture, self.check):
+                result = scan()
+                self.assertEqual((result["missing"], result["unverified"]), (1, 1))
+            file.write_bytes(LINE)
+            self.assertEqual(self.capture()["filesRead"], 1)
+            self.assertEqual(self.check()["filesUnchanged"], 1)
+            self.cfg["fullReadSeconds"] = 0
+            with patch.object(vault.Inventory, "add", busy):
+                self.assertFalse(self.check()["unverified"])
+            self.assertEqual(self.capture()["filesRead"], 1)
+            with patch.object(vault.Inventory, "add", busy):
+                self.assertEqual(self.capture()["changedWhileRead"], 1)
+            file.unlink()
+            self.assertEqual(self.check()["unverified"], 1)
+            self.assertEqual(self.restored()[0][1].read_bytes(), LINE)
+
+    def test_upgrade_keeps_sealed_history_and_rolls_back_with_scan(self):
+        file = self.claude()
+        self.capture()
+        file.write_bytes(LINE * 2)
+        self.capture()
+        # Rebuild the original v1 head over the actual ordered revision bytes.
+        key = (self.archive / "inventory.key").read_bytes()
+        chain = hmac.new(key, digestmod="sha256")
+        db = sqlite3.connect(self.archive / "originals.sqlite")
+        self.addCleanup(db.close)
+        with db:
+            for (record,) in db.execute("SELECT record FROM revisions ORDER BY n"):
+                chain.update(len(record).to_bytes(8, "big") + record)
+            (captured,) = db.execute("SELECT captured FROM head").fetchone()
+            chain.update(str(captured).encode())
+            db.execute("ALTER TABLE head DROP COLUMN scan")
+            db.execute("UPDATE head SET version=1, seal=?", (chain.digest(),))
+        self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
+        save = vault.Inventory.save_scan
+
+        def fail_after_save(archive):
+            save(archive)
+            raise OSError
+
+        with (
+            patch.object(vault.Inventory, "save_scan", fail_after_save),
+            self.assertRaises(OSError),
+        ):
+            self.capture()
+        self.assertEqual(db.execute("SELECT version FROM head").fetchone(), (1,))
+        with patch("time.time", return_value=file.stat().st_ctime + 60):
+            result = self.capture()
+            self.assertEqual((result["filesRead"], result["revisions"]), (1, 3))
+            self.assertEqual(self.check()["filesUnchanged"], 1)
+        self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
+        self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
+        with db:
+            db.execute("UPDATE head SET scan=x'7b7d'")
+        with self.assertRaises(ValueError):
+            self.check()
 
     def test_wal_media_and_secret_exclusion(self):
         root = self.source("neon")
@@ -139,7 +264,13 @@ class Archive(unittest.TestCase):
         (side / "token.json").write_bytes(b"excluded")
         (file.parent / ID / "tool-results").mkdir()
         (file.parent / ID / "tool-results" / "credentials.txt").write_bytes(b"excluded")
-        self.assertEqual(self.capture()["skipped"], 3)
+        with patch("time.time", return_value=file.stat().st_ctime + 60):
+            self.assertEqual(self.capture()["skipped"], 3)
+            self.assertEqual(self.check()["filesUnchanged"], 4)
+            db.execute("INSERT INTO steps VALUES(8)")
+            db.commit()
+            changed = self.check()
+            self.assertEqual((changed["filesRead"], changed["pending"]), (1, 1))
         result = self.restored()
         self.assertEqual(len(result), 4)
         for item, p in result:
