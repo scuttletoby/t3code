@@ -3,15 +3,14 @@
  * ("Machine facts on t3_environment_read" in docs/fork/README.md). Slot facts come only from the
  * gate's status read, labels and "the machine says" from Settings and `factsCommand`.
  */
+import { NonNegativeInt, PositiveInt } from "@t3tools/contracts/baseSchemas";
+import { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import {
   canonicalPlacementLabels,
   ENVIRONMENT_FILE_LINK_AGENT_HINT,
   ForkUsageSnapshot,
-  HostResourcesSnapshot,
-  NonNegativeInt,
-  PositiveInt,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- a sync digest, computed once at load.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";

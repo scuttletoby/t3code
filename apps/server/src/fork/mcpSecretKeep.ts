@@ -3,7 +3,7 @@
  * stdio command or args; any other env entry changed beside a kept stdio secret; a kept OAuth client
  * secret on an entry that pins an `issuer` or `tokenEndpoint` (the save would drop the pin).
  */
-import type { McpServerTransport, McpStdioTransport } from "@t3tools/contracts";
+import type { McpServerTransport, McpStdioTransport } from "@t3tools/contracts/agentTools";
 import * as Effect from "effect/Effect";
 
 /** The parts of a `t3_mcp_server_update` server this check reads. */

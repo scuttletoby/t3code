@@ -3,13 +3,10 @@
  * refused while that thread holds any `threadRoles` role. The person's client, the CLI and a
  * settle of another thread are not checked. Docs: docs/fork/settings/server.threadRoles.md.
  */
-import {
-  OrchestratorMcpFailure,
-  type ThreadId,
-  type ThreadRoleSubject,
-  type ThreadRoles,
-  threadRoleProblem,
-} from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { type ThreadRoleSubject, threadRoleProblem } from "@t3tools/contracts/rpc";
+import { type ThreadRoles } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

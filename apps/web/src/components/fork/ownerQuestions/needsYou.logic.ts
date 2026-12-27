@@ -5,7 +5,9 @@
  * named as not read: its last statuses may be stale, so none of them is listed.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 
 import type { NeedsYouStepsView } from "./needsYouSteps.logic";
 

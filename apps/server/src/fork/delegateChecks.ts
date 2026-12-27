@@ -3,24 +3,28 @@
  * `OrchestratorMcpService.ts` keeps only the seat calls (`delegateChecks.test.ts` counts them).
  * A retry of an accepted request passes every seat untouched: it starts no new work.
  */
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ProviderOptionSelection } from "@t3tools/contracts/model";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  isProviderWorkspaceSnapshotCurrent,
-  isProviderWorkspaceSnapshotPending,
-  type ModelSelection,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpFailure,
   type OrchestratorMcpCreateThreadRequest,
   type OrchestratorMcpTarget,
+} from "@t3tools/contracts/orchestratorMcp";
+import { type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
+  isProviderWorkspaceSnapshotCurrent,
+  isProviderWorkspaceSnapshotPending,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadProjection,
-  type ProviderOptionSelection,
-  type RuntimeMode,
   type ServerProvider,
-  type ServerSettings as ServerSettingsValue,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
+import { type ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import { kindOfRole } from "@t3tools/shared/slotObserve";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

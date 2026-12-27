@@ -5,19 +5,18 @@
  * thread for an orchestrator, counts as no role; the pointer itself is left alone.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { type EnvironmentId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   isListedThreadLineage,
   type OrchestrationV2ThreadShell,
-  type ProjectId,
-  type ServerSettingsPatch,
-  type ThreadId,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   type ThreadRoleProblem,
-  type ThreadRoles,
   type ThreadRoleSubject,
   threadRoleProblem,
   threadRoleTitle,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import { type ServerSettingsPatch, type ThreadRoles } from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";

@@ -4,7 +4,7 @@
  * first record stays, never changed. A sweep removes the records of deleted threads (`prune`).
  * readingThread.ts walks these.
  */
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

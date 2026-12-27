@@ -3,12 +3,11 @@
  * start, on settings or provider readiness changes and every few minutes. Runs are serialized.
  * Failures are logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
  */
+import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
 import { Duration, Effect, Layer, Option, Stream } from "effect";
 import * as Clock from "effect/Clock";
 import * as Schema from "effect/Schema";

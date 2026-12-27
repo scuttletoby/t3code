@@ -1,10 +1,9 @@
+import { type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadTimelineItem,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import type { ThreadTools } from "./thread.ts";

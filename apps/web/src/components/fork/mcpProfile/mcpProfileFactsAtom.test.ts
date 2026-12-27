@@ -1,7 +1,7 @@
 // Fork (MCP profiles, fork issue 875): one read of the server's facts for a menu that is built
 // once as it opens. A late, failed or missing answer is unknown, never "no picks, no marks".
 // These run the real query cache (its idle TTL, stale check and mount refetch) over a fake server.
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -27,8 +27,8 @@ vi.mock("../../../connection/runtime", async () => {
   const { AVAILABLE_CONNECTION_STATE, EnvironmentRegistry, EnvironmentSupervisor } =
     await import("@t3tools/client-runtime/connection");
   const { PrimaryConnectionTarget } = await import("@t3tools/client-runtime/connection");
-  const { EnvironmentId: Id, FORK_MCP_PROFILE_FACTS_METHOD: method } =
-    await import("@t3tools/contracts");
+  const { EnvironmentId: Id } = await import("@t3tools/contracts/baseSchemas");
+  const { FORK_MCP_PROFILE_FACTS_METHOD: method } = await import("@t3tools/contracts/settings");
   const target = new PrimaryConnectionTarget({
     environmentId: Id.make("local"),
     label: "Local",

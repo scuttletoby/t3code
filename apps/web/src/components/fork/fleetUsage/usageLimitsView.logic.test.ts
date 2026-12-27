@@ -1,14 +1,11 @@
 // Fork (usage limits redesign, fork issue 2748): pure logic unit tests for 4-color pace,
 // rolling 24h reset popover & midnight crossover, 300-min Session -> 5-hour naming, scoping,
 // auto-hide on weekly 0%, redundant prefix stripping, hidden windows, plan overrides & shorthands.
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
-  type UsagePlanLabels,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type UsagePlanLabels } from "@t3tools/contracts/settings";
 import {
   collectLimitAccounts,
   collectLimitPools,

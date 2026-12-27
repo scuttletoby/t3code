@@ -5,7 +5,7 @@
  * as it is.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { resolveSidebarReorderableThreadKeys, type SidebarSection } from "../../Sidebar.logic";
 import { calmThreadKey, type CalmListRow } from "./calmSidebar.logic";

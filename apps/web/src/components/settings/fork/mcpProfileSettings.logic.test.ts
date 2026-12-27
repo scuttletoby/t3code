@@ -1,4 +1,4 @@
-import { ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
+import { ServerSettings, ServerSettingsPatch } from "@t3tools/contracts/settings";
 import { forkSettingsWriteProblem } from "@t3tools/shared/forkSettingsPatch";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Schema from "effect/Schema";

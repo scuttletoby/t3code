@@ -4,7 +4,7 @@
  * has Done; needsYouSteps.logic.ts decides the rows.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useNavigate } from "@tanstack/react-router";
 import { MonitorSmartphoneIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";

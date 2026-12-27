@@ -4,7 +4,8 @@
  * it, then the owner. A source that cannot be read is named in `unread`; nothing is guessed for it.
  * From its own files it takes the measured gaps and the ledger of told keys, once, at its first tick.
  */
-import { type ForkSupervisorRow, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ForkSupervisorRow } from "@t3tools/contracts/settings";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";

@@ -1,6 +1,6 @@
 // Fork: the files viewer for a file link naming another environment reads only
 // through that environment, and only when this device may read files there.
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { RightPanelSurface } from "../../rightPanelStore";

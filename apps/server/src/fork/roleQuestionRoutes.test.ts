@@ -5,15 +5,14 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  type OrchestrationV2UserInputQuestion,
   ROLE_QUESTION_ANSWER_PATH,
   ROLE_QUESTION_DISMISS_PATH,
   ROLE_QUESTIONS_PATH,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";

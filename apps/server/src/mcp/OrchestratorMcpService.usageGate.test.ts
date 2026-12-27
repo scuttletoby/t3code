@@ -6,23 +6,20 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import {
-  EnvironmentId,
-  NodeId,
   type OrchestratorMcpFailure,
   type OrchestratorMcpTarget,
-  type OrchestrationV2ThreadProjection,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  type RuntimeMode,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import {
   type ServerSettings as ServerSettingsValue,
   ServerSettingsError,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

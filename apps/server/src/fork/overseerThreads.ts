@@ -4,7 +4,8 @@
  * the server, not in the session.
  */
 import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
-import type { ServerSettingsError, ThreadId, ThreadRoles } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettingsError, ThreadRoles } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 

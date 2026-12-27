@@ -8,8 +8,8 @@ import type {
   OrchestrationV2ServerCommand,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
-  ThreadRoles,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadRoles } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 
 import type { OrchestratorV2, OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";

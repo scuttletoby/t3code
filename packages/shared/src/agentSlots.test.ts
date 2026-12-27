@@ -1,4 +1,5 @@
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId, ServerSettings } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
 import type { AgentSlotsSettings } from "@t3tools/contracts/waitFor";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";

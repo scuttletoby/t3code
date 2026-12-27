@@ -10,17 +10,19 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   NodeId,
-  type OrchestratorMcpFailure,
-  PeerLinkError,
-  OrchestratorMcpTarget,
-  OrchestratorMcpDelegateTaskResult,
   ProjectId,
-  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestratorMcpFailure,
+  OrchestratorMcpTarget,
+  OrchestratorMcpDelegateTaskResult,
+} from "@t3tools/contracts/orchestratorMcp";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

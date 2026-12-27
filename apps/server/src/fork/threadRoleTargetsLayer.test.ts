@@ -3,17 +3,11 @@
 // a client's save reaches it. Only the orchestrator's `getThreadShell` is a stand-in.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  EnvironmentId,
-  type OrchestrationV2ThreadShell,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  ServerSettingsError,
-  ServerSettingsPatch,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { ServerSettingsError, ServerSettingsPatch } from "@t3tools/contracts/settings";
 import { ForkSettingsWriteError } from "@t3tools/shared/forkSettingsPatch";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";

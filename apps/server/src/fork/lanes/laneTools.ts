@@ -4,15 +4,15 @@
  * is on (laneToolsVisibility.ts). The calling thread and its project come from the server's record
  * of the thread, never from input.
  */
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   LaneClaim,
   LaneEscalation,
   LaneGeneration,
   LaneItemKind,
   LaneNote,
-  OrchestratorMcpFailure,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

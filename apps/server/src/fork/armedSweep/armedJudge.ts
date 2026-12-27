@@ -3,7 +3,7 @@
  * remembered in; a verdict (wake: blocked, conflict, red, stalled, disarmed, closed; waiting; green;
  * drop) and what to remember out. The rules: docs/fork/README.md, `server.armedSweep`.
  */
-import type { ArmedSweepSettings } from "@t3tools/contracts";
+import type { ArmedSweepSettings } from "@t3tools/contracts/settings";
 
 import { type JudgedPush, recordPush } from "../budgets/headLedger.ts";
 import { detectLoop } from "../budgets/loopDetector.ts";

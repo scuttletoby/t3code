@@ -5,7 +5,8 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this section is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, HostPressureLevel } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { HostPressureLevel } from "@t3tools/contracts/resourceTelemetry";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { MouseEvent as ReactMouseEvent } from "react";

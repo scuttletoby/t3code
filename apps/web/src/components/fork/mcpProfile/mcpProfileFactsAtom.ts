@@ -11,13 +11,12 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   FORK_MCP_PROFILE_FACTS_MAX_THREADS,
   type ForkMcpProfileFactsAnswer,
   FORK_MCP_PROFILE_FACTS_METHOD,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

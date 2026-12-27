@@ -4,7 +4,7 @@
  * interval no run could use, and a settings file that holds one loads with that one interval at its
  * default instead of failing whole (a failed decode resets every setting).
  */
-import { ServerSettings } from "@t3tools/contracts";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";

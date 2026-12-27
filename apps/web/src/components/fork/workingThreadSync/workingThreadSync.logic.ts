@@ -3,7 +3,7 @@ import {
   enabledEnvironmentIds,
 } from "@t3tools/client-runtime/state/connections";
 import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { Atom } from "effect/reactivity";
 
 /** Every enabled machine, local or not: the same array until the set changes. */

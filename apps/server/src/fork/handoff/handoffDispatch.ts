@@ -6,11 +6,13 @@
 import {
   CommandId,
   type MessageId,
-  type OrchestrationV2Command,
-  type OrchestrationV2Run,
   type RunId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2Command,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

@@ -9,7 +9,7 @@ import {
   type ForkFeature,
   type ForkFeatureSettings,
   forkFeaturesWhere,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 export interface ForkFeatureStatus {
   readonly key: ForkFeature;

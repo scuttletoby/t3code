@@ -1,15 +1,15 @@
 /** Fork: the pure parts of the usage pacing panel (`usagePacing`, `usagePacingGate`, `usagePacingLowerEffort`). */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
+import { type ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   burnFirstWindowKinds,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
-  type ProviderInstanceId,
-  type ProviderOptionDescriptor,
   type UsagePacingGateMode,
   type UsagePacingInstanceSettings,
   type UsagePacingLowerEffort,
   UsagePacingWindowKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 export interface UsagePacingAccountRow {
   readonly instanceId: ProviderInstanceId;

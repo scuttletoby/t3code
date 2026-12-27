@@ -1,6 +1,6 @@
 // Fork (issue 885): the Host tools section on Settings → Fork. Each test names the question it
 // answers; every save must be the whole value, as the server requires.
-import { ServerSettings } from "@t3tools/contracts";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { page } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";

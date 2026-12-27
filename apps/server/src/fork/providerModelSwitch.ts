@@ -4,11 +4,11 @@
  * one check there covers them all. A refused switch keeps the thread's model and its options, and
  * the thread shows an error row: the turn already ran, so this cannot fail it.
  */
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
-  ModelSelection,
   OrchestrationV2DomainEvent,
   OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";

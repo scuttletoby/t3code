@@ -1,13 +1,10 @@
 // Fork (MCP profiles, fork issue 875): the sidebar thread menu's MCP profile entry, read as the
 // menu opens and run on a click. The server's facts decide the profile shown: when they are old,
 // empty, unreadable or late, the entry never shows a wider profile than the server applies.
-import {
-  AuthSettingsWriteScope,
-  EnvironmentId,
-  ServerSettings,
-  ThreadId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";

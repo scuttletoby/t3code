@@ -9,7 +9,7 @@ import {
   type PlaytestSessionRecord,
   PlaytestSessionRecord as PlaytestSessionRecordSchema,
   type PlaytestStoreFile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

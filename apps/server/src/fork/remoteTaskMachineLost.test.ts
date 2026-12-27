@@ -9,12 +9,12 @@ import {
   type CommandId,
   type EnvironmentId,
   NodeId,
-  type OrchestrationV2ServerCommand,
-  PeerLinkError,
   ProjectId,
-  ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

@@ -4,16 +4,17 @@
  * than `all` goes only to a Claude instance on a machine whose fork/forkFeatures.ts route says it
  * applies one; any other is refused here, before anything is sent, never run with more.
  */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
-  MCP_CARRIED_ASSISTANT_WORK,
-  MCP_PROFILE_ASSISTANT,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
+import {
   type ProviderDriverKind,
   type ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { MCP_CARRIED_ASSISTANT_WORK, MCP_PROFILE_ASSISTANT } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Tool from "effect/ai/Tool";

@@ -3752,7 +3752,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
         expect(detail.checks.map((check) => check.name).sort()).toEqual(["first", "last"]);
         expect(detail.checksState).toBe("failing");
         expect(detail.checksTruncated).toBe(false);
-        expect(variablesOf("PullRequestCheckContexts").map((v) => v["after"])).toEqual([null, "c1"]);
+        expect(variablesOf("PullRequestCheckContexts").map((v) => v["after"])).toEqual([
+          null,
+          "c1",
+        ]);
         const reviewers = refused ? [100, 0] : [100];
         expect(variablesOf("PullRequestOverview").map((v) => v["requestedReviewers"])).toEqual(
           reviewers,

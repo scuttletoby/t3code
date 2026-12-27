@@ -2,7 +2,8 @@
 // get it, which pick shows checked, the one settings patch each pick saves, and the entry module
 // that both thread menus call before and after the app installs its runtime. Each test names the
 // question it answers.
-import { ACCOUNT_THREAD_RULES_MAX, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ACCOUNT_THREAD_RULES_MAX } from "@t3tools/contracts/settings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {

@@ -1,4 +1,4 @@
-import { DEFAULT_PLACEMENT_SETTINGS, ServerSettings } from "@t3tools/contracts";
+import { DEFAULT_PLACEMENT_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";

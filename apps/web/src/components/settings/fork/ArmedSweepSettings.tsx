@@ -8,7 +8,7 @@ import {
   type ArmedSweepSettings as ArmedSweepValue,
   type ArmedSweepSettingsPatch,
   DEFAULT_SERVER_SETTINGS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { AdvancedSettings } from "../AdvancedSettings";

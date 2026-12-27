@@ -9,15 +9,15 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   FORK_OWNER_ACT_METHOD,
   FORK_OWNER_READ_METHOD,
   type ForkOwnerActAnswer,
   type ForkOwnerActInput,
   type ForkOwnerReadAnswer,
   type ForkOwnerReadInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";

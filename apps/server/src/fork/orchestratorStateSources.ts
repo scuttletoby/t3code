@@ -2,7 +2,7 @@
  * Fork (issue 851): `orchestratorState.sources`, run again at each read of a thread's state on the
  * handoff command's runner, each with its own limit. A failing or slow one is one `failed` line.
  */
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

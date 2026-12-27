@@ -7,15 +7,15 @@
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 
+import { type ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   type EffectiveReviewRules,
-  type ProviderDriverKind,
   type ReviewRunner,
   REVIEW_SECOND_LENS,
   reviewLensRunner,
   reviewSecondRunner,
   reviewWeightRunner,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import {
   REVIEW_KIT_PATH,

@@ -13,20 +13,12 @@ import { PullRequestProviderError } from "@t3tools/source-control-core/server/Pu
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import {
-  CommandId,
-  EventId,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2ServerCommand,
-  ProjectId,
-  type PullRequestDetail,
-  PullRequestOperationError,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  SourceControlProviderKind,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, EventId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type PullRequestDetail, PullRequestOperationError } from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

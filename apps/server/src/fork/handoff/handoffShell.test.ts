@@ -9,14 +9,16 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2Run,
   ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

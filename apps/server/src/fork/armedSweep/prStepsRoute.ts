@@ -4,7 +4,7 @@
  * with `orchestration:read` only, no browser. One sweep at a time; an answer is kept CACHE_MS per
  * request, so callers that ask often still cost GitHub one sweep in that time.
  */
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

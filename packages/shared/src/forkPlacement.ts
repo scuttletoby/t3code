@@ -4,15 +4,14 @@
  * P6 follow-up: `packages/shared` has no `./forkPlacement` export and `apps/server` does not
  * depend on `client-runtime`, so P6 imports this file by relative path or announces a seam first.
  */
+import { type AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import { isRuntimeModeAbove, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { type HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import {
-  type AuthMcpClientAccess,
   canonicalPlacementLabels,
-  type HostResourcesSnapshot,
-  isRuntimeModeAbove,
   type PlacementNeeds,
   readPlacementNeeds,
-  type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { chooseLoadBalancedEnvironment } from "../../client-runtime/src/load-balancing.ts";
 

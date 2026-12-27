@@ -3,12 +3,10 @@
  * first account in the order with room, read by the `UsagePacer`'s own rules. {@link moveByOrder}
  * is the one rule for every route that follows it; each route says only what a candidate can run.
  */
-import type {
-  ProjectId,
-  ProviderInstanceId,
-  ServerProvider,
-  ServerSettings as ServerSettingsValue,
-} from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

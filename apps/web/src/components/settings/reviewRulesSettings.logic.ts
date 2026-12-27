@@ -3,8 +3,8 @@
  * person's own settings through the normal settings patch; nothing here is reachable by an agent.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  type ProjectId,
   type ReviewMinors,
   type ReviewRules,
   type ReviewRunner,
@@ -12,7 +12,7 @@ import {
   type ServerSettings,
   effectiveReviewRules,
   isReviewRulesRepo,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Equal from "effect/Equal";
 import { defaultIs } from "./fork/forkDefaultText.logic";
 

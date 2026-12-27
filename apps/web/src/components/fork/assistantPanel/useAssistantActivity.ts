@@ -9,7 +9,7 @@ import {
   unseenReplies,
 } from "@t3tools/client-runtime/state/thread-roles";
 import { hasUnseenCompletion } from "@t3tools/client-runtime/state/thread-status";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import {
   useQuietThreadProjection,

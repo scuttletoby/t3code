@@ -3,7 +3,7 @@
  * threads file (overseerProviders.ts). Its own module, with no service imports, so the Codex
  * profile wrapper can record a session without importing the provider registry.
  */
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import { MAX_T3_TOOL_SETS } from "./mcpT3ToolSets.ts";
 

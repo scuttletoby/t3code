@@ -4,13 +4,11 @@
  * while the server was down (fork/promptWakeRecord.ts). A blocking wait already ends on an approval
  * (upstream's `endsTaskWait`), so none is sent while that wait lasts.
  */
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
-  MessageId,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

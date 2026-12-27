@@ -9,7 +9,8 @@ import {
   type ThreadRoleCandidate,
   threadRole,
 } from "@t3tools/client-runtime/state/thread-roles";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { Atom } from "effect/reactivity";
 
 /**

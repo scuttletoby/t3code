@@ -3,7 +3,8 @@
  * Threads come from {@link ThreadRoleTargets} (threadRoleTargetsLayer.ts); this file imports no
  * orchestration code. Without that service a new pointer is refused: fail closed.
  */
-import type { ServerSettings, ThreadId, ThreadRoles } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings, ThreadRoles } from "@t3tools/contracts/settings";
 import { Context, Effect, Exit, Option } from "effect";
 
 /** What the check needs to know about a thread. */

@@ -3,7 +3,8 @@
  * each server its profile leaves out (T3's own only when the load carries them); each turn is
  * checked and fixes its T3 tool groups (mcpT3ToolRule.ts). MCP Apps calls are checked too.
  */
-import { MCP_BUILTIN_TOOLS_NONE, MCP_PROFILE_ALL, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MCP_BUILTIN_TOOLS_NONE, MCP_PROFILE_ALL } from "@t3tools/contracts/settings";
 import type * as CodexClient from "effect-codex-app-server/client";
 import * as CodexError from "effect-codex-app-server/errors";
 import type * as CodexSchema from "effect-codex-app-server/schema";

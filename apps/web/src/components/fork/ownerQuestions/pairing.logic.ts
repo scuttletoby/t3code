@@ -6,7 +6,8 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId, PeerLinkSummary } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type * as DateTime from "effect/DateTime";
 
 export interface PairingMachine {

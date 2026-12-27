@@ -3,7 +3,7 @@
  * providers that read usage on their own timer (Antigravity's `/usage`). No service imports, so a
  * driver can use it without importing the instance registry.
  */
-import type { ServerSettings } from "@t3tools/contracts";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 

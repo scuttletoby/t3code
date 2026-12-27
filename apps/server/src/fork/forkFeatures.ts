@@ -3,7 +3,7 @@
  * allow), and the reader a linked machine asks it with. Only a linked machine's own token gets an
  * answer; any other caller gets a plain 404 (which, unlike upstream's app page, shows the fork).
  */
-import { MCP_CARRIED_PROFILES_REFUSE } from "@t3tools/contracts";
+import { MCP_CARRIED_PROFILES_REFUSE } from "@t3tools/contracts/settings";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

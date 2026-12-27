@@ -1,6 +1,6 @@
 // Fork (calm sidebar): the thread menu's Role entry, which picks it offers for a thread and the
 // one settings patch each pick saves. Each test names the question it answers.
-import type { ThreadRoles } from "@t3tools/contracts";
+import type { ThreadRoles } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

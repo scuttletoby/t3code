@@ -7,7 +7,7 @@ import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";

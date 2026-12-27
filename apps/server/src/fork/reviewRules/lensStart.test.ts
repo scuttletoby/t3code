@@ -3,7 +3,8 @@
 // (one source, never copied), so its plan and rounds cannot drift from what the gate requires; a vector it does not
 // run fails the count checks below.
 import * as NodeFS from "node:fs";
-import { ProviderDriverKind, effectiveReviewRules } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 
 import { NO_HEADER, NO_MARKER, REPOST, lensKey, lensScan } from "./lensComment.ts";

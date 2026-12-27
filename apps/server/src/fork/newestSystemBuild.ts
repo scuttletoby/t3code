@@ -4,7 +4,7 @@
  * With nothing newer the answer stays a refusal (an older app would call a success "relaunched"),
  * and clients are told not to offer an update until the desktop app finds a newer build.
  */
-import { nothingNewerVersion } from "@t3tools/contracts";
+import { nothingNewerVersion } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

@@ -4,12 +4,8 @@
  * GitHub request per sweep.
  */
 import { describe, expect, it } from "@effect/vitest";
-import {
-  type ArmedSweepSettings,
-  DEFAULT_ARMED_SWEEP_SETTINGS,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ArmedSweepSettings, DEFAULT_ARMED_SWEEP_SETTINGS } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 

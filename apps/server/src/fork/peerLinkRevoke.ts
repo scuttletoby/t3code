@@ -3,7 +3,9 @@
  * its own storage errors as well, so a 401 ends the link only when a fresh MCP session started
  * right after it is refused with 401 too.
  */
-import { OrchestratorMcpFailure, type EnvironmentId, type PeerLink } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { type PeerLink } from "@t3tools/contracts/peerLink";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";

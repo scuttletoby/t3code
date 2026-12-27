@@ -3,7 +3,7 @@
  * json`). It is the CLI's supported command, so T3 calls no Google API and uses no token itself
  * (it copies the instance's sign-in file for the run, see antigravityLimits.ts).
  */
-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";

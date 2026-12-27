@@ -8,7 +8,7 @@ import {
   OrchestratorMcpThreadDetail,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
 import * as Tool from "effect/ai/Tool";

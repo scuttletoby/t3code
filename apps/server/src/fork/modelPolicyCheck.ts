@@ -1,7 +1,8 @@
 /**
  * Fork: model policy checks on MCP routes. Only these checks need the calling thread.
  */
-import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { Tool } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

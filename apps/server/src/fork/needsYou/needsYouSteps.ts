@@ -2,7 +2,7 @@
  * Fork: the rules for steps only a person at this machine can take. An agent records, reads or
  * withdraws its own; a person marks any done. Each step is settled once, whichever comes first.
  */
-import type { NeedsYouStep } from "@t3tools/contracts";
+import type { NeedsYouStep } from "@t3tools/contracts/settings";
 
 import { redactTokenShapes } from "../../hostTools/hostRedact.ts";
 

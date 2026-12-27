@@ -6,15 +6,19 @@
  */
 import {
   CommandId,
-  OrchestrationV2Command,
-  type OrchestrationV2ServerCommand,
-  type ProviderInstanceId,
-  resolveIdleCompaction,
-  resolveProjectProviderInstanceEnabled,
   type RunId,
   type RuntimeRequestId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  resolveIdleCompaction,
+  resolveProjectProviderInstanceEnabled,
+} from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";

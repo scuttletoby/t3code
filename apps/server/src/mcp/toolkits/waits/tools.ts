@@ -3,8 +3,12 @@
  * upstream's measured `layerTools`; `ForkAgentContextBudget.test.ts` measures them. A deferring
  * client lists them only after `tool_search` finds them.
  */
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
-import { PlaytestFailure, PlaytestToolInput, PlaytestToolResult } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  PlaytestFailure,
+  PlaytestToolInput,
+  PlaytestToolResult,
+} from "@t3tools/contracts/settings";
 import {
   WaitCancelInput,
   WaitCancelResult,

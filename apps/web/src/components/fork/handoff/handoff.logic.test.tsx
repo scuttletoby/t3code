@@ -1,4 +1,5 @@
-import { MessageId, RunId, type HandoffRouteState } from "@t3tools/contracts";
+import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
+import { type HandoffRouteState } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

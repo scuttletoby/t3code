@@ -3,7 +3,8 @@
  * until it has room), in one JSON file in the server's state folder, so a restart still resumes a
  * waiting thread. Kept when the held turn ends; dropped when the thread resumes or the wait ends.
  */
-import type { ProviderInstanceId, ThreadId, TurnId } from "@t3tools/contracts";
+import type { ThreadId, TurnId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

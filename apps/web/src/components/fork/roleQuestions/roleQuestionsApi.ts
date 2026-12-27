@@ -3,12 +3,9 @@
  * issue 2269: any connected machine, over its `fork.ownerRead` / `fork.ownerAct`): its open kept
  * questions, the person's answer and a dismissal.
  */
-import type {
-  EnvironmentId,
-  RoleQuestionActionAnswer,
-  RoleQuestionCard,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { RoleQuestionActionAnswer, RoleQuestionCard } from "@t3tools/contracts/rpc";
 
 import { actOwnerView, readOwnerView } from "../ownerViews/ownerViewsApi";
 

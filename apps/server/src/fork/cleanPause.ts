@@ -3,7 +3,8 @@
  * (`follow`: only when the plan moves the thread; `pause`: until its account has room; `pin`:
  * never). A held turn holds its later calls, even if the rule becomes `pin` mid-turn. Pure.
  */
-import type { ProviderInstanceId, ThreadId, TurnId } from "@t3tools/contracts";
+import type { ThreadId, TurnId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { type AccountState, describeSpent } from "../usage/accountOrder.ts";
 import { type HandoffAccountInput, handoffAccountPlan } from "./handoff/handoffAccount.ts";

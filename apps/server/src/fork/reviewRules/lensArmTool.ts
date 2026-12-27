@@ -3,7 +3,8 @@
  * lens_start's, hidden while review rules are off: fork/mcpT3ToolRule.ts). It runs lensArmRun.ts with the reads and
  * writes of the lens_start server (`Waits.lensStart`): plan, post T3's override once, plan again, turn auto-merge on.
  */
-import { OrchestratorMcpFailure, PositiveInt } from "@t3tools/contracts";
+import { PositiveInt } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

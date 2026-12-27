@@ -2,15 +2,14 @@
  * Fork (MCP profiles): which providers a thread's model picker offers, worked out as the server works
  * out the profile. The server refuses such a switch whatever a client shows.
  */
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
-  type EnvironmentId,
-  type ScopedThreadRef,
   FORK_MCP_PROFILE_FACTS_MAX_THREADS,
   FORK_MCP_PROFILE_FACTS_METHOD,
   type McpProfileResolved,
-  ThreadId,
   mcpProfilePickReason,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 

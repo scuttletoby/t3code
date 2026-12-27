@@ -9,19 +9,22 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   NodeId,
-  type OrchestratorMcpFailure,
-  OrchestratorMcpTarget,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
-  RunId,
-  ServerSettings as ServerSettingsSchema,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/model";
+import { type OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import {
+  type OrchestratorMcpFailure,
+  OrchestratorMcpTarget,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { ServerSettings as ServerSettingsSchema } from "@t3tools/contracts/settings";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";

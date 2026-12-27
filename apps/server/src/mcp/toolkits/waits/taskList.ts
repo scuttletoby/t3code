@@ -3,13 +3,9 @@
  * and how many children run now per place, read from their live status. Read only: reading here
  * marks nothing read; `task_status` does. The rules are in `fork/delegatedResults`.
  */
-import {
-  EnvironmentId,
-  NodeId,
-  OrchestratorMcpFailure,
-  type OrchestrationV2Subagent,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

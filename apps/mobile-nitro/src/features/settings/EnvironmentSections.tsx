@@ -59,7 +59,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { ActionRow, ConfirmRow, Note, TextBlock } from "./controls.tsx";
 import { checkEnvironmentUpdate } from "./environmentUpdate.ts";
-import { runsNewestBuild, showNothingNewer } from "@t3tools/contracts"; // Fork: nothing newer
+import { runsNewestBuild, showNothingNewer } from "@t3tools/contracts/rpc"; // Fork: nothing newer
 
 function failureText(
   result: AtomCommandResult<unknown, unknown>,

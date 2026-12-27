@@ -3,7 +3,7 @@
  * count for the agent-slots hook (fork issue 849; fresh and own pid only), and `agent-ended.json`,
  * written again at each delegated child's end so the slot filler's path unit fills it at once (882).
  */
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { FORK_SETTING_DEFAULTS } from "@t3tools/contracts/forkDefaults";
 import { describe, expect, it } from "vite-plus/test";
 

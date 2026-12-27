@@ -2,14 +2,14 @@
  * Fork (issue 2828): an update that found nothing newer for its machine ends as a normal result, and
  * the machine's config is marked so no client offers the update while the machine still finds nothing.
  */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   FORK_OWNER_READ_METHOD,
   markRunsNewestBuild,
   type NothingNewerResult,
   nothingNewerVersion,
-  type ServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import { type ServerConfig } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom } from "effect/reactivity";
 

@@ -2,12 +2,12 @@
  * Fork: the handoff facts read from a thread's records. Pure, and the one source of "quiet" for both
  * the handoff service's decision and its busy check (`handoffDispatch.ts`, right before the send),
  * so the two can never disagree. */
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,

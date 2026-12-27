@@ -1,6 +1,6 @@
 // Fork (calm sidebar): the Settings rows, the calm view's switch (this device) and the list of
 // thread roles with its marks and Remove. Each test names the question it answers.
-import { ServerSettings } from "@t3tools/contracts";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";

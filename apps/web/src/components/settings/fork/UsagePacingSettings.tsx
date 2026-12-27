@@ -5,14 +5,14 @@
  * an ordinary settings patch from the person at the screen; agents cannot change it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   burnFirstWindowKinds,
   DEFAULT_SERVER_SETTINGS,
-  type ProviderInstanceId,
   type ServerSettingsPatch,
   type UsagePacingGateMode,
   type UsagePacingInstanceSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { useState } from "react";
 
 import { Button } from "../../ui/button";

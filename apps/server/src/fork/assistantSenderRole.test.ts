@@ -2,15 +2,17 @@
 // holds `threadRoles.assistant` by the t3_thread_roles rule: first read, then every change of the
 // setting or of that thread (none missed between the read and the subscription), cleared on
 // shutdown and when the follow stops.
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  currentAssistantThreadId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  currentAssistantThreadId,
   type ServerSettings,
   ServerSettingsError,
   setAssistantThreadId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

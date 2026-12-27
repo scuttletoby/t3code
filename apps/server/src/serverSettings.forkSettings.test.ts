@@ -4,17 +4,17 @@
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_MODEL_POLICY,
-  type ManagedPolicyDocument,
   type ModelPolicy,
   modelPolicyStance,
-  ProjectId,
-  type ProviderInstanceId,
   resolveHandoffSettings,
   ServerSettingsError,
   ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import {
   clearProjectSettingsOverridesWithForkKeys,
   ForkSettingsWriteError,

@@ -5,12 +5,8 @@
  */
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  PLAYTEST_END_PATH,
-  PLAYTEST_STATE_PATH,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { PLAYTEST_END_PATH, PLAYTEST_STATE_PATH } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

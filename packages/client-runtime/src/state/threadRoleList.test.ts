@@ -1,6 +1,7 @@
 // Fork (calm sidebar): the Settings list of thread roles (web and phone): which pointers it marks,
 // what Remove and a pick save, and which threads a role offers. Each test names its question.
-import { ThreadId, type ThreadRoles } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ThreadRoles } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

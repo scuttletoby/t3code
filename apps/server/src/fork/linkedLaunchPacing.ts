@@ -4,8 +4,9 @@
  * lowered effort applies here unless `modelPolicy` refuses it, the account is never moved. A hold
  * is `usage_pacing_hold`.
  */
-import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

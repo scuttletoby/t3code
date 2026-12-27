@@ -4,13 +4,13 @@
  * Memory only; held slots come from the wait store (`attachReservations`), and the agent costs
  * learned from finished runs from `agent-peaks.json` (`AgentPeaksFile`, dynamic slots D5).
  */
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShellSnapshot } from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
-  type OrchestrationV2ThreadShellSnapshot,
-  type ProviderInstanceId,
   type ServerSettings as ServerSettingsValue,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import type {
   SlotRuleObservation,
   SlotRuleStatus,

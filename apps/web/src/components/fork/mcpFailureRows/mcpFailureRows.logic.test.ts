@@ -1,5 +1,5 @@
 // Fork (issue 2101): one "Needs attention" row per failed agent-config server, its projects listed.
-import { ProjectId } from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import { onePerServer, projectsOf } from "./mcpFailureRows.logic";

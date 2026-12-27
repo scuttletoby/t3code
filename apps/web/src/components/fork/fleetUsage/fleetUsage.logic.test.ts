@@ -1,13 +1,10 @@
 // Fork (fleet usage, fork issues 1146 & 1553): merging linked-machine usage into the original
 // Usage tab presentations.
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  UsageLimitSourceId,
-  type ForkFleetUsageAnswer,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ForkFleetUsageAnswer } from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import {
   collectLimitAccounts,
   collectLimitPools,

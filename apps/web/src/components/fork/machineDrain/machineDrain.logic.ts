@@ -6,7 +6,7 @@ import type {
   MachineDrainAnswer,
   MachineDrainStatus,
   MachineUndrainAnswer,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 
 /** `undefined`: not read yet. `null`: not read (offline, refused, an older T3). */
 export type MachineDrainRead = MachineDrainStatus | "not_run" | null | undefined;

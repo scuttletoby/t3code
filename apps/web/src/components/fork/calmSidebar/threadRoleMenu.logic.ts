@@ -5,12 +5,9 @@
  * docs/fork/README.md, `server.threadRoles`.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import {
-  type ContextMenuItem,
-  isListedThreadLineage,
-  type ServerSettingsPatch,
-  type ThreadRoles,
-} from "@t3tools/contracts";
+import { type ContextMenuItem } from "@t3tools/contracts/ipc";
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
+import { type ServerSettingsPatch, type ThreadRoles } from "@t3tools/contracts/settings";
 
 export const THREAD_ROLE_MENU = "fork-role";
 export const MAKE_ORCHESTRATOR = "fork-role:orchestrator";

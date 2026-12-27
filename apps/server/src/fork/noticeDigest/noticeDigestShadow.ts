@@ -3,7 +3,8 @@
  * keeps its state in `notice-digest-shadow.json` in the server's state folder, so counts, pending
  * notices and their age survive a restart and a role pass. It delivers and holds nothing.
  */
-import { type OrchestrationV2DomainEvent, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

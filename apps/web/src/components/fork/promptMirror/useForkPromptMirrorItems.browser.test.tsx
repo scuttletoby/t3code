@@ -1,13 +1,13 @@
 // The prompt mirror's banners in upstream's banner stack: shown, gone once answered, none for a
 // draft or a failed read, and left to upstream's card only while this app is connected to the
 // task's machine and upstream shows it. The server read, connections, shell and run stop are stubs.
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   GuardApproval,
   GuardApprovalDecideAnswer,
   MirrorEntry,
   PromptMirror,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";

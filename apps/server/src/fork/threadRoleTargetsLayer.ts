@@ -4,7 +4,8 @@
  * never imports orchestration code. Wired in forkLayers.ts (`layerRuntimeServices`); its make span
  * shows holdWork.boot.test.ts the real server builds it.
  */
-import { isListedThreadLineage, linkOriginIsFenced, type ThreadId } from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isListedThreadLineage, linkOriginIsFenced } from "@t3tools/contracts/orchestrationV2";
 import { Effect, Layer } from "effect";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";

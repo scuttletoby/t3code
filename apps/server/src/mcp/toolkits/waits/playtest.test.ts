@@ -4,12 +4,9 @@
  * tests show the tool reaches them for the calling thread only and says the answer plainly.
  */
 import { assert, describe, expect, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  type ProviderInteractionMode,
-  ProviderInstanceId,
-  type RuntimeMode,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ProviderInteractionMode, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

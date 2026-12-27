@@ -4,9 +4,9 @@ import {
   type ForkOwnerReadAnswer,
   nothingNewerText,
   runsNewestBuild,
-  ServerSelfUpdateError,
   WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import { ServerSelfUpdateError } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AtomRegistry } from "effect/reactivity";

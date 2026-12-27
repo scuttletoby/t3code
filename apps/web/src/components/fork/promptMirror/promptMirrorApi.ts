@@ -3,7 +3,8 @@
  * (fork issue 2269: any connected machine, over its `fork.ownerRead`), and the prompt index, from
  * this app's own server (the primary environment), which reads its linked machines.
  */
-import type { PromptIndex, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { PromptIndex, PromptMirror } from "@t3tools/contracts/settings";
 
 import { readPrimaryEnvironmentId } from "../../../state/environments";
 import { readOwnerView } from "../ownerViews/ownerViewsApi";

@@ -4,15 +4,14 @@
  * client, a linked machine) has no caller. Each route words a refusal for who reads it: only an
  * agent that asked is told to wait for a slot. Routes: docs/fork/README.md.
  */
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  type ModelSelection,
   type OrchestratorMcpCreateThreadRequest,
   OrchestratorMcpFailure,
-  type ProviderInstanceId,
-  ScheduledTask,
-  ScheduledTaskError,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ScheduledTask, ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
 import {
   capacityRefusalReason,
   slotRefusalReason,

@@ -3,7 +3,7 @@
  * card ends above it, in one of its own smaller densities, and a floating preview stays above it.
  * Only what these two are told changes: the thread's own lane is laid out without it.
  */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { use } from "react";
 
 import { useOwnerWindow } from "../../../lib/ownerWindow";

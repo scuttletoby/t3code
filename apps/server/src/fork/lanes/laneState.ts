@@ -3,6 +3,7 @@
  * outbox, notes) and the pure steps that change it; LaneStore.ts runs them. Docs:
  * docs/fork/README.md, `server.lanes`.
  */
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type LaneClaim,
   type LaneDefinition,
@@ -14,9 +15,7 @@ import {
   LaneNote as LaneNoteSchema,
   formatLaneItemRef,
   parseLaneItemRef,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 const LANE_STATE_VERSION = 1;

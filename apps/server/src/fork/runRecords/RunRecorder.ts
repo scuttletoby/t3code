@@ -4,7 +4,10 @@
  * cursor, so runs that end while the server is down are recorded at the next start; with no cursor
  * it starts at the latest event (older runs get no record). See docs/fork/run-records.md.
  */
-import type { OrchestrationV2Run, OrchestrationV2StoredEvent } from "@t3tools/contracts";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2StoredEvent,
+} from "@t3tools/contracts/orchestrationV2";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

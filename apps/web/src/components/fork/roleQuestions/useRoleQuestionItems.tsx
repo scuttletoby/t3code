@@ -5,7 +5,8 @@
  * typed in them), or shows none when there was none.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { RoleQuestionCard, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { RoleQuestionCard } from "@t3tools/contracts/rpc";
 import { CircleHelpIcon } from "lucide-react";
 import { createElement, useEffect, useState } from "react";
 

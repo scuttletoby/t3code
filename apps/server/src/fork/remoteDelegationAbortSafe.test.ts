@@ -7,13 +7,15 @@ import { assert, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   NodeId,
-  type OrchestratorMcpDelegateTaskInput,
-  OrchestratorMcpFailure,
   ProjectId,
-  ProviderInstanceId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";

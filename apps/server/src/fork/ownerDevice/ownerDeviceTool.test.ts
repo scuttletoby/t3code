@@ -1,11 +1,8 @@
 // Which connected T3 app the person is using now: the one with recent input wins, an app with
 // several windows counts once, and an app whose reports stopped is not listed.
-import {
-  AuthSessionId,
-  type AuthClientSession,
-  type ClientActivityLease,
-  RpcClientId,
-} from "@t3tools/contracts";
+import { type AuthClientSession } from "@t3tools/contracts/auth";
+import { type ClientActivityLease } from "@t3tools/contracts/background";
+import { AuthSessionId, RpcClientId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 

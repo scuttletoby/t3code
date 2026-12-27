@@ -1,5 +1,5 @@
 // What the "Waiting on you" page shows of the steps only a person at a machine can take.
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

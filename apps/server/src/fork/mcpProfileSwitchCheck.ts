@@ -3,7 +3,8 @@
  * that plan and the profile resolver's imports lead back to ThreadManagementService, so import only
  * types from the resolver here; the check itself is in mcpProfileSwitchCheckLayer.ts.
  */
-import type { ModelSelection, ProviderDriverKind } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

@@ -2,11 +2,8 @@
 // Fork: the `lens_start` tool's run (lensStartRun.ts): what it reads, which children it starts through the
 // delegate_task path, its refusals, a repeat, and `afterCi` (a wait on the CI checks the config names).
 import * as NodeFS from "node:fs";
-import {
-  effectiveReviewRules,
-  ProviderDriverKind,
-  type EffectiveReviewRules,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { effectiveReviewRules, type EffectiveReviewRules } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 

@@ -1,6 +1,10 @@
 // Fork (placement row P9 fix round): saves of `placement` two windows make at once, and the facts
 // commands a save refuses because the runner would refuse them anyway.
-import { DEFAULT_SERVER_SETTINGS, ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ServerSettings,
+  ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

@@ -4,15 +4,15 @@
  * a shared child stays in this checkout. `packages/shared` has no `./forkPlacement` export, so the
  * engine is imported by relative path.
  */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
-  type ProviderDriverKind,
-  type RuntimeMode,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { type ServerSettings } from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

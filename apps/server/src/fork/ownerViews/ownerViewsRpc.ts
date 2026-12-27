@@ -3,27 +3,29 @@
  * WebSocket RPC. Each view's route layer registers its read and act here as it is built, with its own
  * store and lock, so an HTTP press and an RPC press share them. A view not registered is `unavailable`.
  */
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   ForkOwnerActAnswer,
   ForkOwnerActInput,
   ForkOwnerReadAnswer,
   ForkOwnerReadInput,
-  GuardApprovalDecideAnswer,
-  GuardApprovalDecideInput,
-  GuardApprovals,
   MachineDrainAnswer,
   MachineDrainStatus,
   MachineUndrainAnswer,
-  NeedsYouStepDoneAnswer,
-  NeedsYouSteps,
   NewestBuildRead,
-  PromptIndex,
-  PromptMirror,
   RoleQuestionActionAnswer,
   RoleQuestionAnswerBody,
   RoleQuestionsRead,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import type {
+  GuardApprovalDecideAnswer,
+  GuardApprovalDecideInput,
+  GuardApprovals,
+  NeedsYouStepDoneAnswer,
+  NeedsYouSteps,
+  PromptIndex,
+  PromptMirror,
+} from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

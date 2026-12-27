@@ -4,7 +4,7 @@
  * pull requests that wake the caller; `project` every one of the caller's project; the longest not
  * green first, each with its age.
  */
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as DateTime from "effect/DateTime";
 

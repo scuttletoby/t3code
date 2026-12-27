@@ -3,15 +3,14 @@
  * /api/fork/needs-you-steps/done` with `{ id }` is a person's Done (operate scope); other callers
  * get 401 or 403. An unreadable file answers `unreadable`, never an empty list.
  */
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   NEEDS_YOU_STEP_DONE_PATH,
   NEEDS_YOU_STEPS_PATH,
   type NeedsYouStepDoneAnswer,
   type NeedsYouSteps,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

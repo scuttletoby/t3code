@@ -5,7 +5,7 @@
  * nothing) and show while idle too. Docs: docs/fork/settings/server.threadRoles.md.
  */
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 /** What the pins read of a thread. */
 export interface PinnableThread {

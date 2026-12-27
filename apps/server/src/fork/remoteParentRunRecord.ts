@@ -4,7 +4,11 @@
  * there; the task still goes under the run it was chosen for. Imports no orchestration service (no
  * import cycle).
  */
-import type { OrchestrationV2Run, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import { hasPendingBackgroundSubagent } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Effect from "effect/Effect";
 

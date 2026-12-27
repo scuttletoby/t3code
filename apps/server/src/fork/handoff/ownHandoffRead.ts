@@ -2,7 +2,7 @@
  * Fork (issue 2849): a thread that reads itself gets one line in place of the handoff message its
  * session started from. A read of that `itemId` stays whole: a compacted session has lost the text.
  */
-import type { RunId, ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

@@ -1,11 +1,7 @@
 // Fork: a role thread's question does not hold its turn (roleQuestion.ts).
-import {
-  EMPTY_THREAD_ROLES,
-  type OrchestrationV2UserInputQuestion,
-  ProjectId,
-  ThreadId,
-  type ThreadRoles,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
+import { EMPTY_THREAD_ROLES, type ThreadRoles } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 
 import {

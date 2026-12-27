@@ -1,5 +1,5 @@
 // The Drain row (issue 884): its text and button for each drain state, and what a press answered.
-import type { MachineDrainStatus } from "@t3tools/contracts";
+import type { MachineDrainStatus } from "@t3tools/contracts/rpc";
 import { describe, expect, it } from "vite-plus/test";
 
 import { machineDrainPressText, machineDrainRowView } from "./machineDrain.logic";

@@ -1,5 +1,5 @@
 // Fork (calm sidebar): the phone's Settings rows of thread roles. Each test names its question.
-import type { ThreadRoles } from "@t3tools/contracts";
+import type { ThreadRoles } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import { rolePickPatch, roleSettingsRows } from "./threadRoleSettings.logic";

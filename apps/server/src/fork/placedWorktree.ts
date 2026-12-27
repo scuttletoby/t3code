@@ -3,13 +3,12 @@
  * With placement on, it runs there only from the parent's pushed commit, in a worktree at exactly
  * that commit. Placement off leaves upstream's refusal; the caller names the machine (P8 picks).
  */
+import { type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadLaunchWorkspaceStrategy } from "@t3tools/contracts/orchestrationV2";
 import {
-  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpFailure,
-  type ProjectId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

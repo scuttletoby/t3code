@@ -4,14 +4,14 @@
  * Guide: docs/fork/placement.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_PLACEMENT_SETTINGS,
-  type EnvironmentId,
   type PlacementMode,
   type PlacementSettings as PlacementValue,
   type PlacementSettingsPatch,
   type PlacementWeight,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { useLinkedEnvironments } from "../../../state/peerLinks";
 import { Button } from "../../ui/button";

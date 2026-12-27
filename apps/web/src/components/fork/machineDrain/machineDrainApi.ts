@@ -2,7 +2,7 @@
  * Fork (issue 884): a machine's drain over its `fork.ownerRead` / `fork.ownerAct` (fork issue 2269),
  * so the app drains whichever connected machine is selected, not only its own server.
  */
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { actOwnerView, readOwnerView } from "../ownerViews/ownerViewsApi";
 import type { MachineDrainRead } from "./machineDrain.logic";

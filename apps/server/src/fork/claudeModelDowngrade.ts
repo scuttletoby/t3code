@@ -4,7 +4,8 @@
  * refusal fails the turn. Text generation (`claude -p`) calls `fallbackOffEnv`.
  */
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { ModelSelection, OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";

@@ -6,7 +6,7 @@
 import { feedbackRequestDisplay } from "@t3tools/client-runtime/feedback-request";
 import { linkRequestDisplay } from "@t3tools/client-runtime/link-request";
 import { secretRequestDisplay } from "@t3tools/client-runtime/secret-request";
-import type { MessageId, ThreadId } from "@t3tools/contracts";
+import type { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ViewStyle } from "react-native";
 
 import type {

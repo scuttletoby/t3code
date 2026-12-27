@@ -7,7 +7,7 @@ import {
   type ServerSettings,
   type ServerSettingsPatch,
   withoutRemovedProviderInstances,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { keepLeftOutForkProjectKeys } from "@t3tools/shared/forkSettingsPatch";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 

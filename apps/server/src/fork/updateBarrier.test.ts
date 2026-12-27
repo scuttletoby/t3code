@@ -16,7 +16,7 @@ import * as Ref from "effect/Ref";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";

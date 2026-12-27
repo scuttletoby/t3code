@@ -3,7 +3,7 @@
  * the rule's decision prefix, so the rule in contracts (forkOwnerQuestions.ts) reads the question
  * as answered; the waiting label, if the issue carries it, comes off (owner decision in issue 829).
  */
-import { isOwnerDecision, type OwnerQuestionRule } from "@t3tools/contracts";
+import { isOwnerDecision, type OwnerQuestionRule } from "@t3tools/contracts/settings";
 
 // `Recommendation: x`, `**Recommendation: x**`, `**Recommendation:** x`, `## Recommendation: x`.
 const RECOMMENDATION = /^\s{0,3}(?:#{1,6}\s+)?(?:\*\*|__)?Recommendation(?:\*\*|__)?\s*:\s*(.*)$/im;

@@ -3,12 +3,13 @@
  * result, so callers count the machine as done; upstream's toast would say its app relaunched.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this fork add-on is English only; upstream's translation catalogs hold no fork keys. */
-import { nothingNewerText, type ServerSelfUpdateResult } from "@t3tools/contracts";
+import { nothingNewerText } from "@t3tools/contracts/rpc";
+import { type ServerSelfUpdateResult } from "@t3tools/contracts/server";
 
 import type { ServerUpdateOutcome, ServerUpdateTarget } from "../../ServerUpdateAction";
 import { toastManager } from "../../ui/toast";
 
-export { isNothingNewer } from "@t3tools/contracts";
+export { isNothingNewer } from "@t3tools/contracts/rpc";
 
 export type NothingNewerOutcome = ServerUpdateOutcome & { readonly nothingNewer: true };
 

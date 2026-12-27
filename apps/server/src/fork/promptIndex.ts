@@ -4,18 +4,16 @@
  * one too (kind `step`, issue 2269), so it reaches the orchestrator as the other prompts do. Derived on each read, keyed by machine + thread +
  * prompt id; only linked machines' last answers are held, in memory. Labels only; wakes no agent.
  */
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationReadScope,
-  type EnvironmentId,
   type MirrorEntry,
   MirrorKind,
   PROMPT_INDEX_PATH,
   type PromptIndex,
   type PromptIndexReading,
-  type ProjectId,
-  ThreadId,
   type ThreadRoles,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

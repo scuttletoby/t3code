@@ -4,6 +4,12 @@
  * In enforce mode, a missing or unlisted model is refused. In advise mode it gets a note.
  * An unreadable policy refuses the pick unless its text says `advise`. Each check logs the pick.
  */
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  OrchestratorMcpFailure,
+  type OrchestratorMcpTarget,
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   checkModelPolicyPick,
   type ModelPolicy,
@@ -17,11 +23,7 @@ import {
   modelPolicyRowsText,
   modelPolicyStance,
   modelPolicyUncheckedOptionIds,
-  type ModelSelection,
-  OrchestratorMcpFailure,
-  type OrchestratorMcpTarget,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

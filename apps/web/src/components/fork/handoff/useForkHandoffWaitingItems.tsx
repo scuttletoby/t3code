@@ -5,7 +5,8 @@
  * every few seconds while it shows. Only for a thread on the app's own server.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { HandoffRouteBlocker, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { HandoffRouteBlocker } from "@t3tools/contracts/settings";
 import { HourglassIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 

@@ -2,13 +2,10 @@
  * Fork (usage limits redesign, fork issue 2748): pure view-model logic for Usage · Limits cards.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own copy is English only; upstream's translation catalogs hold no fork keys. */
-import {
-  PROVIDER_DISPLAY_NAMES,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
-  type TimestampFormat,
-  type UsagePlanLabels,
-} from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type TimestampFormat, type UsagePlanLabels } from "@t3tools/contracts/settings";
 import {
   providerInstanceGlyphs,
   providerInstanceInitials,

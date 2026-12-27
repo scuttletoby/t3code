@@ -3,7 +3,8 @@
  * (Settings: review rules, or the project's own); the T3 tool rule (fork/mcpT3ToolRule.ts) asks this on every
  * `tools/list` and `tools/call`, and `tool_search` keeps it out unless the thread's last check found the rules on.
  */
-import { effectiveReviewRules, type ThreadId } from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";

@@ -6,14 +6,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId, EventId, MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  EventId,
-  MessageId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
-  RunId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

@@ -1,6 +1,6 @@
 // Fork (host tools, fork issue 885): the thread menu's "Outside input" item, from the settings and
 // the thread's lineage among the client's shells, as the server's check reads it.
-import { HOST_TOOLS_OUTSIDE_INPUT_MAX, ServerSettings } from "@t3tools/contracts";
+import { HOST_TOOLS_OUTSIDE_INPUT_MAX, ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

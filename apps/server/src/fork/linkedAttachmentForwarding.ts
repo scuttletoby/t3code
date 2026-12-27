@@ -1,9 +1,7 @@
-import {
-  AgentAttachmentCreateUploadUrlInput,
-  ChatAttachmentId,
-  type EnvironmentId,
-  OrchestratorMcpFailure,
-} from "@t3tools/contracts";
+import { AgentAttachmentCreateUploadUrlInput } from "@t3tools/contracts/assets";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";

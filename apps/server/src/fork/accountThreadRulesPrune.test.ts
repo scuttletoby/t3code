@@ -1,6 +1,6 @@
 /** Fork: a save of accountThreadRules drops the rules of threads that no longer exist. */
 import { describe, expect, it } from "@effect/vitest";
-import { ACCOUNT_THREAD_RULES_MAX } from "@t3tools/contracts";
+import { ACCOUNT_THREAD_RULES_MAX } from "@t3tools/contracts/settings";
 import { forkSettingsWriteProblem } from "@t3tools/shared/forkSettingsPatch";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

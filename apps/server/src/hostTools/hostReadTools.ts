@@ -12,10 +12,10 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
-  hostToolsAccess,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { hostToolsAccess } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

@@ -4,11 +4,9 @@
  * left out. Read by `t3_thread_roles` and at each orchestrator turn start (orchestratorEffortNotice.ts).
  * Docs: docs/fork/model-policy.md.
  */
-import {
-  type ModelSelection,
-  type ServerProvider,
-  modelPolicyPickEfforts,
-} from "@t3tools/contracts";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { modelPolicyPickEfforts } from "@t3tools/contracts/settings";
 
 import { pickOfSelection, selectionHasEffortControl } from "./modelPolicyCheck.ts";
 

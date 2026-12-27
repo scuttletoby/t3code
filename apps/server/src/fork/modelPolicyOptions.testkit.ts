@@ -3,12 +3,9 @@
  * (a second effort id, a hidden ACP session mode, a `model` option), for each agent route's tests.
  * Catalogs as the drivers build them: Kiro and Grok describe `reasoningEffort`, ACP its thought level.
  */
-import {
-  type ModelPolicyRow,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ModelPolicyRow } from "@t3tools/contracts/settings";
 
 const KIRO_MODEL = "kiro-model";
 const GROK_MODEL = "grok-model";

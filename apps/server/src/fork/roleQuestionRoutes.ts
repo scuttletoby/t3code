@@ -3,19 +3,16 @@
  * before the record is written, under command ids made from the record's id, so after a stop between
  * the two the next press finds the message the thread already got, sends no second one and records it.
  */
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  CommandId,
-  MessageId,
   ROLE_QUESTION_ANSWER_PATH,
   ROLE_QUESTION_DISMISS_PATH,
   ROLE_QUESTIONS_PATH,
   RoleQuestionAnswerBody,
   type RoleQuestionActionAnswer,
   type RoleQuestionsRead,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

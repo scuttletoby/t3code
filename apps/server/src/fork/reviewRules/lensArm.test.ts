@@ -2,7 +2,8 @@
 // Fork: lens_arm's decision (lensArm.ts, review rules T5 part 1). Its round judging replays the gate's own shared
 // `reads` vectors (review_judge.test.py runs them through head_check.review_rounds), so it cannot drift from the gate.
 import * as NodeFS from "node:fs";
-import { ProviderDriverKind, effectiveReviewRules } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 
 import {

@@ -7,12 +7,8 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The digest must be deterministic, not random bytes.
 import * as NodeCrypto from "node:crypto";
 
-import {
-  type ProjectId,
-  type ScheduledTask,
-  ScheduledTaskError,
-  ThreadId,
-} from "@t3tools/contracts";
+import { type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ScheduledTask, ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

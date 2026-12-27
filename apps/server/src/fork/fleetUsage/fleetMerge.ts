@@ -4,16 +4,16 @@
  * machine. A number is shown only from a machine that answered this round with a reading younger
  * than `STALE_AFTER_MS`; otherwise the account is `unknown` with why, never 0 or 100.
  */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   FORK_FLEET_USAGE_STALE_AFTER_MS,
-  type EnvironmentId,
   type ForkFleetMachineRef,
   type ForkFleetUsageAccount,
   type ForkFleetUsageAnswer,
   type ForkFleetUsageMachine,
   type ForkUsageReading,
   type ForkUsageSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { withKnownWeeklyCosts } from "@t3tools/shared/usageLimits";
 
 /** Older than this, a reading is not shown (the usage pacer's limit too: six missed UI checks). */

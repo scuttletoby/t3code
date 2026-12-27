@@ -4,7 +4,7 @@
  * every rule; this file only says the answer in plain words. The thread is the caller's own, from
  * its MCP credential; the tool takes no thread, so an agent never hands off another thread.
  */
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

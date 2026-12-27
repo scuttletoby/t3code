@@ -3,7 +3,8 @@
  * caller read. It walks who started each thread up to the top; a broken chain falls back to the
  * project's orchestrator, then the assistant, then the "Waiting on you" list: never nowhere.
  */
-import type { EnvironmentId, ProjectId, ThreadId, ThreadRoles } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadRoles } from "@t3tools/contracts/settings";
 
 import type { ThreadStarter } from "./threadStarters.ts";
 

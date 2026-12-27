@@ -5,14 +5,14 @@
  * marked outside input, mark what they start or are refused; `delegate_task` cuts to the parent.
  */
 import {
-  currentAssistantThreadId,
   type EnvironmentId,
-  OrchestratorMcpFailure,
-  type OrchestrationV2ThreadShell,
   type ProjectId,
   type ScheduledTaskId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { currentAssistantThreadId } from "@t3tools/contracts/settings";
 import type { Tool } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

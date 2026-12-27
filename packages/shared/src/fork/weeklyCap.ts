@@ -3,11 +3,9 @@
  * still allows. The server learns what one full window costs of the week (`weeklyCostPercent`) and
  * sends it with the window; this file turns it into the share that can really be used.
  */
-import type {
-  ForkFleetUsageAnswer,
-  ServerProvider,
-  ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ForkFleetUsageAnswer } from "@t3tools/contracts/settings";
 
 import type { LimitAccount } from "../usageLimits.ts";
 

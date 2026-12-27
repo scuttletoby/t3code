@@ -1,7 +1,8 @@
 /** Fork (issue 808): the owner-question store over a real folder, one store per server start. */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { type OrchestrationV2UserInputQuestion, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";

@@ -3,11 +3,11 @@
  * by page (`t3_thread_list` lists the most recently updated first, at most 100 a page), for
  * `task_list` and the orphan scan at start.
  */
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 

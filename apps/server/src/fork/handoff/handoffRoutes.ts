@@ -4,15 +4,14 @@
  * /api/fork/handoff/now` with `{ threadId }` is a person's "Hand off now" (operate scope). Both
  * answer JSON; any other caller gets 401 or 403, and a thread the service cannot read reads as off.
  */
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   HANDOFF_NOW_PATH,
   HANDOFF_STATE_PATH,
   type HandoffRouteAnswer,
   type HandoffRouteState,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

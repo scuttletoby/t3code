@@ -3,7 +3,8 @@
  * per task (message ids name the task keys); at start, the last day's are checked once. Off with
  * `server.waitFor`. A reminder takes an agent slot; refused, it is asked again and never given up.
  */
-import { type OrchestrationV2Subagent, type ThreadId } from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

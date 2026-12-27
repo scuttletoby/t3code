@@ -2,11 +2,8 @@
  * Fork: each T3 toolkit's MCP profile group, which only the server needs. The profile resolver and
  * the rule for which drivers can run a profile are contracts', re-exported here.
  */
-import {
-  MCP_T3_UNGROUPED_TOOLS,
-  type McpT3ToolGroup,
-  ProviderDriverKind,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { MCP_T3_UNGROUPED_TOOLS, type McpT3ToolGroup } from "@t3tools/contracts/settings";
 
 export {
   MCP_PROFILE_DRIVERS,
@@ -31,7 +28,7 @@ export {
   type McpProfileSource,
   type McpProfileThread,
   type McpStarterPickCheck,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /**
  * Each T3 toolkit's group, by its folder under src/mcp/toolkits; `null` for a toolkit that holds

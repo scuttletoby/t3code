@@ -8,7 +8,7 @@ import {
   ForkProjectOverrideFields,
   ForkServerSettingsFields,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 

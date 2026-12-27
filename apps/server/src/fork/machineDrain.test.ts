@@ -6,7 +6,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Effect from "effect/Effect";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";

@@ -5,15 +5,17 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
+  type OrchestrationV2ThreadShell,
+  isDelegatedAppThread,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   type ForkMcpProfileFactsAnswer,
   MCP_PROFILE_MAX_LINEAGE,
   type McpProfileResolution,
   type McpProfileSettings,
-  type OrchestrationV2ThreadShell,
   type ServerSettings,
-  isDelegatedAppThread,
   resolveMcpProfile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /** What the resolver needs of a thread shell (the client's shells hold `null` for no delegation). */
 export type McpProfileShell = Pick<OrchestrationV2ThreadShell, "id" | "projectId" | "lineage"> & {

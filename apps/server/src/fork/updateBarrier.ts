@@ -3,7 +3,8 @@
  * so a restart boots behind it. `status` records the live runs; `lift` reports what became of each.
  * Only local programs with the home's token reach it, as it changes state.
  */
-import { isOrchestrationV2WorkActive, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isOrchestrationV2WorkActive } from "@t3tools/contracts/orchestrationV2";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Context from "effect/Context";

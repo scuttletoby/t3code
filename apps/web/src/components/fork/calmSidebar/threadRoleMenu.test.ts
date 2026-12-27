@@ -1,7 +1,7 @@
 // Fork (calm sidebar): the thread menu hook's entry module. It loads without the app graph (so
 // upstream's hook test, which mocks react bare, still loads), and delegates to the runtime once
 // the app installs it. Each test names the question it answers.
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {

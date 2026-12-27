@@ -3,17 +3,16 @@
  * tested against what the pacer says, not against a copy of its rules.
  */
 import { assert, describe, it } from "@effect/vitest";
+import { type ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ProviderOptionDescriptor,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
   ServerSettings,
   ServerSettingsPatch,
   type UsagePacingInstanceSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

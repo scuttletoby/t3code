@@ -6,7 +6,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
-import { runsNewestBuild } from "@t3tools/contracts";
+import { runsNewestBuild } from "@t3tools/contracts/rpc";
 import { useMessages } from "gt-react";
 import { useRef, useState } from "react";
 

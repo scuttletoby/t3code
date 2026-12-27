@@ -2,7 +2,7 @@
  * Fork: the fork's own fields on upstream's `t3_thread_launch` input, spread into its parameters
  * with one line (mcp/toolkits/project/tools.ts). Their bytes are the fork's (forkToolInputFields.ts).
  */
-import { OrchestratorMcpCreateThreadRequest } from "@t3tools/contracts";
+import { OrchestratorMcpCreateThreadRequest } from "@t3tools/contracts/orchestratorMcp";
 
 export const ForkThreadLaunchInputFields = {
   /**

@@ -7,7 +7,7 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   type PlaytestSettings as PlaytestValue,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Equal from "effect/Equal";
 import { useState } from "react";
 

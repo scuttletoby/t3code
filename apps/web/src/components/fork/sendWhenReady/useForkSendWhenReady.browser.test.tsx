@@ -1,7 +1,7 @@
 // The held send in a composer: what keeps it held, what drops it to a draft, and what a refused
 // release says. The composer is a stand-in that presses the hook's send; the store is upstream's.
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

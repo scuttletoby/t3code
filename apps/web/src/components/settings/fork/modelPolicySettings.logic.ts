@@ -1,5 +1,7 @@
 /** Fork: the pure parts of the model policy panel (`modelPolicy`, server only). */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   checkModelPolicyPick,
   MODEL_POLICY_DRIVER_ALIASES,
@@ -14,9 +16,7 @@ import {
   type ModelPolicyRow,
   modelPolicyPickEfforts,
   modelPolicyStance,
-  type ModelSelection,
-  isProviderDriverKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
 

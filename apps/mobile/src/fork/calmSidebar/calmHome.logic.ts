@@ -12,7 +12,7 @@ import {
   type ResolvedThreadRoles,
 } from "@t3tools/client-runtime/state/thread-roles";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 

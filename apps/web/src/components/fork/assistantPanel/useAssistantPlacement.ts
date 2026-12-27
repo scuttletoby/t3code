@@ -2,7 +2,7 @@
  * Fork (assistant panel): measures the workspace the corner sits in: how wide the thread and its
  * right panel are, and which lane the thread's text has in it.
  */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { type RefObject, useLayoutEffect, useState } from "react";
 import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";

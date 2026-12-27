@@ -3,7 +3,11 @@
  * so rules of gone threads do not fill the cap. Archived threads keep theirs. Wired in ws.ts by
  * connectionLayers.ts's one layer line, so no other upstream file changes.
  */
-import type { ServerSettings, ServerSettingsError, ServerSettingsPatch } from "@t3tools/contracts";
+import type {
+  ServerSettings,
+  ServerSettingsError,
+  ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";

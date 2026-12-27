@@ -6,13 +6,9 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  type ForkSupervisorDryRun,
-  IssueOperationError,
-  IssueTrackerKind,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { IssueOperationError, IssueTrackerKind } from "@t3tools/contracts/issue";
+import { type ForkSupervisorDryRun } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

@@ -5,7 +5,8 @@
  */
 import { useAtomValue } from "@effect/atom-react";
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
-import { type EnvironmentId, FORK_FLEET_USAGE_METHOD } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { FORK_FLEET_USAGE_METHOD } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 

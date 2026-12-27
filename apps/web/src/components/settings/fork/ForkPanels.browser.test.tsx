@@ -1,4 +1,5 @@
-import { type ManagedPolicySummary, ServerSettings } from "@t3tools/contracts";
+import { type ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

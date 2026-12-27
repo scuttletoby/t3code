@@ -3,11 +3,11 @@
  * is a guard, so the pre-select drops only upstream's finished run statuses (a new status is still
  * read), and upstream's own shell read decides by `activeRunId`. Kept out of upstream's store.
  */
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2ThreadShellSnapshot,
   OrchestrationV2RunStatus,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

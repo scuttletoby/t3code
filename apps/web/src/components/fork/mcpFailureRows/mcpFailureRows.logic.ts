@@ -4,7 +4,7 @@
  * project a session ran in, so one global entry in the agent's config read as several. Servers T3
  * supplies (settings, a project's own servers) keep one row each, as upstream shows them.
  */
-import type { ProjectId } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 
 interface FailureRow {
   readonly instanceId: string;

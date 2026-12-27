@@ -10,7 +10,7 @@ import {
   type ModelPolicy,
   type ModelPolicyMode,
   type ModelPolicyPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { useState } from "react";
 
 import { Button } from "../../ui/button";

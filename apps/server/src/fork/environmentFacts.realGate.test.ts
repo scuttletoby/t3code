@@ -4,12 +4,12 @@
  * gate's inputs are stand-ins: the running threads, the host sample and the settings.
  */
 import { expect, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

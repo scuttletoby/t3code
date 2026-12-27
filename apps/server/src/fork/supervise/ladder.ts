@@ -6,7 +6,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the message ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
-import { ForkSupervisorEventKind, type ForkSupervisorRow } from "@t3tools/contracts";
+import { ForkSupervisorEventKind, type ForkSupervisorRow } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 const LadderLevel = Schema.Literals([1, 2, 3]);

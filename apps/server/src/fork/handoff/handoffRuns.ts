@@ -3,7 +3,8 @@
  * reads them dozens of times, so each read takes the newest ones and the older ones that still
  * count: queued or active, an open child result, and earlier handoffs with their write turns.
  */
-import type { OrchestrationV2Run, RunId, ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";

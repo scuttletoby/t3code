@@ -4,7 +4,8 @@
  * the dispatch, binds the call's pick to the child's id: first call wins, a record no child got is
  * removed. Accepted retries keep the first pick and refuse a different one.
  */
-import { type CommandId, OrchestratorMcpFailure, type ThreadId } from "@t3tools/contracts";
+import { type CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

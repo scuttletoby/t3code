@@ -3,12 +3,12 @@
  * turn names one (no-effort models and unlisted instances do not end the streak). Read-only; read back
  * from the thread, so a restart does not repeat it. Docs: docs/fork/model-policy.md.
  */
+import { type RunId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
-  type RunId,
-  threadRoleProblem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { threadRoleProblem } from "@t3tools/contracts/rpc";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

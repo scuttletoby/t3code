@@ -3,7 +3,8 @@
  * (never inside `dispatchIfCurrent`, which holds the adapter's lock), each request in its own fiber
  * and place in the gate's line. The slot is held until upstream's dispatch of it ends.
  */
-import type { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

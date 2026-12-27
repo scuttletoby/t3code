@@ -4,7 +4,7 @@
  * a step only a person at this machine can take, reads its state, or withdraws it. The rules are in
  * needsYouSteps.ts; a person marks a step done on the "Waiting on you" page (needsYouRoutes.ts).
  */
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Random from "effect/Random";

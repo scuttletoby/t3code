@@ -4,7 +4,7 @@
  * this machine's facts say it is not available and new agent starts are refused, so placement
  * sends work elsewhere. `status` says which threads a stop now would still cut.
  */
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

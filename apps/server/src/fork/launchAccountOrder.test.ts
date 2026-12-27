@@ -4,18 +4,13 @@
  * `usage/accountOrder.test.ts`; the real handler: `launchMcpProfile.test.ts`.
  */
 import { assert, describe, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  type ModelSelection,
-  OrchestratorMcpFailure,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type RuntimeMode,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsValue,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

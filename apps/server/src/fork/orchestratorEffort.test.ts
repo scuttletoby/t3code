@@ -4,7 +4,8 @@
  * no effort reported, and is every other thread (an effort named, no control, a model this machine
  * does not list) left alone?
  */
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 
 import { OPTION_CASE_PROVIDERS } from "./modelPolicyOptions.testkit.ts";

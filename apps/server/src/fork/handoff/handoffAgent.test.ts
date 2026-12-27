@@ -1,6 +1,6 @@
 /** Fork: the `agent` source's write turn text and the checks on its reply. */
 import { describe, expect, it } from "@effect/vitest";
-import { MessageId, RunId, ScheduledTaskId } from "@t3tools/contracts";
+import { MessageId, RunId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 
 import { runId, threadId, turnItem } from "./handoff.testkit.ts";
 import {

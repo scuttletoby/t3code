@@ -6,9 +6,16 @@
 import {
   CommandId,
   type EnvironmentId,
+  MessageId,
+  type ProviderSessionId,
+  type ProviderThreadId,
+  type RunId,
+  type ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
-  MessageId,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2RestartCancelledBackgroundWork as Work,
@@ -16,12 +23,7 @@ import {
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
-  type ProviderSessionId,
-  type ProviderThreadId,
-  type RunId,
-  type ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";

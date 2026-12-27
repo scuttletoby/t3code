@@ -3,7 +3,7 @@
  * the wait checks' runner; its output is the handoff. Anything else is a failure, never a partial
  * handoff (docs/fork/handoff.md).
  */
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

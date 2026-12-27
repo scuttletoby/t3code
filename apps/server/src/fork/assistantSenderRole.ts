@@ -4,14 +4,10 @@
  * thread's events; a failed read, lost events or a stopped follower hold `null`. Wired in
  * forkLayers.ts (boot span).
  */
-import {
-  type OrchestrationV2DomainEvent,
-  type ServerSettings,
-  setAssistantThreadId,
-  type ThreadId,
-  threadRoleProblem,
-  type ThreadRoleSubject,
-} from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import { threadRoleProblem, type ThreadRoleSubject } from "@t3tools/contracts/rpc";
+import { type ServerSettings, setAssistantThreadId } from "@t3tools/contracts/settings";
 import { Effect, Layer, Stream } from "effect";
 
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";

@@ -1,4 +1,4 @@
-import type { PullRequestComment } from "@t3tools/contracts";
+import type { PullRequestComment } from "@t3tools/contracts/pullRequest";
 import type { evaluatePullRequestWatch } from "../orchestration-v2/pullRequestWatch.ts";
 
 function isReportOnly({ author, body }: PullRequestComment) {

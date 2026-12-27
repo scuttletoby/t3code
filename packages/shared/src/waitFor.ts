@@ -4,12 +4,12 @@
  * process; the wait service passes `now` and what it read.
  */
 import { sha256 } from "@noble/hashes/sha2";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   PullRequestCheck,
   PullRequestCheckStatus,
   PullRequestState,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
 import type {
   WaitChecks,
   WaitForInput,

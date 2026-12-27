@@ -2,12 +2,8 @@
 // Upstream's menu stays where upstream builds it, in MarkdownFileLink.tsx; this file only adds
 // to it, so upstream's changes to its own entries and labels arrive without a conflict.
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own menu labels are English only; upstream's translation catalogs hold no fork keys. */
-import {
-  buildRemoteOpenUrl,
-  type ContextMenuItem,
-  type ContextMenuSource,
-  type EditorId,
-} from "@t3tools/contracts";
+import { buildRemoteOpenUrl, type EditorId } from "@t3tools/contracts/editor";
+import { type ContextMenuItem, type ContextMenuSource } from "@t3tools/contracts/ipc";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { isAbsolutePath } from "@t3tools/shared/path";
 

@@ -3,7 +3,8 @@
  * machine nothing is asked; one round serves every reader for a minute; a slow machine is unknown
  * after ten seconds; a machine that goes silent keeps naming its accounts, as unknown.
  */
-import type { EnvironmentId, ForkUsageSnapshot } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ForkUsageSnapshot } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

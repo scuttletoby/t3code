@@ -1,11 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  CommandId,
-  OrchestratorMcpFailure,
-  ProjectId,
-  ServerSettings,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Deferred from "effect/Deferred";

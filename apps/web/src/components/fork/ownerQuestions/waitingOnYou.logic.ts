@@ -7,7 +7,7 @@ import {
   labelEventsOf,
   type OwnerDecisionComment,
   type OwnerQuestionRead,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { AsyncResult } from "effect/reactivity";
 
 /**

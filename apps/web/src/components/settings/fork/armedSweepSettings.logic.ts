@@ -3,7 +3,7 @@
  * the setting's values (packages/contracts/src/forkArmedSweep.ts).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own panel text is English only; upstream's translation catalogs hold no fork keys. */
-import type { ArmedSweepMode, ArmedSweepScope } from "@t3tools/contracts";
+import type { ArmedSweepMode, ArmedSweepScope } from "@t3tools/contracts/settings";
 
 export const ARMED_SWEEP_MODE_OPTIONS: ReadonlyArray<{
   readonly value: ArmedSweepMode;

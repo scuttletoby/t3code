@@ -3,7 +3,13 @@
  * from the queued runs so a prompt that ended while the server was down still has its wake
  * cancelled. A wake stays until its cancel went through.
  */
-import { CommandId, MessageId, type NodeId, type RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type NodeId,
+  type RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

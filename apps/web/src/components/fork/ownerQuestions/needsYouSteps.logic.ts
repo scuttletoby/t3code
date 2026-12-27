@@ -3,7 +3,11 @@
  * an unreadable file is named, so a missing row never reads as "nothing to do".
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the text of the fork's own page, English only like the page; upstream's translation catalogs hold no fork keys. */
-import type { NeedsYouStep, NeedsYouStepDoneAnswer, NeedsYouSteps } from "@t3tools/contracts";
+import type {
+  NeedsYouStep,
+  NeedsYouStepDoneAnswer,
+  NeedsYouSteps,
+} from "@t3tools/contracts/settings";
 
 export interface NeedsYouStepRow {
   readonly id: string;

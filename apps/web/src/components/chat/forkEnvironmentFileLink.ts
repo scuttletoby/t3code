@@ -8,13 +8,15 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AssetWorkspaceAssetNotFoundError,
+  type AssetCreateUrlResult,
+  type AssetResource,
+} from "@t3tools/contracts/assets";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
   ENVIRONMENT_FILE_LINK_THREAD_ID,
   isAbsoluteEnvironmentFilePath,
   parseEnvironmentFileLinkPath,
-  type AssetCreateUrlResult,
-  type AssetResource,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";

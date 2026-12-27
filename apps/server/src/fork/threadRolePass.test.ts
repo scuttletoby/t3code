@@ -3,13 +3,12 @@
 // is in mcp/toolkits/waits/rolePass.test.ts.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_SERVER_SETTINGS,
-  type ProjectId,
   ServerSettingsError,
-  type ThreadId,
   type ThreadRoles,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { ForkSettingsWriteError } from "@t3tools/shared/forkSettingsPatch";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

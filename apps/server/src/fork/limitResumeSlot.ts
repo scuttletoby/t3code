@@ -3,7 +3,8 @@
  * an agent slot. Refused, nothing is sent: the thread stays failed and armed (no time limit), the
  * worker asks again next tick (5 s), a restart finds it again, and its fixed id sends it once.
  */
-import type { CommandId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import type { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

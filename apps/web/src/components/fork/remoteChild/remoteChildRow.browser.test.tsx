@@ -2,14 +2,9 @@
 // machine, rendered whole. Each test names the question it answers. Mocks as upstream's
 // ThreadRelationshipsControl.browser.test.tsx, whose own file the fork does not change.
 import "~/index.css";
-import {
-  EnvironmentId,
-  NodeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import { expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({

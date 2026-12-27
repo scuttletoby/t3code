@@ -3,7 +3,10 @@
  * message itself and acts on it in that turn. It stays queued and still arrives as its own turn, so
  * a failed, stopped or repeated handoff loses nothing. Pure.
  */
-import type { OrchestrationV2ConversationMessage, OrchestrationV2Run } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 
 import { queuedRunsInDeliveryOrder } from "../../orchestration-v2/QueuedRunOrder.ts";

@@ -1,7 +1,8 @@
 // The playtest chip (F5) above the composer: does a thread with a session that is on show it, does
 // End end that session through the end route, and does the chip go when the session ends any other
 // way? The server calls are stubbed; the chip renders in upstream's banner stack.
-import type { PlaytestChipSession, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { PlaytestChipSession } from "@t3tools/contracts/settings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

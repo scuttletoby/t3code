@@ -8,7 +8,7 @@ import {
   HANDOFF_REFUSE_MARGIN_TOKENS,
   type HandoffMode,
   type HandoffSource,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /**
  * The agent writes its handoff in the warm cache, so it starts earlier than a command. `none` keeps

@@ -2,7 +2,7 @@
 // or a machine drain (its own file, no time limit) closes it. The marker makes startup start held work once, after the update commits (`runs` and
 // `started`; a failed update restores the database). A marker holding the barrier makes the next
 // process boot behind it: nothing admitted starts until it lifts or expires.
-import type { CommandId, RunId, ThreadId } from "@t3tools/contracts";
+import type { CommandId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

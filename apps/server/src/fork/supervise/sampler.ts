@@ -4,7 +4,7 @@
  * outlive a restart (the dry run file holds them, see `seed`); the samples do not, so after a restart
  * a silence notice comes later, never earlier.
  */
-import type { ForkSupervisorSilence } from "@t3tools/contracts";
+import type { ForkSupervisorSilence } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";

@@ -1,12 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  EnvironmentId,
-  ManagedPolicyDocument,
-  ProjectId,
-  ServerSettings,
-  ServerSettingsError,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";

@@ -4,7 +4,8 @@
  * orchestrator) once per head and reason, joined per thread. Pending before the send, settled from
  * the receipt after. Rules: docs/fork/README.md.
  */
-import type { ArmedSweepSettings, ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ArmedSweepSettings } from "@t3tools/contracts/settings";
 import type { WaitArmedPullRequest } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

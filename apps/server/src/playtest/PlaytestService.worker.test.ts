@@ -4,7 +4,8 @@
  * itself. Steps are real processes; time is the real clock plus an offset a test moves.
  */
 import { assert, describe, it } from "@effect/vitest";
-import { type PlaytestSessionRecord, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type PlaytestSessionRecord } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

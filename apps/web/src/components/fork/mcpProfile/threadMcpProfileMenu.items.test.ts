@@ -1,6 +1,6 @@
 // Fork (MCP profiles, fork issue 875): the thread menu's builder takes the MCP profile entry (and
 // the host tools' Outside input item it carries, issue 885).
-import { ServerSettings } from "@t3tools/contracts";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

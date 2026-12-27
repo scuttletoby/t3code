@@ -3,14 +3,14 @@
  * `hiddenUsageWindows` and `usagePlanLabels` in Settings > Fork.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings copy is English only; upstream's translation catalogs hold no fork keys. */
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   HIDDEN_USAGE_WINDOWS_MAX,
-  PROVIDER_DISPLAY_NAMES,
-  ProviderInstanceId,
-  type ServerProvider,
   type UsagePlanLabels,
   type UsagePlanLabelsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { isWindowHidden } from "../../fork/fleetUsage/usageLimitsView.logic";
 

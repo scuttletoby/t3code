@@ -4,7 +4,7 @@
  * preserves reload semantics for `handoff`, `agentSlots` and top-level intervals without
  * overwriting managed defaults.
  */
-import { ServerSettings, ServerSettingsError } from "@t3tools/contracts";
+import { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import {
   ForkSettingsWriteError,
   forkSettingsWriteProblem,

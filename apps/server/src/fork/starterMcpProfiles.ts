@@ -3,7 +3,7 @@
  * in a JSON file in the state folder (no schema change). Written before the dispatch; read for each
  * delegated child's profile, which the resolver cuts to what it would get without it.
  */
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

@@ -3,7 +3,7 @@ import type {
   OrchestrationV2Run as Run,
   OrchestrationV2ServerCommand,
   OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import { isHandoffSend } from "./handoff/handoffFacts.ts";
 import type { ProviderAdapterRegistryV2Shape } from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -78,4 +78,3 @@ export const parkOnStart = Effect.fn("TypedQueue.parkOnStart")(function* (
     Effect.orElseSucceed(() => false),
   );
 });
-

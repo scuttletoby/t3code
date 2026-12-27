@@ -7,7 +7,7 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { HANDOFF_MODE_OPTIONS, handoffRolesLabel } from "./handoffSettings.logic";
 import { MODEL_POLICY_MODE_OPTIONS } from "./modelPolicySettings.logic";

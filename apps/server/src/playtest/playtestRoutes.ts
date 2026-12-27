@@ -3,16 +3,15 @@
  * scope) gives the session that is on; `POST /api/fork/playtest/end` with `{ threadId }` (operate
  * scope) is the person's End: the tool's `end` with the reason `person`.
  */
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   PLAYTEST_END_PATH,
   PLAYTEST_STATE_PATH,
   type PlaytestChipSession,
   type PlaytestRouteEndAnswer,
   type PlaytestRouteState,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

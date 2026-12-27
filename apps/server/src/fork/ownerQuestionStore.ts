@@ -3,11 +3,9 @@
  * a new id is ever inserted, so a replayed call never reopens an answered or withdrawn question; a
  * file that cannot be read is refused and kept, never overwritten.
  */
-import {
-  OrchestrationV2UserInputQuestion,
-  ProviderUserInputAnswers,
-  ThreadId,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
+import { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

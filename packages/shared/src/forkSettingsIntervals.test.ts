@@ -1,6 +1,6 @@
 // Fork: the interval walk and checks on their own. The settings service's save and load of
 // every interval is in apps/server/src/serverSettings.forkIntervals.test.ts.
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";

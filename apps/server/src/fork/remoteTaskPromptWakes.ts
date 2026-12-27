@@ -8,10 +8,12 @@ import {
   type EnvironmentId,
   MessageId,
   type NodeId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

@@ -5,7 +5,7 @@ import {
   HANDOFF_THREADS_MAX,
   HandoffSettings,
   ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

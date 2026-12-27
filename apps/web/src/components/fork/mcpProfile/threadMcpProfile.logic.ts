@@ -11,13 +11,13 @@ import {
   type ThreadMcpProfile,
   threadMcpProfile,
 } from "@t3tools/client-runtime/fork/mcp-profile-pick";
+import { type ContextMenuItem } from "@t3tools/contracts/ipc";
 import {
-  type ContextMenuItem,
   type McpProfileSet,
   isWithinMcpProfile,
   readCarried,
   resolveMcpProfile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import {
   MCP_PICK_APPLIES_NOTE,

@@ -1,10 +1,10 @@
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  type ProjectId,
   REVIEW_RULES_RECOMMENDED,
   ServerSettings,
   type ReviewRules,
   effectiveReviewRules,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";

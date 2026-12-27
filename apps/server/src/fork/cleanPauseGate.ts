@@ -5,7 +5,7 @@
  * hooks ask through them. None registered (a server or test without them): every call runs.
  */
 import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 

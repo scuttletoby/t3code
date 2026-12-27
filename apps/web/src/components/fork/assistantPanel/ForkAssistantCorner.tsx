@@ -8,7 +8,7 @@ import "./assistantPanel.css";
 
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { assistantFaceLabel } from "@t3tools/client-runtime/state/thread-roles";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useNavigate } from "@tanstack/react-router";
 import { type CSSProperties, type RefObject, use, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";

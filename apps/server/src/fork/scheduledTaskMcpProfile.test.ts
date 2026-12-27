@@ -12,17 +12,21 @@ import { assert, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   EventId,
+  ProjectId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadShell,
-  OrchestratorMcpFailure,
-  ProjectId,
-  ProviderInstanceId,
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
   type ScheduledTask,
-  ScheduledTaskId,
   type ScheduledTaskUpsertInput,
   scheduledTaskEffectiveSendMode,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";

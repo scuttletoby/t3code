@@ -1,4 +1,6 @@
-import { EnvironmentId, markRunsNewestBuild, type ServerConfig } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { markRunsNewestBuild } from "@t3tools/contracts/rpc";
+import { type ServerConfig } from "@t3tools/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveServerConfigVersionMismatch } from "~/versionSkew";

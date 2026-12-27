@@ -6,16 +6,18 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
+} from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import {
+  DEFAULT_SERVER_SETTINGS,
   ServerSettings,
   ServerSettingsPatch,
   type UsagePacingInstanceSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { paceOf as upstreamPaceOf } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";

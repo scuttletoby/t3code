@@ -3,7 +3,9 @@
  * message to the parent and no turn of it. Only the filler's route sets FillerStart; an agent's own call
  * still needs an active run. Imports no orchestration service (no import cycle).
  */
-import type { OrchestrationV2Run, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

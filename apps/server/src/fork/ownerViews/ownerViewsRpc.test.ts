@@ -2,7 +2,7 @@
 // the registry answers `not_run` and does nothing, a read that fails or dies answers `failed`, a
 // thread not on this server `thread_not_here`; never an empty list.
 import { describe, expect, it } from "@effect/vitest";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 
 import * as OwnerViews from "./ownerViewsRpc.ts";

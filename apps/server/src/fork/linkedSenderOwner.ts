@@ -7,7 +7,7 @@ import type {
   OrchestrationV2LinkedSender,
   OrchestrationV2ServerCommand,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";

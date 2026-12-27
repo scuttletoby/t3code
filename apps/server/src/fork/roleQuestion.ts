@@ -6,14 +6,11 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the record id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
-import {
-  type OrchestrationV2UserInputQuestion,
-  type ProviderUserInputAnswers,
-  type ThreadId,
-  threadRoleProblem,
-  type ThreadRoles,
-  type ThreadRoleSubject,
-} from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
+import { type ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
+import { threadRoleProblem, type ThreadRoleSubject } from "@t3tools/contracts/rpc";
+import { type ThreadRoles } from "@t3tools/contracts/settings";
 
 export type RoleQuestionRole = "assistant" | "orchestrator";
 

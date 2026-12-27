@@ -3,7 +3,7 @@
  * (`projectThreadAwarenessV2`, with a live child's request), so any work the relay shows counts as
  * "not finished". The handoff settle reads it at each check (`HandoffService.ts`).
  */
-import { EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   projectThreadAwarenessV2,
   type SubagentRequestAwareness,

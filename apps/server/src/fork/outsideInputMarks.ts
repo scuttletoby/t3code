@@ -4,16 +4,16 @@
  * (`markAsked`). Not covered: asks to an existing thread (`t3_thread_send`, `merge_back`, a bound
  * task), and a later mark does not reach back. Docs: docs/fork/settings/server.hostToolsOutsideInput.md.
  */
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   HOST_TOOLS_OUTSIDE_INPUT_ALL,
   type HostToolsLineage,
   type HostToolsOutsideInput,
   MCP_PROFILE_MAX_LINEAGE,
-  type OrchestrationV2DomainEvent,
-  OrchestratorMcpFailure,
   type ServerSettingsError,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { ForkSettingsWriteError } from "@t3tools/shared/forkSettingsPatch";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

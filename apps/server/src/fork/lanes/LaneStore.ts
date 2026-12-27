@@ -3,14 +3,13 @@
  * reads, changes and atomically rewrites it under one lock. Off: every step refused, no file read or
  * written. An unreadable file is unknown, not empty: every step refused, the file kept.
  */
+import { type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type LaneClaim,
   laneDefinitions,
   type LaneEscalation,
   type LaneNote,
-  type ProjectId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

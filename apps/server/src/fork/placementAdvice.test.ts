@@ -5,14 +5,13 @@
  * reply is tested in `delegateChecks.test.ts`.
  */
 import { assert, describe, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ProjectId,
   type PlacementMode,
   type ServerSettings as Settings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

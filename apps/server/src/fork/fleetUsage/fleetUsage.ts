@@ -3,12 +3,12 @@
  * `t3_environment_read` over its link (no new tool or token), one shared round a minute, each
  * machine for at most 10 s. ws.ts's handler `read` finds the service only if it is there.
  */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   type ForkFleetUsageAnswer,
   type ForkFleetUsageInput,
   ForkUsageSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { withPreviousWeeklyCosts } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

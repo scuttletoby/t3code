@@ -5,14 +5,13 @@
  * be read, and waits off (nothing read or written).
  */
 import { assert, describe, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
-  ProjectId,
-  ProviderInstanceId,
-  type ServerSettings as ServerSettingsValue,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import type { WaitForInput, WaitRecord } from "@t3tools/contracts/waitFor";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS } from "@t3tools/shared/agentSlots";

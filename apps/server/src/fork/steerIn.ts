@@ -3,16 +3,16 @@
  * next step. Claude and Codex read a steer only between tool calls: T3's blocking waits end when
  * one arrives, and a steer parked for an earlier run joins the next steerable turn.
  */
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
-import { CommandId, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { CommandId } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } from "@t3tools/contracts/orchestratorMcp";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

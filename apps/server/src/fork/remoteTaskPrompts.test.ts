@@ -7,14 +7,16 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type EnvironmentId,
   NodeId,
-  PeerLinkError,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadProjection,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

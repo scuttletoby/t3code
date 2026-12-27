@@ -3,7 +3,7 @@
  * by default). The thread keeps upstream's DOM when off.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { Switch } from "../../ui/switch";

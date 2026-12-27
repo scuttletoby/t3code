@@ -2,7 +2,11 @@
 
 // Fork (calm sidebar): a save's `threadRoles` patch changes the roles field by field, and each
 // project's orchestrator entry on its own, so two saves for different projects keep both.
-import { DEFAULT_SERVER_SETTINGS, ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ServerSettings,
+  ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

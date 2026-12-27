@@ -4,17 +4,17 @@
  * acts on a verdict yet. Anything it cannot know is `unknown`, never free: "no limits" comes only
  * from the owner's per-instance setting (`usagePacing[id].noLimits`), never from a reading.
  */
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   burnFirstWindowKinds,
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
-  type ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
   type ServerSettings,
   type ServerSettingsError,
   type UsagePacingInstanceSettings,
   type UsagePacingWindowKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { elapsedShare, paceOfShares } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

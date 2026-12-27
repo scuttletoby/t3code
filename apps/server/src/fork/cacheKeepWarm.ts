@@ -4,15 +4,12 @@
  * context again; at most `waitFor.keepCacheWarmPings` in a row. Built like upstream's idle
  * compaction (IdleCompactionService.ts): one in-memory timer per thread, armed at a run's end.
  */
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isDelegatedAppThread } from "@t3tools/contracts/orchestrationV2";
 import {
-  CommandId,
-  isDelegatedAppThread,
-  MessageId,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

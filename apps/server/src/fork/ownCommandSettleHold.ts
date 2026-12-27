@@ -4,7 +4,8 @@
  * without a message. Upstream holds only for one the agent marked awaited. A person's settle, and
  * the settle of an ordinary thread after idle days or its merged pull request, still end a dev server.
  */
-import type { OrchestrationV2ServerCommand, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
 import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";

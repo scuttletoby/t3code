@@ -1,6 +1,6 @@
 // Fork: one case per line of the handoff design's "when" rules and its state table: what happens
 // when the decision runs again, stops half-way, or meets existing, old or empty state.
-import { DEFAULT_HANDOFF_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_HANDOFF_SETTINGS } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

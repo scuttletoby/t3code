@@ -3,7 +3,7 @@
  * project's `reviewRulesRepo` without one. Both naming different repos: none, so a remote an agent adds
  * later never turns the lenses away from the person's choice. Never a tool argument or tracked folder.
  */
-import { isReviewRulesRepo } from "@t3tools/contracts";
+import { isReviewRulesRepo } from "@t3tools/contracts/settings";
 
 export type LensRepo =
   | { readonly kind: "remote"; readonly repo: string }

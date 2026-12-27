@@ -3,7 +3,8 @@
  * in one JSON file in the server's state folder, so a thread moves once per reset window across a
  * restart too. Written after the handoff that moved it was sent; read by every account plan.
  */
-import { type ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

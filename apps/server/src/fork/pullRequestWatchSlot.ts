@@ -3,12 +3,10 @@
  * Refused, its dispatch fails: upstream's reactor reads the pull request again next sweep (2 min)
  * and finds the same news against the stored watch, so it is sent once when a slot frees.
  */
-import type {
-  OrchestrationV2ServerCommand,
-  ProviderInstanceId,
-  ThreadId,
-  ThreadPullRequestKey,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadPullRequestKey } from "@t3tools/contracts/threadPullRequest";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

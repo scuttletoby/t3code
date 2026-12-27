@@ -3,7 +3,7 @@
  * "not answered yet" reply comes back, so a stop half-way loses none; anything that fails waits as
  * upstream does.
  */
-import type { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
+import type { OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

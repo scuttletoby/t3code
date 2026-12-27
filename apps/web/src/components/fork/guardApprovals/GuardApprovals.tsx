@@ -4,13 +4,12 @@
  * A tap writes the decision and wakes the thread that hit the guard; nothing waits on it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   type GuardApproval,
   type GuardApprovalDecision,
   type GuardApprovals as GuardApprovalsRead,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { useNavigate } from "@tanstack/react-router";
 import { ShieldAlertIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";

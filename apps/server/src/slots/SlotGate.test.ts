@@ -4,14 +4,16 @@
  * empty or old state, a restart). The rules themselves are in `shared/agentSlots.test.ts`.
  */
 import { assert, describe, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
-  ProviderInstanceId,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
   type ServerSettings as ServerSettingsValue,
   ServerSettingsError,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { type AgentSlotsSettings, WaitToolFailure } from "@t3tools/contracts/waitFor";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";

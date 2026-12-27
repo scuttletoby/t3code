@@ -5,7 +5,8 @@
  * too. The server refuses such a write anyway; this only keeps a click from ending in an error.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
-import { isManagedSettingPath, type ServerSettings } from "@t3tools/contracts";
+import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import { type ServerSettings } from "@t3tools/contracts/settings";
 import { CheckIcon, CircleAlertIcon } from "lucide-react";
 import { type ComponentProps, type ReactNode, useState } from "react";
 

@@ -3,7 +3,12 @@
  * graphql`, the slot-gated send, receipts, the state file) and its loop: one sweep per interval
  * while `armedSweep.mode` is `dry` or `on`; a held server (`serve --hold-work`) does not sweep.
  */
-import { CommandId, MessageId, type ProjectId, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";

@@ -1,6 +1,6 @@
 // Fork (sidebar Memory section): the rows and total it draws, the right-click item, and that an old
 // client settings file with the retired work panel switch still loads with the section off.
-import { ClientSettingsSchema } from "@t3tools/contracts";
+import { ClientSettingsSchema } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

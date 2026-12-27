@@ -4,21 +4,20 @@
  * sends, pinned / paused / delegated threads, a run started since the read).
  */
 import { assert, describe, it } from "@effect/vitest";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  DEFAULT_HANDOFF_SETTINGS,
-  DEFAULT_SERVER_SETTINGS,
-  type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  type ServerProvider,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import {
+  DEFAULT_HANDOFF_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
   type ServerSettings as ServerSettingsValue,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

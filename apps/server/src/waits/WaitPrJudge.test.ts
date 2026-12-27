@@ -1,18 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type RepositoryIdentity } from "@t3tools/contracts/environment";
+import { type OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import {
-  type OrchestrationProjectShell,
-  ProjectId,
   type PullRequestCheck,
   type PullRequestChecks,
   type PullRequestDetail,
   PullRequestOperationError,
   type PullRequestRef,
   PullRequestUnavailableError,
-  type RepositoryIdentity,
-  SourceControlProviderKind,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type { WaitForInput, WaitRecord } from "@t3tools/contracts/waitFor";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Deferred from "effect/Deferred";

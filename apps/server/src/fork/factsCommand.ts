@@ -7,7 +7,7 @@ import {
   canonicalPlacementLabels,
   PlacementLabel,
   placementFactsCommandProblem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";

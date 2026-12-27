@@ -4,7 +4,7 @@
  * task record, not from the machine there, whose provider list is gone while it is offline.
  */
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 interface ProviderLike {
   readonly instanceId: ProviderInstanceId;
