@@ -151,7 +151,7 @@ class Work:
         self.live_titles = [text]
         self.live_envs = set()
         self.items, self.started = [], []
-        self.incomplete = False
+        self.gaps = []
 
     def refresh(self):
         return self
@@ -339,9 +339,16 @@ class Prune(unittest.TestCase):
             with open(job, 'w') as f:
                 f.write(data)
             s = self.run_pass(work=work.refresh())
-            self.assertTrue(any('no tag is deleted' in e for e in s['errors']))
+            self.assertTrue(any('no tag is deleted' in e and ('job.json' in e or 'brief missing' in e)
+                                for e in s['errors']), s['errors'])
             self.assertFalse(any(x['ref'].startswith('tags/') for x in s['planned']))
         self.assertIn('v2', self.hub.tags)
+        # a started record without a task id (made by hand): T3 cannot say it ended, so it holds only what it names
+        os.remove(job)
+        with open(os.path.join(work.queue_dir, 'started', 'old.json'), 'w') as f:
+            json.dump({'title': 'pin v2'}, f)
+        s = self.run_pass(work=work.refresh())
+        self.assertEqual((s['errors'], s['kept'].get('tag v2')), ([], 'named by live agent work'))
 
     def test_tag_pinned_at_open_pr_head(self):
         cfg = self.cfg()
@@ -390,10 +397,14 @@ class Prune(unittest.TestCase):
             self.assertTrue(any('no tag is deleted' in e for e in s['errors']))
             self.assertFalse(any(x['ref'].startswith('tags/') for x in s['planned']))
         self.hub.fail.clear()
+        # GitHub lists at most 300 changed files: such a PR counts as touching the pinned paths, and only it is read
         large = sha('large')
         self.hub.pin_prs = [(8, 'topic', large, 'open', False, 'main')]
         self.hub.changes[large] = [{'filename': f'other/{i}'} for i in range(300)]
-        self.assertIn('incomplete PR', ' '.join(self.run_pass(cfg)['errors']))
+        self.hub.trees[large] = {'pins/file': 'v2'}
+        s = self.run_pass(cfg)
+        self.assertEqual(s['kept'].get('tag v2'), 'named in a pinned file at an open PR head')
+        self.assertFalse(any('tag' in e for e in s['errors']), s['errors'])
         self.hub.pin_prs = []
         self.run_pass(cfg)
 
@@ -443,7 +454,7 @@ class Prune(unittest.TestCase):
             return fake_archive(*args)
 
         s = self.run_pass(cfg=cfg, work=work, archive_fn=start)
-        self.assertEqual(self.hub.deletes, [])
+        self.assertEqual(self.hub.deletes, ['tags/v2'], 'a tag delete checks the work read after the archive')
         self.assertTrue(any('slot filler' in x['why'] for x in s['skipped']))
         self.run_pass(cfg=cfg, work=cli.Work(work.queue_dir, REPO, ['configured'], work.t3).load())
         self.assertIn('heads/lonely', self.hub.deletes, 'the next pass can confirm the job has ended')

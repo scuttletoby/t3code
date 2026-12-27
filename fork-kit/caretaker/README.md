@@ -179,14 +179,16 @@ of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps t
 module in `<module>/vX.Y.Z` or per `backup/<branch>/`), or one of the following sources names it.
 
 - a pinned file, including the files at an open PR's head described below
-- a queued slot-filler item or a started item whose task is still live (title, prompt or brief)
+- a queued slot-filler item or a started item whose task is still live, or that has no `taskId` (title, prompt or
+  brief)
 - a live T3 agent's title
 
 All three match the tag name, its full sha or its commit's full sha (e.g. a workflow's `uses: ...@<sha>`, a
 `pin.json` `"sha"`, a kit's `versions/<sha>/` folder). They also match a sha256 that a file of its GitHub Release
 has or its annotated tag message names (a release tag's `jar: <file> sha256=<hex>` lines cover a tag whose Release
 is missing or partial). A tag put back by hand at the same sha stays. If the caretaker cannot read the open PRs,
-queue, active briefs or live titles completely, it deletes no tags that pass.
+queue, active briefs or live titles completely (a configured parent T3 refuses counts too), it deletes no tags that
+pass and its error says what was not read. Kept tags show which source named them.
 
 A `command` source can keep a running build by printing its file's sha256. A tag whose date or commit could not
 be read is kept, and so is a tag in a `"releases": "delete"` family whose Release
@@ -198,7 +200,8 @@ has a file without a sha256 from GitHub. For families whose names carry a timest
 - `{"repo": "OWNER/REPO", "paths": [".github"]}`: the files under those paths in that repository's default branch
   (or `ref`), e.g. workflows that pin `ci/vNN`. For tags, it also reads those paths at the head commit of each
   open PR that changes a file under them, including PRs from forks. It caches the changed paths by base and head
-  sha and the selected files by head sha. A comparison that reaches GitHub's 300-file limit counts as incomplete.
+  sha and the selected files by head sha. A PR whose comparison reaches GitHub's 300-file limit counts as
+  changing them.
 - `{"name": "this machine", "globs": ["~/.config/*/pin.json*"], "names": ["/usr/local/libexec/*/versions/*"]}`:
   on the caretaker's machine, the text of each file a `globs` glob matches and the path of each entry a `names`
   glob matches (an installed kit's `versions/<sha>/` folder keeps that release). Only whole files count toward the

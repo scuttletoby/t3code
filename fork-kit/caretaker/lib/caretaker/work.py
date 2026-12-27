@@ -37,7 +37,7 @@ class Work:
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
         self.error = None
         self._briefs = {}
-        self.incomplete = False     # pruning must distinguish unreadable work from an empty queue
+        self.gaps = []     # what was not read (pruning tells unreadable work from an empty queue: no tag goes)
 
     def refresh(self):
         return Work(self.queue_dir, self.default_repo, self.parents, self.t3).load()
@@ -47,10 +47,10 @@ class Work:
             names = sorted(os.listdir(folder))
         except FileNotFoundError:
             if folder == self.queue_dir:
-                self.incomplete = True
+                self.gaps.append('the queue folder is missing')
             return
-        except OSError:
-            self.incomplete = True
+        except OSError as e:
+            self.gaps.append(f'{os.path.basename(folder)}: {e.strerror or e}')
             return
         for name in names:
             if name.startswith('.') or not name.endswith('.json'):
@@ -60,7 +60,7 @@ class Work:
             if isinstance(item, dict):
                 yield path, item
             else:
-                self.incomplete = True
+                self.gaps.append(f'{name} not read')
 
     def start_stamp(self):
         """The filler publishes a start by atomic rename into started/, even when reusing an item id."""
@@ -78,12 +78,9 @@ class Work:
                     self.items.append((sub or 'queue', path, item))
             back = os.path.join(os.path.dirname(self.queue_dir.rstrip('/')), 'backlog')
             self.items.extend(('backlog', path, item) for path, item in self._entries(back))
-            for _, item in self._entries(os.path.join(self.queue_dir, 'started')):
-                if not item.get('taskId'):
-                    self.incomplete = True
-                self.started.append(item)
+            self.started.extend(item for _, item in self._entries(os.path.join(self.queue_dir, 'started')))
         elif self.queue_dir:
-            self.incomplete = True
+            self.gaps.append('the queue folder is missing')
         if self.t3 is None:
             self.live = None
             self.error = 'no T3 server configured'
@@ -99,13 +96,15 @@ class Work:
                     latest[parent] = max(latest.get(parent, ''), str(it.get('startedAt') or ''))
             extra = sorted(latest, key=latest.get, reverse=True)
             parents.extend(extra[:EXTRA_PARENTS])
-            uncertain = set(extra[EXTRA_PARENTS:])
+            uncertain = set(extra[EXTRA_PARENTS:])     # only their started items are known: they are held below
             for parent in parents:
                 data = self.t3.children(parent)
                 if data.get('state') == 'refused' and (
                     data.get('code') != 'parent_missing' or not isinstance(data.get('children'), list)
                 ):
                     uncertain.add(parent)
+                    if parent in self.parents:     # children started by hand under it are unknown
+                        self.gaps.append(f'T3 refused the children of parent {parent[:24]}')
                     continue
                 if not isinstance(data.get('children'), list):
                     raise ValueError('missing child list')
@@ -115,12 +114,10 @@ class Work:
                     if k['live']:
                         live.add(k.get('taskId'))
                         if not isinstance(k.get('title'), str):
-                            self.incomplete = True
+                            self.gaps.append(f'live task {str(k["taskId"])[:24]} has no title')
                         titles.append(str(k.get('title') or ''))
                         if k.get('environmentId'):
                             envs.add(k['environmentId'])
-            if uncertain:
-                self.incomplete = True
             # No answer for one parent: hold its own items without stopping unrelated work.
             for it in self.started:
                 parent = it.get('parentThreadId')
@@ -138,17 +135,17 @@ class Work:
         if not path:
             return ''
         if not isinstance(path, str):
-            self.incomplete = True
+            self.gaps.append('a brief path is not text')
             return ''
         if path not in self._briefs:
             try:
                 with open(path, encoding='utf-8', errors='replace') as f:
                     text = f.read(BRIEF_MAX + 1)
                     if len(text) > BRIEF_MAX:
-                        self.incomplete = True
+                        self.gaps.append(f'brief {os.path.basename(path)} is over {BRIEF_MAX} characters')
                     self._briefs[path] = text[:BRIEF_MAX]
-            except (OSError, ValueError):
-                self.incomplete = True
+            except (OSError, ValueError) as e:
+                self.gaps.append(f'brief {os.path.basename(path)}: {getattr(e, "strerror", None) or e}')
                 self._briefs[path] = ''
         return self._briefs[path]
 
