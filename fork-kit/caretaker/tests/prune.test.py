@@ -646,10 +646,25 @@ class Prune(unittest.TestCase):
         conf, lib = os.path.join(self.sd, 'conf'), os.path.join(self.sd, 'libexec')
         os.makedirs(os.path.join(conf, 'kit'))
         os.makedirs(os.path.join(lib, 'kit', 'versions', sha('commit of ' + sha('t0'))))
+        # Even the last name counts. Only files read whole spend the 500-file budget.
+        for i in range(prune.MAX_PIN_FILES):
+            os.makedirs(os.path.join(lib, 'a', 'versions', f'{i:040x}'))
         with open(os.path.join(conf, 'kit', 'pin.json.bak-old'), 'w') as f:
             json.dump({'sha': sha('t2').upper()}, f)
         here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*'], 'names': [lib + '/*/versions/*'],
                 'repos': [REPO]}
+
+        with mock.patch.object(prune, 'MAX_PIN_FILES', 1), self.assertRaisesRegex(OSError, 'pinned files'):
+            prune.local_pin_text(here['globs'] * 2)
+        original = os.listdir
+
+        def partial(path):
+            if path == os.path.join(lib, 'kit', 'versions'):
+                raise PermissionError('unreadable')
+            return original(path)
+
+        with mock.patch.object(os, 'listdir', partial), self.assertRaisesRegex(OSError, 'unreadable'):
+            prune.local_pin_text([], here['names'])
 
         def cfg(*sources, releases='delete'):
             c = config(self.sd)

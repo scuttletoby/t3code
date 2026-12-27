@@ -6,6 +6,7 @@
                         [--cpu-weight N]
                         [--sweep-timer | --no-sweep-timer] [--replace-t3-capacity]
                         [--core-limit SIZE | --no-core-limit]
+  heavy-install prune-versions --keep-newest N [--keep-sha SHA] [--apply]
   heavy-install uninstall
   heavy-install self-check
   heavy-install install-user --source KIT_FOLDER --sha RELEASE_SHA     (macOS: this user's own copy, no root)
@@ -68,7 +69,7 @@ KEPT = {WRAPPER: (REPLACED, 'heavy'), CAPACITY: (KEPT_CAPACITY, 't3-capacity')} 
 SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'sbin/heavy-pack', 'README.md', 'lib/heavy_sweep.py',
                 'lib/heavy_queue.py',
                 'lib/heavy_measure.py', 'lib/kit_load.py', 'lib/heavy_signals.py', 'lib/heavy_folders.py', 'lib/heavy_history.py',
-                'common/machine_file.py',
+                'common/machine_file.py', 'common/kit_install.py',
                 'common/alert.py',
                 'systemd/heavy-sweep.service',
                 'systemd/heavy-sweep.timer', 'lib/heavy_facts.py', 'lib/capacity_rule.py', 'lib/capacity_readings.py',
@@ -537,7 +538,21 @@ def record_rows(sha, unit_path, sweep_timer=False, core_limit=None):
     return rows
 
 
-def install(a, stop_after=None):
+def version_manager():
+    """Share the root install lock, rollback record and cleanup policy with the other Linux kits."""
+    engine = kit_load().load('kit_install', 'common/kit_install.py', __file__)
+
+    class HeavyVersions(engine.Installer):
+        PROG = 'heavy-install'
+        LIBEXEC, ETC = LIBEXEC, ETC
+        LINKS = {path: target[len(CURRENT) + 1:] for path, target in LINKS.items()}
+
+    manager = HeavyVersions()
+    manager.PREFIX, manager.ROOT_UID = PREFIX, ROOT_UID
+    return manager
+
+
+def install(a, versions, stack, stop_after=None):
     def done(step):
         if step == stop_after:
             raise SystemExit(f'stopped after {step} (test)')
@@ -586,6 +601,8 @@ def install(a, stop_after=None):
     if os.path.lexists(p(TMPFILES)) and not ours_unit(TMPFILES):
         raise Refused(f'{TMPFILES} exists and was not written by this kit: remove it and run again')
     done('check')
+    stack.enter_context(versions.install_lock())
+    check_old_state(a.replace_t3_capacity)
     for path in (ETC, LIBEXEC, VERSIONS):
         ensure_dir(path)
     done('folders')
@@ -661,8 +678,9 @@ def install(a, stop_after=None):
     done('waiting')
     rows = record_rows(a.sha, unit_path, sweep_timer, core_limit)
     write_file(INSTALLED, '# path\tkind\twant (written by heavy-install; read by heavy --self-check)\n'
-               + ''.join('\t'.join(r) + '\n' for r in rows))
+               + versions.rollback_record(a.sha) + ''.join('\t'.join(r) + '\n' for r in rows))
     done('record')
+    versions.prune_if_configured()
     say(f'installed release {a.sha}: slice {cfg["slice"]}, grace {cfg["grace_seconds"]:g}s'
         + (', sweep timer units written' if sweep_timer else '')
         + (f', core dumps at most {core_limit}' if core_limit is not None else '')
@@ -870,6 +888,8 @@ def main(argv, stop_after=None):
     core = i.add_mutually_exclusive_group()
     core.add_argument('--core-limit')
     core.add_argument('--no-core-limit', action='store_true')
+    versions = version_manager()
+    versions.add_prune_options(sub)
     sub.add_parser('uninstall')
     sub.add_parser('self-check')
     # macOS (no root, no systemd): commands of their own, so `install` keeps the root install's options alone (the
@@ -889,11 +909,17 @@ def main(argv, stop_after=None):
         if a.cmd == 'self-check-user':
             return self_check_user()
         if a.cmd == 'install':
-            return install(a, stop_after)
+            with contextlib.ExitStack() as stack:
+                return install(a, versions, stack, stop_after)
+        if a.cmd == 'prune-versions':
+            return versions.prune_versions(a)
         if a.cmd == 'uninstall':
-            return uninstall()
+            if os.geteuid() != ROOT_UID:
+                raise Refused('run this as root')
+            with versions.install_lock():
+                return uninstall()
         return self_check()
-    except Refused as e:
+    except (Refused, versions.Refused) as e:
         print(f'heavy-install: {e}', file=sys.stderr)
         return 1
 
