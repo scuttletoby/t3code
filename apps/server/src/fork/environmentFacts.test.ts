@@ -3,6 +3,7 @@
  * `hostResources` (an upstream pull request's field) and the fork's `placement`, through upstream's real
  * environment handlers. A linked machine's read is in `environmentFacts.linked.test.ts`.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CALM_HOST_PRESSURE,
@@ -17,11 +18,14 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { ChildProcessSpawner } from "effect/process";
 
+import * as ServerConfig from "../config.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
 import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -32,6 +36,8 @@ import { EnvironmentToolkit } from "../mcp/toolkits/environment/tools.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
+import * as WindowsFixedDrives from "../resourceTelemetry/windowsFixedDrives.ts";
 import * as Settings from "../serverSettings.ts";
 import type { KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
@@ -193,6 +199,42 @@ const readFacts = (world: World) =>
     ),
   );
 
+it.effect("on Windows hostResources is Node's available memory, and when it was read", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(1_800_000_000_000);
+    const windows = HostResources.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(HostProcess.Platform, "win32"),
+          Layer.succeed(WindowsFixedDrives.NativeModulePath, null),
+          Layer.succeed(HostResources.HostSystemProbes, {
+            ...HostResources.HostSystemProbes.defaultValue(),
+            statfs: () => Promise.resolve({ blocks: 4, bsize: 4096, bavail: 2 }),
+            realpath: (path) => Promise.resolve(path),
+            totalmem: () => 16 * 1024 ** 3,
+            freemem: () => 3 * 1024 ** 3,
+          }),
+          FileSystem.layerNoop({}),
+          Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+            string: () => Effect.succeed(""),
+          }),
+          NativeTelemetryClient.layerTest(),
+          ServerConfig.layerTest(process.cwd(), { prefix: "windows-facts-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+    const read = yield* Effect.gen(function* () {
+      const sample = yield* Effect.forkChild((yield* HostResources.HostResources).read);
+      yield* TestClock.adjust(Duration.millis(200)); // its two CPU readings
+      return yield* Fiber.join(sample);
+    }).pipe(Effect.provide(windows));
+    expect(read.availableMemoryBytes).toBe(3 * 1024 ** 3);
+    expect(read.sampledAt).toBeGreaterThanOrEqual(1_800_000_000_000);
+  }),
+);
+
 it.effect("this machine's read carries hostResources, placement and its kit's costs and tier", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(1_800_000_000_000);
@@ -205,6 +247,9 @@ it.effect("this machine's read carries hostResources, placement and its kit's co
     const unread = yield* readFacts({});
     expect(unread.agentCostMb).toBeUndefined();
     expect(unread.capacityTier).toBe("unknown");
+    // Windows has no kit to wait for: its tier is there before the gate's first read (a restart).
+    const windows = yield* readFacts({}).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+    expect(windows.capacityTier).toBe("windows");
     expect(result.hostResources).toEqual(host);
     // The same on every server of this host, and no host name in it.
     expect(result.hostKey).toMatch(/^[0-9a-f]{16}$/u);
