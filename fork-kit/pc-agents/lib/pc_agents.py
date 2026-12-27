@@ -732,6 +732,11 @@ def render(c):
                          'browserCookieImport': False, 'updates': {'mode': 'off'}}}
     nft = firewall(c)
     walls = '\n'.join(sandbox(c))
+    if c['platform'] == 'wsl2':
+        # Leave the service root empty for controllers. ProtectControlGroups still covers every other unit.
+        # Only the main T3 service delegates. The transient as-agent and cleanup services have no writable path.
+        walls += (f'\nDelegate=memory\nDelegateSubgroup=heavy-agents\n'
+                  f'ReadWritePaths=/sys/fs/cgroup/{SLICE}/{UNIT}')
     # keepUserManager: after the agent's user manager, whose runtime folder holds the Docker socket the unit binds
     after = f'After=user@{c["agentUid"]}.service\n' if c['keepUserManager'] else ''
     unit = HEAD + f'''[Unit]
