@@ -1,0 +1,54 @@
+name: Fork board close
+
+# Conflicts can suppress pull_request. Only main supplies the action and config. The PR supplies a number.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: fork-board-close-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  outside_pr:
+    name: Outside pull request (board)
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1
+
+  sync:
+    name: Board close
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: board
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: refs/heads/main
+          sparse-checkout: |
+            /.t3code/issues.json
+            /fork-ci/actions/board-sync/
+            /fork-ci/actions/issue-state/
+            /fork-ci/actions/root-cause/
+          sparse-checkout-cone-mode: false
+
+      - name: Sync the closed pull request
+        uses: ./fork-ci/actions/board-sync
+        with:
+          command: pr
+          number: ${{ github.event.pull_request.number }}
+          board-token: ${{ secrets.BOARD_TOKEN }}

@@ -16,12 +16,20 @@ same item finishes the work. Two tokens: the repository's own token reads and wr
                                            last N days, in the done status (only where the closed rule is `done`)
 Common: --repo OWNER/NAME --config .t3code/issues.json [--dry-run]
 """
-import argparse, datetime, fnmatch, json, os, re, subprocess, sys, time
+import argparse
+import datetime
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import time
 from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'issue-state'))
-import issue_text as it   # noqa: E402 - the one reader of what a pull request body says about issues
+import issue_text as it
 
 OWNER_LABEL = 'status:needs-owner-decision'
 ACTIONS = ('remove', 'done', 'keep')
@@ -234,7 +242,7 @@ def touched(pr, repo):
 
 def card_issues(pr, named):
     """Title references affect cards only. They never enter the close or Current state steps."""
-    title = {int(n) for n in re.findall(r'\b(?:part\s+of|fixes)\s+#([1-9][0-9]{0,9})\b', pr['title'], re.I)}
+    title = {int(n) for n in re.findall(r'\b(?:part\s+of|fixes)\s+#([1-9][0-9]{0,9})\b', pr['title'], re.IGNORECASE)}
     return sorted((set(named) | title) - {pr['number']})
 
 
@@ -306,7 +314,7 @@ def gh_run(args, token=None, stdin=None):
     env = dict(os.environ)
     if token is not None:
         env['GH_TOKEN'] = token
-    return subprocess.run(['gh', *args], text=True, errors='replace', capture_output=True, input=stdin, env=env)
+    return subprocess.run(['gh', *args], text=True, errors='replace', capture_output=True, input=stdin, env=env, check=False)
 
 
 class GitHub:
@@ -317,15 +325,18 @@ class GitHub:
         self.run, self.token, self.sleep, self.log = run, token, sleep, log
         self.calls = 0
 
+    def pause(self, attempt, reason):
+        pause = 5 * 2 ** attempt
+        self.log(f'board-sync: {reason}; again in {pause}s')
+        self.sleep(pause)
+
     def _call(self, args, stdin=None, retry=True):
         for attempt in range(ATTEMPTS):
             self.calls += 1
             r = self.run(args, self.token, stdin)
             if r.returncode == 0 or not retry or attempt == ATTEMPTS - 1 or not transient(r):
                 return r
-            pause = 5 * 2 ** attempt
-            self.log(f'board-sync: GitHub refused a call for load ({(r.stderr or "").strip()[:120]}); again in {pause}s')
-            self.sleep(pause)
+            self.pause(attempt, f'GitHub refused a call for load ({(r.stderr or "").strip()[:120]})')
         return r
 
     def graphql(self, query, retry=True, **variables):
@@ -506,7 +517,7 @@ class Repo:
         head = repository.split('/')[0] + ':' + branch
         numbers, page = set(), 1
         while True:
-            query = urlencode(dict(state='all', head=head, per_page=100, page=page))
+            query = urlencode({'state': 'all', 'head': head, 'per_page': 100, 'page': page})
             found = self.gh.rest('GET', f'repos/{self.repo}/pulls?{query}')
             for pr in found:
                 source = pr['head']
@@ -570,7 +581,7 @@ class Board:
     def _read(self, cfg, extra='', decl='', **variables):
         """One call: the project (meta) and `extra`, a selection beside it (a card, so an event's first card costs one
         call, not two). Returns the call's data. A project that is not there or lacks a configured option is kept as
-        the run's meta failure; a failed call is not (it may be the card's part: Board.card reads the project alone)."""
+        the run's meta failure; a permanent API error may be the card's part, so Board.card tries the project alone."""
         self.fields = [cfg['status']['field'], *cfg['fields']]
         q = ('query($login: String!, $n: Int!' + decl + ') { ' + META % ('u', 'user') + ' ' +
              META % ('o', 'organization') + ' ' + extra + ' }')
@@ -586,9 +597,7 @@ class Board:
                     if e.transient:
                         self._meta_error = e
                     raise
-                pause = 5 * 2 ** attempt
-                self.gh.log(f'board-sync: {e}; again in {pause}s')
-                self.gh.sleep(pause)
+                self.gh.pause(attempt, e)
                 continue
             try:
                 self._meta = self._meta_of(cfg, project)
@@ -814,7 +823,8 @@ class Sync:
         # first error makes the run red at the end.
         steps = []
         if pr['state'] == 'MERGED':
-            steps += [(n, 'close', lambda n=n: self._close_fixed(n, pr)) for n in fixes]
+            if self.cfg['closeFixed']:
+                steps += [(n, 'close', lambda n=n: self._close_fixed(n, pr)) for n in fixes]
             if self.cfg['currentState']:
                 steps += [(n, 'state line', lambda n=n: self._state_line(n, pr)) for n in named]
         steps.append((number, 'card', lambda: self.card(pr)))
@@ -838,7 +848,7 @@ class Sync:
 
     def _close_fixed(self, n, pr):
         issue = self.repo.item(n)
-        if not issue or issue['kind'] != 'Issue' or issue['state'] != 'OPEN' or not self.cfg['closeFixed']:
+        if not issue or issue['kind'] != 'Issue' or issue['state'] != 'OPEN':
             return
         if self.cfg['ownerLabel'] in issue['labels']:
             self._say(f'#{n}: #{pr["number"]} says it fixes it, but it waits for an owner decision: left open')
@@ -956,9 +966,7 @@ def from_event(sync, name, payload, repo):
             return sync._say('not an issue event; nothing to do')
         return sync.issue(issue['number'])
     if name in ('pull_request', 'pull_request_target'):
-        # a pull_request run has the pull request's own workflow and config; pull_request_target hands its code the
-        # secrets. Either way the tokens would meet text or code the pull request controls.
-        raise Unclear(f'a {name} event is refused: use the relay and its workflow_run (README.md "Workflows")')
+        raise Unclear(f'{name} is refused for command event: see README.md "Workflows" for the trusted caller')
     if name == 'workflow_run':
         run = payload.get('workflow_run') or {}
         if run.get('event') != 'pull_request':

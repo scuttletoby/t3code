@@ -1,12 +1,19 @@
 """board-sync: the rules (pure functions) and every run against a fake GitHub that keeps issues, comments and the board,
 so reruns, half runs and old state act on real left-over state. Run: python3 fork-ci/actions/board-sync/board_sync.test.py
 """
-import datetime, json, os, re, subprocess, sys, tempfile, unittest
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
 from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import board_sync as bs   # noqa: E402
+import board_sync as bs
 
 REPO = 'o/r'
 CONFIG = {'board': {
@@ -32,10 +39,9 @@ def cfg(**board):
 
 
 def write_config(data):
-    f = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
-    json.dump(data, f)
-    f.close()
-    return f.name
+    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+        json.dump(data, f)
+        return f.name
 
 
 class Fake:
