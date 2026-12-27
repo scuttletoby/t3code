@@ -1,3 +1,4 @@
+import { STEER_READ_SUFFIX, steerWasRead } from "@t3tools/client-runtime/state/thread-workflows";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
@@ -1484,6 +1485,7 @@ function UserMessageDeliveryMarker({ row }: { row: Extract<TimelineRow, { kind: 
       {unread
         ? gt`Steer · waiting to be read`
         : gt({ context: "noun, a message that steers the running turn" })`Steer`}
+      {delivery.state === "delivered" && steerWasRead(row.projectedItem?.item) && STEER_READ_SUFFIX}
       {problem ? <span aria-hidden="true">·</span> : null}
       {problem}
     </SharedTooltipTrigger>

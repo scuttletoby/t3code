@@ -1,11 +1,7 @@
 {
   "why": "Typed messages steer (#3062): the Wait until done button beside Send.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { ForkWaitUntilDone } from \"../fork/typedSteer/ForkWaitUntilDone\"; // Fork (typed steer)",
-      "<ForkWaitUntilDone {...props} />"
-    ]
-  }
+  "added": [
+    "import { ForkWaitUntilDone } from \"../fork/typedSteer/ForkWaitUntilDone\"; // Fork (typed steer)",
+    "<ForkWaitUntilDone {...props} />"
+  ]
 }

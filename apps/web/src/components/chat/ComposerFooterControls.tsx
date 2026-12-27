@@ -10,6 +10,7 @@ import { Menu, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerControl, ComposerControlIcon } from "./ComposerControl";
 import { focusRequestedPermission, useComposerMenuProps } from "./composerEventScope";
+import { ForkWaitUntilDone } from "../fork/typedSteer/ForkWaitUntilDone"; // Fork (typed steer)
 import { ComposerPrimaryActions, type ComposerStopHandle } from "./ComposerPrimaryActions";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
 import { ProviderModelPicker } from "./ProviderModelPicker";
@@ -267,6 +268,7 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         keepFullHistory={props.keepFullHistory}
         onToggleKeepFullHistory={props.onToggleKeepFullHistory}
       >
+        <ForkWaitUntilDone {...props} />
         {props.children}
       </ComposerPrimaryActions>
     </>

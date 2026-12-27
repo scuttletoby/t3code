@@ -332,6 +332,7 @@ describe("V2 environment commands", () => {
         ["auto", "start_immediately"],
         ["steer", "start_immediately"],
         ["restart", "start_immediately"],
+        ["queue", "queue_after_active" as const], // Fork: a queue the app picked itself
       ] as const) {
         yield* startThreadTurn({
           commandId: CommandId.make(`command-${mode}`),
@@ -346,6 +347,7 @@ describe("V2 environment commands", () => {
           interactionMode: "default",
           titleSeed: mode,
           dispatchMode: mode,
+          explicitQueue: commands.length < 5, // Fork
         }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
         expect(commands.at(-1)).toMatchObject({
@@ -353,8 +355,9 @@ describe("V2 environment commands", () => {
           titleSeed: mode,
           dispatchMode: { type: expectedType },
           ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
-          ...(mode === "queue" ? { explicitQueue: true } : {}),
         });
+        const chosen = mode === "queue" && commands.length < 6; // Fork
+        expect("explicitQueue" in commands.at(-1)!).toBe(chosen); // Fork
       }
       expect(projectionRequests).toEqual([]);
     }).pipe(Effect.provide(layerTestRandom)),

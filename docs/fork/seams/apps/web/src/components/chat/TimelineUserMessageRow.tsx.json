@@ -3,17 +3,12 @@
   "added": [
     "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
     "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
-    "<ForkHandoffDivider.Label row={row} />"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { STEER_READ_SUFFIX, steerWasRead } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
-      "read={steerWasRead(row.projectedItem?.item)} // Fork (typed steer)",
-      "read={steerWasRead(row.projectedItem?.item)} // Fork (typed steer)",
-      "read, // Fork (typed steer)",
-      "readonly read: boolean; // Fork (typed steer)",
-      "{read && STEER_READ_SUFFIX}"
-    ]
-  }
+    "<ForkHandoffDivider.Label row={row} />",
+    "import { STEER_READ_SUFFIX, steerWasRead } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
+    "read={steerWasRead(row.projectedItem?.item)} // Fork (typed steer)",
+    "read={steerWasRead(row.projectedItem?.item)} // Fork (typed steer)",
+    "read, // Fork (typed steer)",
+    "readonly read: boolean; // Fork (typed steer)",
+    "{read && STEER_READ_SUFFIX}"
+  ]
 }

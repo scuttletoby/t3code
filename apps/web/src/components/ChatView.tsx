@@ -1,3 +1,4 @@
+import { LOCAL_MODEL_INSTANCE } from "@t3tools/contracts/rpc";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -439,6 +440,7 @@ import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
+import { useForkUpdatePauseItems } from "./fork/updatePause/useForkUpdatePauseItems"; // Fork (update pause)
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
 import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
@@ -1231,6 +1233,9 @@ export default function ChatView(props: ChatViewProps) {
   const runtimeMode =
     composerRuntimeMode ??
     (isServerThread ? activeThread?.runtimeMode : undefined) ??
+    ((composerActiveProvider ?? activeThread?.modelSelection.instanceId) === LOCAL_MODEL_INSTANCE
+      ? "approval-required"
+      : undefined) ?? // Fork (local model)
     defaultRuntimeMode;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
@@ -1833,6 +1838,7 @@ export default function ChatView(props: ChatViewProps) {
     compactCommandIsActive,
     compactionRunning,
     activeRunId: activeRuntime?.activeRunId,
+    withoutStopping: true, // Fork (typed steer)
   };
   // Stop is read from the rows only for a run that could otherwise be steered.
   const steerableUnlessStopped =
@@ -3214,6 +3220,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
   const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
+  const forkUpdatePauseItems = useForkUpdatePauseItems(routeThreadRef); // Fork (update pause)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -3338,6 +3345,7 @@ export default function ChatView(props: ChatViewProps) {
         ...heldSendItems,
         ...forkPlaytestItems, // Fork (playtest)
         ...forkHandoffWaitingItems, // Fork (HO5)
+        ...forkUpdatePauseItems, // Fork (update pause)
         ...systemComposerBannerItems,
         ...handoffItems,
         ...forkNoEffortItems, // Fork (model policy)
@@ -3356,6 +3364,7 @@ export default function ChatView(props: ChatViewProps) {
       ...heldSendItems,
       ...forkPlaytestItems, // Fork (playtest)
       ...forkHandoffWaitingItems, // Fork (HO5)
+      ...forkUpdatePauseItems, // Fork (update pause)
       ...systemComposerBannerItems,
       ...handoffItems,
       ...forkNoEffortItems, // Fork (model policy)
@@ -3749,6 +3758,7 @@ export default function ChatView(props: ChatViewProps) {
     activeEnvironmentUnavailable,
     isSendBusy,
     sendQueuesBehindSetup,
+    canSteer, // Fork (typed steer)
     isDraftHeroState,
     panelAnimationsActive,
     panelAnimationDurationMs,
