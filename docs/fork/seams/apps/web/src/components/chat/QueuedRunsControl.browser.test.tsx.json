@@ -1,14 +1,10 @@
 {
   "why": "#2931: Exercise Send now feedback before the server replies and suppress double presses.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "const response = Promise.withResolvers<void>();",
-      "state.commandResult = response.promise;",
-      "await page.getByRole(\"button\", { name: \"Send now\" }).click();",
-      "expect(page.getByRole(\"status\").element().textContent).toContain(\"Waiting for the server\");",
-      "response.resolve();"
-    ]
-  }
+  "added": [
+    "const response = Promise.withResolvers<void>();",
+    "state.commandResult = response.promise;",
+    "await page.getByRole(\"button\", { name: \"Send now\" }).click();",
+    "expect(page.getByRole(\"status\").element().textContent).toContain(\"Waiting for the server\");",
+    "response.resolve();"
+  ]
 }

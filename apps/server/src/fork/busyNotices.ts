@@ -1,3 +1,4 @@
+import { typed } from "./typedQueue.ts";
 import {
   type OrchestrationV2ConversationMessage as Message,
   type OrchestrationV2DomainEvent,
@@ -49,10 +50,18 @@ export function hasWaits(projection: Projection, run: Run) {
   return grouped(message) && message.notification.source.queuedWaits.length > 0;
 }
 
+// Stable: the person's manual order, the server's requeued results and the relative order of
+// automated deliveries all survive. Nothing is re-dispatched, cancelled or acknowledged here.
 export function noticesLast(ordered: Run[], messages: readonly Message[]) {
-  const ids = new Set(messages.filter(grouped).map((message) => message.id));
-  if (ids.size)
-    ordered.sort((a, b) => Number(ids.has(a.userMessageId)) - Number(ids.has(b.userMessageId)));
+  const queued = new Set(ordered.map((run) => run.userMessageId));
+  const ranks = new Map<Message["id"], number>();
+  for (const message of messages) {
+    if (!queued.has(message.id)) continue;
+    if (typed(message)) ranks.set(message.id, -1);
+    else if (grouped(message)) ranks.set(message.id, 1);
+  }
+  if (ranks.size)
+    ordered.sort((a, b) => (ranks.get(a.userMessageId) ?? 0) - (ranks.get(b.userMessageId) ?? 0));
 }
 
 const oneLine = (text: string) => text.replace(/\s+/gu, " ").trim();

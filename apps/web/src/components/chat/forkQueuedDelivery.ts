@@ -39,6 +39,11 @@ export interface QueuedDeliveryContext {
   readonly pausedWhy: string | null;
 }
 
+export const awaitingDelivery = (sending: boolean) =>
+  sending
+    ? "Waiting for the server to confirm. If the turn ends first, your message keeps its place ahead of automatic updates."
+    : "Saving your message. Send now is available once the server confirms.";
+
 const UNTIL_TURN_ENDS = "Runs when the current turn ends.";
 const STARTS_HELD = "Resume thread or Send now starts it.";
 /** The state does not show why: the server also holds for a provider disabled in this project. */

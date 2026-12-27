@@ -35,6 +35,7 @@ import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import { queuedRunsInDeliveryOrder } from "../orchestration-v2/QueuedRunOrder.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -161,6 +162,20 @@ const queuedThread = Effect.fn(function* (name: string) {
     worktreePath: process.cwd(),
   });
   for (const type of ["start_immediately", "queue_after_active"] as const) {
+    if (name === "z idle" && type === "queue_after_active") {
+      // Both survive recovery. The later typed send must start first.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        threadId,
+        commandId: CommandId.make("older-agent"),
+        messageId: MessageId.make("older-agent"),
+        createdBy: "agent",
+        creationSource: "server",
+        text: "Older agent report",
+        attachments: [],
+        dispatchMode: { type },
+      });
+    }
     yield* orchestrator.dispatch({
       type: "message.dispatch",
       ...(name === SERVER_START_CUT && type === "start_immediately"
@@ -179,7 +194,7 @@ const queuedThread = Effect.fn(function* (name: string) {
   return {
     threadId,
     first: runs.find((run) => run.status === "starting")!,
-    queued: runs.find((run) => run.status === "queued")!,
+    queued: runs.find((run) => run.userMessageId === `${threadId}:queue_after_active`)!,
   };
 });
 
@@ -224,6 +239,36 @@ const savedAtStop: Record<
 };
 
 describe("QueuedRunsAtReady", () => {
+  it.each([
+    { extra: [] },
+    {
+      extra: [
+        { delegatedCompletion: { generation: 1 } },
+        { notification: { source: { kind: "background_task" } } },
+      ],
+    },
+  ])(
+    "puts people ahead of agents and schedules with or without older results (%#)",
+    ({ extra }) => {
+      const person = { createdBy: "user", creationSource: "web" };
+      const messages = [
+        ...extra,
+        { createdBy: "agent" },
+        { ...person, scheduledTaskId: "timer" },
+        person,
+        person,
+      ].map((fields, index) => ({ ...fields, id: String(index) }));
+      const runs = messages.map(({ id }, ordinal) => ({
+        ordinal,
+        userMessageId: id,
+        status: "queued",
+        requestedAt: DateTime.makeUnsafe(0),
+      }));
+      const order = queuedRunsInDeliveryOrder({ messages, runs } as never);
+      expect(order).toEqual([...runs.slice(-2), ...runs.slice(0, -2)]);
+    },
+  );
+
   it.effect.each(["crash", "clean stop"] as const)(
     "after a %s, starts the queue that only the restart held and leaves the others held",
     (stop) =>
@@ -278,6 +323,8 @@ describe("QueuedRunsAtReady", () => {
         const held: Array<string> = [];
         for (const [name, { threadId, queued }] of threads) {
           const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+          if (name === "z idle")
+            expect(runs.find((run) => run.userMessageId === "older-agent")?.status).toBe("queued");
           const run = runs.find((candidate) => candidate.id === queued.id)!;
           if (run.status === "queued" && run.queueHeld === true) held.push(name);
         }
@@ -435,8 +482,9 @@ describe("a held queue (threadQueueGate.ts)", () => {
     Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
       orchestrator.dispatch({
         type: "message.dispatch",
-        createdBy: "user",
-        creationSource: "web",
+        ...(name === "person"
+          ? { createdBy: "user", creationSource: "web" }
+          : { createdBy: "agent", creationSource: "server" }),
         commandId: CommandId.make(`${threadId}:${name}`),
         threadId,
         messageId: MessageId.make(name),
@@ -525,13 +573,13 @@ describe("a held queue (threadQueueGate.ts)", () => {
           Stream.filter(
             ({ event }) =>
               event.type === "run.updated" &&
-              event.payload.userMessageId === "wake" &&
+              event.payload.userMessageId === "person" &&
               event.payload.status === "starting",
           ),
           Stream.runHead,
         );
         run = yield* runsByMessage;
-        expect(run("person").status).toBe("queued");
+        expect(run("wake").status).toBe("queued");
         expect(decided).toEqual([run("turn").id]);
       }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
   );
