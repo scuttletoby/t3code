@@ -692,9 +692,12 @@ or the release changed.
   again after `retryMinutes`.
 - `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root) compares the latest tag with
   the `ci-release` tip. When a kit needs an upgrade, one GitHub branch read must confirm that exact commit is
-  still the protected tip. The run fetches it with git into the existing root-only `mirror.git` beside
-  `kitsState` and extracts one archive into a private `releases/` folder. A failed read or broken archive
-  stops the round before any install. The next run discards leftover files and tries again.
+  still the protected tip. If Git already shows the new tag at the tip but the protected branch API still
+  shows an older release, the run logs both tags and exits successfully without changing kits or their
+  upgrade record. The next hourly run checks again. Once confirmed, the run fetches the commit with git
+  into the existing root-only `mirror.git` beside `kitsState` and extracts one archive into a private
+  `releases/` folder. A failed read or broken archive stops the round before any install. The next run
+  discards leftover files and tries again.
   Each kit uses its own installer from that tree. GitHub Apps goes first because its token test can need
   GitHub before switching. Gardener goes last. The run records the old `current` before each upgrade and keeps
   it through interrupted installs and later checks. If installation or `selfCheck` fails, the run verifies the
