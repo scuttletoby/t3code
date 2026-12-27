@@ -1,6 +1,12 @@
 {
-  "why": "#532: a remote delegate_task carries its parent's MCP profile in delegatedFrom, so the upstream test of what the launch there names as its parent expects it (all, as that test's parent has no profile). Tested in apps/server/src/fork/remoteMcpProfile.test.ts.",
+  "why": "#532: a remote delegate_task carries its parent's MCP profile in delegatedFrom, so the upstream test of what the launch there names as its parent expects it (all, as that test's parent has no profile). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. For #2955, each box here is an upgraded machine that kept Full access as its saved default, as these tests expect; new installs start Supervised.",
   "added": [
     "mcpProfile: { name: \"all\", servers: \"all\", t3Tools: \"all\" }, // Fork: the parent's MCP profile"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "Effect.tap((peer) => peer.settings.updateSettings({ defaultRuntimeMode: \"full-access\" })), // Fork: an upgraded box"
+    ]
+  }
 }
