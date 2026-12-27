@@ -196,6 +196,12 @@ the queued item starts again under a new run id (`<id>.r<n>`, with `retryOf: <id
 removing the queue file once started; otherwise (live, completed, unknown, or unreadable) it is refused, logged once,
 and told to its parent.
 
+If a queued task fails, the filler asks the child's machine whether a turn ever began. Only a confirmed failure
+before the first turn puts the original item back automatically. The failed account on that machine waits 15 minutes
+for this item. Other allowed accounts and machines can take it immediately. Three consecutive failures trigger one
+message to the parent. An unavailable machine is asked again later. Starts from before this kit version have no
+saved queue item and still need a manual retry.
+
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a

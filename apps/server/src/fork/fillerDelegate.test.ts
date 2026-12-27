@@ -1381,6 +1381,27 @@ describe("the slot filler routes in the server's router", () => {
     ),
   );
 
+  it.effect("checks the failed child's first turn even when the task has a start time", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          child: { status: "failed" },
+          earlier: [{ ...earlierRun, status: "failed", startedAt: null }],
+        };
+        const server = yield* serve(store);
+        const check = { action: "first-turn", parentThreadId: parentId, taskId: liveChild.id };
+        expect(JSON.parse((yield* server.room(operate, check)).text)).toEqual({
+          state: "unstarted",
+        });
+        store.child = { status: "running" };
+        expect(JSON.parse((yield* server.room(operate, check)).text)).toEqual({ state: "refused" });
+      }),
+    ),
+  );
+
   it.effect("make-room: a stopped child goes on in its own thread, once its task has ended", () =>
     provided(
       Effect.gen(function* () {

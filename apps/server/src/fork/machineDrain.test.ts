@@ -288,6 +288,18 @@ describe("machine room route", () => {
               Layer.succeed(WorkAdmission, gate),
               Layer.succeed(ProjectionStore.ProjectionStoreV2, fakeProjections(threads)),
               Layer.succeed(ThreadManagement.ThreadManagementService, {
+                getThreadRecords: (threadId: string) => {
+                  const failed = { status: "failed", startedAt: null };
+                  const ran = { ...failed, startedAt: at("2026-12-22T10:00:00Z") };
+                  return Effect.succeed({
+                    runs:
+                      threadId === "unopened"
+                        ? [failed]
+                        : threadId === "retried"
+                          ? [ran, failed]
+                          : [],
+                  });
+                },
                 forceStopThread: (input: unknown) =>
                   Effect.sync(() => {
                     killed.push(input);
@@ -317,6 +329,12 @@ describe("machine room route", () => {
       const ask = (body: MachineRoom.MachineRoomAsk) =>
         linked("link")(EnvironmentId.make("env-pc"), body);
       const stop = (threadId: string) => ask({ action: "stop", threadId: ThreadId.make(threadId) });
+      const firstTurn = (threadId: string) =>
+        ask({ action: "first-turn", threadId: ThreadId.make(threadId) });
+
+      expect(yield* firstTurn("unopened")).toEqual({ state: "unstarted" });
+      expect(yield* firstTurn("retried")).toEqual({ state: "started" });
+      expect(yield* firstTurn("gone")).toMatchObject({ state: "refused" });
 
       // No link, a link without full access, and a T3 without the route: nothing is held.
       const hold = { action: "hold" } as const;

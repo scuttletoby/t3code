@@ -701,7 +701,7 @@ def iso_ts(ts):
     return iso(datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)) if isinstance(ts, (int, float)) else '?'
 
 
-def write_json(path, data):
+def write_json(path, data, *, exclusive=False):
     """Atomic: a crash leaves the old file or the new one, never half."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f'{path}.tmp-{os.getpid()}'
@@ -710,7 +710,13 @@ def write_json(path, data):
         f.write('\n')
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    if exclusive:
+        try:
+            os.link(tmp, path)    # a queue file written by hand always wins
+        finally:
+            os.remove(tmp)
+    else:
+        os.replace(tmp, path)
 
 
 def set_in(d, keys, value):
@@ -1981,6 +1987,7 @@ class Filler:
         self.began = set()        # the ids started in this pass
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
+        self.first_turn_dir = os.path.join(self.state, 'first-turn')
         self.notes_path = os.path.join(self.state, 'notes.json')
         self.blocked_path = os.path.join(self.state, BLOCKED_FILE)
         self.blocked_queue = {}      # queue filename -> {'mtimeNs': int, 'why': str}: items the filler will not start
@@ -3688,9 +3695,10 @@ class Filler:
             text += f'\n===== {at} =====\n' + '\n'.join(b[:len(b) - same]).strip('\n') + '\n'
         return text + ('\n===== for every pull request above =====\n' + '\n'.join(briefs[0][-same:]) + '\n' if same else '')
 
-    def finish_batch(self, it, rec):
-        """After a batch's first item started: each other item gets its own started record with the same task
-        (`batchOf`: the first) and leaves the queue, so its round counts as run. Done again after a stop half-way."""
+    def finish_batch(self, it, rec, source):
+        """A batch shares one task, but each queue item needs its own record. Replayed after a crash."""
+        if not it.get('backlog'):
+            self.watch_start(it, rec, source)
         for m in it.get('batch') or []:
             with_task = {k: rec[k] for k in ('taskId', 'childThreadId', 'machine', 'requestId', 'parentThreadId',
                                              'startedAt', 'chosenModel') if k in rec}
@@ -3698,6 +3706,7 @@ class Filler:
             write_json(os.path.join(self.started_dir, m['id'] + '.json'), dict(m_rec, **with_task, batchOf=it['id']))
             src_path = m.get('from') if isinstance(m.get('from'), str) and m.get('from') else os.path.join(
                 self.q, (m.get('retryOf') or m['id']) + '.json')
+            self.watch_start(m, rec, src_path)
             with contextlib.suppress(FileNotFoundError):
                 os.remove(src_path)
 
@@ -6670,7 +6679,7 @@ class Filler:
         write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
         self.began.add(it['id'])
         record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
-        self.finish_batch(it, rec)
+        self.finish_batch(it, rec, self.source(intent))
         if intent.get('keep') and it.get('backlog'):
             self.prune_runs(it['backlog'])
         if not intent.get('keep'):
@@ -6688,6 +6697,63 @@ class Filler:
         self.log(f'started {it["id"]}{frm} on {intent["machine"]} as {instance}{tier_info}{skipped}: task '
                  f'{ans["taskId"]} ({it["kind"]}, "{it["title"][:80]}")'
                  + (f'; one run for {", ".join(m["id"] for m in it["batch"])} too' if it.get('batch') else ''))
+
+    def watch_start(self, it, rec, source):
+        """Before removing the queue file, keep its original choices until T3 knows whether a turn began."""
+        try:
+            item = read_json(source)
+        except (FileNotFoundError, ValueError):
+            return  # removed during the start, or a batch member already recorded before a crash
+        if not isinstance(item, dict) or not rec.get('chosenModel'):
+            return
+        root = started_root_id(self.started_dir, os.path.basename(source)[:-5])
+        req = self.read_request(it['id']) or {}
+        watch = dict(item=dict(item, id=root), taskId=rec['taskId'], parentThreadId=self.parent_of(rec),
+                     machine=rec['machine'], account=rec['chosenModel']['instance'],
+                     failures=req.get('failedStarts', 0), accounts=req.get('accounts', {}))
+        write_json(os.path.join(self.first_turn_dir, root + '.json'), watch)
+
+    def retry_failed_starts(self):
+        answers = {}
+        children = {c.get('taskId'): c for c in self.children_now}
+        for root, watch, path in self.raw_items(self.first_turn_dir):
+            tid, parent = watch['taskId'], watch['parentThreadId']
+            child = children.get(tid)
+            if not child or child.get('live', child.get('status') not in SETTLED):
+                continue
+            if child.get('status') != 'failed' or self.dropped_by_hand(root):
+                os.remove(path)
+                continue
+            if tid not in answers:  # a lens batch shares one child
+                answers[tid] = self.room_ask({'action': 'first-turn', 'parentThreadId': parent, 'taskId': tid})
+            answer = answers[tid]
+            if answer.get('state') == 'started':
+                os.remove(path)
+                continue
+            if answer.get('state') != 'unstarted':
+                self.note(f'first-turn/{root}', f'waiting {root}: cannot confirm whether task {tid} began a turn')
+                continue
+            machine, account = watch['machine'], watch['account']
+            queue = os.path.join(self.q, root + '.json')
+            run = self.retry_run_id_for(root, queue)
+            count = watch['failures'] + 1
+            req = self.request_of(run, parent)
+            if req.get('failedTask') != tid:
+                hold = {'refusals': count, 'lastCode': 'failed_before_turn',
+                        'nextAt': self.w.now().timestamp() + BACKOFF_MAX_S}
+                accounts = set_in(watch['accounts'], (machine, account), hold)
+                write_json(self.request_path(run), dict(req, accounts=accounts, failedStarts=count, failedTask=tid))
+            why = f'{root} failed before its first turn on {machine} as {account}'
+            if count == 3:
+                self.tell(f'first-turn-{tid}', parent, f'[slot filler] {why}. Three starts in a row failed. '
+                          'The job stays queued for another allowed machine or account.')
+            # The normal retry path checks every prior task and gives the next attempt a fresh request id.
+            # Publish before retiring the watch: even a crash between the two leaves just one queue file.
+            if not os.path.exists(os.path.join(self.held_dir, root + '.json')):
+                with contextlib.suppress(FileExistsError):
+                    write_json(queue, watch['item'], exclusive=True)
+            self.log(f'{why}; queued again (failure {count})')
+            os.remove(path)
 
     def prune_runs(self, bid):
         """Keeps the newest KEEP_RUNS records of a repeating item's runs: the newest is its last run (the live and
@@ -6790,7 +6856,7 @@ class Filler:
                     done_rec = None
                 if isinstance(done_rec, dict) and done_rec.get('requestId') == intent.get('requestId'):
                     record_run_ledger(self.ledger_path, build_run_ledger_entry(done_rec))
-                    self.finish_batch(intent['item'], done_rec)
+                    self.finish_batch(intent['item'], done_rec, src)
                     if intent.get('keep') and intent['item'].get('backlog'):
                         self.prune_runs(intent['item']['backlog'])
                     if not intent.get('keep'):
@@ -7858,6 +7924,7 @@ class Filler:
         if self.recover():
             self.parents = {k: v for k, v in self.parents.items() if v['gone']}   # ask again, gone stays gone
             self.children_now = children = self.children()
+        self.retry_failed_starts()
         self.release_held()        # first: what queues items below then sees the released ones
         self.render_lenses()
         # Slots are counted from T3's live children (never from started/ files, which only give a child's kind).
