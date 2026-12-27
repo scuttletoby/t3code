@@ -149,7 +149,9 @@ without printing it).
   a lower item; a smaller one is asked, and waits too when the refused MB now fit ("`<machine>` has `<MB>` MB
   again for `<id>`, which goes first next pass"). An item that then starts on another machine keeps no memory here
   (#3004). A big item can still lose memory to smaller ones while its own
-  does not fit when asked: it is asked first every pass, and memory is not kept idle for it.
+  does not fit when asked: it is asked first every pass, and memory is not kept idle for it. When a `t3-capacity`
+  refusal names a charge above the MB asked (its `need=`, e.g. a writer's learned peak), both lines say so ("`; the
+  rule charges <MB> MB`", "`, the rule charges <MB> MB`"): the asked MB alone read as if that much would have fit.
 - `head` (optional, with `pr`): the full 40-character sha of the PR's head the item was made for (the caretaker's
   and catch-up-rebase's writers set it). Right before such an item starts, the filler reads its PR again: one
   GraphQL call through `gh` (so the gh cache) reads the PRs of every such item waiting to start, at most 50 per call;
