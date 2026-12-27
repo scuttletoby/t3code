@@ -28,7 +28,7 @@ import { makeMachineDrain } from "./machineDrain.ts";
 import { foldText } from "./remoteTaskPrompts.ts";
 import { whyNotPaused } from "./updateBarrier.ts";
 
-export const MACHINE_ROOM_PATH = "/api/fork/machine-room";
+const MACHINE_ROOM_PATH = "/api/fork/machine-room";
 /** The `by` of its drain: `release` ends only that one, never the owner's or a sleep's. */
 export const MACHINE_ROOM_BY = "slot-filler make-room";
 
@@ -78,7 +78,7 @@ const liveRun = (projection: RecoveryState) =>
  * continuation has (`restartContinuationRun`): an open question or approval loses its answer, a turn
  * still starting has no session to go on in, and nor has a provider without a thread it can resume.
  */
-export function whyKept(projection: RecoveryState): string | null {
+function whyKept(projection: RecoveryState): string | null {
   const { thread } = projection;
   if (thread.lineage.relationshipToParent !== "subagent" && thread.delegatedFrom == null) {
     return "not a delegated job: nobody would tell it to go on";
