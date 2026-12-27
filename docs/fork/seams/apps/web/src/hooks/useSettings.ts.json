@@ -1,12 +1,8 @@
 {
   "why": "Typed messages steer (#3062): an old saved Queue default is switched to Steer once (fork/typedSteer/followUpDefaultReset.ts); a later pick is noted first.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import * as FollowUpReset from \"~/components/fork/typedSteer/followUpDefaultReset\"; // Fork",
-      "void FollowUpReset.resetOldDefault(persistedSettings, persistClientSettingsPatch); // Fork",
-      "FollowUpReset.noteFollowUpPick(patch); // Fork (typed steer)"
-    ]
-  }
+  "added": [
+    "import * as FollowUpReset from \"~/components/fork/typedSteer/followUpDefaultReset\"; // Fork",
+    "void FollowUpReset.resetOldDefault(persistedSettings, persistClientSettingsPatch); // Fork",
+    "FollowUpReset.noteFollowUpPick(patch); // Fork (typed steer)"
+  ]
 }
