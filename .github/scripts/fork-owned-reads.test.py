@@ -100,8 +100,6 @@ NOT_READS = {
     ("apps/server/src/fork/issueRepos.test.ts", ".t3code/issues.json"): "a project's file, written in a temp folder",
     ("apps/server/src/issue/IssueService.ts", ".t3code/issues.json"): "the seam line's trailing comment names it",
     ("packages/contracts/src/forkIssuesConfig.ts", ".t3code/issues.json"): "the path inside a project's workspace",
-    ("apps/web/src/components/settings/fork/PlacementSettings.tsx", "fork-kit/placement-facts"):
-        "help text that points a person at the example facts commands; no code or test opens the folder",
     # planReview compares a pull request's changed paths with the gate's pin file names (review_judge.PIN_FILES).
     ("apps/server/src/fork/reviewRules/plan.ts", ".github/fork-ci.json"): "a name compared, the file is never opened",
 }

@@ -64,6 +64,7 @@ describe("fork setting defaults", () => {
       "server.antigravityUsageLimits",
       "server.assistant",
       "server.limitResumeChildMaxAge",
+      "client.desktopUpdatesOncePerDay",
       "client.ownerQuestionsPage",
     ]);
   });

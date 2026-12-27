@@ -86,16 +86,40 @@ refused, and copies the tool to `~/.local/share/fork-kit/checkout-cleanup`; it s
 earlier install started (a systemd user timer, a launchd agent, a scheduled task) is stopped and its files removed.
 It prints the command the machine's event sources run. Run it again to update; `--uninstall` removes the copy.
 
-The events, each one command with what it names:
+### Events from T3 Code
 
-| Event                                                    | Command                                                      |
-| -------------------------------------------------------- | ------------------------------------------------------------ |
-| a pull request closed or merged (`pull_request`)         | `checkout-cleanup event --branch <head ref>`                 |
-| a T3 thread archived, deleted or settled; its task ended | `checkout-cleanup event --thread <id> --path <its worktree>` |
-| a worktree T3 removed                                    | `checkout-cleanup event --path <its folder>`                 |
+The server sends nothing by default. To enable it, set **`T3_CHECKOUT_CLEANUP_COMMAND`** in the T3 server's
+environment and restart that server. Use a JSON array with the absolute path to Python and the arguments from
+the installer's command. Leave out `event` and the selectors. Adapt this example to the paths on the host.
 
-A dropped event is caught by the next event of the same checkout (a thread archived after it settled, its pull
-request closed); `run` by hand catches everything.
+```json
+[
+  "/usr/bin/python3",
+  "-I",
+  "-B",
+  "/opt/checkout-cleanup/bin/checkout-cleanup",
+  "--config",
+  "/etc/fork-kit.json"
+]
+```
+
+Include the host's T3 database in `t3Databases`. Try the installer's command by hand with
+`--dry-run` to see its output before enabling it. Unset the variable and restart to switch it off. T3 runs the program
+without a shell from the server state directory. It appends `event` and repeats the following arguments as needed.
+
+| What T3 observes                            | Arguments                                                |
+| ------------------------------------------- | -------------------------------------------------------- |
+| A thread settles, is archived or is deleted | `--thread=ID` and `--path=FOLDER` when it has a worktree |
+| A delegated task ends                       | `--thread=CHILD_ID` on the child's host                  |
+| A linked pull request merges or closes      | `--branch=HEAD_BRANCH` from the linked snapshot          |
+
+T3 uses its existing thread and pull request updates. It collects events for one second and runs one command
+at a time, with a five-minute limit. Events during a run share one bounded batch. T3 warns if it skips oversized
+arguments and warns once per stretch of failed runs. The kit still decides what can go.
+
+Pending events live in memory. A restart can lose a batch. After a restart, a skipped event or a failed command,
+the next event naming the same checkout checks it again. Run `checkout-cleanup run` by hand to catch all missed
+events, including pull requests T3 never saw. Any later run also recovers interrupted deletes as described below.
 
 **A pc-agents machine** masks the agent's user manager: turn on `checkoutCleanup` in the kit's machine file instead,
 and an event starts its service ([pc-agents: Checkout cleanup](../pc-agents/README.md#checkout-cleanup-opt-in)).

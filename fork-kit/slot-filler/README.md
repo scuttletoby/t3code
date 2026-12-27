@@ -99,7 +99,7 @@ without printing it).
   does not read (`readywhen`, `dependsOn`, `after`, `blockedBy`, ...). There is no "item done" condition: a
   `started/` record says an item started, not that its work landed; wait for its PR instead.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
-  item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
+  item goes to a calm one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
   (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
@@ -147,7 +147,8 @@ without printing it).
   Within one pass a machine's capacity refusal binds the items after it (#2695): one asking as many MB or more is
   not asked there ("`<machine>` keeps its memory for `<id>`"), so memory that comes free mid-pass is not taken by
   a lower item; a smaller one is asked, and waits too when the refused MB now fit ("`<machine>` has `<MB>` MB
-  again for `<id>`, which goes first next pass"). A big item can still lose memory to smaller ones while its own
+  again for `<id>`, which goes first next pass"). An item that then starts on another machine keeps no memory here
+  (#3004). A big item can still lose memory to smaller ones while its own
   does not fit when asked: it is asked first every pass, and memory is not kept idle for it.
 - `head` (optional, with `pr`): the full 40-character sha of the PR's head the item was made for (the caretaker's
   and catch-up-rebase's writers set it). Right before such an item starts, the filler reads its PR again: one
@@ -1547,7 +1548,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   Losing the local gate restores full costs. Losing a linked gate restores one shared allowance on a fresh reading.
   Restarting the filler keeps the original start times.
 - **A reading that fails** (this machine's `/proc/meminfo`, or one linked machine's): that machine is skipped for
-  that run only; the others still fill.
+  that run only; the others still fill. A linked one gets more chances first ([a slow answer](#a-slow-answer)).
+- **A missing, broken or half-written `readings.json`**, or an entry without a usable time or memory: no last reading,
+  so a machine that gives no answer now is skipped. The file is renamed into place, so a run that stops leaves the
+  old one or the new one. One older than 120 s is shown by `status` and never used for a start.
 
 - **Focus, held items and batches.** _Runs again:_ a held item is not looked at on GitHub again before its answer is 15
   minutes old, and nothing new is logged. A picker's brief is written again only when its issues changed, and each of its
@@ -1584,7 +1588,8 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   T3's slot gate reads its kit at most once a minute, in the background, so the reading never waits on it). Where
   the kit is missing, slow or does not say (or a linked T3 is older), the config or default cost stands. Pending
   starts are priced when asked, after the machine's reading, so they count at the same cost as a new start there.
-- `pending` counts each recent start or in-flight marker at full cost for `memory.settleSeconds` (default 120).
+- `pending` counts each recent start or in-flight marker at full cost for `memory.settleSeconds` (default 120),
+  counted up to the time the machine's reading was taken, so an older reading does not hide a start made after it.
   A live child then counts as settled, including one under an old parent. Its memory is already in the reading.
   The same rule applies to every provider, including records without a provider. A live child without a usable
   start time stays at full cost. Ended tasks, expired markers, older records with no live task and times more than
@@ -1632,12 +1637,21 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   whole-repo checks to CI. An item whose brief cannot do without a Linux command must say so with `needs: ["os:linux"]`:
   the filler never guesses it from the text. A Windows T3 from before this tier says `none`, and stays refused.
 
-The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
-the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose
+The item goes to the machine with the most memory left after its start (ties: the item's or the config's order). A
+machine short of CPU comes after every calm one (#3004): this one when work waited for a CPU in 25 % or more of the
+last minute (`/proc/pressure/cpu`, `some avg60`), a linked one at 85 % CPU use or more (`cpuPercent`; an older T3
+does not say and counts as calm). It still gets what fits nowhere else. After each start
+here this machine is read again, and the run goes on until no ready item fits. A machine whose
 reading fails is skipped for that run only, never taken as free or full after it. A linked machine on an older
 T3 has no reading (this T3 has no route, or that machine's environment read carries no memory): with `maxAgents`
 it is placed by its count alone, as before; without, it waits (logged once). Capacity rules (`capacity.<kind>`)
 still run when set, after memory, as the outer guard: the example keeps `t3-capacity` on `main` for that.
+
+<a id="a-slow-answer"></a>**A slow answer (#3004).** All linked machines are read side by side in one call. When one gives
+no answer in time, the run uses its last good reading if that is at most 120 s old (`stateDir/readings.json`); else it
+asks once more at once, and once more 20 s later if items are still being placed. Only then is the machine out for the
+run. A machine T3 lists as unreachable is not asked at all. `slot-filler status` shows per machine the last good
+reading and its age, why it starts no writer now, and how many queued items may run there at all.
 
 **Link read times.** Each linked machine's reading says how long T3's read over its link took (`readMs`, whole
 ms, a failed or timed-out read too). A run appends one line per pass that read a link to

@@ -1,0 +1,5 @@
+- Change: A new install's desktop app is offered at most one update in 24 hours; Check for Updates always checks, and a switch in Settings → Fork brings every update back. An app that already ran a fork build keeps every offer.
+- Why: The fork publishes many builds a day (28 on 2026-12-26), and the app offered each of them.
+- Setting: `client.desktopUpdatesOncePerDay`
+- Default: on for a new install, off for an app that already ran a fork build
+- PR: [#3009](https://github.com/scuttletoby/t3code/issues/3009)

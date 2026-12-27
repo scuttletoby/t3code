@@ -1,0 +1,164 @@
+import type { OrchestrationV2DomainEvent, ThreadPullRequestLink } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+
+import * as ServerConfig from "../config.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
+import { threadPullRequestKeyOf } from "../sourceControl/threadPullRequests.ts";
+import { isDelegatedTask, isEndedTask } from "./delegatedResults/delegatedResults.ts";
+
+const decodeCommand = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.NonEmptyArray(Schema.NonEmptyString)),
+);
+
+export const layer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const raw = (yield* HostProcess.Environment).T3_CHECKOUT_CLEANUP_COMMAND?.trim();
+    if (!raw) return;
+    const path = yield* Path.Path;
+    const command = Option.getOrUndefined(decodeCommand(raw));
+    if (!command || !path.isAbsolute(command[0]) || command.some((word) => word.includes("\0"))) {
+      return yield* Effect.logWarning(
+        "T3_CHECKOUT_CLEANUP_COMMAND must be a JSON argument array starting with an absolute executable path",
+      );
+    }
+    const [program, ...prefix] = command;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const ready = yield* Latch.make();
+    const pending = new Set<string>();
+    // Leave room for the command prefix and quoting on Windows.
+    const limit = (yield* HostProcess.Platform) === "win32" ? 12_000 : 96_000;
+    let size = 0;
+    let overflow = false;
+    const add = (selector: string) => {
+      if (pending.has(selector)) return;
+      if (selector.includes("\0") || size + selector.length + 1 > limit) {
+        overflow = true;
+        return;
+      }
+      pending.add(selector);
+      size += selector.length + 1;
+    };
+
+    // Watch updates repeat snapshots, and completion delivery updates repeat terminal tasks.
+    const ended = new Set<string>();
+    const firstEnd = (key: string, done: boolean) => {
+      if (!done) {
+        ended.delete(key);
+        return false;
+      }
+      if (ended.has(key)) return false;
+      if (ended.size >= 4096) ended.delete(ended.values().next().value!);
+      ended.add(key);
+      return true;
+    };
+    const pullRequest = (link: ThreadPullRequestLink) => {
+      const { snapshot } = link;
+      if (link.source === "stack-dismissed" || snapshot === null) return;
+      if (
+        firstEnd(
+          threadPullRequestKeyOf(link),
+          snapshot.state === "merged" || snapshot.state === "closed",
+        )
+      ) {
+        add(`--branch=${snapshot.headBranch}`);
+      }
+    };
+    const collect = Effect.fnUntraced(function* (event: OrchestrationV2DomainEvent) {
+      switch (event.type) {
+        case "thread.archived":
+        case "thread.deleted":
+        case "thread.settled":
+          add(`--thread=${event.threadId}`);
+          if (event.payload.worktreePath) add(`--path=${event.payload.worktreePath}`);
+          break;
+        case "subagent.updated": {
+          const task = event.payload;
+          if (
+            isDelegatedTask(task) &&
+            task.childThreadId !== null &&
+            firstEnd(`task:${task.id}`, isEndedTask(task))
+          ) {
+            add(`--thread=${task.childThreadId}`);
+          }
+          break;
+        }
+        case "run.updated": {
+          // A task delegated here by another server has its subagent row only on the parent.
+          if (!ThreadManagement.isTerminalRunStatus(event.payload.status)) return;
+          const shell = yield* threads
+            .getThreadShell(event.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (shell?.delegatedFrom == null || !firstEnd(`run:${event.payload.id}`, true)) return;
+          add(`--thread=${event.threadId}`);
+          break;
+        }
+        case "thread.pull-request-link-updated":
+          pullRequest(event.payload);
+          break;
+        case "thread.pull-request-synced":
+          for (const link of event.payload.pullRequests ?? []) pullRequest(link);
+          break;
+        default:
+          return;
+      }
+      if (pending.size || overflow) yield* ready.open;
+    });
+
+    let warned = false;
+    const flush = Effect.fn("CheckoutCleanup.flush")(function* () {
+      yield* ready.await;
+      yield* Effect.sleep(Duration.seconds(1));
+      yield* ready.close;
+      const batch = [...pending];
+      pending.clear();
+      size = 0;
+      if (overflow) {
+        overflow = false;
+        yield* Effect.logWarning(
+          "checkout-cleanup skipped oversized event arguments. Use checkout-cleanup run to catch up",
+        );
+      }
+      if (!batch.length) return;
+      const child = ChildProcess.make(program, [...prefix, "event", ...batch], {
+        cwd: stateDir,
+        shell: false,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+        forceKillAfter: Duration.seconds(2),
+      });
+      const result = yield* spawner.exitCode(child).pipe(
+        Effect.timeout(Duration.minutes(5)),
+        Effect.match({
+          onFailure: (error) =>
+            error._tag === "TimeoutError" ? "timed out" : `failed (${error.reason._tag})`,
+          onSuccess: (code) => (code === 0 ? null : `exited with code ${code}`),
+        }),
+        Effect.catchCause(() => Effect.succeed("could not start")),
+      );
+      if (result !== null && !warned) yield* Effect.logWarning(`checkout-cleanup ${result}`);
+      warned = result !== null;
+    });
+    yield* forkParked(Effect.forever(flush()));
+    yield* forkParked(
+      Stream.runForEach(threads.streamReactorEvents("lifecycle"), collect).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("checkout-cleanup event stream failed", { cause }),
+        ),
+      ),
+    );
+  }),
+);
