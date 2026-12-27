@@ -33,6 +33,7 @@ import { AssistantLookRow } from "./AssistantLookSettings";
 import { AssistantRows } from "./AssistantSettings";
 import { CalmSidebarRow, ThreadRolesRow } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
+import { DesktopUpdatesDailyRow } from "./DesktopUpdatesDailyRow";
 import { HandoffAdvancedRows, HandoffPrimaryRows } from "./HandoffSettings";
 import { handoffSourceProblem } from "./handoffSettings.logic";
 import { HostToolsSettings } from "./HostToolsSettings";
@@ -161,6 +162,7 @@ export function ForkSettingsPanel() {
         <HandoffPrimaryRows isProjectScope={false} />
         <ReviewRulesRow isProjectScope={false} compactDetails />
         <AssistantRows />
+        <DesktopUpdatesDailyRow />
         <AutomaticUpdatesRow />
       </SettingsSection>
       <SettingsSection id="fork-interface-section" title="Interface">
