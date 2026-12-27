@@ -63,7 +63,12 @@ export function useForkHandoffWaitingItems(
       );
       if (controller.signal.aborted) return;
       const next = state?.waitingOn ?? [];
-      setRead({ key, blockers: next });
+      // The blockers shown already keep the state, so a read with no news renders nothing.
+      setRead((previous) =>
+        JSON.stringify(previous?.key === key ? previous.blockers : []) === JSON.stringify(next)
+          ? previous
+          : { key, blockers: next },
+      );
       if (next.length > 0) timer = setTimeout(() => void readOnce(), HANDOFF_CHIP_POLL_MS);
     };
     // A read that finds the chip gone stops the polling; a shown chip keeps it going.

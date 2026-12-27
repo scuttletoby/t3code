@@ -179,7 +179,13 @@ export function useForkPlaytestItems(
       if (decided.kind === "keep") failed = decided.failed;
       else {
         failed = 0;
-        setRead({ key, session: decided.session });
+        // The session shown already keeps the state, so a read with no news renders nothing.
+        setRead((previous) =>
+          JSON.stringify(previous?.key === key ? previous.session : null) ===
+          JSON.stringify(decided.session)
+            ? previous
+            : { key, session: decided.session },
+        );
       }
       if (decided.poll) timer = setTimeout(() => void readOnce(), PLAYTEST_CHIP_POLL_MS);
     };

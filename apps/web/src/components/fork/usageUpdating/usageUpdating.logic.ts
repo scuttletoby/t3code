@@ -1,4 +1,4 @@
-import type { UsageBucket, UsageProviderKind } from "@t3tools/contracts";
+import type { UsageBucket, UsageProviderKind } from "@t3tools/contracts/usage";
 
 interface AnsweringEnvironment {
   readonly summary: {

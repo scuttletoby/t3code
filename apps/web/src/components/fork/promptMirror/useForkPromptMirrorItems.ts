@@ -150,7 +150,14 @@ export function useForkPromptMirrorItems(
       );
       if (controller.signal.aborted) return;
       // A failed read shows nothing: the cards are a hint, the task's own thread holds the prompt.
-      setRead({ key, entries: promptMirrorEntries(result) });
+      // The entries shown already keep the state, so a poll with no news renders nothing.
+      const next = promptMirrorEntries(result);
+      setRead((previous) =>
+        JSON.stringify(previous?.key === key ? previous.entries : NO_ENTRIES) ===
+        JSON.stringify(next)
+          ? previous
+          : { key, entries: next },
+      );
       timer = setTimeout(() => void readOnce(), nextPromptMirrorRead(result));
     };
     void readOnce();
