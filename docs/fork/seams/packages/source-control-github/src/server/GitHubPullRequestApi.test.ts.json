@@ -1,16 +1,13 @@
 {
   "why": "The core query now holds requiredStatusCheckContexts (#2764, see gitHubPullRequestJson.ts's entry), so the test selects the check page query by its full name, not the substring CheckContexts. Drop this seam with that one. Repeated approval polls charge a REST request for every page even when unchanged. Drop the approval revalidation seam when upstream revalidates the action_required list.",
-  "added": ["expect(variablesOf(\"PullRequestCheckContexts\")).toEqual(["],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "const approvalHeaders = { etag: '\"approval-page\"' };",
-      "const emptyPage = output(encodeJson(workflowRuns([])), false, false, approvalHeaders);",
-      "mockedExecute.mockReturnValueOnce(Effect.succeed(emptyPage));",
-      "const unchanged = output(\"\", false, false, {}, 304);",
-      "mockedExecute.mockReturnValueOnce(Effect.succeed(unchanged));",
-      "assert.deepStrictEqual(yield* read, []);",
-      "expect(callAt(1)).toMatchObject({ ifNoneMatch: '\"approval-page\"' });"
-    ]
-  }
+  "added": [
+    "expect(variablesOf(\"PullRequestCheckContexts\")).toEqual([",
+    "const approvalHeaders = { etag: '\"approval-page\"' };",
+    "const emptyPage = output(encodeJson(workflowRuns([])), false, false, approvalHeaders);",
+    "mockedExecute.mockReturnValueOnce(Effect.succeed(emptyPage));",
+    "const unchanged = output(\"\", false, false, {}, 304);",
+    "mockedExecute.mockReturnValueOnce(Effect.succeed(unchanged));",
+    "assert.deepStrictEqual(yield* read, []);",
+    "expect(callAt(1)).toMatchObject({ ifNoneMatch: '\"approval-page\"' });"
+  ]
 }
