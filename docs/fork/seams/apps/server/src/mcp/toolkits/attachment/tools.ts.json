@@ -1,12 +1,11 @@
 {
-  "why": "The public send schema needs the standard linked environment target for MCP routing. Register the link-only receiver alongside it for preflight and delivery (#2806).",
-  "added": [],
+  "why": "The public send schema needs the standard linked environment target for MCP routing (#2806).",
+  "added": [
+    "import * as Linked from \"../../../fork/linkedAttachmentTool.ts\";",
+    "...Linked.target,"
+  ],
   "announced": {
     "since": "2026-12-26",
-    "added": [
-      "import * as Linked from \"../../../fork/linkedAttachmentTool.ts\";",
-      "...Linked.target,",
-      "Linked.receiveTool,"
-    ]
+    "added": ["Linked.receiveTool,"]
   }
 }

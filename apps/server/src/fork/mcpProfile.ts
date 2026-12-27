@@ -84,6 +84,7 @@ export const MCP_T3_UNGROUPED_TOOL_KITS: Readonly<Record<string, string>> = {
 export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   Record<string, { readonly toolkit: string; readonly group: McpT3ToolGroup }>
 > = {
+  t3_thread_receive_attachments: { toolkit: "waits", group: "attachments" },
   playtest: { toolkit: "waits", group: "playtest" },
   // Fork (review rules): it starts delegated children, so it goes with delegate_task, not with waits.
   lens_start: { toolkit: "waits", group: "orchestration" },

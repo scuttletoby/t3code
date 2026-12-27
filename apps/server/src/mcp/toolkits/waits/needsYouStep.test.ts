@@ -31,7 +31,7 @@ import { ProjectService } from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
-import * as McpHttpServer from "../../McpHttpServer.ts";
+import * as ForkToolsTestkit from "./forkTools.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import { BackgroundPolicy } from "../../../background/BackgroundPolicy.ts";
@@ -74,8 +74,7 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-const toolsLayer = McpHttpServer.layerForkTools.pipe(
-  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+const toolsLayer = ForkToolsTestkit.layer.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       Layer.succeed(

@@ -23,7 +23,7 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import { LaneStore } from "../fork/lanes/LaneStore.ts";
-import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as ForkToolsTestkit from "../mcp/toolkits/waits/forkTools.testkit.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -82,8 +82,7 @@ const mcpClient = McpSchema.McpServerClient.of({
 });
 
 const toolsLayer = (settings: object, forwarded: Array<unknown>) =>
-  McpHttpServer.layerForkTools.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  ForkToolsTestkit.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Layer.succeed(

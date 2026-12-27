@@ -14,6 +14,7 @@ export const FORK_INPUT_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> 
   delegate_task: ["narrowMcpProfile"],
   t3_pending_request: ["decision"],
   t3_thread_launch: ["outsideInput"],
+  t3_thread_send_attachments: ["environmentId"],
 };
 
 type Json = { readonly [key: string]: unknown };

@@ -44,7 +44,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
-import * as McpHttpServer from "../../McpHttpServer.ts";
+import * as ForkToolsTestkit from "./forkTools.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import { BackgroundPolicy } from "../../../background/BackgroundPolicy.ts";
@@ -90,8 +90,7 @@ const toolsLayer = (
   service: PlaytestService.PlaytestService,
   modes: Modes = { runtimeMode: "full-access", interactionMode: "default" },
 ) =>
-  McpHttpServer.layerForkTools.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  ForkToolsTestkit.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         ServerSettingsService.layerTest({}),
