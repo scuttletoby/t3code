@@ -20,7 +20,7 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | `heavy <command> [args...]`  | runs the command in `heavy-<name>-<random>.scope` in the slice; stops leftovers when it ends       |
 | `heavy --wait S <command>`   | the same; waits at most S seconds (without it: no limit) for the capacity rule first (below)       |
 | `HEAVY_KEEP=1 heavy <cmd>`   | the same in `heavy-keep-<name>-<random>.scope`, but leftovers keep running (a daemon)              |
-| `heavy --self-check`         | checks the config, the slice's limit and the installed files; warns on another `t3-capacity`       |
+| `heavy --self-check`         | checks config, slice, installed files and waiting jobs; warns on another `t3-capacity`             |
 | `systemctl --user stop UNIT` | stops what `HEAVY_KEEP=1` kept (the name is in heavy's message)                                    |
 | `heavy sweep [--dry-run]`    | one leftover sweep (below); the user timer runs it every 5 minutes                                 |
 | `heavy sweep --json`         | looks only: what a sweep would stop or report, as JSON                                             |
@@ -531,9 +531,19 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 - **A step's charge in the capacity rule (#2650) across an install:** a ticket written by an older heavy has no
   step, and an older heavy asks without `--step`: both are charged their kind's value, as before, until they end.
   A job queued or running across the install keeps the step in its ticket, so the new `heavy facts` charges it its
-  step as soon as it reads it. `heavy` and `heavy facts` are one program from one release (heavy asks its own
-  file), so a newer heavy never asks an older `heavy facts` with `--step` (which it would refuse: no answer, the
-  job waits). A half-written `peaks.json` is a broken one (above): every job is charged its kind's value.
+  step as soon as it reads it. A half-written `peaks.json` is a broken one (above): every job is charged its kind's
+  value.
+- **The kit is replaced while jobs wait (#2886):** a waiting heavy keeps the code it started with, but each look
+  asks the `heavy facts` of the kit `current` names at that moment (none, or one without `bin/heavy`: its own), so
+  it keeps its ticket and its place through any number of installs, and a machine-file key the new kit added is
+  read by a kit that knows it. Before #2886 a waiter asked its own kit, which refused the new key at every look.
+  Waiters started by a kit from before #2886 still do, until they end. After a rollback, a newer waiter asks the
+  older `heavy facts`, which may refuse an option it does not know: an error, as below.
+- **The capacity check gives an error instead of an answer** (no answer in time, a crash, an unknown machine-file
+  key): never a start, and the job holds nobody: no pass limit or `--first` reservation while it does, so jobs that
+  fit start beside it. Its ticket keeps the error; `heavy queue` shows it under the job, `heavy facts` in its notes
+  and `heavy --self-check` as a problem. Each also names a waiter whose heavy runs another kit than the one
+  installed (a ticket of a kit from before #2886 names no kit: an older one).
 - **A step stops half-way:** a run heavy stopped, or one that failed, only ever raises its step; only a run that
   exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak. When heavy
   stops a command that is still running, it writes the peak before it stops the scope, so a heavy that is killed
