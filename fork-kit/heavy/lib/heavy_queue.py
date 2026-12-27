@@ -640,6 +640,12 @@ def board_read(folder, now, skip_uid=None):
     return sorted(out, key=lambda r: -r['waitedS'])
 
 
+def own_folder(path):
+    """Whether path is a folder of this user that only it can change."""
+    st = os.lstat(path)
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
 def queue_folder(d):
     """The queue folder d (and the one above it), made if missing; refused unless both are this user's own."""
     parent = os.path.dirname(d)
@@ -651,8 +657,7 @@ def queue_folder(d):
             os.mkdir(folder, 0o700)
         except FileExistsError:
             pass
-        st = os.lstat(folder)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        if not own_folder(folder):
             raise Refused(f'{folder}: not a folder of this user that only it can change; not using it')
     return d
 
@@ -1955,6 +1960,24 @@ def live_tickets(d, prune):
         out.append(_parse(name, raw))
     out.sort(key=lambda t: t.seq)
     return out
+
+
+def held_for(queue_dir, scope):
+    """`heavy reservation`: (the live ticket that holds memory for the job in `scope`, or None, and then why). Read only,
+    without the lock. Only an admitted ticket a process still holds, of this version, that names the scope, in a
+    folder only this user can change: anything else is no reservation, never a guess."""
+    try:
+        if not (own_folder(os.path.dirname(queue_dir)) and own_folder(queue_dir)):
+            return None, 'the queue folder is not one that only this user can change'
+        found = live_tickets(queue_dir, prune=False)
+    except FileNotFoundError:
+        return None, 'no queue folder: no queued job runs'
+    except OSError as e:
+        return None, f'the queue cannot be read ({e.strerror})'
+    for t in found:
+        if t.note is None and t.state == 'admitted' and t.data.get('scope') == scope:
+            return t, None
+    return None, '; '.join(['no live ticket names this scope'] + [t.note for t in found if t.note])
 
 
 def _parse(name, raw):

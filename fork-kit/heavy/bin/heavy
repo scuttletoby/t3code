@@ -36,6 +36,8 @@
   heavy capacity --kinds FILE --show [--json] [<kind>...]
                                   each kind's amount and how it was found
   heavy queue [--json]            what the memory queue runs and holds, and the figures behind it
+  heavy reservation [--json]      asked from inside a heavy command: what the queue holds for the job it runs in
+                                  (exit 0 with an answer, also "nothing"; no answer: nothing on stdout; README)
   heavy facts [--kind K [--step S]] [--mb N]
                                   may one more piece of work start? The capacity rule's answer as a free/v1
                                   object with per-kind "fits" (lib/heavy_facts.py; exit 0 free, 75 busy); --step:
@@ -2090,6 +2092,35 @@ def queue_verb(verb, args):
         return 1
 
 
+def reservation_verb(args):
+    """What the job this process runs in holds. Its scope comes from its own cgroup, by the test of a nested run, so
+    the answer is about the job a nested heavy would run in; HEAVY_SCOPE is stale after `systemd-run --scope`."""
+    if args not in ([], ['--json']):
+        print('usage: heavy reservation [--json]', file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config()
+        cgroup = own_cgroup()
+        if not cgroup:
+            raise Refused('cannot read the cgroup of this process')
+        slice_cg = check_slice(tool('systemctl'), cfg['slice'])
+        scope, ticket, why = heavy_scope_of(cgroup, slice_cg), None, 'not inside a heavy job'
+        if scope:
+            hq = queue_module()
+            ticket, why = hq.held_for(hq.Box(cfg['slice'], slice_cg, None, queue_root=queue_root()).queue_dir, scope)
+    except (Refused, OSError, ImportError, SyntaxError, subprocess.SubprocessError) as e:
+        say(f'reservation: {e}')
+        return 1
+    if args:
+        print(json.dumps({'v': 1, 'inHeavy': scope is not None, 'scope': scope, 'kind': ticket and ticket.kind,
+                          'reservedMb': ticket and ticket.mb, 'why': why}, sort_keys=True))
+    elif ticket:
+        print(f'{scope}: {ticket.mb} MB reserved for {ticket.kind}')
+    else:
+        print(f'{scope}: nothing reserved ({why})' if scope else why)
+    return 0
+
+
 def main(argv):
     if argv[:1] == [GUARD_VERB] and len(argv) == 2:
         return guard_main(argv[1:])
@@ -2105,6 +2136,8 @@ def main(argv):
                 'docker-label': mod.label_main}[argv[0]](argv[1:])
     if argv[:1] in (['queue'], ['waits']):
         return queue_verb(argv[0], argv[1:])
+    if argv[:1] == ['reservation']:
+        return reservation_verb(argv[1:])
     if argv[:1] == ['facts']:
         try:
             hf = kit_module('heavy_facts')
