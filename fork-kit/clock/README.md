@@ -123,9 +123,11 @@ powershell -ExecutionPolicy Bypass -File fork-kit\clock\windows\set-w32time.ps1
 ```
 
 It sets w32time to start automatically (no trigger start), peers `time.cloudflare.com,0x9 time.windows.com,0x9`
-(`-Peers` overrides), polls them every 1024 s (`SpecialPollInterval`, the `0x9` flags), forces a sync and prints the
-status and one offset reading. Not elevated, it changes nothing and exits 1. Run it before giving any distro the owner
-role.
+(`-Peers` overrides), polls them every 1024 s (`SpecialPollInterval`, the `0x9` flags), restarts w32time, forces a
+sync and prints the status and one offset reading. It always restarts w32time: a running one may be the one-shot run of
+the `SynchronizeTime` task (`sc start w32time task_started`), which stops by itself after its next sync. It exits 1 if
+w32time does not still run 10 s after the last step. Not elevated, it changes nothing and exits 1. Run it before giving
+any distro the owner role.
 
 ## The state question
 
