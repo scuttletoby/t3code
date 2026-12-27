@@ -1,0 +1,5 @@
+- Change: An update that stops T3 behind the update barrier loses no question, approval or queued wake. An open question or approval no longer keeps the barrier from being paused. A question stays open over the restart and its answer starts one run; an approval is closed as expired and the continued run is told to make the call again, which asks again; an answer given while the barrier was up is passed on to the continued run. Wakes, child results, scheduled runs and messages queued behind such a run stay queued and start by themselves, once each, instead of waiting for a hand release.
+- Why: The owner must be able to update while agents work and wait on them (#886 S12).
+- Setting: none
+- Default: always (only for a run that continues after the update, `continueThreadsAfterServerUpdate`)
+- PR: S12 (this PR)
