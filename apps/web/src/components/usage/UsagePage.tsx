@@ -94,6 +94,8 @@ import { UsageAccessQuestion } from "./UsageAccessDialog";
 import { UsageLimitsSection } from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
+import { fadeOnlyUnanswered } from "../fork/usageUpdating/usageUpdating.logic"; // Fork (usage updating)
+import { UsageUpdatingNote } from "../fork/usageUpdating/UsageUpdatingNote"; // Fork (usage updating)
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
 import { UsageShareBar } from "./UsageShareBar";
 import {
@@ -143,6 +145,8 @@ function usageLoading(
   }
   const state = usageLoadingState(selectedEnvironments, refreshingUsage);
   const providers = new Set([...state.providers].filter((p) => !hiddenProviders.has(p)));
+  const readable = fadeOnlyUnanswered(providers, selectedEnvironments, hiddenProviders); // Fork (usage updating)
+  if (readable !== null) return readable; // Fork (usage updating)
   return {
     partial: state.everyProvider || providers.size > 0,
     everyProvider: state.everyProvider,
@@ -700,6 +704,7 @@ function UsageOverview({
 
   return (
     <div aria-busy={loadingPartial} className="flex flex-col gap-6">
+      <UsageUpdatingNote {...{ selectedEnvironments, hiddenProviders, refreshingUsage }} />
       {sourceMessages.map((message) => (
         <p key={message} className="mb-4 text-sm text-muted-foreground">
           {message}
