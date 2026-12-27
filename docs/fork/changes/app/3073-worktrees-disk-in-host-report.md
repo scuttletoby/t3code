@@ -1,0 +1,5 @@
+- Change: The host report names the disk that really holds the worktrees folder: the one in the `worktreesDirectory` setting when set, else the default folder, also when that disk is a loop-mounted image. Other loop mounts (snap images) stay hidden. A disk that is not mounted, or is mounted or unmounted during the reading, is left out: its parent's free space never stands under its name.
+- Why: The disk that fills up with worktrees was missing from the report, so nothing could watch its free space.
+- Setting: none
+- Default: always
+- PR: [#3073](https://github.com/scuttletoby/t3code/issues/3073)

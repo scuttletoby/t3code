@@ -34,6 +34,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as Config from "../config.ts";
+import * as WorktreesDisk from "../fork/worktreesDisk.ts";
 import { macAgentUsage } from "./Model.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 import { readWindowsFixedDrivesNative, type WindowsFixedDrive } from "./windowsFixedDrives.ts";
@@ -516,6 +517,7 @@ export function parseLinuxMounts(
     if (deepest !== null) t3Keys.add(deepest.key);
   }
 
+  WorktreesDisk.keepLoopMounts(visible, t3Keys);
   const kept = new Map<string, RawLinuxMount>();
   for (const entry of visible) {
     if (!LINUX_STORAGE_FS_TYPES.has(entry.fsType) && !entry.isWslDrive) continue;
@@ -885,9 +887,11 @@ const make = Effect.fn("makeHostResources")(function* () {
   };
 
   const t3DiskDirs = [...new Set([config.baseDir, config.worktreesDir])];
+  const storageDirs = (yield* WorktreesDisk.StorageDirs)(t3DiskDirs);
 
   // The volume under the most pressure decides, so a severe small volume is not hidden by a larger one.
   const diskSpace = Effect.gen(function* () {
+    const t3DiskDirs = yield* storageDirs;
     const previous = (yield* Ref.get(levels)).disk;
     const volumes = yield* Effect.forEach(t3DiskDirs, (dir) => readDiskSpace(dir), {
       concurrency: MAX_IN_FLIGHT_PRIMARY_PROBES,
@@ -928,6 +932,7 @@ const make = Effect.fn("makeHostResources")(function* () {
     );
 
   const discoverSubprocessMounts = Effect.fn("HostResources.discoverMounts")(function* () {
+    const t3DiskDirs = yield* storageDirs;
     const resolvedDirs = yield* Effect.forEach(t3DiskDirs, resolveStorageDir, { concurrency: 1 });
     if (platform === "darwin") {
       const output = yield* spawner
@@ -981,6 +986,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const discoverMounts = Effect.gen(function* () {
     if (platform === "linux") {
       // Read Linux mountinfo fresh so unmounted drives disappear immediately instead of probing their parent.
+      const t3DiskDirs = yield* storageDirs;
       const resolvedDirs = yield* Effect.forEach(t3DiskDirs, resolveStorageDir, { concurrency: 1 });
       return parseLinuxMounts(yield* readFile("/proc/self/mountinfo"), resolvedDirs);
     }
@@ -990,7 +996,12 @@ const make = Effect.fn("makeHostResources")(function* () {
     return yield* Fiber.join(lookup);
   });
 
+  const readMountTable =
+    platform === "linux" ? readFile("/proc/self/mountinfo") : Effect.succeed("");
+
   const sampleDisks = Effect.gen(function* () {
+    const t3DiskDirs = yield* storageDirs;
+    const mountsBefore = yield* readMountTable;
     const previous = (yield* Ref.get(levels)).disk;
     const primaryStats = yield* Effect.forEach(t3DiskDirs, (dir) => readDiskSpace(dir), {
       concurrency: MAX_IN_FLIGHT_PRIMARY_PROBES,
@@ -1022,8 +1033,11 @@ const make = Effect.fn("makeHostResources")(function* () {
         { concurrency: MAX_IN_FLIGHT_OPTIONAL_PROBES, discard: true },
       );
     }).pipe(Effect.timeoutOption(platform === "win32" ? "2 seconds" : "1500 millis"));
+    const mountsAfter = yield* readMountTable;
+    const unchanged = WorktreesDisk.mountsUnchanged(mountsBefore, mountsAfter, unescapeMountField);
     const disks: Array<HostDiskSnapshot> = [];
     for (const entry of mounts) {
+      if (!unchanged(entry.mount)) continue;
       const stats = statsByPath.get(entry.mount) ?? null;
       if (stats === null || stats.total <= 0) continue;
       disks.push({

@@ -564,6 +564,7 @@ describe("host mount parsers", () => {
       "48 1 252:0 / / rw,relatime - ext4 /dev/mapper/ubuntu--vg-root rw",
       "54 48 259:2 / /boot rw,relatime - ext4 /dev/nvme0n1p2 rw",
       "60 48 7:0 / /snap/core/1 ro,nodev - squashfs /dev/loop0 ro",
+      "61 48 7:1 / /mnt/image rw,nodev - ext4 /dev/loop1 rw", // Fork: a loop mount without T3's folders
       "62 48 8:16 / /mnt/readonly ro,relatime - ext4 /dev/sdb1 ro",
       "67 48 252:4 / /work rw,noatime - xfs /dev/mapper/ubuntu--vg-work rw",
       "395 48 252:4 /.t3 /home/theo/.t3 rw,noatime - xfs /dev/mapper/ubuntu--vg-work rw",

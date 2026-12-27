@@ -1,0 +1,18 @@
+{
+  "why": "The host report names the disk that really holds the worktrees folder (#3073): the worktreesDirectory setting when set, else the default folder, also when that disk is a loop mount; other loop mounts stay hidden. The folders are read again for each sample, so a changed setting counts at once, and a disk mounted or unmounted while its free space is read is left out, as the number can be its parent's. The rules are in the fork file fork/worktreesDisk.ts. Drop this seam when upstream's report follows worktreesDirectory and shows a loop mount that holds it.",
+  "added": [
+    "import * as WorktreesDisk from \"../fork/worktreesDisk.ts\";",
+    "WorktreesDisk.keepLoopMounts(visible, t3Keys);",
+    "const storageDirs = (yield* WorktreesDisk.StorageDirs)(t3DiskDirs);",
+    "const t3DiskDirs = yield* storageDirs;",
+    "const t3DiskDirs = yield* storageDirs;",
+    "const t3DiskDirs = yield* storageDirs;",
+    "const readMountTable =",
+    "platform === \"linux\" ? readFile(\"/proc/self/mountinfo\") : Effect.succeed(\"\");",
+    "const t3DiskDirs = yield* storageDirs;",
+    "const mountsBefore = yield* readMountTable;",
+    "const mountsAfter = yield* readMountTable;",
+    "const unchanged = WorktreesDisk.mountsUnchanged(mountsBefore, mountsAfter, unescapeMountField);",
+    "if (!unchanged(entry.mount)) continue;"
+  ]
+}
