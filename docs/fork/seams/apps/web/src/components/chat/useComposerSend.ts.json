@@ -1,0 +1,12 @@
+{
+  "why": "Typed messages steer (#3062): a send records explicitQueue only when the person could steer and chose to wait.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "readonly canSteer: boolean; // Fork (typed steer)",
+      "canSteer, // Fork (typed steer)",
+      "explicitQueue: dispatchMode === \"queue\" && canSteer, // Fork: the person chose to wait"
+    ]
+  }
+}

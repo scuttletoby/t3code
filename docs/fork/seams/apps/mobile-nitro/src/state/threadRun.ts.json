@@ -1,0 +1,11 @@
+{
+  "why": "Typed messages steer (#3062): a typed message is not offered as a steer where the provider would stop its work for it.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { typedWaitsForTurnEnd } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
+      "if (typedWaitsForTurnEnd(workflow)) return false; // Fork (typed steer)"
+    ]
+  }
+}

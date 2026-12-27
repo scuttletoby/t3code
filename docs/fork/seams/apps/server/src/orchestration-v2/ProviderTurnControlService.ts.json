@@ -1,0 +1,11 @@
+{
+  "why": "Typed messages steer (#3062): a steered typed message tells the agent to finish a step that is unsafe to leave half done, then act on it (fork/typedSteer.ts).",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { typedSteerText } from \"../fork/typedSteer.ts\"; // Fork (typed steer)",
+      "...typedSteerText(message), // Fork (typed steer)"
+    ]
+  }
+}
