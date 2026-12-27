@@ -53,6 +53,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { ActionRow, ConfirmRow, Note, TextBlock } from "./controls.tsx";
 import { checkEnvironmentUpdate } from "./environmentUpdate.ts";
+import { runsNewestBuild, showNothingNewer } from "@t3tools/contracts"; // Fork: nothing newer
 
 function failureText(
   result: AtomCommandResult<unknown, unknown>,
@@ -264,6 +265,7 @@ export function ServerUpdateSection(props: {
     setBusy(null);
     if (result._tag === "Success") setCheck({ fromVersion, targetVersion: result.value });
     else setError(failureText(result, mNow));
+    if (runsNewestBuild(config)) setCheck({ fromVersion, targetVersion: null }); // Fork: no offer
   };
 
   const runUpdate = async (targetVersion: string, fromVersion: string) => {
@@ -283,6 +285,7 @@ export function ServerUpdateSection(props: {
     setBusy(null);
     if (result._tag === "Success") setNotice(mNow(msg`Updated to ${{ version: targetVersion }}.`));
     else setError(failureText(result, mNow));
+    if (result._tag === "Success") showNothingNewer(result.value, setNotice, () => setCheck(null)); // Fork
   };
 
   const status = running

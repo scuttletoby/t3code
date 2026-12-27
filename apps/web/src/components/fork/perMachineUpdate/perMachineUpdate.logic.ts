@@ -5,7 +5,7 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this fork add-on is English only; upstream's translation catalogs hold no fork keys. */
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
-import type { DesktopUpdateState, EnvironmentId } from "@t3tools/contracts";
+import { type DesktopUpdateState, type EnvironmentId, runsNewestBuild } from "@t3tools/contracts";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 
@@ -224,6 +224,7 @@ export function resolveRowServerTarget(
   if (isDesktop && isUiHostEnvironment(environment, true)) return null;
   const config = environment.serverConfig;
   if (config === null || !canMaintain) return null;
+  if (runsNewestBuild(config)) return null;
   if (resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null) return null;
   if (managedUpdatesDenial(config.managedPolicy) !== undefined) return null;
 

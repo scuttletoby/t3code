@@ -16,6 +16,7 @@ import type {
   MachineUndrainAnswer,
   NeedsYouStepDoneAnswer,
   NeedsYouSteps,
+  NewestBuildRead,
   PromptIndex,
   PromptMirror,
   RoleQuestionActionAnswer,
@@ -50,6 +51,7 @@ export interface OwnerViewParts {
   readonly machineDrain: Effect.Effect<MachineDrainStatus | "failed">;
   readonly drain: Effect.Effect<MachineDrainAnswer>;
   readonly undrain: Effect.Effect<MachineUndrainAnswer>;
+  readonly newestBuild: Effect.Effect<NewestBuildRead>;
 }
 
 export class OwnerViews extends Context.Service<
@@ -160,6 +162,10 @@ export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnsw
                 status === "failed" ? unavailableRead("failed") : { view: "machineDrain", status },
               ),
             );
+      case "newestBuild":
+        return parts.newestBuild === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(Effect.map(parts.newestBuild, (read) => ({ view: "newestBuild", read })));
     }
   });
 
