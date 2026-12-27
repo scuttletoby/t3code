@@ -461,8 +461,8 @@ For a machine that already runs a boot service, use the [switch and rollback gui
 
 ### Reach a server from other devices
 
-You can pair directly without a T3 Connect account. The fork's Mac build may have no T3 Connect
-sign-in. Keep the host awake and set up your provider on the machine that runs the agents.
+[Pair a phone](#pair-a-phone) or another computer directly. Fork releases ship without T3 Connect
+sign-in or its managed tunnel. Keep the host awake and set up your provider on the machine that runs the agents.
 
 1. On a **trusted private network**, run `./t3 serve --lan` on Linux or `.\t3.exe serve --lan`
    on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
@@ -493,6 +493,32 @@ node apps/server/dist/bin.mjs
 
 A build made this way does not know it is the fork: its `t3 update` and `t3 service install` would
 fetch upstream's releases. Do not use them on it; update it with `git pull` and a rebuild.
+
+### Pair a phone
+
+Use the regular T3 Code app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824)
+or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code).
+There is no fork download for iPhone. The separate [Android build workflow](phone-build.md) is for maintainers.
+
+1. Join the same trusted Wi-Fi as the computer. In the desktop app, turn on **Settings → Sharing & access → Network access**.
+   After the restart, return there, choose **Create link** and select the local network address for the QR code.
+   For a standalone server, use the [network and pairing commands](#reach-a-server-from-other-devices) to show its QR code.
+2. On the phone, tap **Connect locally instead** and allow local network access if asked.
+   Scan the QR code in the app or enter the computer's address and code. Then tap the checkmark.
+   Keep the code private. A loopback address points to the phone itself.
+3. For each additional computer, go to **Settings → Environments → Add environment** on the phone
+   and use a fresh link from that computer. Linking computers for agents does not pair your phone.
+   To revoke access, remove the phone under **Sharing & access** on that computer.
+
+Away from home, join the phone and computer to your own [Tailscale network](../user/remote-access.md#tailscale-https).
+With MagicDNS and HTTPS certificates enabled, turn on **Tailscale HTTPS** under **Sharing & access**
+and choose that address when creating the link.
+On a running standalone server, use `./t3 pair --tailscale` or `.\t3.exe pair --tailscale`.
+This sets up Tailscale Serve, which stays on after pairing. No router port forwarding is needed.
+
+Direct connections, including Tailscale, do not deliver [background push notifications](../user/mobile-notifications.md).
+Those require T3 Connect on both ends. The store apps show the host's threads without the fork's
+custom assistant face, calm view or thread role controls.
 
 ## Other fork pages
 
