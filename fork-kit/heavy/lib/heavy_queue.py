@@ -288,9 +288,14 @@ def settings(machine_path=None, owner_uid=0):
         if section is None:
             return machine_file.fields({}, SETTINGS, f'{path}: heavy.queue')
         section = machine_file.fields(section, SECTION, f'{path}: heavy')
-        return machine_file.fields(section['queue'] or {}, SETTINGS, f'{path}: heavy.queue')
+        cfg = machine_file.fields(section['queue'] or {}, SETTINGS, f'{path}: heavy.queue')
     except machine_file.MachineFileError as e:
         raise Refused(str(e))
+    # #2850: heavy.capacity.mode "real" (checked by heavy_facts.capacity_settings, which every capacity check reads)
+    # also gives back what running jobs no longer grow, here as in the capacity rule; any other mode: as before
+    if isinstance(section['capacity'], dict) and section['capacity'].get('mode') == 'real':
+        cfg['modeReal'] = True
+    return cfg
 
 
 def default_settings():
@@ -363,12 +368,12 @@ def pressure(folder):
 
 
 def meminfo_figures(meminfo):
-    """{'MemAvailable', 'SwapTotal', 'SwapFree'} in bytes; a figure that cannot be read is missing."""
+    """{'MemAvailable', 'SwapTotal', 'SwapFree', 'MemTotal'} in bytes; a figure that cannot be read is missing."""
     out = {}
     try:
         for line in _read(meminfo).splitlines():
             key, _, rest = line.partition(':')
-            if key in ('MemAvailable', 'SwapTotal', 'SwapFree'):
+            if key in ('MemAvailable', 'SwapTotal', 'SwapFree', 'MemTotal'):
                 try:
                     out[key] = int(rest.split()[0]) * 1024
                 except (ValueError, IndexError):
@@ -812,6 +817,7 @@ class Queue:
         self.check_error = None     # #2886: ask_capacity's error instead of an answer
         self.lock_fd = None
         self.sigs = None            # the stop signals, while enter() keeps them blocked
+        self.tight_since = None     # #2850: since when (monotonic) the machine's memory is below its margin (gives_way)
 
     # ----- the folder and its lock -----
 
@@ -1085,13 +1091,51 @@ class Queue:
             outside = self.box.containers_used(t.data.get('scope'))
             if readings is not None:
                 readings.append((t, used, used + outside))
-            owed += max(0, t.mb * MB - used - outside)
+            owed += self.still_owed(t, used, outside)
             used_now += used
             outside_now += outside
         return owed, used_now, outside_now
 
     def owed(self, admitted):
         return self.use_of(admitted)[0]
+
+    def gives_way(self, t):
+        """#2850, mode real (modeReal): whether admitted job t, marked --restartable for a kind in restartableKinds,
+        gives way now because the machine's memory is tight: MemAvailable below the capacity rule's margin (tight_mb)
+        for TIGHT_SECONDS without a break, and t the newest admitted restartable job of this user's queues (every
+        slice; one already ending still counts, so the next one waits for the room that one frees). It then restarts as
+        for --first: requeued, and admitted again once there is room. A job that is not restartable is never stopped
+        here; the margin, the pressure level and earlyoom stay as they are."""
+        if not self.cfg.get('modeReal') or t.data.get('restartable') is not True \
+                or not restartable(self.cfg, t.kind, t.data.get('cmd') or ''):
+            return False
+        mem = meminfo_figures(self.box.meminfo)
+        avail, margin = mem.get('MemAvailable'), tight_mb(mem)
+        if avail is None or margin is None or avail >= margin * MB:
+            self.tight_since = None
+            return False
+        now = self.monotonic()
+        if self.tight_since is None:
+            self.tight_since = now
+        if now - self.tight_since < TIGHT_SECONDS:
+            return False
+        mine = (t.data.get('admittedAt'), os.path.basename(self.box.queue_dir), t.name)
+        rival = [(o.data.get('admittedAt'), name, o.name) for name, o in self.other_slices(own=True)
+                 if o.state == 'admitted' and o.data.get('restartable') is True
+                 and type(o.data.get('admittedAt')) in (int, float)]
+        return type(mine[0]) in (int, float) and all(r <= mine for r in rival)
+
+    def still_owed(self, t, used, outside):
+        """The bytes admitted job t still holds of its reservation: what it has not used yet; in mode real (modeReal,
+        #2850) at most what it can still grow by its measured history (job_owes), as in the capacity rule."""
+        debt = max(0, t.mb * MB - used - outside)
+        if not debt or not self.cfg.get('modeReal'):
+            return debt
+        try:
+            owes = job_owes(self.box.state_dir, t.data, (used + outside) / MB, self.now(), outside == 0)
+        except Exception:       # never a traceback in the queue's own check: the whole debt, as before
+            return debt
+        return debt if owes is None else min(debt, owes * MB)
 
     def priority(self, t):
         """--first, then CI and jobs old enough to compete with it (#2673), then ordinary arrivals.
@@ -2026,6 +2070,127 @@ def step_runs(steps, kind, step):
     if own and step.startswith('file:') and len(own) < SCRIPT_RUNS:
         return None
     return [mb for mb, _ok in own] if any(ok for _mb, ok in own) else None
+
+
+# ---------- giving back (#2850) ----------
+
+GROWTH_MIN_RUNS = 5         # a step or kind needs this many ended runs before its history says what a job still grows
+UNKNOWN_SETTLE_SECONDS = 1200   # a job without such a history holds its whole charge this long, then nothing more:
+                                # 95 % of the measured runs that used 1 GB or more had ended (and so peaked) by then
+_growth_cache = {}
+_declared_cache = {}
+_margin_cache = {}
+
+
+def growth_runs(state_dir):
+    """{kind: [(seconds, MB), ...], (kind, step): [...]}: every run in the measured history (heavy_measure.read_history,
+    lib/heavy_measure.py) that ended by itself (end "exited", any exit code), with the seconds until its peak (peakAtS
+    where the row has it, else the run's whole length: its peak came no later than its end) and the most it needed
+    (needMb, else peakMb). A stopped run is left out: it may have been stopped before its peak. None when the history
+    cannot be read or is not trusted. Kept per process while the files do not change."""
+    try:
+        hm = kit_load.load('heavy_measure', 'lib/heavy_measure.py', __file__)
+        stamp = []
+        for name in (hm.HISTORY, hm.HISTORY + '.1'):
+            try:
+                st = os.stat(os.path.join(state_dir, name))
+                stamp.append((st.st_ino, st.st_size, st.st_mtime_ns))
+            except FileNotFoundError:
+                stamp.append(None)
+        key = (state_dir, tuple(stamp))
+        if key in _growth_cache:
+            return _growth_cache[key]
+        records, _note = hm.read_history(state_dir)
+    except Exception:           # an older or broken measure module: no history, the safe side
+        return None
+    if records is None:
+        return None
+    out = {}
+    for r in records:
+        if r.get('end') != 'exited':
+            continue
+        mb = r.get('needMb') or r.get('peakMb')
+        at = r.get('peakAtS') if type(r.get('peakAtS')) in (int, float) else r.get('seconds')
+        if type(mb) is not int or type(at) not in (int, float) or isinstance(at, bool) or not 0 <= at < 1e9:
+            continue
+        out.setdefault(r['kind'], []).append((at, mb))
+        if isinstance(r.get('step'), str):
+            out.setdefault((r['kind'], r['step']), []).append((at, mb))
+    _growth_cache.clear()
+    _growth_cache[key] = out
+    return out
+
+
+def still_owes(runs, age_s, used_mb, plain=True):
+    """#2850: the MB a running job can still grow by its measured history (growth_runs: its step's runs when it has
+    GROWTH_MIN_RUNS, else its kind's), or None: it owes its whole charge. At age_s seconds after its admission it
+    can still reach the highest peak of the runs whose peak came later than that, x 1.15 rounded up to 128 MB (the
+    margin of every learned charge); less what it uses now. Without such a history, for a job older than every run of
+    it that peaked (it is no longer like them), or for a job whose memory its scope does not show (plain False: a
+    server kind charged by its declared size, or a job with labelled containers): its whole charge until
+    UNKNOWN_SETTLE_SECONDS, then nothing. An age that is not
+    known, or below 0 (a clock set back), is 0. A job that grows after it gave its part back shows that in the
+    machine's available memory at the next look (the margin, the pressure level and restartable jobs: README
+    "Giving back")."""
+    if type(age_s) not in (int, float) or isinstance(age_s, bool) or not age_s > 0:
+        age_s = 0
+    later = [mb for at, mb in runs if at > age_s] if plain and runs and len(runs) >= GROWTH_MIN_RUNS else []
+    if later:
+        return max(0, _learned(max(later)) - max(0, used_mb or 0))
+    return 0 if age_s >= UNKNOWN_SETTLE_SECONDS else None
+
+
+TIGHT_SECONDS = 5           # gives_way: the memory is tight this long without a break (one look is a dip)
+
+
+def tight_mb(mem):
+    """The capacity rule's margin for this machine (meminfo_figures: MemTotal, SwapTotal), the line below which its
+    memory is tight (gives_way); None when the rule or the total cannot be read."""
+    total = mem.get('MemTotal')
+    if not total:
+        return None
+    key = (total // MB, bool(mem.get('SwapTotal')))
+    if key not in _margin_cache:
+        try:
+            cr = kit_load.load('capacity_rule', 'lib/capacity_rule.py', __file__)
+            swap = {'totalMb': mem['SwapTotal'] // MB} if key[1] else None
+            _margin_cache[key] = cr._margin(cr.shipped_rule(), {'totalMb': key[0], 'swap': swap}, True)
+        except Exception:
+            return None
+    return _margin_cache[key]
+
+
+def job_owes(state_dir, ticket, used_mb, now_s, plain=True):
+    """still_owes for an admitted ticket's job (its kind, step and admittedAt), or None (its whole charge). plain False:
+    its memory is not all in its scope (labelled containers). A server kind charged by its declared size (the rule's
+    plusDeclared) is never plain either. A ticket with no admission time (an older kit's) is age 0."""
+    kind, at = ticket.get('kind'), ticket.get('admittedAt')
+    if not isinstance(kind, str):
+        return None
+    age = now_s - at if type(at) in (int, float) else 0
+    return still_owes(history_of(growth_runs(state_dir), kind, ticket.get('step')), age, used_mb,
+                      plain and not declared_kind(kind))
+
+
+def declared_kind(kind):
+    """Whether the capacity rule charges a job of this kind by its declared size (plusDeclared: a server, whose
+    memory is mostly outside its scope); a rule that cannot be read: yes, the safe side."""
+    if kind not in _declared_cache:
+        try:
+            hf = kit_load.load('heavy_facts', 'lib/heavy_facts.py', __file__)
+            rule = hf.cr.shipped_rule()
+            _declared_cache[kind] = rule['kinds'][hf.ticket_kind(rule, kind)].get('plusDeclared') is True
+        except Exception:
+            return True
+    return _declared_cache[kind]
+
+
+def history_of(history, kind, step):
+    """The runs still_owes judges a job by: its step's when the step has GROWTH_MIN_RUNS of them, else its kind's."""
+    if not history:
+        return None
+    own = history.get((kind, step)) if isinstance(step, str) else None
+    return own if own and len(own) >= GROWTH_MIN_RUNS else history.get(kind)
 
 
 def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_percent=LEARN_MAX_PERCENT):

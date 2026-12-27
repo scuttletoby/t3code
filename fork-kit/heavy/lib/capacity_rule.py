@@ -285,10 +285,12 @@ def _read_facts(rule, facts):
     for piece in facts['pieces']:
         rec = piece if isinstance(piece, dict) else {}
         demand = rec.get('demandMb')
+        owes = rec.get('owesMb')
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(demand), 'unread': not (is_num(demand) and 0 <= demand <= total_raw),
                        'declaredMb': rec.get('declaredMb'),
-                       'unlearned': rec.get('unlearned') is True})
+                       'unlearned': rec.get('unlearned') is True,
+                       'owesMb': math.ceil(owes) if is_num(owes) and 0 <= owes <= total_raw else None})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
@@ -405,8 +407,11 @@ def owed_of(rule, live):
     ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start.
     With agentGrowth (#2850: agent_growth_mb) all agents that were read owe the one amount measured for as many agents
     as run, never more than their debts; one not read yet (just started) still owes its whole debt, so starts in a
-    row never share one room."""
+    row never share one room. A job with owesMb (#2850: what its reader measured it can still grow at its age) owes
+    at most that, never more than its debt."""
     debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
+    debts = [debt if p['group'] != 'job' or p.get('owesMb') is None else min(debt, p['owesMb'])
+             for p, debt in zip(live, debts)]
     if rule.get('agentGrowth'):
         amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
         pooled = sum(debt for p, debt in zip(live, debts) if p['group'] == 'agent' and not p['unread'])
@@ -443,7 +448,7 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb'], 'unread': p['unread']})
+                     'demandMb': p['demandMb'], 'unread': p['unread'], 'owesMb': p['owesMb']})
     owed, debts = owed_of(rule, live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)

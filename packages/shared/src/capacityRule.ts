@@ -149,6 +149,11 @@ export interface CapacityPiece {
   readonly unlearned?: boolean;
   /** Seconds it has run (absent: just started, or the age is not known). Not used by the rule. */
   readonly runSeconds?: number;
+  /**
+   * A job's: what its reader measured it can still grow at its age; it owes at most that,
+   * never more than its debt. Absent or not a number from 0 to the machine's total: its whole debt.
+   */
+  readonly owesMb?: number;
 }
 
 /**
@@ -202,6 +207,7 @@ interface Readings extends PressureReadings {
     readonly unread: boolean;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
+    readonly owesMb: number | null;
   }>;
   readonly reservedMb: number;
   /** Reserved and not used, whatever live pieces owe there (the first job's room). */
@@ -230,6 +236,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     const record = isPlainObject(piece) ? piece : {};
     const demand = record.demandMb;
     const measured = isFiniteNumber(demand) && demand >= 0 && demand <= totalMb;
+    const owes = record.owesMb;
     return {
       kind: typeof record.kind === "string" ? record.kind : "",
       // An impossible demand (negative, larger than the machine) is not trusted: it owes in full.
@@ -237,6 +244,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
       unread: !measured,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
+      owesMb: isFiniteNumber(owes) && owes >= 0 && owes <= totalMb ? Math.ceil(owes) : null,
     };
   });
   const reservations: unknown = facts.reservations ?? [];
@@ -492,6 +500,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       cost: pieceCost,
       demandMb: piece.demandMb,
       unread: piece.unread,
+      owesMb: piece.owesMb,
     };
   });
   const { owedMb, debts } = owedOf(rule, live);
@@ -577,12 +586,17 @@ function owedOf(
     readonly cost: Cost;
     readonly demandMb: number;
     readonly unread: boolean;
+    readonly owesMb: number | null;
   }>,
 ): { readonly owedMb: number; readonly debts: ReadonlyArray<number> } {
   const room = rule.growthRoom;
   const agents = live.filter((piece) => piece.group === "agent").length;
   const growths = Math.max(room.keptGrowths, ceilDiv(agents, room.agentsPerKeptGrowth));
-  const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
+  // A job with `owesMb` (measured at its age) owes at most that, never more than its debt.
+  const debts = live.map((piece) => {
+    const debt = Math.max(0, piece.cost.mb - piece.demandMb);
+    return piece.group === "job" && piece.owesMb !== null ? Math.min(debt, piece.owesMb) : debt;
+  });
   if (rule.agentGrowth !== undefined && rule.agentGrowth.length > 0) {
     const pooledMb = sumOf(
       debts.filter((_, index) => live[index]!.group === "agent" && !live[index]!.unread),

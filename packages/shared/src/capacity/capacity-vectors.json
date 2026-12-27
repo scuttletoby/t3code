@@ -182,6 +182,26 @@
   },
   "vectors": [
     {
+      "name": "A job past its measured growth owes only what it can still grow (owesMb)",
+      "why": "#2850: a build charged 4992 that uses 1000, at an age its kind's runs no longer grow at, owes the 300 its reader measured, not 3992. Free 4753; with the 3992 it was 1061 and the 3000 MB test waited.",
+      "facts": "measured-host-now",
+      "patch": {
+        "pieces": [{ "kind": "job-build", "demandMb": 1000, "declaredMb": 4992, "owesMb": 300 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 3000 },
+      "expect": { "admit": true, "reason": "fits", "owedMb": 300, "freeMb": 4753 }
+    },
+    {
+      "name": "owesMb never raises a job's debt",
+      "why": "#2850: a build charged 2048 that uses 1800 owes 248, whatever its reader says it can still grow (900).",
+      "facts": "measured-host-now",
+      "patch": {
+        "pieces": [{ "kind": "job-build", "demandMb": 1800, "declaredMb": 2048, "owesMb": 900 }]
+      },
+      "ask": { "kind": "job-test" },
+      "expect": { "admit": true, "reason": "fits", "owedMb": 248, "freeMb": 4805 }
+    },
+    {
       "name": "One amount: between two measured counts the higher one's holds",
       "why": "Four agents ran too seldom to be measured: they hold what six do, 3400. Free 9000 - 1572 - 3400.",
       "facts": "idle-agents-16gb",

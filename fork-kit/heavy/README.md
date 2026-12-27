@@ -1417,12 +1417,28 @@ them (packages/shared/src/capacity/README.md, "One amount for all agents").
 | --------- | ------------ | ---------------------------------------------------------------------------------- |
 | `reserve` | today's rule | nothing worked out, nothing logged (the default; any other value is `reserve` too) |
 | `shadow`  | today's rule | works out both answers and logs them                                               |
-| `real`    | the new rule | logs both answers; today's rule while there is no amount                           |
+| `real`    | the new rule | logs both answers; today's rule while there is no amount; running jobs give back   |
 
-The setting is read at every check, so the way back is `reserve`: it counts for the next check. T3 takes the rule from
+The setting is read at every check, so the way back is `reserve` (or `shadow`): it counts for the next check. T3 takes the rule from
 the kit's answer (`agentGrowth` in `heavy facts`) within about a minute, and never starts what the kit refuses. The
 slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
 
+- **Giving back (mode `real`, #2850).** A running job no longer holds its whole charge for its whole life, only what it
+  can still grow at its age (the rule's `owesMb`, packages/shared/src/capacity/README.md), in the capacity check and
+  in the queue's own figures alike. The history is `measured.jsonl`: the runs of the job's step once it has 5 that
+  ended by themselves, else those of its kind (stopped runs never count: they may have ended before their peak). At
+  age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
+  row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
+  every learned charge, less what it uses now. A job with fewer runs, one older than every run of it that peaked, a
+  server kind charged by its declared size (its memory is mostly outside its scope) and a job with labelled
+  containers hold their whole charge for 20 minutes, then nothing: 95 % of the measured runs that used 1 GB or more
+  on the always-on host had ended, and so peaked, by then. A job just admitted, or not read yet, holds its whole
+  charge, so starts in a row never share one room. What protects the machine when a job grows after it gave its part
+  back: the margin stays (no start ever takes available memory below it), the pressure level refuses every start once
+  memory runs short, and the newest admitted job marked `--restartable` (a kind in `queue.restartableKinds`) gives way
+  once available memory has stayed under the margin for 5 s (`<unit> giving way to tight memory`): it is requeued as
+  for `--first` and starts again when there is room. One at a time: the next one waits until that one has left. A job
+  that is not restartable is never stopped by this; earlyoom stays the last resort.
 - **The amount** is worked out from `agent-growth.jsonl` at most every 10 minutes (`agent-growth-amount.json`): for each
   number of agents with 2 hours of readings in the last 7 days, the p99 of how much all agents together grew in the
   next 10 minutes. More agents never hold less than fewer. Above the highest measured number it rises in proportion to
