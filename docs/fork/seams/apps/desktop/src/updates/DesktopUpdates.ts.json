@@ -6,8 +6,7 @@
     "added": [
       "import * as ForkUpdatePace from \"./forkUpdatePace.ts\"; // Fork: at most one offer a day",
       "const forkUpdatePace = yield* ForkUpdatePace.make; // Fork: at most one offer a day",
-      "const forkRetry = downloadAvailableUpdate(\"background\"); // Fork: at most one offer a day",
-      "if (yield* forkUpdatePace.holds(yield* Ref.get(updateStateRef), forkRetry)) return;",
+      "if (yield* forkUpdatePace.holds(yield* Ref.get(updateStateRef))) return; // Fork: at most one offer a day",
       "yield* forkUpdatePace.noteOffer(state); // Fork: at most one offer a day"
     ]
   }
