@@ -1,4 +1,4 @@
-- Change: Fork release workflow: builds `v<upstream>.fork.<n>` with the Linux and Windows CLI archives and unsigned desktop apps.
+- Change: Fork releases include Linux and Windows CLI archives and desktop apps for Linux, Windows and Apple silicon. Release notes start with the desktop file choices and a link to the installation guide for that revision.
 - Why: The fork needs its own releases to install and update from.
 - Setting: none
 - Default: runs on every push to `main` (light checks only; a push waits for a running release instead of cancelling it, and only the newest waiting push runs next, #2438), by hand, or via `fork-follow` on upstream catch-up rebases
