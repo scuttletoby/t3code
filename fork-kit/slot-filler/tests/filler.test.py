@@ -743,6 +743,23 @@ class Caps(Base):
             self.assertEqual(sf.Filler(cfg, self.w).run_room('other/repo')[:3], [0, 1, 1])
             self.assertEqual(len(self.w.gh_calls), 2)
 
+    def test_the_run_cap_reads_independent_jobs_together_and_waits_for_both_before_starting(self):
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 2}
+        self.w.runs = [sf.iso(NOW)] * 2
+        self.item('w1')
+        gh = self.w.gh
+        both = threading.Barrier(2)
+
+        def read(args):
+            if '/jobs?' in args[1]:
+                both.wait(timeout=3)   # a serial reader cannot finish the count
+            return gh(args)
+
+        self.w.gh = read
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('started 2 or more hosted jobs' in line for line in self.log_lines()), self.log_lines())
+
     def test_a_bundle_writer_neither_waits_for_nor_reserves_hosted_jobs(self):
         self.busy(0)
         self.item('push', priority=2)
@@ -3810,17 +3827,19 @@ class AddItem(Base):
         fd = os.open(os.path.join(self.state, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        seen = []
+        out, err = io.StringIO(), io.StringIO()
 
-        def end_the_run():
-            seen.append(self.queue_names())
+        def end_the_run(_seconds):
+            self.assertEqual((self.queue_names(), out.getvalue()), ([], ''))
+            self.assertIn('waiting for the filler run that holds the lock', err.getvalue())
+            self.assertIn('not written', err.getvalue())
+            self.assertIn('retry', err.getvalue())
             fcntl.flock(fd, fcntl.LOCK_UN)
-        run = threading.Timer(1.0, end_the_run)
-        run.start()
-        self.addCleanup(run.join)
-        rc, _, err = self.add(self.spec('w1'), say_every_s=0.3)     # #1891: it waits, it never gives the item up
-        self.assertEqual((rc, seen), (0, [[]]))
-        self.assertIn('waiting for the filler run that holds the lock', err)
+
+        with patch.object(sf.time, 'sleep', side_effect=end_the_run) as wait:
+            rc = sf.add(self.cfg, json.dumps(self.spec('w1')), world=self.w, out=out, err=err, as_json=True)
+        wait.assert_called_once()
+        self.assertEqual((rc, json.loads(out.getvalue())['state']), (0, 'queued'))
         self.assertEqual(self.queue_names(), ['w1.json'])
 
     def test_backlog_items_and_ids_shared_with_the_queue(self):
