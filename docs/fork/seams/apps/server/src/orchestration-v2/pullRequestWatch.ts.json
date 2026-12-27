@@ -1,8 +1,0 @@
-{
-  "why": "#2880: Ignore tagged bot reports while advancing the remark watermark. Reuse the watch formatter for the grouped notice.",
-  "added": [
-    "import { isReportOnly } from \"../fork/reportOnly.ts\";",
-    "if (isReportOnly(remark)) return true;",
-    "export { changeLines, WATCHING_CLOSING }; // Fork: reuse the watch formatter for queued notices"
-  ]
-}

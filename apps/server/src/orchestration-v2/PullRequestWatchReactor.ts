@@ -1,4 +1,5 @@
 import { watchSection } from "../fork/busyNotices.ts";
+import { passingReports } from "../fork/reportOnly.ts"; // Fork: marked bot reports wake nobody
 import {
   CommandId,
   isOrchestrationV2WorkActive,
@@ -320,6 +321,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const random = yield* SecureRandom.SecureRandom;
   const bootedAt = yield* Clock.currentTimeMillis;
   const lives = new Map<string, WatchLife>();
+  const evaluatePassingReports = passingReports(evaluatePullRequestWatch);
 
   const lifeOf = (target: WatchTarget): WatchLife => {
     const existing = lives.get(lifeKey(target));
@@ -888,6 +890,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       remarks: fingerprint?.remarks ?? null,
     });
     yield* eachTarget({ ...group, targets }, (target) => {
+      const evaluatePullRequestWatch = evaluatePassingReports; // Fork: upstream's call stays as is
       const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
       if (report.changes.length > 0) {
         const wake = {
