@@ -8,6 +8,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
@@ -36,6 +37,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
 
@@ -1185,6 +1187,9 @@ describe("the slot filler routes in the server's router", () => {
           const replay = yield* server.post(operate, { ...input, lookupOnly: true });
           expect(replay.status).toBe(200);
           expect(JSON.parse(replay.text)).toEqual(expected);
+          store.shell = { activeRunId: null, archived: true };
+          expect(JSON.parse((yield* server.post(operate, input)).text)).toEqual(expected);
+          expect(store.calls).toHaveLength(1);
         }),
       ),
   );
@@ -1665,6 +1670,136 @@ describe("a slot filler start on the real orchestrator", () => {
       mcp,
     );
   });
+
+  const recordTask = Effect.fn("test.recordTask")(function* (
+    id: NodeId,
+    threadId = parentId,
+    origin: "app_owned" | "provider_native" = "app_owned",
+  ) {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const driver = ProviderDriverKind.make("codex");
+    yield* store.apply({
+      id: EventId.make(`event:${id}`),
+      type: "subagent.updated",
+      threadId,
+      nodeId: id,
+      driver,
+      providerInstanceId: instanceId,
+      occurredAt: now,
+      payload: {
+        id,
+        threadId,
+        runId: null,
+        parentNodeId: NodeId.make("node:parent"),
+        origin,
+        createdBy: "agent",
+        driver,
+        providerInstanceId: instanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "Read the brief.",
+        title: null,
+        model: modelSelection.model,
+        status: "cancelled",
+        result: null,
+        startedAt: null,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+  });
+
+  it.effect("replays a cancelled remote start without a receipt despite a damaged sibling", () =>
+    provided(
+      Effect.gen(function* () {
+        yield* idleThread(parentId);
+        const sql = yield* SqlClient.SqlClient;
+        const [local, remote] = FillerDelegate.fillerCommands(parentId, input.requestId);
+        yield* recordTask(remote!.taskId);
+        const broken = NodeId.make("node:broken");
+        yield* recordTask(broken);
+        const sent: Array<OrchestrationV2ServerCommand> = [];
+        const store: Store = { shell: { activeRunId: "run:live" }, dispatched: [], calls: [] };
+        const server = yield* serveReal(sent, fakeMcp(store));
+        const listed = yield* server.get(operate);
+        expect(JSON.parse(listed.text).children).toContainEqual(
+          expect.objectContaining({ taskId: remote!.taskId, live: false }),
+        );
+        yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json = '{}' WHERE subagent_id = ${broken}`;
+        expect((yield* server.get(operate)).status).toBe(503);
+        const starts = yield* Effect.all(
+          [server.post(operate, input), server.post(operate, input)],
+          { concurrency: 2 },
+        );
+        for (const response of starts)
+          expect(JSON.parse(response.text).taskId).toBe(remote!.taskId);
+        expect(store.calls).toEqual([]);
+        expect(sent).toEqual([]);
+        yield* sql`UPDATE orchestration_v2_projection_subagents SET subagent_id = ${local!.taskId} WHERE subagent_id = ${broken}`;
+        const failed = yield* server.post(operate, { ...input, lookupOnly: true });
+        expect(JSON.parse(failed.text).code).toBe("orchestration_error");
+      }).pipe(Effect.provide(Layer.merge(layerReal, SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("fills missing selection fields from just the task returned by the delegate", () =>
+    provided(
+      Effect.gen(function* () {
+        yield* idleThread(parentId);
+        const sql = yield* SqlClient.SqlClient;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const [local, remote] = FillerDelegate.fillerCommands(parentId, input.requestId);
+        const taskId = local!.taskId;
+        const server = yield* serveReal([], {
+          callTool: () =>
+            Effect.gen(function* () {
+              yield* recordTask(taskId);
+              yield* recordTask(remote!.taskId);
+              yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json = '{}' WHERE subagent_id = ${remote!.taskId}`;
+              return new McpSchema.CallToolResult({
+                content: [],
+                structuredContent: { taskId, model: "from-tool" },
+              });
+            }).pipe(
+              Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
+              Effect.orDie,
+            ),
+        });
+        const response = yield* server.post(operate, input);
+        expect(JSON.parse(response.text)).toMatchObject({
+          state: "started",
+          taskId,
+          model: "from-tool",
+          driverKind: "codex",
+        });
+      }).pipe(Effect.provide(Layer.merge(layerReal, SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("only app-owned tasks under this parent count, with local first", () =>
+    provided(
+      Effect.gen(function* () {
+        yield* idleThread(parentId);
+        const other = ThreadId.make("thread:other");
+        yield* idleThread(other);
+        const [local, remote] = FillerDelegate.fillerCommands(parentId, input.requestId);
+        yield* recordTask(local!.taskId, other);
+        yield* recordTask(remote!.taskId, parentId, "provider_native");
+        const server = yield* serveReal([], { callTool: () => Effect.die("unexpected start") });
+        const lookup = () =>
+          server
+            .post(operate, { ...input, lookupOnly: true })
+            .pipe(Effect.map((answer) => JSON.parse(answer.text)));
+        expect((yield* lookup()).code).toBe("not_found");
+        yield* recordTask(remote!.taskId);
+        expect((yield* lookup()).taskId).toBe(remote!.taskId);
+        yield* recordTask(local!.taskId);
+        expect((yield* lookup()).taskId).toBe(local!.taskId);
+      }).pipe(Effect.provide(layerReal)),
+    ),
+  );
 
   it.effect("the child goes under the woken run before its turn starts, then the turn starts", () =>
     provided(

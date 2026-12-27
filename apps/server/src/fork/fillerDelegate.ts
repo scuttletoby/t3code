@@ -9,6 +9,7 @@ import {
   CommandId,
   type EnvironmentId,
   MessageId,
+  NodeId,
   type OrchestrationV2ServerCommand,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpDelegateTaskInput,
@@ -670,6 +671,7 @@ const handleLinks = Effect.fn("FillerDelegate.handleLinks")(function* (
 });
 
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
+const isNodeId = Schema.is(NodeId);
 
 const handleList = Effect.fn("FillerDelegate.handleList")(function* (
   auth: Auth,
@@ -1002,7 +1004,9 @@ const makeWorld = (
   existing: Effect.fn("FillerDelegate.existing")(
     function* (parentThreadId: ThreadId, requestId: string) {
       const commands = fillerCommands(parentThreadId, requestId);
-      const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"], {
+        subagentIds: commands.map(({ taskId }) => taskId),
+      });
       for (const { taskId } of commands) {
         const found = subagents.find((t) => t.id === taskId && t.origin === "app_owned");
         if (found !== undefined) {
@@ -1075,6 +1079,7 @@ const makeWorld = (
       );
     if (
       answer.type !== "started" ||
+      !isNodeId(answer.taskId) ||
       (answer.providerInstanceId !== undefined &&
         answer.driverKind !== undefined &&
         answer.model !== undefined &&
@@ -1084,14 +1089,16 @@ const makeWorld = (
     }
     // Fill any resolved selection fields omitted by delegate_task (e.g. driverKind, or remote task options)
     // from the parent's recorded subagent projection; keep delegate_task's own values when both are present.
-    return yield* threads.getThreadRecords(parent.threadId, ["subagents"]).pipe(
-      Effect.map(({ subagents }): StartAnswer => {
-        const found = subagents.find((t) => t.id === answer.taskId && t.origin === "app_owned");
-        if (found === undefined) return answer;
-        return { ...selectionOfSubagent(found), ...answer };
-      }),
-      Effect.orElseSucceed((): StartAnswer => answer),
-    );
+    return yield* threads
+      .getThreadRecords(parent.threadId, ["subagents"], { subagentIds: [answer.taskId] })
+      .pipe(
+        Effect.map(({ subagents }): StartAnswer => {
+          const found = subagents.find((t) => t.id === answer.taskId && t.origin === "app_owned");
+          if (found === undefined) return answer;
+          return { ...selectionOfSubagent(found), ...answer };
+        }),
+        Effect.orElseSucceed((): StartAnswer => answer),
+      );
   }),
   wake: Effect.fn("FillerDelegate.wake")(
     function* (parent: FillerParent, requestId: string, text: string) {
