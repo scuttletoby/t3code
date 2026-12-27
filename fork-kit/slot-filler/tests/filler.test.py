@@ -5,8 +5,8 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import contextlib, datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
-import unittest, urllib.parse, zlib
+import base64, contextlib, datetime, fcntl, hashlib, importlib.machinery, importlib.util, io, json, os, re, shutil
+import subprocess, sys, tempfile, threading, time, unittest, urllib.parse, zlib
 from unittest.mock import patch
 
 # RedCheck loads a copied filler outside its normal kit directory.
@@ -678,6 +678,17 @@ class Caps(Base):
                 counts = [c for c in self.w.gh_calls if '/actions/runs?' in c[1] and c[1].endswith('&page=1')]
                 self.assertEqual(len(counts), 1)          # one count a pass, only once a writer is ready
                 self.assertTrue(counts[0][1].startswith('repos/example/app/actions/runs?'))
+
+    def test_a_bundle_writer_neither_waits_for_nor_reserves_hosted_jobs(self):
+        self.busy(0)
+        self.item('push', priority=2)
+        self.item('bundle', delivery='bundle')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['bundle'])
+        self.assertNotIn('past', sf.read_json(os.path.join(self.state, 'run-cap.json')))
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 81}
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['bundle', 'push'])
 
     def test_a_10_minute_cap_above_30_holds_writer_starts(self):
         # 30 is GitHub's page size when per_page is not a number: the cap needs the full page of 100 (#1858)
@@ -3277,7 +3288,7 @@ class AddItem(Base):
         return sorted(os.listdir(d)) if os.path.isdir(d) else []
 
     def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
-        it = self.spec('w1', priority=3, readyWhen={'type': 'none'})
+        it = self.spec('w1', priority=3, readyWhen={'type': 'none'}, delivery='bundle')
         rc, out, err = self.add(it)
         self.assertEqual((rc, err), (0, ''))
         self.assertIn('w1: added to the queue', out)
@@ -3312,6 +3323,8 @@ class AddItem(Base):
             (self.spec('u3', fixRed={'pr': 1}), 'unknown field fixRed'),
             (self.spec('e1', effort=''), '"effort" must be a non-empty string'),
             (self.spec('e2', model=5), '"model" must be a string'),
+            (self.spec('d1', delivery='bundel'), '"delivery" must be "push" or "bundle"'),
+            (self.spec('d2', delivery='bundle', needs=['workflowPush']), 'cannot be combined with "workflowPush"'),
             (self.spec('i1', isolation='own'), '"isolation" must be "shared" or "worktree"'),
             (self.spec('p1', important={'kind': 'nice', 'reason': 'it would be nice'}), 'kind nice is not one of'),
             (self.spec('p2', important='red-main'), '"important" must be {"kind"'),
@@ -5897,12 +5910,18 @@ class AnyMachine(Base):
         self.assertEqual(self.inflight(), [])
 
     def test_a_retry_is_never_bigger_than_its_first_try(self):
+        self.check_retry_size(sf.RESULT_RULE + sf.writer_safety('w1'))
+
+    def test_a_bundle_retry_fits_the_server_limit(self):
+        self.check_retry_size(sf.BUNDLE_DELIVERY, delivery='bundle')
+
+    def check_retry_size(self, footer, **fields):
         # The first try made the task and its answer was lost; then a 30k preamble is added and the brief grows.
         # The retry resends the same text, so the server's 120,000 limit (checked before the id) never refuses it.
         self.cfg['machines']['local']['maxAgents'] = 0
         self.server_limit()
-        self.item('w1', machines=['north'])
-        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.item('w1', machines=['north'], **fields)
+        self.brief('w1', 'x' * sf.MAX_INLINE)
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
@@ -5913,7 +5932,8 @@ class AnyMachine(Base):
         sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0], sent[1])
-        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + len(sf.writer_safety('w1')) + 200)
+        self.assertTrue(sent[1].endswith(footer))
+        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + len(footer) + 200)
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.inflight(), [])
@@ -8507,11 +8527,47 @@ class Memory(Base):
         self.item('lens-far', kind='lens', machines=['north'])
         self.run_filler()
         tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')}
+        it = sf.read_json(os.path.join(self.q, 'started', 'w-far.json'))
+        explicit = sf.Filler(self.cfg, self.w).body(dict(it, delivery='push'), 'north', 'req', 'parent')
+        self.assertEqual(explicit['task']['task'], tasks['Task w-far'])
+        self.assertIn(sf.RESULT_RULE, tasks['Task w-far'])
         self.assertIn('Push your branch early and often', tasks['Task w-far'])
         self.assertIn('git push --force-with-lease="refs/heads/recovery/w-far:$old"', tasks['Task w-far'])
         self.assertIn('slot-filler restore w-far', tasks['Task w-far'])
         self.assertNotIn('Push safety', tasks['Task w-here'])        # its disk is this one: nothing is lost
         self.assertNotIn('Push safety', tasks['Task lens-far'])      # a lens pushes nothing
+
+    def test_bundle_delivery_replaces_push_and_pr_instructions_on_either_machine(self):
+        self.item('far', machines=['north'], delivery='bundle')
+        self.item('here', machines=['local'], delivery='bundle')
+        self.run_filler()
+        for title in ('Task here', 'Task far'):
+            prompt = next(b['task']['task'] for b in self.w.api.starts if b['task']['title'] == title)
+            for part in ('Do not push, open a PR or write to GitHub', 'After the first commit', 'larger step',
+                         'git bundle create', 'git bundle verify', 'shasum -a 256', 'base64', '100,000',
+                         't3_thread_send_attachments'):
+                self.assertIn(part, prompt)
+            for part in ('Push safety', 'git push', 'recovery/', 'slot-filler restore', 'five short lines'):
+                self.assertNotIn(part, prompt)
+        self.w.refs = [{'ref': 'refs/heads/recovery/far', 'object': {'sha': HEAD}}]
+        self.run_filler()
+        self.assertFalse(any('matching-refs' in c[1] for c in self.w.gh_calls))
+        self.old_record('other', 60, machine='north')
+        self.run_filler()
+        self.assertTrue(any('matching-refs' in c[1] for c in self.w.gh_calls))
+        self.assertEqual(self.w.api.notified, [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'capabilities.json')))
+
+    def test_only_push_delivery_needs_a_machine_that_can_push_workflows(self):
+        self.w.prs[7] = dict(green(), files=['.github/workflows/ci.yml'])
+        for iid, fields in [('default', {}), ('bundle', {'delivery': 'bundle'})]:
+            self.item(iid, machines=['north'], **fields)
+            self.write(f'briefs/{iid}.md', 'Fix .github/workflows/ci.yml.\n')
+        self.item('by-pr', machines=['north'], delivery='bundle', pr=7)
+        self.item('by-prompt', machines=['north'], delivery='bundle', prompt='.github/workflows/ci.yml')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['bundle', 'by-pr', 'by-prompt'])
+        self.assertTrue(any('waiting default:' in l and 'cannot push workflow files' in l for l in self.log_lines()))
 
     def test_a_child_on_windows_is_told_the_kits_commands_are_not_there(self):
         gone, tests = 'the commands `t3-capacity` and `heavy` do not exist here', 'Run only the tests you touched, one'
@@ -9571,6 +9627,21 @@ class Recovery(unittest.TestCase):
         with patch.dict(os.environ, GIT_ENV):
             return sf.restore(other, 'w-fix-9', out), out.getvalue()
 
+    def test_the_bundle_footer_delivers_the_commits_to_a_second_checkout(self):
+        base = self.git(self.writer, 'rev-parse', 'main')
+        script = sf.BUNDLE_DELIVERY.split('```sh\n')[1].split('```')[0].replace('REPLACE_WITH_SAVED_BASE_SHA', base)
+        r = self.save(f'TMPDIR="{self.tmp}"\nexport TMPDIR\n' + script + 'cat "$file.b64"')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = base64.b64decode(r.stdout.splitlines()[-1], validate=True)
+        self.assertIn(hashlib.sha256(data).hexdigest(), r.stdout)
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        with open(os.path.join(other, 'work.bundle'), 'wb') as f:
+            f.write(data)
+        self.git(other, 'bundle', 'verify', 'work.bundle')
+        self.git(other, 'fetch', './work.bundle', 'HEAD')
+        self.assertEqual(self.git(other, 'rev-parse', 'FETCH_HEAD'), self.head)
+
     def test_a_refused_push_is_saved_as_a_recovery_branch_holding_only_a_valid_bundle(self):
         self.assertNotEqual(self.git(self.writer, 'push', '-q', 'origin', 'fix/ci', check=False).returncode, 0)
         r = self.save()
@@ -9938,6 +10009,20 @@ class FocusAndAreas(Base):
         self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
         self.run_filler()
         self.assertEqual(self.record('next.r2')['issues'], [7, 8])
+
+    def test_a_bundle_pick_leaves_the_pr_to_the_parent_without_marking_issues_left_out(self):
+        self.w.issues = {1: {'labels': ['area:ci']}}
+        self.item('next', folder=os.path.join(self.tmp, 'backlog'), pick='issues', repeat=0, delivery='bundle')
+        self.run_filler()
+        rec = self.record('next.r1')
+        self.assertNotIn('workflowPush', rec.get('needs', []))
+        with open(rec['brief']) as f:
+            self.assertIn('Prepare ONE bundle', f.read())
+        self.w.api.live[0].update(live=False, status='completed')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['next.r1'])
+        self.assertFalse(self.lines('left out #1'))
 
     def test_a_pick_without_an_issue_to_take_starts_nothing_and_says_so(self):
         self.cfg['focus'] = ['ci']
