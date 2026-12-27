@@ -22,7 +22,7 @@
   "announced": {
     "since": "2026-12-27",
     "added": [
-      "Schema.withDecodingDefault(Effect.succeed(\"approval-required\")), // Fork: new installs"
+      "Schema.withDecodingDefault(Effect.succeed(\"approval-required\" as const)), // Fork: new installs"
     ]
   }
 }
