@@ -18,6 +18,7 @@ import { useEnvironments } from "~/state/environments";
 import { peerLinkListsAtom, usePeerLinkHosts } from "~/state/peerLinks";
 
 import { type LastPeerLinks, type PairingView, pairingHosts, pairingWaits } from "./pairing.logic";
+import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 export function usePairingWaits(): PairingView {
   const { environments } = useEnvironments();
@@ -64,12 +65,9 @@ export function NeedsYouPairing({ view }: { readonly view: PairingView }) {
         <h2 className="px-3 text-xs font-medium text-muted-foreground">Pairing that needs you</h2>
       ) : null}
       {view.approvals.map((row) => (
-        <div
-          key={`approval\u0000${row.environmentId}`}
-          className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
-        >
+        <div key={`approval\u0000${row.environmentId}`} className={NEEDS_YOU_ROW}>
           <MonitorSmartphoneIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
             <p className="text-sm">This device waits for approval on {row.machineLabel}</p>
             <p className="text-xs text-muted-foreground">{row.step}</p>
           </div>
@@ -79,13 +77,13 @@ export function NeedsYouPairing({ view }: { readonly view: PairingView }) {
       {view.links.map((row) => (
         <div
           key={`link\u0000${row.hostEnvironmentId}\u0000${row.linkedEnvironmentId}`}
-          className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
+          className={NEEDS_YOU_ROW}
         >
           <LinkIcon
             className={`mt-0.5 size-4 shrink-0 ${row.expiresInDays === null ? "text-destructive" : "text-warning"}`}
             aria-hidden
           />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
             <p className="text-sm">{row.title}</p>
             <p className="text-xs text-muted-foreground">{row.step}</p>
           </div>

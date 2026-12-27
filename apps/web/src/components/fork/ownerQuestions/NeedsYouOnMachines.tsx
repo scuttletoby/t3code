@@ -10,6 +10,7 @@ import { KeyRoundIcon } from "lucide-react";
 import { Button } from "~/components/ui/button";
 
 import type { NeedsYouView } from "./needsYou.logic";
+import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 export function NeedsYouOnMachines({ view }: { readonly view: NeedsYouView }) {
   const navigate = useNavigate();
@@ -20,12 +21,9 @@ export function NeedsYouOnMachines({ view }: { readonly view: NeedsYouView }) {
         <h2 className="px-3 text-xs font-medium text-muted-foreground">Needs you on a machine</h2>
       ) : null}
       {view.signedOut.map((row) => (
-        <div
-          key={`${row.environmentId}\u0000${row.instanceId}`}
-          className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
-        >
+        <div key={`${row.environmentId}\u0000${row.instanceId}`} className={NEEDS_YOU_ROW}>
           <KeyRoundIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
             <p className="text-sm">
               {row.providerName} is signed out on {row.machineLabel}
             </p>
