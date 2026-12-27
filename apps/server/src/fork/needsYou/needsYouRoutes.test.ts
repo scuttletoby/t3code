@@ -11,13 +11,11 @@ import { NEEDS_YOU_STEP_DONE_PATH, NEEDS_YOU_STEPS_PATH } from "@t3tools/contrac
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import {
-  HttpClient,
-  HttpClientRequest,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";

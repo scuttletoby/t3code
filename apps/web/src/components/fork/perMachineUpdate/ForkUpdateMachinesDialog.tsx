@@ -7,7 +7,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { ChevronRightIcon } from "lucide-react";
 import { msg, part, plural, T, useGT, useMessages } from "gt-react";
 import { Fragment, type RefObject, useEffect, useRef, useState } from "react";
@@ -31,7 +31,7 @@ import {
   getProviderUpdateRunOutcome,
   getProviderUpdateRunToastView,
   type ProviderUpdateRun,
-} from "../../ProviderUpdateLaunchNotification.logic";
+} from "@t3tools/client-runtime/provider-update-all";
 import { useProviderUpdates } from "../../ProviderUpdatesAction";
 import {
   canUpdateServer,

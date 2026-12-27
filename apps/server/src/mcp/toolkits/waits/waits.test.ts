@@ -9,8 +9,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
-import { McpSchema, McpServer, Tool } from "effect/ai";
-import { TestClock } from "effect/testing";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
+import * as Tool from "effect/ai/Tool";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
@@ -751,7 +753,7 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
           for (const tool of listed) assert.isFalse(exposure.isListed("session", tool.name));
           const found = yield* exposure.search("session", "wait");
           assert.includeMembers(
-            found.map((tool) => tool.name),
+            found.tools.map((tool) => tool.name),
             ["wait_for", "wait_list", "wait_cancel"],
           );
           for (const tool of listed) assert.isTrue(exposure.isListed("session", tool.name));

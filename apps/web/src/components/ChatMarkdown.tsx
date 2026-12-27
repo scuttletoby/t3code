@@ -1336,11 +1336,12 @@ function useChatMarkdownState(
           markdownFileCopyPaths(fileLinkMeta, await resolveHostPath(), cwd)
         }
         onOpenInPanel={(path, isDirectory) => openFileInPanel(fileLinkMeta, path, isDirectory)}
+        line={fileLinkMeta.line} // Fork
         resolveOpenInDiff={() => resolveOpenInDiff(fileLinkMeta)}
         onOpenFullSize={
           threadRef && panelPath
             ? () => {
-                openFileInPanel(fileLinkMeta, panelPath);
+                openFileInPanel(fileLinkMeta, panelPath, false);
                 useRightPanelStore.getState().setMaximized(threadRef, true);
               }
             : undefined

@@ -9,7 +9,7 @@ import "./assistantLook.css";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadRole } from "@t3tools/client-runtime/state/thread-roles";
 import { useAtomValue } from "@effect/atom-react";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { createContext, use } from "react";
 
 import { useClientSettings } from "../../../hooks/useSettings";

@@ -21,7 +21,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import { McpSchema } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
 
 import { ServerConfig } from "../../config.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";

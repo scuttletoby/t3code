@@ -1,12 +1,12 @@
 import {
   defaultInstanceIdForDriver,
-  isRemovedBuiltInProviderInstance,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
 } from "@t3tools/contracts/providerInstance";
 import {
+  isRemovedBuiltInProviderInstance,
   providerInstanceConfigEnabledFlag,
   resolveProviderInstanceEnabled,
   ServerSettings,

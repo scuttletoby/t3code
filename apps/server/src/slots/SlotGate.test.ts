@@ -24,7 +24,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Scheduler from "effect/Scheduler";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as OrchestratorV2 from "../orchestration-v2/Orchestrator.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";

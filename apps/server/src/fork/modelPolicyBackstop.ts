@@ -214,25 +214,33 @@ export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
 });
 
 /**
- * Upstream's settle after a run (`settleThreadIfUnchanged`) no longer goes through dispatch, where
- * `check` runs: the deferred settle of an agent's own thread is judged here as that settle, then
- * waits for the agent's own background command (ownCommandSettleHold.ts).
+ * Upstream's settle or archive after a run (`closeThreadIfUnchanged`) does not go through dispatch,
+ * where `check` runs: the deferred settle or archive of an agent's own thread is judged here as that
+ * command, then waits for the agent's own background command (ownCommandSettleHold.ts).
  */
 export const settleCheck = (
-  settle: { readonly threadId: ThreadId; readonly expectedLatestRunId: RunId },
+  settle: {
+    readonly action: "settle" | "archive";
+    readonly threadId: ThreadId;
+    readonly expectedLatestRunId: RunId;
+  },
   orchestrator: OrchestratorV2["Service"],
   receipts: Receipts,
   serverSettings: ServerSettings.ServerSettingsService["Service"],
-) =>
-  check(
-    {
-      type: "thread.settle",
-      commandId: CommandId.make(
-        `fork:settle-check:${settle.threadId}:${settle.expectedLatestRunId}`,
-      ),
-      ...settle,
-    },
-    orchestrator,
-    receipts,
-    serverSettings,
-  ).pipe(Effect.andThen(OwnCommandSettleHold.awaitOwnCommand(orchestrator, settle.threadId)));
+) => {
+  const commandId = CommandId.make(
+    `fork:${settle.action}-check:${settle.threadId}:${settle.expectedLatestRunId}`,
+  );
+  const command: OrchestrationV2ServerCommand =
+    settle.action === "settle"
+      ? {
+          type: "thread.settle",
+          commandId,
+          threadId: settle.threadId,
+          expectedLatestRunId: settle.expectedLatestRunId,
+        }
+      : { type: "thread.archive", commandId, threadId: settle.threadId };
+  return check(command, orchestrator, receipts, serverSettings).pipe(
+    Effect.andThen(OwnCommandSettleHold.awaitOwnCommand(orchestrator, settle.threadId)),
+  );
+};

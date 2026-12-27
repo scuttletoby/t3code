@@ -15,7 +15,8 @@ import {
   MCP_T3_TOOL_GROUPS,
   MCP_T3_UNGROUPED_TOOLS,
 } from "@t3tools/contracts/settings";
-import { Tool, Toolkit } from "effect/ai";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
 import { beforeAll, describe, expect, it } from "vite-plus/test";
 
@@ -281,10 +282,7 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
   "t3_theme_set $.sidebarRowLayout":
     "upstream's sidebar row layout (each line's row items), checked and written to that one setting only",
   "t3_thread_configure $.modelSelection.options": MODEL_SELECTION,
-  "t3_thread_import $.modelSelection.instanceId": MODEL_SELECTION,
-  "t3_thread_import $.modelSelection.model": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.options": MODEL_SELECTION,
-  "t3_thread_import $.modelSelection.provider": MODEL_SELECTION,
   "t3_thread_launch $.modelSelection.options": MODEL_SELECTION,
   // Upstream's workflow runs: the run's input and a stored or signalled value stay in the
   // workflow store; workflows only read settings, never write them.

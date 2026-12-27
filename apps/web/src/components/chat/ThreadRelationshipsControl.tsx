@@ -1307,6 +1307,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           }
         >
           <ForkLineagePins.ForkLineagePinnedRows
+            environmentId={props.environmentId}
             pins={forkPins}
             providers={providers}
             providerEntries={providerEntries}

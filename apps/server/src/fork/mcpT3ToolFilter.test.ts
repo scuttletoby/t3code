@@ -3,7 +3,7 @@
  * upstream's settings test service: `tools/list`, `tools/call` (by any name, or in a batch) and
  * `tool_search`, the ways an agent reaches a T3 tool.
  */
-import { NodeHttpServer } from "@effect/platform-node";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -24,7 +24,9 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpBody, HttpClient, HttpRouter } from "effect/http";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpRouter from "effect/http/HttpRouter";
 import { describe } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";

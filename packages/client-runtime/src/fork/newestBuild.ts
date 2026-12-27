@@ -11,7 +11,8 @@ import {
 } from "@t3tools/contracts/rpc";
 import { type ServerConfig } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { createEnvironmentRpcQueryAtomFamily } from "../state/runtime.ts";

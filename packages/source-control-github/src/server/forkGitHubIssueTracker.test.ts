@@ -9,7 +9,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import { DEFAULT_OWNER_QUESTION_RULE, ownerQuestionStatus } from "@t3tools/contracts/settings";
 
@@ -30,6 +31,7 @@ const comment = (id: string, body: string, createdAt: string) => ({
   body,
   createdAt,
   url: `https://github.com/acme/web/issues/7#issuecomment-${id}`,
+  isMinimized: false,
   reactionGroups: [],
 });
 

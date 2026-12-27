@@ -13,7 +13,8 @@ import { type ServerSettingsError } from "@t3tools/contracts/settings";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import { HandoffService, type HandoffRequestAnswer } from "../../../fork/handoff/HandoffService.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";

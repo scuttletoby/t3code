@@ -18,7 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { resolveMirrorVersion, resolveNewestVersion } from "../cli/update.ts";

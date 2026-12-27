@@ -8,7 +8,7 @@ import type {
   MirrorEntry,
   PromptMirror,
 } from "@t3tools/contracts/settings";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 

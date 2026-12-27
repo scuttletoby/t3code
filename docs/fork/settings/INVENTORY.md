@@ -50,6 +50,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.defaultTheme`                       | fleet           | harmless | `t3_theme_set`                      |
 | `server.defaultThemeSetAt`                  | state           | harmless | T3 itself                           |
 | `server.defaultThreadEnvMode`               | fleet           | harmless | `t3_environment_preferences_update` |
+| `server.deleteOldToolCalls`                 | fleet           | risky    | none (#2400)                        |
 | `server.deviceHosts`                        | fleet           | guard    | none (#2400)                        |
 | `server.deviceOnboardingCompleted`          | state           | harmless | T3 itself                           |
 | `server.disabledAgentMcpServers`            | fleet           | harmless | none (#2400)                        |
@@ -83,7 +84,6 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.limitReportOnce`                    | fleet           | harmless | none (#2400)                        |
 | `server.limitResumeChildMaxAge`             | fleet           | harmless | none (#2400)                        |
 | `server.mcpCarriedProfiles`                 | fleet           | guard    | none (#2400)                        |
-| `server.mcpGatewayEnabled`                  | fleet           | risky    | none (#2400)                        |
 | `server.mcpProfile`                         | fleet           | guard    | none (#2400)                        |
 | `server.mcpProfiles`                        | fleet           | guard    | none (#2400)                        |
 | `server.mcpServers`                         | fleet           | risky    | `t3_mcp_server_update`              |
@@ -123,7 +123,6 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.sidebarAutoSettleKeepPullRequests`  | fleet           | harmless | none (#2400)                        |
 | `server.sidebarAutoSettleOnMerge`           | fleet           | harmless | none (#2400)                        |
 | `server.simlockDeviceHosts`                 | fleet           | guard    | none (#2400)                        |
-| `server.simlockDeviceHostsEnabled`          | fleet           | guard    | none (#2400)                        |
 | `server.snoozeLimitedThreads`               | fleet           | harmless | none (#2400)                        |
 | `server.snoozePresets`                      | fleet           | harmless | none (#2400)                        |
 | `server.sourceControlHosts`                 | fleet           | risky    | none (#2400)                        |
@@ -136,6 +135,8 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.speechProjectCustomWords`           | fleet           | harmless | none (#2400)                        |
 | `server.stopFinishedChildren`               | fleet           | harmless | none (#2400)                        |
 | `server.storageCleanup`                     | fleet           | risky    | none (#2400)                        |
+| `server.telemetryTier`                      | machine-name    | guard    | none (#2400)                        |
+| `server.telemetryTierUpdatedAt`             | state           | harmless | T3 itself                           |
 | `server.textGenerationModelSelection`       | fleet           | harmless | none (#2400)                        |
 | `server.textGenerators`                     | fleet           | risky    | none (#2400)                        |
 | `server.threadGroupsEnabled`                | fleet           | harmless | none (#2400)                        |
@@ -240,6 +241,8 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.effortDisplay`                    | fleet  | harmless | none (#2400)   |
 | `client.environmentIdentificationMode`    | fleet  | harmless | none (#2400)   |
 | `client.favorites`                        | state  | harmless | T3 itself      |
+| `client.fileLinkOpenTarget`               | fleet  | harmless | none (#2400)   |
+| `client.foldBackgroundUpdates`            | fleet  | harmless | none (#2400)   |
 | `client.followUpBehavior`                 | fleet  | harmless | none (#2400)   |
 | `client.fontFamilyCode`                   | fleet  | harmless | none (#2400)   |
 | `client.fontFamilyComposer`               | fleet  | harmless | none (#2400)   |
@@ -255,6 +258,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.hostRequestNotificationsEnabled`  | fleet  | harmless | none (#2400)   |
 | `client.htmlPreviewWidth`                 | fleet  | harmless | none (#2400)   |
 | `client.inAppNotificationsEnabled`        | fleet  | harmless | none (#2400)   |
+| `client.keepRunningInTray`                | device | harmless | none (#2400)   |
 | `client.labsWarningAccepted`              | state  | harmless | T3 itself      |
 | `client.language`                         | fleet  | harmless | none (#2400)   |
 | `client.loadBalancingEnabled`             | fleet  | harmless | none (#2400)   |
@@ -302,6 +306,8 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.speechSilenceFiltering`           | fleet  | harmless | none (#2400)   |
 | `client.speechStreaming`                  | fleet  | harmless | none (#2400)   |
 | `client.speechTranslateToEnglish`         | fleet  | harmless | none (#2400)   |
+| `client.telemetryTier`                    | device | guard    | none (#2400)   |
+| `client.telemetryTierUpdatedAt`           | state  | harmless | T3 itself      |
 | `client.threadDetailsItems`               | fleet  | harmless | none (#2400)   |
 | `client.threadDetailsOrder`               | fleet  | harmless | none (#2400)   |
 | `client.threadDetailsUsageEnabled`        | fleet  | harmless | none (#2400)   |

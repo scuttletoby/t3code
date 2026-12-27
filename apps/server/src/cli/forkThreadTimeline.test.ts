@@ -29,7 +29,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
-import { Command } from "effect/cli";
+import * as Command from "effect/cli/Command";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { SessionStore } from "../auth/SessionStore.ts";

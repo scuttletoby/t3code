@@ -6,10 +6,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import type { Tool } from "effect/ai";
+import type * as Tool from "effect/ai/Tool";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { McpServer } from "effect/ai";
+import * as McpServer from "effect/ai/McpServer";
 
 import { bytesInRuntime } from "../fork/forkAgentWorkflowBudget.ts";
 import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";

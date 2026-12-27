@@ -4,7 +4,7 @@
 // The server read, the task's thread, the machine names and upstream's two cards are stubbed.
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { MirrorEntry, PromptMirror } from "@t3tools/contracts/settings";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

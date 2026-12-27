@@ -64,6 +64,8 @@ vi.mock(import("../../../state/entities"), () => ({
   useHiddenThreadKeys: (() => new Set()) as never,
   useAnyEnvironmentHiding: (() => false) as never,
   useThreadHasSubagents: (() => false) as never,
+  // The family read is settled: a remote child is still no local agent without a thread.
+  useSubagentChildShellsComplete: (() => true) as never,
 }));
 vi.mock(import("../../../state/environments"), () => ({
   useEnvironments: (() => []) as never,

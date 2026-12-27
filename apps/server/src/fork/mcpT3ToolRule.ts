@@ -16,8 +16,9 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as McpSchema from "effect/ai/McpSchema";
 // oxlint-disable-next-line t3code/no-raw-mcp-registration -- A visibility rule registers no tool: it only narrows what McpHttpServer registered.
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpServer from "effect/ai/McpServer";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ServerSettingsService from "../serverSettings.ts";

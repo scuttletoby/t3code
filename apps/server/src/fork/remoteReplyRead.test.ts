@@ -15,7 +15,7 @@ import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -134,11 +134,23 @@ const unreadableAnswer = {
   items: olderAnswer.items.map(({ textTruncated: _truncated, ...item }) => item),
 };
 
+/** What a version from before newest-first reads answers to `beforePosition`. */
+const refusesBeforePosition = new OrchestratorMcpFailure({
+  code: "invalid_request",
+  message:
+    "Invalid parameters for tool 't3_thread_read': Unknown argument \"beforePosition\". Accepted arguments: threadId, afterPosition.",
+});
+
 /**
- * An older version's thread of 250 items, read over pages: its first page (after position 0) has
- * no reply, and its last page (after position 199) has it. Any other page is not expected.
+ * An older version's thread of 250 items, read over pages: it refuses a newest-first read, its
+ * first page (after position 0) has no reply, and its last page (after position 199) has it. Any
+ * other page is not expected.
  */
-const olderPagedAnswer = (input: { readonly afterPosition?: number }) => {
+const olderPagedAnswer = (input: {
+  readonly afterPosition?: number;
+  readonly beforePosition?: number;
+}) => {
+  if (input.beforePosition !== undefined) return refusesBeforePosition;
   const thread = { ...olderAnswer.thread, itemCount: 250 };
   // Upstream's scan starts after position 0, the thread's first message, which older peers need.
   if (input.afterPosition === 0) {
@@ -175,6 +187,12 @@ const followTask = (answer: unknown, options: { readonly betaOff?: boolean } = {
     const reads: Array<"read" | "reply-read"> = [];
     const answerTo = (input: { readonly afterPosition?: number }) =>
       typeof answer === "function" ? (answer as typeof olderPagedAnswer)(input) : answer;
+    const decodeOrRefuse = (success: Schema.Top, input: never) => {
+      const answered = answerTo(input);
+      return answered === refusesBeforePosition
+        ? Effect.fail(refusesBeforePosition)
+        : decodeAnswer(success, answered);
+    };
     const completed = yield* Deferred.make<{ readonly status: string; readonly result: string }>();
     const task = {
       id: taskId,
@@ -196,7 +214,7 @@ const followTask = (answer: unknown, options: { readonly betaOff?: boolean } = {
         Effect.succeed({ threadId: childThreadId, runId, status: "completed", timedOut: false }),
       readThread: ((_scope: unknown, _environmentId: unknown, input: never) =>
         Effect.sync(() => reads.push("read")).pipe(
-          Effect.andThen(decodeAnswer(OrchestratorMcpThreadReadResult, answerTo(input))),
+          Effect.andThen(decodeOrRefuse(OrchestratorMcpThreadReadResult, input)),
         )) as never,
       call: ((
         _scope: unknown,
@@ -207,7 +225,7 @@ const followTask = (answer: unknown, options: { readonly betaOff?: boolean } = {
         if (tool.name !== "t3_thread_read") return Effect.die(`unexpected call ${tool.name}`);
         if (options.betaOff) return Effect.fail(PeerForwarding.linkedEnvironmentsOff);
         return Effect.sync(() => reads.push("reply-read")).pipe(
-          Effect.andThen(decodeAnswer(tool.successSchema, answerTo(input))),
+          Effect.andThen(decodeOrRefuse(tool.successSchema, input)),
         );
       }) as never,
     });
@@ -304,8 +322,9 @@ it.effect("an older version's reply on its last page is read by the tail probe",
     Effect.gen(function* () {
       const { completion, reads } = yield* followTask(olderPagedAnswer);
       assert.deepStrictEqual(completion, { status: "completed", result: reply });
-      // The first page and the tail page, each read again without the thread's other details.
-      assert.deepStrictEqual(reads, ["read", "reply-read", "read", "reply-read"]);
+      // The refused newest-first read, then the first page and the tail page, each read again
+      // without the thread's other details.
+      assert.deepStrictEqual(reads, ["read", "read", "reply-read", "read", "reply-read"]);
     }),
   ),
 );

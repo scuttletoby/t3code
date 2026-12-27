@@ -37,6 +37,7 @@ import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import * as AgentPullRequestEnds from "../orchestration-v2/AgentPullRequestEnds.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -578,6 +579,7 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
           Layer.mergeAll(
             NodeServices.layer,
             NodeCrypto.layer,
+            AgentPullRequestEnds.layer, // upstream's reactor reads agents' PR ends
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
               withSharedProjectReads: (effect) => effect,
@@ -614,6 +616,7 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
         const host = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
+          AgentPullRequestEnds.layer, // upstream's reactor reads agents' PR ends
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
             withSharedProjectReads: (effect) => effect,
@@ -658,6 +661,7 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
           Layer.mergeAll(
             NodeServices.layer,
             NodeCrypto.layer,
+            AgentPullRequestEnds.layer, // upstream's reactor reads agents' PR ends
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
               withSharedProjectReads: (effect) => effect,

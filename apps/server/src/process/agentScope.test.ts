@@ -562,8 +562,6 @@ describe("AgentScope service", () => {
           [`${account}/memory.high`]: `${6.5 * GiB}\n`,
           [`${account}/memory.max`]: `${7 * GiB}\n`,
           [`${account}/user@1.service/app.slice/memory.high`]: "max\n",
-          // A folder where a file should be reads as unreadable: no limit, as without cgroup v2.
-          [`${account}/user@1.service/app.slice/memory.max/x`]: "",
         },
       },
     );

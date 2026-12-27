@@ -275,10 +275,10 @@ const settleOwnThreadMidTurn = (scope: McpInvocationContext.McpInvocationScope) 
             return { sequence: 2, storedEvents: [] } as never;
           }),
         // Upstream's settle after a run goes here, not through dispatch.
-        settleThreadIfUnchanged: () =>
+        closeThreadIfUnchanged: () =>
           Effect.sync(() => {
             Deferred.doneUnsafe(ended, Effect.succeed("dispatched"));
-            return "settled" as const;
+            return "applied" as const;
           }),
       }),
     ),
@@ -299,7 +299,8 @@ const settleOwnThreadMidTurn = (scope: McpInvocationContext.McpInvocationScope) 
   return Effect.gen(function* () {
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const answer = yield* threads
-      .settleThread({
+      .closeThread({
+        action: "settle",
         commandId: CommandId.make("command:own-settle"),
         threadId: ORCH,
         byOwnAgent: true,
@@ -617,7 +618,8 @@ describe("a settle no person sent, while the agent's own command runs (#2824)", 
           eventType: "thread.settled",
         })
         .pipe(Stream.runHead, Effect.as("settled" as const), Effect.forkChild);
-      const answer = yield* threads.settleThread({
+      const answer = yield* threads.closeThread({
+        action: "settle",
         commandId: CommandId.make("command:hold:own"),
         threadId: own.threadId,
         byOwnAgent: true,

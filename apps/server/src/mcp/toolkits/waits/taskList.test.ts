@@ -15,8 +15,9 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import { McpSchema, McpServer } from "effect/ai";
-import { TestClock } from "effect/testing";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
+import * as TestClock from "effect/testing/TestClock";
 
 import { delegatedTask, PARENT } from "../../../fork/delegatedResults/delegatedResults.testkit.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";

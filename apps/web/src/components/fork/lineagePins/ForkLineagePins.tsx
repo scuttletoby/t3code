@@ -47,6 +47,7 @@ const isoOrNull = (value: DateTime.Utc | null | undefined) =>
   value == null ? null : DateTime.formatIso(value);
 
 export function ForkLineagePinnedRows(props: {
+  readonly environmentId: EnvironmentId;
   readonly pins: ReadonlyArray<LineagePin<PinnedShell>>;
   readonly providers: ReadonlyArray<ServerProvider> | undefined;
   readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
@@ -98,7 +99,7 @@ export function ForkLineagePinnedRows(props: {
                   {status === null ? (
                     threadRelationshipStatusLabel("idle", m)
                   ) : (
-                    <AgentElapsed agent={run} compact />
+                    <AgentElapsed environmentId={props.environmentId} agent={run} compact />
                   )}
                 </span>
               </TooltipTrigger>

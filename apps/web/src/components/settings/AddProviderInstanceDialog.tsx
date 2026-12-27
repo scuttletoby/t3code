@@ -642,7 +642,7 @@ export function AddProviderInstanceDialog({
                   />
                 ) : null}
                 <MultipleAccountsNote environmentId={environmentId} driver={driver} />
-                <CodexHomeWarning {...{ environmentId, driver, configDraft: draft.config }} />
+                <CodexHomeWarning {...{ environmentId, driver, configDraft: draft.config ?? {} }} />
 
                 {usesChatGpt ? null : (
                   <>

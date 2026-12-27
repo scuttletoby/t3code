@@ -738,6 +738,7 @@ const make = Effect.gen(function* () {
     runId: RunId | null,
     failed: boolean,
   ) {
+    const forwarding = replyForwarding; // Fork: a reply there on another version is still read.
     let reply: OrchestratorMcpThreadTimelineItem | undefined;
     let error: OrchestratorMcpThreadTimelineItem | undefined;
     let run: OrchestratorMcpThreadRun | undefined;
@@ -878,6 +879,7 @@ const make = Effect.gen(function* () {
     failed = false,
     probeSuccess = true,
   ) {
+    const forwarding = replyForwarding; // Fork: a reply there on another version is still read.
     const newestFirst = yield* findNewestFirst(scope, remote, runId, failed).pipe(
       Effect.catchIf(PeerForwarding.refusesBeforePosition, () => Effect.undefined),
     );

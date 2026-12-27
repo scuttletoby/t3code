@@ -2,7 +2,7 @@
 // feed has already drawn (the look is part of the list's extraData), not only the rows drawn later;
 // a visual in the assistant's column is drawn and sized at the column's width.
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
-import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, MessageId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
 import { act, createElement, Fragment, useEffect, useMemo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -414,8 +414,11 @@ vi.mock("../../features/threads/ZoomableImagePressable", async () => {
 // still here so the list's extraData changes only when one of its inputs does.
 const stable = vi.hoisted(() => ({
   reviewCommentColors: {},
-  gt: (text: string, options?: Record<string, unknown>) =>
-    text.replace(/\{(\w+)\}/g, (_match, key: string) => String(options?.[key] ?? "")),
+  // A message with its values, or anything else gt is called with (a tag), read as text.
+  gt: (text: unknown, options?: Record<string, unknown>) =>
+    typeof text === "string"
+      ? text.replace(/\{(\w+)\}/g, (_match, key: string) => String(options?.[key] ?? ""))
+      : String(text),
 }));
 vi.mock("../../features/review/ReviewCommentCard", () => ({
   useReviewCommentColors: () => stable.reviewCommentColors,
@@ -520,6 +523,7 @@ describe("assistant look on rows already drawn", () => {
 
   const visual: ThreadFeedEntry = {
     type: "html-render",
+    itemId: TurnItemId.make("visual-1"),
     id: "visual-1",
     createdAt: timestamp,
     runId: null,

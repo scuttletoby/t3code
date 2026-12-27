@@ -43,6 +43,7 @@ import * as BackgroundCompactionService from "../orchestration-v2/BackgroundComp
 import * as IdleCompactionService from "../orchestration-v2/IdleCompactionService.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import {
@@ -1139,6 +1140,10 @@ const compaction = (
           BackgroundCompactionService.layer,
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             findSettled: () => Effect.succeed(null),
+          }),
+          // Upstream asks a live session whether it owes a background wake: none is live here.
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            get: () => Effect.succeedNone,
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThread: () => Effect.sync(() => thread.data.thread),

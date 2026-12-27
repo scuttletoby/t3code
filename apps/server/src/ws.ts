@@ -5358,7 +5358,10 @@ export const layer = Layer.unwrap(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
-              Layer.provide(ForkConnectionLayers.layer), // Fork: settings saves, weekly cost
+              // Fork: settings saves, weekly cost; updates go to updateCommand. One step: the pipe takes 20.
+              Layer.provide(
+                ForkConnectionLayers.layer.pipe(Layer.provideMerge(ForkUpdateCommand.layer)),
+              ),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
               // Installs outlive the connection that started them and lock across clients.
               Layer.provide(
@@ -5368,7 +5371,6 @@ export const layer = Layer.unwrap(
                 ),
               ),
               Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
-              Layer.provide(ForkUpdateCommand.layer), // Fork: updates go to updateCommand
               Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
               Layer.provide(Layer.succeed(ServerSelfUpdate.RefusedUpdates, refusedUpdates)),
               // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.

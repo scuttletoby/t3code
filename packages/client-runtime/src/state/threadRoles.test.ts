@@ -1,7 +1,8 @@
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type ThreadRoles, ThreadRolesFromSettingsFile } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentCatalogState } from "./connections.ts";

@@ -74,6 +74,7 @@ const openedEnv = (origin: Origin, environment: NodeJS.ProcessEnv) =>
               callMcpTool: () => Effect.die("unused"),
               listPermissionRules: Effect.die("unused"),
               stopTask: () => Effect.void,
+              hasListeningServer: Effect.succeed(false),
               interrupt: Effect.void,
               close: Queue.shutdown(messages),
             };

@@ -13,7 +13,7 @@ import {
 import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { currentAssistantThreadId } from "@t3tools/contracts/settings";
-import type { Tool } from "effect/ai";
+import type * as Tool from "effect/ai/Tool";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

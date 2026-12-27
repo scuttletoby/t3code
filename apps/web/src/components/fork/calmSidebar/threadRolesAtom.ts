@@ -8,7 +8,7 @@ import {
   createThreadRolesAtom,
 } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { environmentCatalog } from "../../../connection/catalog";
 import { serverEnvironment } from "../../../state/server";

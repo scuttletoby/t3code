@@ -31,7 +31,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
@@ -50,6 +50,8 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as DelegateChecks from "./delegateChecks.ts";
 import {
   OPTION_CASE_PROVIDERS,
@@ -274,6 +276,10 @@ const launch = (tool: Tool, input: Launch) =>
     };
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-delegate-own-options-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+      SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
       NodeCrypto.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         hasReceipt: () => Effect.succeed(input.retryOfAccepted === true),
@@ -536,6 +542,10 @@ describe("a child's own options, remote delegate_task", () => {
       const sent: Array<unknown> = [];
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-delegate-own-options-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -1115,6 +1125,10 @@ describe("delegate_task and create_threads: an option the policy cannot read (#7
       const sent: Array<unknown> = [];
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-delegate-own-options-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({

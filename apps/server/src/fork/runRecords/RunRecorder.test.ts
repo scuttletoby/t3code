@@ -172,6 +172,8 @@ const dependencies = (world: World) =>
       getShell: () => Effect.succeedSome({ title: "t3" } as never),
     }),
     Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+      eventLogId: "test",
+      holdsCursor: () => true,
       latestAgentSequence: () => Effect.sync(() => world.latestSequence),
     }),
   );

@@ -5,7 +5,10 @@
  */
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ServerSettings, ThreadRoles } from "@t3tools/contracts/settings";
-import { Context, Effect, Exit, Option } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 
 /** What the check needs to know about a thread. */
 export interface ThreadRoleTarget {

@@ -3,7 +3,7 @@ import { AssetWorkspaceAssetNotFoundError } from "@t3tools/contracts/assets";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ENVIRONMENT_FILE_LINK_THREAD_ID } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { resolveMarkdownFileLinkMeta } from "../../markdown-links";
@@ -322,7 +322,7 @@ describe("environmentFileLinkProps in a chat", () => {
     const { props, createAssetUrl, chat } = setup("/t3-environment/env-there/srv/app.log:12");
     expect(props.onOpenMedia).toBe(undefined);
     expect(props.panelPath).toBe("/t3-environment/env-there/srv/app.log");
-    props.onOpenInPanel(props.panelPath!, 12);
+    props.onOpenInPanel(props.panelPath!);
     expect(chat.openInPanel).toHaveBeenLastCalledWith(
       "/t3-environment/env-there/srv/app.log",
       12,

@@ -19,7 +19,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";

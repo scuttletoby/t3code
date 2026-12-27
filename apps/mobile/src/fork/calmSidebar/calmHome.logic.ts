@@ -13,16 +13,15 @@ import {
 } from "@t3tools/client-runtime/state/thread-roles";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import type { ReactNode } from "react";
 
 import type { ThreadListShelfSpacerItem } from "../../features/threads/thread-list-shelf-anchor";
 import {
-  isThreadListRowItem,
   threadListRowsAreEqual,
-  type ThreadListRowItem,
   type ThreadListThreadRow,
-} from "../../features/threads/threadList";
+} from "@t3tools/client-runtime/state/thread-list";
+import { isThreadListRowItem, type ThreadListRowItem } from "../../features/threads/threadList";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 
 /** The "Other threads" heading, drawn under the last role row. */

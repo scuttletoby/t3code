@@ -4,7 +4,7 @@
  * file, so only letters, digits, `-` and `_` pass: no `/`, `.`, `..`, space or ref syntax. Ids T3
  * makes are 32 hex digits; the contract still caps the length.
  */
-import { McpSchema } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 

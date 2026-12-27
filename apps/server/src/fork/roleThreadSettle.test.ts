@@ -10,7 +10,8 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { type ThreadRoles } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -74,7 +75,7 @@ const settle = (
     getThreadShell: (id) => Effect.succeed(shellOf(id)),
     getProjectThreadRecords: ({ threadId }) =>
       Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shellOf(threadId))),
-    settleThread: (input) =>
+    closeThread: (input) =>
       Effect.sync(() => {
         settled.push(input.threadId);
         return { settlesWhenTurnEnds: true } as const;

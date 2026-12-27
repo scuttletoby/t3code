@@ -17,7 +17,8 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
 import { createModelSelection } from "@t3tools/shared/model";
-import { Context, Effect } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");

@@ -10,7 +10,8 @@ import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestratio
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import { rolePassCall } from "../../../fork/threadRolePassTool.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";

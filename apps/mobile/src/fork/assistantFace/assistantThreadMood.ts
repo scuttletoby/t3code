@@ -7,7 +7,7 @@ import {
   isWaitingOnPerson,
 } from "@t3tools/client-runtime/state/thread-roles";
 
-import { threadHasUnseenCompletion } from "../../features/threads/threadList";
+import { threadHasUnseenCompletion } from "@t3tools/client-runtime/state/thread-list";
 
 /** Upstream's unread rule for `new`: a run you stopped does not count. */
 export const assistantThreadMood = (thread: EnvironmentThreadShell): AssistantFaceMood =>

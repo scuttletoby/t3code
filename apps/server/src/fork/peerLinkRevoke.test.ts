@@ -3,7 +3,7 @@
  * socket (PeerLinks.testkit.ts); a proxy in front of it plays an older box that answers 401 once
  * for a storage error of its own.
  */
-import { NodeHttpServer } from "@effect/platform-node";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -17,17 +17,16 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Tool, Toolkit } from "effect/ai";
-import {
-  FetchHttpClient,
-  HttpBody,
-  HttpClient,
-  HttpClientRequest,
-  HttpRouter,
-  HttpServer,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
@@ -420,7 +419,10 @@ const serveBoxWithDatabase = Effect.gen(function* () {
   // The linked-thread routes refuse before they read a thread, so they need none.
   const noThreads = Layer.merge(
     Layer.mock(ThreadManagement.ThreadManagementService)({}),
-    Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
+    Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+      eventLogId: "test",
+      holdsCursor: () => true,
+    }),
   );
   yield* HttpRouter.serve(routes, { disableListenLog: true, disableLogger: true }).pipe(
     Layer.provide(Layer.succeedContext(authContext)),

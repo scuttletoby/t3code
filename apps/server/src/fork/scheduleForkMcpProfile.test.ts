@@ -25,7 +25,8 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { type ScheduledTask, ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
 import { HOST_TOOLS_OUTSIDE_INPUT_MAX } from "@t3tools/contracts/settings";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -788,6 +789,12 @@ it.effect(
           Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
           Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
           Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mergeAll(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-schedule-fork-mcp-profile-" }),
+              SqlitePersistence.layerMemory,
+            ).pipe(Layer.provide(NodeServices.layer)),
+          ),
           Layer.provide(
             Layer.mock(ThreadManagement.ThreadManagementService)({
               getThreadShell: (threadId) => {

@@ -56,6 +56,8 @@ interface MarkdownFileLinkProps {
   /** Opens the file in the thread's diff, or null when no turn changed it. */
   resolveOpenInDiff?: (() => (() => void) | null) | undefined;
   onOpenFullSize?: (() => void) | undefined;
+  /** Fork: the link's line, for "Copy full path without line". */
+  line?: number | undefined;
   resolveDragPath: () => Promise<string>;
   resolveCopyPaths: () => Promise<ReturnType<typeof markdownFileCopyPaths>>;
   openInEditorMenuLabel: string;
@@ -88,6 +90,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   onOpenInPanel,
   resolveOpenInDiff,
   onOpenFullSize,
+  line, // Fork
   openInEditorMenuLabel,
   onOpenInBrowser,
   onOpenMedia,
@@ -301,7 +304,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       );
 
       // Fork: the fork's entries.
-      if (clicked === "open-in-panel" && panelPath) return onOpenInPanel(panelPath, line);
+      if (clicked === "open-in-panel" && panelPath) return onOpenInPanel(panelPath, isDirectory);
       if (clicked === "open-full-size") return onOpenFullSize?.();
       if (clicked === "copy-path-only") {
         return handleCopy(() => resolveCopyPaths().then((paths) => paths.pathOnly), "Full path");
@@ -513,6 +516,7 @@ function areMarkdownFileLinkPropsEqual(
     previous.onOpenInPanel === next.onOpenInPanel &&
     previous.resolveOpenInDiff === next.resolveOpenInDiff &&
     previous.onOpenFullSize === next.onOpenFullSize &&
+    previous.line === next.line && // Fork
     previous.onDownload === next.onDownload &&
     previous.openInEditorMenuLabel === next.openInEditorMenuLabel &&
     previous.onOpenInBrowser === next.onOpenInBrowser &&

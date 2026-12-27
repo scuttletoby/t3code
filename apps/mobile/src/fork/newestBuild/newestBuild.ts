@@ -5,7 +5,7 @@
 import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { runsNewestBuild, showNothingNewer as show } from "@t3tools/contracts/rpc";
 import { type ServerSelfUpdateResult } from "@t3tools/contracts/server";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { serverEnvironment } from "../../state/server";
