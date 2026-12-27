@@ -4,7 +4,7 @@ and meets old or empty state.
 
   python3 -I -B fork-kit/gardener/tests/align.test.py
 """
-import base64, contextlib, datetime, fcntl, io, json, os, shutil, subprocess, sys, tarfile, tempfile, unittest
+import base64, contextlib, datetime, fcntl, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -38,12 +38,13 @@ class FakeEnv:
         self.pin = {}                   # repo -> CompletedProcess for project.py pin
         self.pr_state = {}              # url -> state
         self.old_tool = False           # project.py without --service/--json
-        self.boot = {}                  # (kit, sha) -> returncode
+        self.boot = {}                  # (kit, sha) -> installer exit code
         self.selfcheck = {}             # self-check command -> the kit sha it fails at
-        self.libexec = None             # folder of kit folders: a good bootstrap switches current
+        self.libexec = None             # folder of kit folders: a successful install switches current
         self.on_branch = {}             # sha -> compare status against ci-release (else diverged)
         self.no_download = set()        # shas whose archive download fails
-        self.old_boot = set()           # shas whose bootstraps predate --archive
+        self.branch = {'protected': True, 'commit': {'sha': self.tip}}
+        self.api_limit = 1
 
     def ls_remote(self, repo, *refs):
         self.calls.append(('ls-remote', repo))
@@ -92,14 +93,14 @@ class FakeEnv:
         return b'#!/bin/sh\n'
 
     def archive(self, repo, sha, path, mirror):
-        """A release archive holding the two bootstraps, each naming its own path."""
         self.calls.append(('archive', sha))
         if sha in self.no_download:
             raise align.Unreadable(f'git fetch {repo} {sha[:12]}: HTTP 429')
         with tarfile.open(path, 'w:gz') as t:
-            for rel in ('fork-kit/common/bootstrap.sh', 'fork-kit/heavy/bootstrap.sh'):
-                data = f'#!/bin/sh\n# {rel}\n'.encode() + (b'' if sha in self.old_boot else b'  --archive) ;;\n')
-                info = tarfile.TarInfo(f'fork-{sha}/{rel}')
+            for kit in ('gardener', 'heavy', 'cleaner', 'clock', 'gh-apps'):
+                program = 'fork-cleaner' if kit == 'cleaner' else kit
+                info = tarfile.TarInfo(f'fork-{sha}/fork-kit/{kit}/sbin/{program}-install')
+                data = sha.encode()
                 info.size = len(data)
                 t.addfile(info, io.BytesIO(data))
 
@@ -118,23 +119,45 @@ class FakeEnv:
             return self.pin[APP]
         if args[:3] == ['gh', 'pr', 'view']:
             return ok(self.pr_state.get(args[3], 'OPEN') + '\n')
-        if args[0] == 'sh':             # a kit's bootstrap: --kit names it, else the folder of its own script
+        if args[0] == '/usr/bin/curl':
+            assert args[-1] == f'https://api.github.com/repos/{SRC}/branches/ci-release'
+            self.api_limit -= 1
+            if self.api_limit < 0:
+                return ok(code=22, err='HTTP 403')
+            return ok(json.dumps(self.branch))
+        if 'rollback' in args:
+            assert args[3].endswith('/gh-apps-install')
+            self.switch('gh-apps', args[-1])
+            return ok()
+        if 'install' in args:
             sha = args[args.index('--sha') + 1]
-            with open(args[1], encoding='utf-8') as f:
-                own = f.read().split('\n')[1].split('/')[1]
-            kit = args[args.index('--kit') + 1] if '--kit' in args else own
-            if '--archive' in args:     # the run's one download of this release
-                with tarfile.open(args[args.index('--archive') + 1]) as t:
-                    assert t.getnames()[0].startswith(f'fork-{sha}/'), t.getnames()
+            source = args[args.index('--source') + 1]
+            program = os.path.basename(args[3]).removesuffix('-install')
+            kit = 'fork-clock' if program == 'clock' else program
+            assert args[3] == os.path.join(source, 'sbin', program + '-install')
+            with open(args[3]) as f:
+                assert f.read() == sha
             code = self.boot.get((kit, sha), 1)
             if code == 0:
-                link = os.path.join(self.libexec, kit, 'current')
-                os.unlink(link)
-                os.symlink(f'versions/{sha}', link)
+                self.switch(kit, sha)
             return ok(code=code)
         bad = self.selfcheck.get(args[0])
         kit = args[0].removesuffix('-install')
         return ok(code=1 if bad and os.readlink(os.path.join(self.libexec, kit, 'current')).endswith(bad) else 0)
+
+    def switch(self, kit, sha):
+        folder = os.path.join(self.libexec, kit, 'versions', sha)
+        os.makedirs(os.path.join(folder, 'sbin'), exist_ok=True)
+        program = 'clock' if kit == 'fork-clock' else kit
+        rel = f'sbin/{program}-install'
+        with open(os.path.join(folder, rel), 'w') as f:
+            f.write(sha)
+        with open(os.path.join(folder, 'MANIFEST.sha256'), 'w') as f:
+            print(hashlib.sha256(sha.encode()).hexdigest(), rel, sep='  ', file=f)
+        link = os.path.join(self.libexec, kit, 'current')
+        if os.path.islink(link):
+            os.unlink(link)
+        os.symlink(f'versions/{sha}', link)
 
 
 class Base(unittest.TestCase):
@@ -351,16 +374,19 @@ class Kits(Base):
                                           'selfCheck': ['gardener-install', 'self-check']},
                                          {'dir': 'heavy', 'bootstrap': 'fork-kit/heavy/bootstrap.sh',
                                           'selfCheck': ['heavy-install', 'self-check']}]}, 'test')
+        self.addCleanup(os.umask, os.umask(0o022))
         self.env.libexec = self.cfg['libexec']
+        owner = mock.patch.object(align, 'OWNER_UID', os.geteuid())
+        owner.start()
+        self.addCleanup(owner.stop)
         for kit in ('gardener', 'heavy', 'other'):
-            os.makedirs(os.path.join(self.cfg['libexec'], kit))
-            os.symlink(f'versions/{SHA[5]}', os.path.join(self.cfg['libexec'], kit, 'current'))
+            self.env.switch(kit, SHA[5])
 
     def current(self, kit):
         return os.readlink(os.path.join(self.cfg['libexec'], kit, 'current')).split('/')[-1]
 
     def boots(self):
-        return [c for c in self.env.calls if c[0] == 'run' and c[1][0] == 'sh']
+        return [c for c in self.env.calls if c[0] == 'run' and 'install' in c[1]]
 
     def archive(self, sha):
         return os.path.join(os.path.dirname(self.cfg['kitsState']), 'releases', f'{sha}.tar.gz')
@@ -369,32 +395,88 @@ class Kits(Base):
         return [c for c in self.env.calls if c[0] in ('archive', 'raw')]
 
     def test_one_run_downloads_each_release_once_for_every_kit(self):
-        """Four kits on one commit: one download, every bootstrap installs from it; two of them roll back to the
-        release before, downloaded once too (its bootstraps predate --archive: they download it themselves)."""
+        """The fake GitHub refuses a second request. Neither of the two rollbacks needs a download."""
         for kit in ('cleaner', 'clock'):
-            os.makedirs(os.path.join(self.cfg['libexec'], kit))
-            os.symlink(f'versions/{SHA[5]}', os.path.join(self.cfg['libexec'], kit, 'current'))
-            self.cfg['kits'].insert(0, {'dir': kit, 'bootstrap': 'fork-kit/common/bootstrap.sh',
+            self.env.switch('fork-' + kit, SHA[5])
+            self.cfg['kits'].insert(0, {'dir': 'fork-' + kit, 'bootstrap': 'fork-kit/common/bootstrap.sh',
                                         'args': ['--kit', kit, '--timer'], 'selfCheck': []})
-        self.env.boot = {(k, s): 0 for k in ('gardener', 'heavy', 'cleaner', 'clock') for s in (SHA[8], SHA[5])}
-        self.env.boot[('cleaner', SHA[8])] = self.env.boot[('clock', SHA[8])] = 1
-        self.env.old_boot = {SHA[5]}
+        self.env.boot = {(k, s): 0 for k in ('gardener', 'heavy', 'fork-cleaner', 'fork-clock') for s in (SHA[8], SHA[5])}
+        self.env.boot[('fork-cleaner', SHA[8])] = self.env.boot[('fork-clock', SHA[8])] = 1
+        self.env.no_download = {SHA[5]}
         releases = os.path.dirname(self.archive(SHA[8]))
         os.makedirs(releases)
         open(self.archive(SHA[8]), 'wb').close()                 # an empty copy a stopped run left: not used
         s = align.apply_kits(self.cfg, self.env, NOW)
         self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {
-            'gardener': 'installed', 'heavy': 'installed', 'cleaner': 'rolled-back', 'clock': 'rolled-back'})
-        self.assertEqual(self.downloads(), [('archive', SHA[8]), ('archive', SHA[5])])
-        given = [b[1][b[1].index('--sha') + 1] + ' ' + (b[1][b[1].index('--archive') + 1] if '--archive' in b[1]
-                                                        else '-') for b in self.boots()]
-        self.assertEqual(given, [f'{SHA[8]} {self.archive(SHA[8])}', f'{SHA[5]} -'] * 2 +
-                         [f'{SHA[8]} {self.archive(SHA[8])}'] * 2)
-        self.assertFalse(os.path.exists(releases))               # nothing kept after the run
-        self.assertEqual([c[2] for c in self.env.calls if c[0] == 'keep'], [sorted([SHA[8], SHA[5]])])
+            'gardener': 'installed', 'heavy': 'installed', 'fork-cleaner': 'rolled-back', 'fork-clock': 'rolled-back'})
+        self.assertEqual(self.downloads(), [('archive', SHA[8])])
+        self.assertEqual(self.env.api_limit, 0)
+        self.assertFalse(os.path.exists(releases))
+        self.assertEqual([c[2] for c in self.env.calls if c[0] == 'keep'], [[SHA[8]]])
+
+    def test_403_or_unprotected_or_changed_tip_leaves_every_kit_and_the_last_record_alone(self):
+        self.env.api_limit = 0
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        old = {'version': 1, 'kits': {'other': {'result': 'installed'}}}
+        align.write_json(self.cfg['kitsState'], old)
+        for protected, sha, error in ((True, SHA[8], '403'), (False, SHA[8], 'protected'), (True, SHA[7], 'tip')):
+            self.env.branch = {'protected': protected, 'commit': {'sha': sha}}
+            with self.assertRaisesRegex(align.Unreadable, f'{error}.*no kit changed'):
+                align.apply_kits(self.cfg, self.env, NOW)
+            self.assertEqual(align.read_state(self.cfg['kitsState']), old)
+            self.assertEqual(self.current('heavy'), SHA[5])
+            self.assertEqual(self.downloads(), [])
+            self.env.api_limit = 1
+
+    def test_app_token_refusal_precedes_other_kits_and_does_not_block_the_next_round(self):
+        self.env.switch('gh-apps', SHA[5])
+        self.cfg['kits'].append({'dir': 'gh-apps', 'bootstrap': 'fork-kit/gh-apps/bootstrap.sh',
+                                 'args': ['--agent-user', 'agent'], 'selfCheck': ['gh-apps-install', 'self-check']})
+        self.env.boot = {('gh-apps', SHA[8]): 75, ('heavy', SHA[8]): 0, ('gardener', SHA[8]): 0}
+        with self.assertRaisesRegex(align.Unreadable, 'token.*no kit changed'):
+            align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(len(self.boots()), 1)
+        self.env.boot['gh-apps', SHA[8]] = 0
+        self.env.api_limit = 1
+        self.env.selfcheck = {'gh-apps-install': SHA[8]}
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(s['kits']['gh-apps']['result'], 'rolled-back')
+        self.assertEqual(self.current('gh-apps'), SHA[5])
+
+    def test_a_stop_after_switch_keeps_the_old_target_until_the_check_passes(self):
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0, ('gardener', SHA[5]): 0}
+        run = self.env.run
+
+        def stop(args, **kw):
+            if args[0] == 'gardener-install':
+                raise InterruptedError
+            return run(args, **kw)
+
+        with mock.patch.object(self.env, 'run', stop), self.assertRaises(InterruptedError):
+            align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(self.current('gardener'), SHA[8])
+        self.env.api_limit = 1
+        self.env.calls.clear()
+        self.env.selfcheck = {'gardener-install': SHA[8]}
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(s['kits']['heavy']['from'], SHA[5])
+        self.assertEqual(s['kits']['gardener']['result'], 'rolled-back')
+        self.assertEqual(self.current('gardener'), SHA[5])
+        self.assertFalse(any('heavy-install' in c[1][3] for c in self.boots()))
+
+    def test_changed_rollback_copy_is_never_run_as_root(self):
+        self.cfg['kits'] = self.cfg['kits'][:1]
+        with open(os.path.join(self.env.libexec, 'gardener', 'current', 'sbin', 'gardener-install'), 'a') as f:
+            f.write('changed')
+        self.env.boot = {('gardener', SHA[8]): 0, ('gardener', SHA[5]): 0}
+        self.env.selfcheck = {'gardener-install': SHA[8]}
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertIn('modified', s['kits']['gardener']['error'])
+        self.assertEqual(len(self.boots()), 1)
 
     def test_a_failed_download_stops_the_run_and_the_next_run_tries_again(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        self.env.api_limit = 3
         self.env.no_download = {SHA[8]}
         with self.assertRaisesRegex(align.Unreadable, '429'):
             align.apply_kits(self.cfg, self.env, NOW)
@@ -417,7 +499,7 @@ class Kits(Base):
         self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {'gardener': 'installed',
                                                                             'heavy': 'installed'})
         self.assertEqual([c[1][c[1].index('--sha') + 1] for c in self.boots()], [SHA[8], SHA[8]])
-        self.assertNotIn('--kit', self.boots()[0][1])              # heavy first: the kit that runs this code last
+        self.assertTrue(self.boots()[0][1][3].endswith('/heavy-install'))  # gardener last
         self.assertEqual(self.current('gardener'), SHA[8])
         self.env.calls.clear()
         align.apply_kits(self.cfg, self.env, NOW)                   # runs again: nothing to do
@@ -441,16 +523,17 @@ class Kits(Base):
         self.assertIn('align.kit-upgrade-failed', [f['id'] for f in self.findings()])
         self.env.latest, self.env.tip = 9, SHA[9]
         self.env.selfcheck = {}
+        self.env.api_limit = 1
+        self.env.branch['commit']['sha'] = SHA[9]
         self.env.boot[('gardener', SHA[9])] = 0
         s = align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=2))
         self.assertEqual(s['kits']['gardener']['result'], 'installed')
 
     def test_the_release_goes_before_a_kits_own_options(self):
-        self.cfg['kits'][1]['args'] = ['--replace-t3-capacity']   # heavy's bootstrap refuses --sha after its options
+        self.cfg['kits'][1]['args'] = ['--replace-t3-capacity']
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
         align.apply_kits(self.cfg, self.env, NOW)
-        self.assertEqual(self.boots()[0][1][2:], ('--repo', SRC, '--sha', SHA[8], '--archive', self.archive(SHA[8]),
-                                                   '--replace-t3-capacity'))
+        self.assertEqual(self.boots()[0][1][-3:], ('--sha', SHA[8], '--replace-t3-capacity'))
 
     def test_an_unmanaged_kit_behind_says_it_needs_setup_first(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}

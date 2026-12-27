@@ -220,7 +220,7 @@ class Install(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(os.readlink(self.path('/usr/local/libexec/model-guard/current')),
                                  f'/usr/local/libexec/model-guard/versions/{SHA2}')
-                self.assertEqual(self.versions(), [SHA2])
+                self.assertEqual(self.versions(), [SHA1, SHA2])
                 self.assertEqual(self.self_check()[0], 0)
 
     def test_a_second_installer_is_refused_while_one_runs(self):
@@ -298,7 +298,8 @@ class Install(unittest.TestCase):
         self.addCleanup(shutil.rmtree, top, ignore_errors=True)
         src = os.path.join(top, 'fork-kit', 'model-guard')
         shutil.copytree(KIT, src)
-        self.assertEqual(self.m.missing_sources(src), ['common/machine_file.py', 'common/guard_override.py'])
+        self.assertEqual(self.m.missing_sources(src),
+                         ['common/machine_file.py', 'common/guard_override.py', 'common/kit_install.py'])
         before = self.snapshot()
         code, _, err = self.install(source=src)
         self.assertEqual(code, 1, err)
@@ -425,12 +426,15 @@ class Install(unittest.TestCase):
         code, out, err = self.install(sha=SHA2)
         self.assertEqual(code, 0, err)
         self.assertEqual(self.current(), f'/usr/local/libexec/model-guard/versions/{SHA2}')
-        self.assertEqual(self.versions(), [SHA2])
-        self.assertIn(f'removed the old version folder /usr/local/libexec/model-guard/versions/{SHA1}', out)
+        self.assertEqual(self.versions(), [SHA1, SHA2])
+        with open(self.path(self.m.INSTALLED)) as f:
+            self.assertIn(f'# rollback {SHA1}\n', f.readlines())
         self.assertTrue(os.path.isdir(self.path('/elsewhere/keep')))
         self.assertEqual(self.self_check()[0], 0)
-        self.assertEqual(self.install(sha=SHA1)[0], 0)          # back to the first: the same, the other way
-        self.assertEqual(self.versions(), [SHA1])
+        self.assertEqual(self.install(sha=SHA1, source=os.path.join(versions, SHA1))[0], 0)
+        self.assertEqual(self.current(), f'/usr/local/libexec/model-guard/versions/{SHA1}')
+        self.assertEqual(self.install(sha='c' * 40)[0], 0)
+        self.assertEqual(self.versions(), [SHA1, 'c' * 40])
         self.assertEqual(self.self_check()[0], 0)
 
     def test_a_first_install_without_a_valid_policy_writes_nothing(self):
@@ -746,7 +750,7 @@ INSTALLER_MUTATIONS = {
     'a managed folder root does not own is refused': ('                                      or owner_of(real) != ROOT_UID):',
                                                       '                                      or False):',
                                                       'test_managed_settings_folder_that_is_not_ours_is_refused'),
-    'old versions are removed': ("    prune_versions(a.sha)\n    done('prune')", "    done('prune')",
+    'old versions are removed': ("    prune_versions(a.sha, *previous)\n    done('prune')", "    done('prune')",
                                  'test_upgrade_switches_and_removes_old_versions'),
     'a pruned link is not followed': ('        if os.path.islink(path) or not os.path.isdir(path):',
                                       '        if not os.path.isdir(path):',
