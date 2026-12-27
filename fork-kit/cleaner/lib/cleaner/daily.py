@@ -51,6 +51,7 @@ REPORT_FILE = 'report.log'
 # The last whole run, for the gardener's cleaner-daily check (fork-kit/gardener/checks/cleaner-daily): when, its
 # exit code, its last line and what it could not read. Replaced whole by each whole run; never trimmed.
 STATUS_FILE = 'last.json'
+CHECKPOINT_FILE = 'last-checkpoints.json'
 STATUS_VERSION = 1      # `stoppedEarly` ({left, deleted}) is new and only there when it happened: readers of 1 go on
 # The unit's TimeoutStartSec (systemd/fork-cleaner.service; a test holds the two equal), and the time a run may
 # start deletes: half an hour below it, for the delete in progress, the report and the status file.
@@ -289,10 +290,10 @@ def stopped_early(cfg, today):
     return early if isinstance(early, dict) and str(status.get('at', '')).startswith(today + 'T') else None
 
 
-def read_status(cfg):
+def read_status(cfg, name=STATUS_FILE):
     """The status file as a dict; {} when there is none or it cannot be read."""
     try:
-        with open(os.path.join(cfg.daily_dir, STATUS_FILE), encoding='utf-8') as f:
+        with open(os.path.join(cfg.daily_dir, name), encoding='utf-8') as f:
             status = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -309,7 +310,7 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
     "new only". `hourly` (the timer starts it every hour, the low-disk safety net): it runs whole only in run mode
     and with less than lowFreeGB free, or to go on after a run of the same day that stopped early (else it says so
-    and does nothing); finished checkouts go on their events (fork-kit/checkout-cleanup), not here. By hand it
+    and does nothing except for configured checkpoint retention once a day in run mode). By hand it
     always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
     that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
     `budget`: how long it may start deletes (an engine.Budget; RUN_SECONDS from now when not given)."""
@@ -326,6 +327,8 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
         else:
             why = f'{left:.0f} GB free on {cfg.low_free_path}, under {cfg.low_free_gb} GB (lowFreeGB): runs'
         if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):
+            if cfg.daily_mode == 'run' and cfg.checkpoint_repos and read_status(cfg, CHECKPOINT_FILE).get('day') != today:
+                return _daily(cfg, say, facts, run, systemctl, report, at, today, budget, checkpoints_only=True)
             say('fork-cleaner daily: hourly start, the low-disk safety net; '
                 + ('compare mode deletes nothing, so only a start by hand runs it' if cfg.daily_mode != 'run' else
                    f'{left:.0f} GB free on {cfg.low_free_path} is not under {cfg.low_free_gb} GB (lowFreeGB)')
@@ -392,7 +395,7 @@ def _stamp(seconds):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
 
 
-def _daily(cfg, say, facts, run, systemctl, report, at, today, budget):
+def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkpoints_only=False):
     mode = cfg.daily_mode
     if mode == 'run':
         try:
@@ -410,6 +413,18 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget):
     except OSError as ex:
         say(f'fork-cleaner daily: cannot make {cfg.daily_dir} ({ex.strerror}): nothing done')
         return 1
+    if checkpoints_only:
+        say('fork-cleaner daily: checkpoint retention only')
+        code = engine.execute(cfg, facts(cfg), True, say=say, budget=budget, checkpoints_only=True)
+        if code or budget.left:
+            return code or 1
+        # A partial run must not stand in for the whole run in the gardener's status file.
+        try:
+            write_json(cfg.daily_dir, CHECKPOINT_FILE, {'day': today})
+        except OSError as ex:
+            say(f'fork-cleaner daily: could not record checkpoint retention ({ex.strerror})')
+            return 1
+        return 0
     if mode == 'compare' and cfg.old_timers:
         try:
             on = old_timers_on(cfg, run, systemctl)
