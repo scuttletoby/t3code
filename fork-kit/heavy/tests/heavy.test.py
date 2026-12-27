@@ -789,6 +789,46 @@ class Heavy(unittest.TestCase):
         self.assertRegex(outer, r'^heavy-sh-[0-9a-f]{8}\.scope$')
         self.assertEqual((inner, cgroup.rpartition('/')[2]), (outer, outer))
 
+    def reservation(self, *args, before='', env=None):
+        """What `heavy reservation --json` says inside `heavy ARGS sh -c ...`, and the HEAVY_SCOPE it had there."""
+        r = self.heavy(*args, 'sh', '-c', f'echo "$HEAVY_SCOPE"; {before} "$0" reservation --json', HEAVY, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        scope, answer = r.stdout.splitlines()
+        return scope, json.loads(answer)
+
+    def test_a_command_in_a_queued_job_sees_its_reservation(self):
+        for before in ('', f'"{HEAVY}" --kind other --mb 64'):      # asked by a nested heavy's command too
+            with self.subTest(before=before):
+                scope, got = self.reservation('--kind', 'heavy-test', '--mb', '256', before=before)
+                self.assertEqual(got, {'v': 1, 'inHeavy': True, 'scope': scope, 'kind': 'heavy-test',
+                                       'reservedMb': 256, 'why': None})
+
+    def test_a_command_in_a_plain_heavy_job_has_no_reservation(self):
+        scope, got = self.reservation()
+        self.assertTrue(got.pop('why'))
+        self.assertEqual(got, {'v': 1, 'inHeavy': True, 'scope': scope, 'kind': None, 'reservedMb': None})
+
+    def test_a_kept_scope_has_the_reservation_of_its_own_job_only(self):
+        keep = dict(self.env, HEAVY_KEEP='1')
+        scope, got = self.reservation('--kind', 'heavy-test', '--mb', '256', env=keep)
+        self.assertRegex(scope, '^heavy-keep-')
+        self.assertEqual((got['scope'], got['reservedMb']), (scope, 256))
+        # started inside a queued job it has a scope of its own, for which the queue holds nothing
+        scope, got = self.reservation('--kind', 'heavy-test', '--mb', '256',
+                                      before=f'HEAVY_KEEP=1 "{HEAVY}" --kind other --mb 64')
+        self.assertRegex(got['scope'], '^heavy-keep-')
+        self.assertEqual((got['inHeavy'], got['reservedMb']), (True, None))
+
+    def test_a_process_that_left_the_scope_is_not_inside_it(self):
+        scope, got = self.reservation('--kind', 'heavy-test', '--mb', '256',
+                                      before='systemd-run --user --scope --quiet')
+        self.assertRegex(scope, '^heavy-sh-')
+        self.assertEqual((got['inHeavy'], got['scope'], got['reservedMb']), (False, None, None))
+
+    def test_a_reservation_that_cannot_be_told_prints_no_answer(self):
+        r = self.heavy('reservation', '--json', env=dict(self.env, HEAVY_SYSTEMCTL='/bin/false'))
+        self.assertEqual((r.returncode, r.stdout), (1, ''), r.stderr)
+
     def test_nested_command_gets_default_sigpipe_and_sigxfsz(self):
         # the nested heavy execs from Python, which ignores SIGPIPE and SIGXFSZ; SIG_IGN survives exec
         r = self.heavy('sh', '-c', '"$0" sh -c "grep SigIgn /proc/self/status"', HEAVY)

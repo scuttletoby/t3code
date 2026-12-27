@@ -230,6 +230,53 @@ class QueueTests(unittest.TestCase):
             self.hq().close(me)                     # gone before the next look
         return answer
 
+    # ---------- what a job's scope holds (heavy reservation) ----------
+
+    def held(self, scope='heavy-build-1.scope'):
+        t, why = self.hq().held_for(self.host.box.queue_dir, scope)
+        self.assertEqual(t is None, bool(why), why)
+        return t and (t.kind, t.mb)
+
+    def test_only_the_admitted_ticket_of_the_scope_is_its_reservation(self):
+        self.other('build', 2048, state='admitted', scope='heavy-build-1.scope')
+        self.other('test', 512, scope='heavy-test-1.scope')
+        self.assertEqual(self.held(), ('build', 2048))
+        self.assertIsNone(self.held('heavy-test-1.scope'), 'it still waits')
+        self.assertIsNone(self.held('heavy-make-1.scope'), 'another scope')
+
+    def test_an_ended_job_or_a_removed_ticket_is_no_reservation(self):
+        ended = self.other('build', 2048, state='admitted', scope='heavy-build-1.scope')
+        self.hq().close(ended)                      # killed: its file stays until the next look at the queue
+        self.assertEqual(self.host.files(), [ended.name])
+        self.assertIsNone(self.held())
+        gone = self.other('build', 2048, state='admitted', scope='heavy-build-1.scope')
+        self.assertEqual(self.held(), ('build', 2048))
+        os.unlink(os.path.join(self.host.box.queue_dir, gone.name))
+        self.assertIsNone(self.held())
+
+    def test_a_missing_empty_or_unreadable_queue_folder_is_no_reservation_and_is_not_made(self):
+        self.assertIsNone(self.held())
+        self.assertFalse(os.path.exists(self.host.queue_root), 'a look made the queue folder')
+        self.live()
+        self.assertIsNone(self.held(), 'empty')
+        self.other('build', 2048, state='admitted', scope='heavy-build-1.scope')
+        with mock.patch.object(self.hq().os, 'listdir', side_effect=PermissionError(13, 'Permission denied')):
+            self.assertIsNone(self.held())
+
+    def test_a_ticket_of_another_version_is_no_reservation(self):
+        t = self.other('build', 2048, state='admitted', scope='heavy-build-1.scope')
+        t.data['v'] = 0
+        self.q.write(t)
+        self.assertIsNone(self.held())
+        self.assertIn(t.name, self.hq().held_for(self.host.box.queue_dir, 'heavy-build-1.scope')[1])
+
+    def test_a_queue_another_user_owns_or_can_change_is_no_reservation(self):
+        self.other('build', 2048, state='admitted', scope='heavy-build-1.scope')
+        with mock.patch.object(self.hq().os, 'getuid', return_value=os.getuid() + 1):
+            self.assertIsNone(self.held())
+        os.chmod(self.host.box.queue_dir, 0o777)
+        self.assertIsNone(self.held())
+
     # ---------- admission ----------
 
     def test_a_job_that_fits_is_admitted_at_once_and_logged(self):
@@ -3058,8 +3105,10 @@ MUTATIONS = {
     'garbled tickets count': ("return Ticket(name, {'v': None, 'kind': '?', 'mb': DEFAULT_MB, 'state': 'admitted',",
                               "return Ticket(name, {'v': None, 'kind': '?', 'mb': 1, 'state': 'waiting',",
                               'test_a_garbled_or_old_live_ticket_counts_as_admitted_at_3072'),
-    'the queue folder is checked': ('or st.st_mode & 0o022:', 'or False:',
+    'the queue folder is checked': (' and not st.st_mode & 0o022', '',
                                     'test_a_queue_folder_others_can_change_is_refused'),
+    'only the ticket of the scope is its reservation': (" and t.data.get('scope') == scope:", ':',
+                                                       'test_only_the_admitted_ticket_of_the_scope_is_its_reservation'),
     # #866: two plain waiters are admitted one at a time
     'a plain ask is made under the queue lock': ('                    lock.take(max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN))\n',
                                                  '                    pass\n',

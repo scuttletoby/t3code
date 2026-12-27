@@ -28,6 +28,7 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | `heavy docker-label`         | the owner label for a container a test starts (below)                                              |
 | `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--stall`, `--step`) |
 | `heavy queue [--json]`       | what the memory queue runs and holds, its figures, and the capacity rule's answer for a new job    |
+| `heavy reservation [--json]` | from inside a heavy command: what the queue holds for the job it runs in (below, **Nested**)       |
 | `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too); `--shadow`: what `capacity.mode` `real` would do |
 | `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                              |
 | `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)                  |
@@ -132,6 +133,25 @@ limits), or when the slice has neither `MemoryMax` nor `MemoryHigh`.
 **Nested.** `heavy` inside a `heavy` command runs the inner command in the outer scope; the outer heavy cleans it
 up and prints the one line. With `HEAVY_KEEP=1`, the inner one gets a scope of its own (outside the outer one).
 `HEAVY_KEEP` is in the command's environment, so commands it starts that also use heavy keep their leftovers too.
+
+A nested command's own `--kind` and `--mb` are dropped, so a build wrapper may want to know what the outer job holds:
+`heavy reservation --json` prints
+`{"v": 1, "inHeavy": true, "scope": "heavy-sh-1a2b3c4d.scope", "kind": "build", "reservedMb": 2048, "why": null}`.
+
+| Answer                                    | Meaning                                                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| exit 0, `reservedMb` a number             | the outer job is a queued one and holds that much: run at once                                                     |
+| exit 0, `inHeavy` true, `reservedMb` null | it holds nothing (`why` says why): check the capacity once                                                         |
+| exit 0, `inHeavy` false                   | a `heavy` started here is not nested and waits by itself                                                           |
+| any other exit, nothing on stdout         | no answer, which is not "nothing reserved": an older heavy (127 inside a heavy job), or systemd did not answer (1) |
+
+It reads the caller's own cgroup (the test of a nested run), then the queue's live tickets, without the lock. Never
+`HEAVY_SCOPE`, which every heavy job has, queued or not, and which a process that left the scope (`systemd-run
+--scope`) keeps. Only an admitted ticket that names the scope and that a process still holds counts. The job ended,
+its ticket gone or of another version, the queue folder missing, empty, unreadable or not this user's alone:
+`reservedMb` is null. Under `HEAVY_KEEP=1` a queued job's kept scope holds its reservation until its command ends; one
+started inside another heavy job has a scope of its own and holds nothing. A heavy from before #2869, asked outside a
+heavy job, takes the word for a program and may wait for capacity first: ask it under a `timeout`.
 
 **Lock order.** Never wait in heavy (plain or `--kind`) while you hold a lock that a heavy job may wait for. An
 admitted job keeps its reservation and its place under the rule's job ceiling until its command ends, also while
