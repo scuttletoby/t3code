@@ -1,11 +1,7 @@
 {
   "why": "The phone's release check finds nothing for a machine that already runs the newest build there is for its system (fork issue 2828; fork/newestBuild): one import and one return in the check itself, whose answer decides whether upstream's screen shows \"You are up to date\" or the Update row.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { runsNewestBuildNow } from \"../../fork/newestBuild/newestBuild\"; // Fork",
-      "if (runsNewestBuildNow(environmentId)) return { fromVersion, targetVersion: null }; // Fork"
-    ]
-  }
+  "added": [
+    "import { runsNewestBuildNow } from \"../../fork/newestBuild/newestBuild\"; // Fork",
+    "if (runsNewestBuildNow(environmentId)) return { fromVersion, targetVersion: null }; // Fork"
+  ]
 }

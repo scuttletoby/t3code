@@ -5,7 +5,7 @@
  * listed somewhere. Pure: the page passes what the app already holds for each machine.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
+import { type EnvironmentId, runsNewestBuild, type ServerConfig } from "@t3tools/contracts";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 
 import {
@@ -66,7 +66,8 @@ function stepOf(route: ServerUpdateRoute, machine: string, targetVersion: string
 /**
  * A row per connected machine whose server is behind `clientVersion` (upstream's mismatch rule),
  * whose update runs, or whose update failed while the server is not on its version yet. A machine
- * not connected now (its config may be stale) or not read yet lists nothing.
+ * not connected now (its config may be stale) or not read yet lists nothing, nor does one that has
+ * no newer build for its system (issue 2828).
  */
 export function serverUpdatesNeedYou(
   machines: ReadonlyArray<ServerUpdateMachine>,
@@ -99,7 +100,7 @@ export function serverUpdatesNeedYou(
       continue;
     }
     const mismatch = resolveVersionMismatch(serverVersion, clientVersion);
-    if (!mismatch) continue;
+    if (!mismatch || runsNewestBuild(serverConfig)) continue;
     rows.push({
       environmentId: machine.environmentId,
       machineLabel: machine.label,
