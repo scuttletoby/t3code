@@ -82,6 +82,45 @@ describe("fleet usage collector", () => {
     }),
   );
 
+  it.effect("keeps a learned cost across an older reply, but never across plans or accounts", () =>
+    Effect.gen(function* () {
+      const { collector } = yield* world({
+        links: ["b"],
+        ask: (_environmentId, call) => {
+          const shot = snapshot(call === 3 ? "other" : "shared");
+          return Effect.succeed<Answer>({
+            _tag: "answered",
+            snapshot: {
+              ...shot,
+              accounts: [
+                {
+                  ...shot.accounts[0]!,
+                  plan: call === 4 ? "Free" : "Pro",
+                  windows: [
+                    {
+                      id: "5h",
+                      kind: "session",
+                      label: "Session",
+                      usedPercent: call,
+                      ...(call === 1 ? { weeklyCostPercent: 16 } : {}),
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+        },
+      });
+      for (const [index, cost] of [16, 16, undefined, undefined].entries()) {
+        const reply = yield* collector.read;
+        const window = reply.accounts.find((a) => a.key !== "mine")?.windows[0];
+        expect(window?.usedPercent).toBe(index + 1);
+        expect(window?.weeklyCostPercent).toBe(cost);
+        yield* TestClock.adjust(Duration.sum(ROUND_TTL, Duration.seconds(1)));
+      }
+    }),
+  );
+
   it.effect("never asks this server over a link to itself", () =>
     Effect.gen(function* () {
       const { collector, calls } = yield* world({ links: ["here"] });

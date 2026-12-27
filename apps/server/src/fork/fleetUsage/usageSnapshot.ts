@@ -13,7 +13,11 @@ import {
   type ServerProvider,
   type ServerProviderUsageLimits,
 } from "@t3tools/contracts";
-import { providerAccountIdentity, providersWithLimits } from "@t3tools/shared/usageLimits";
+import {
+  providerAccountIdentity,
+  providersWithLimits,
+  withKnownWeeklyCosts,
+} from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -218,11 +222,16 @@ export const readSnapshot = Effect.fn("ForkFleetUsage.readSnapshot")(function* (
     const seen = byKey.get(reading.key);
     const seenTime = seen === undefined ? Number.NaN : Date.parse(seen.checkedAt);
     const nextTime = Date.parse(reading.checkedAt);
-    if (
-      seen === undefined ||
-      (Number.isFinite(nextTime) && (!Number.isFinite(seenTime) || nextTime > seenTime))
-    )
+    if (!seen) {
       byKey.set(reading.key, reading);
+      continue;
+    }
+    const newest =
+      Number.isFinite(nextTime) && (!Number.isFinite(seenTime) || nextTime > seenTime)
+        ? reading
+        : seen;
+    // Providers precede hubs in FLEET_USAGE_SOURCES, regardless of probe time.
+    byKey.set(reading.key, { ...newest, windows: withKnownWeeklyCosts(newest, [seen, reading]) });
   }
   const snapshot: ForkUsageSnapshot = {
     readAt: yield* Clock.currentTimeMillis,

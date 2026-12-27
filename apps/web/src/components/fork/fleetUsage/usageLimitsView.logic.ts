@@ -220,7 +220,6 @@ function memberShares(member: LimitPoolMember, showUsed: boolean) {
   );
   return {
     usable,
-    reported,
     blocked: reported - usable,
     displayed: showUsed ? usageLimitDisplayPercent(reported, true) : usable,
   };
@@ -518,14 +517,7 @@ function memberPlanCapacity(
 export interface BarSlice {
   readonly accountKey: string;
   readonly shorthand: string;
-  readonly accountName: string;
   readonly remainingPercent: number;
-  /** Set when the weekly limit stops this account first. */
-  readonly weeklyCap: {
-    /** The provider's own share left of this window. */
-    readonly reportedPercent: number;
-    readonly weekRemainingPercent: number;
-  } | null;
   readonly displayedPercent: number;
   readonly weightSharePercent: number;
   readonly widthPercent: number;
@@ -560,15 +552,7 @@ function computeBarSlices(
   let weightedRemainingSum = 0;
   let blockedWidthPercent = 0;
   const slices: Array<BarSlice> = poolWindow.members.map((member, index) => {
-    const { usable: rem, reported, blocked, displayed } = memberShares(member, showUsed);
-    const weekly =
-      blocked > 0
-        ? findParentWeeklyWindow(
-            member.account.driver,
-            member.account.limits.windows,
-            findRawAccountWindow(member.account, member.window),
-          )
-        : undefined;
+    const { usable: rem, blocked, displayed } = memberShares(member, showUsed);
     const weight = weights[index]!;
     const weightSharePercent = (weight / totalWeight) * 100;
     const widthPercent = (weight / totalWeight) * displayed;
@@ -577,11 +561,7 @@ function computeBarSlices(
     return {
       accountKey: member.account.key,
       shorthand: shorthands.get(member.account.key) ?? "?",
-      accountName: accountDisplayName(member.account),
       remainingPercent: rem,
-      weeklyCap: weekly
-        ? { reportedPercent: reported, weekRemainingPercent: remainingPercent(weekly) }
-        : null,
       displayedPercent: displayed,
       weightSharePercent,
       widthPercent,
@@ -589,6 +569,9 @@ function computeBarSlices(
     };
   });
 
+  // The pool orders by next reset. Even a full window can report a different reset
+  // on every probe. Keep the slices and badges together in stable account order.
+  slices.sort((a, b) => a.accountKey.localeCompare(b.accountKey));
   const activeSlices = slices.filter((slice) => slice.active);
   const weightedRemainingPercent = Math.round(Math.max(0, Math.min(100, weightedRemainingSum)));
   const showBlocked = blockedWidthPercent >= MIN_BLOCKED_PERCENT;

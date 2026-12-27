@@ -3,7 +3,11 @@
  * still allows. The server learns what one full window costs of the week (`weeklyCostPercent`) and
  * sends it with the window; this file turns it into the share that can really be used.
  */
-import type { ServerProvider, ServerProviderUsageWindow } from "@t3tools/contracts";
+import type {
+  ForkFleetUsageAnswer,
+  ServerProvider,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts";
 
 import type { LimitAccount } from "../usageLimits.ts";
 
@@ -111,16 +115,51 @@ export function weeklyCappedMember(
   };
 }
 
-/**
- * `windows` with the learned costs of `known`, another reading of the same account, where it has
- * none itself: a machine that has not learned them yet must not switch the cap off.
- */
-export function withKnownWeeklyCosts(windows: Windows, known: Windows): Windows {
-  const costs = new Map(known.map((window) => [window.id, window.weeklyCostPercent]));
-  return windows.some((window) => window.weeklyCostPercent === undefined && costs.get(window.id))
-    ? windows.map((window) => {
-        const cost = window.weeklyCostPercent ?? costs.get(window.id);
-        return cost === undefined ? window : { ...window, weeklyCostPercent: cost };
-      })
-    : windows;
+interface CostSource {
+  readonly plan?: string | undefined;
+  readonly windows: Windows;
+}
+
+/** Take meters and reset times from the freshest read, costs from the same account's
+ * sources in stable preference order. Only a session on the same plan can supply its cost. */
+export function withKnownWeeklyCosts(reading: CostSource, sources: readonly CostSource[]): Windows {
+  const costs = new Map<string, number>();
+  for (const source of sources) {
+    if (source.plan?.trim() !== reading.plan?.trim()) continue;
+    for (const { id, kind, weeklyCostPercent } of source.windows) {
+      if (kind === "session" && weeklyCostPercent !== undefined && !costs.has(id)) {
+        costs.set(id, weeklyCostPercent);
+      }
+    }
+  }
+  const { windows } = reading;
+  if (
+    !windows.some(
+      (w) => w.kind === "session" && costs.has(w.id) && costs.get(w.id) !== w.weeklyCostPercent,
+    )
+  )
+    return windows;
+  return windows.map((window) => {
+    const cost = window.kind === "session" ? costs.get(window.id) : undefined;
+    return cost === undefined ? window : { ...window, weeklyCostPercent: cost };
+  });
+}
+
+/** A mixed-version round can omit a cost. Reuse just that metadata, never a meter,
+ * an old timestamp or an anonymous instance's former login. */
+export function withPreviousWeeklyCosts(
+  answer: ForkFleetUsageAnswer,
+  previous: ForkFleetUsageAnswer | undefined,
+): ForkFleetUsageAnswer {
+  if (!previous || !answer.linked) return answer;
+  const known = new Map(previous.accounts.map((account) => [account.key, account]));
+  return {
+    ...answer,
+    accounts: answer.accounts.map((account) => {
+      const prior = known.get(account.key);
+      if (!prior || prior.driver !== account.driver || account.key.includes(":")) return account;
+      const windows = withKnownWeeklyCosts(account, [account, prior]);
+      return windows === account.windows ? account : { ...account, windows };
+    }),
+  };
 }
