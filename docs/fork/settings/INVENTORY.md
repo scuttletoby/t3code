@@ -234,6 +234,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.confirmThreadArchive`             | fleet  | harmless | none (#2400)   |
 | `client.confirmThreadDelete`              | fleet  | harmless | none (#2400)   |
 | `client.confirmThreadUnpin`               | fleet  | harmless | none (#2400)   |
+| `client.desktopUpdatesOncePerDay`         | fleet  | harmless | none (#2400)   |
 | `client.diffColorScheme`                  | fleet  | harmless | none (#2400)   |
 | `client.diffFilesCollapsed`               | fleet  | harmless | none (#2400)   |
 | `client.diffIgnoreWhitespace`             | fleet  | harmless | none (#2400)   |
