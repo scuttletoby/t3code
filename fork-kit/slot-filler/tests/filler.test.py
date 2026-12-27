@@ -9070,17 +9070,24 @@ class Memory(Base):
         self.assertNotIn('Push safety', tasks['Task lens-far'])      # a lens pushes nothing
 
     def test_bundle_delivery_replaces_push_and_pr_instructions_on_either_machine(self):
+        self.cfg['machines']['local']['inlineBrief'] = True  # placement decides delivery, even with an inline brief
         self.item('far', machines=['north'], delivery='bundle')
         self.item('here', machines=['local'], delivery='bundle')
         self.run_filler()
-        for title in ('Task here', 'Task far'):
-            prompt = next(b['task']['task'] for b in self.w.api.starts if b['task']['title'] == title)
-            for part in ('Do not push, open a PR or write to GitHub', 'After the first commit', 'larger step',
-                         'git bundle create', 'git bundle verify', 'shasum -a 256', 'base64', '100,000',
-                         't3_thread_send_attachments'):
-                self.assertIn(part, prompt)
+        tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')}
+        here, far = tasks['Task here'], tasks['Task far']
+        for prompt in (here, far):
+            self.assertIn('Do not push, open a PR or write to GitHub', prompt)
             for part in ('Push safety', 'git push', 'recovery/', 'slot-filler restore', 'five short lines'):
                 self.assertNotIn(part, prompt)
+        for part in ('checkout path', 'branch', 'head SHA', 'until the parent confirms'):
+            self.assertIn(part, here)
+        for part in ('git bundle', 'base64', 't3_thread_send_attachments'):
+            self.assertNotIn(part, here)
+        for part in ('After the first commit', 'larger step', 't3_attachment_prepare_upload',
+                     't3_thread_send_attachments', 'environmentId', 'threadId', 'clientRequestId',
+                     'base SHA', 'head SHA', 'file name', 'SHA-256', 'older server'):
+            self.assertIn(part, far)
         self.w.refs = [{'ref': 'refs/heads/recovery/far', 'object': {'sha': HEAD}}]
         self.run_filler()
         self.assertFalse(any('matching-refs' in c[1] for c in self.w.gh_calls))
@@ -10329,18 +10336,46 @@ class Recovery(unittest.TestCase):
 
     def test_the_bundle_footer_delivers_the_commits_to_a_second_checkout(self):
         base = self.git(self.writer, 'rev-parse', 'main')
-        script = sf.BUNDLE_DELIVERY.split('```sh\n')[1].split('```')[0].replace('REPLACE_WITH_SAVED_BASE_SHA', base)
-        r = self.save(f'TMPDIR="{self.tmp}"\nexport TMPDIR\n' + script + 'cat "$file.b64"')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        data = base64.b64decode(r.stdout.splitlines()[-1], validate=True)
-        self.assertIn(hashlib.sha256(data).hexdigest(), r.stdout)
+        script = sf.BUNDLE_DELIVERY.split('```sh\n')[1].split('```')[0]
+
+        def copy(start, stage):
+            code = script.replace('REPLACE_WITH_SAVED_BASE_SHA', start).replace('copy=progress', 'copy=' + stage)
+            r = self.save(f'TMPDIR="{self.tmp}"\nexport TMPDIR\n' + code)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        self.assertIn('No new commits', copy(self.head, 'progress'))
+        small = copy(base, 'final')
+        data = base64.b64decode(small.splitlines()[-1], validate=True)
+        self.assertLessEqual(len(base64.b64encode(data)), 20_000)
+        progress = copy(base, 'progress')
+        self.assertIn('attach', progress)
+        self.assertNotIn(small.splitlines()[-1], progress)
+        self.assertIn(hashlib.sha256(data).hexdigest(), small)
+
+        # Below 20 KB as a file, above it as base64.
+        with open(os.path.join(self.writer, 'larger'), 'wb') as f:
+            f.write(hashlib.shake_256(b'larger step').digest(15_001))
+        self.git(self.writer, 'add', 'larger')
+        self.git(self.writer, 'commit', '-qm', 'larger step')
+        head = self.git(self.writer, 'rev-parse', 'HEAD')
+        large = copy(base, 'final')
+        self.assertIn('attach ', large)
+        path = large.split('attach ')[1].strip()
+        with open(path, 'rb') as f:
+            data = f.read()
+        self.assertLess(len(data), 20_000)
+        self.assertGreater(len(base64.b64encode(data)), 20_000)
+        self.assertLess(len(large), 1000)
+        for value in (base, head, head + '.bundle', hashlib.sha256(data).hexdigest()):
+            self.assertIn(value, large)
         other = os.path.join(self.tmp, 'other')
         self.git(self.tmp, 'clone', '-q', self.origin, other)
         with open(os.path.join(other, 'work.bundle'), 'wb') as f:
             f.write(data)
         self.git(other, 'bundle', 'verify', 'work.bundle')
         self.git(other, 'fetch', './work.bundle', 'HEAD')
-        self.assertEqual(self.git(other, 'rev-parse', 'FETCH_HEAD'), self.head)
+        self.assertEqual(self.git(other, 'rev-parse', 'FETCH_HEAD'), head)
 
     def test_a_refused_push_is_saved_as_a_recovery_branch_holding_only_a_valid_bundle(self):
         self.assertNotEqual(self.git(self.writer, 'push', '-q', 'origin', 'fix/ci', check=False).returncode, 0)
@@ -10717,7 +10752,7 @@ class FocusAndAreas(Base):
         rec = self.record('next.r1')
         self.assertNotIn('workflowPush', rec.get('needs', []))
         with open(rec['brief']) as f:
-            self.assertIn('Prepare ONE bundle', f.read())
+            self.assertIn('Prepare ONE branch', f.read())
         self.w.api.live[0].update(live=False, status='completed')
         self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
         self.run_filler()
