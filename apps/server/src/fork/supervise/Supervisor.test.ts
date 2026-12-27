@@ -6,7 +6,13 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { type ForkSupervisorDryRun, ThreadId } from "@t3tools/contracts";
+import {
+  type ForkSupervisorDryRun,
+  IssueOperationError,
+  IssueTrackerKind,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,6 +26,7 @@ import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as ProcessRunner from "../../processRunner.ts";
 import * as PullRequestService from "../../pullRequest/PullRequestService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
@@ -55,6 +62,7 @@ interface Threads {
   /** The child's report, and the head of PR o/r#7 each forge read gives. */
   report: string;
   readonly heads: Array<string>;
+  readonly pages: Array<unknown>;
   /** The parent read the child with `t3_thread_read` after its run ended. */
   readByParent: boolean;
 }
@@ -65,6 +73,7 @@ const threadsState = (): Threads => ({
   runs: new Map(),
   report: "Done.",
   heads: [],
+  pages: [],
   readByParent: false,
 });
 
@@ -196,7 +205,47 @@ const world = (
             }) as never,
         ),
     }),
-    Layer.mock(IssueService.IssueService)({}),
+    Layer.mock(IssueService.IssueService)({
+      resolveUrl: (url) =>
+        Effect.succeed({
+          projectId: ProjectId.make("proj"),
+          tracker: IssueTrackerKind.make("github"),
+          host: PULL.host,
+          scope: PULL.repository,
+          key: new URL(url).pathname.split("/").at(-1)!,
+          writable: true,
+        }),
+      // GitHub's IssueDetailWithStatus returns repository.issue null and NOT_FOUND
+      // at ["repository", "issue"] for a PR number. This is what reaches the supervisor.
+      detail: () =>
+        Effect.fail(
+          new IssueOperationError({
+            operation: "detail",
+            reason: "not-found",
+            detail: "GitHub could not find the requested issue.",
+          }),
+        ),
+    }),
+    Layer.mock(ProcessRunner.ProcessRunner)({
+      run: ({ command, args, stdin }) =>
+        Effect.sync(() => {
+          assert.strictEqual(command, "gh");
+          assert.deepStrictEqual(args, [
+            "api",
+            "graphql",
+            "--hostname",
+            "github.com",
+            "--input",
+            "-",
+          ]);
+          assert.include(stdin!, "pullRequest(number: $number)");
+          assert.isNotEmpty(state.pages);
+          return {
+            code: 0,
+            stdout: JSON.stringify(state.pages.shift()),
+          } as ProcessRunner.ProcessRunOutput;
+        }),
+    }),
     HeadLedger.layerMemory,
     Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
     Layer.mock(PeerLinks.PeerLinks)({}),
@@ -311,6 +360,61 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 2, wouldSend: true }]);
         assert.strictEqual(yield* ledger.continuedAfter(PULL), sha("c"));
       }).pipe(Effect.provide(world(new Set(), comments)));
+    },
+  );
+
+  it.effect(
+    "checks PR comment author and time, and only calls a comment missing after a complete read",
+    () => {
+      const state = threadsState();
+      const pull = "https://github.com/o/r/pull/7#issuecomment-";
+      const alias = "https://github.com/o/r/issues/7#issuecomment-";
+      const unread = "https://github.com/o/r/pull/8#issuecomment-44";
+      state.report = [pull + "41", alias + "42", pull + "43", unread].join("\n");
+      const page = (nodes: ReadonlyArray<unknown>, more = false) => ({
+        data: {
+          viewer: { login: "writer" },
+          repository: {
+            pullRequest: {
+              comments: {
+                nodes,
+                totalCount: 2,
+                pageInfo: { hasPreviousPage: more, startCursor: more ? "older" : null },
+              },
+            },
+          },
+        },
+      });
+      const old = "2026-12-21T23:00:00Z";
+      const first = { url: pull + "41", author: { login: "other" }, createdAt: old };
+      const second = { url: pull + "42", author: { login: "writer" }, createdAt: old };
+      state.pages.push(page([first], true), page([second]), {
+        data: { repository: { pullRequest: null } },
+        errors: [{ type: "NOT_FOUND" }],
+      });
+      return Effect.gen(function* () {
+        const { fs, read, reportCheck } = yield* files;
+        yield* fs.writeFileString(reportCheck, JSON.stringify({ version: 1, since: 0 }));
+        const supervisor = yield* Supervisor.make();
+        yield* supervisor.tick();
+        const mismatch = Effect.map(
+          read,
+          (run) => run.rows.find((row) => row.kind === "report_mismatch")?.evidence,
+        );
+        const evidence = yield* mismatch;
+        assert.include(evidence!, `comment ${pull}41 was posted by other`);
+        assert.include(evidence!, `comment ${alias}42 was posted at ${old}`);
+        assert.include(evidence!, `comment ${pull}43 does not exist`);
+        assert.notInclude(evidence!, unread);
+        assert.isEmpty(state.pages);
+        yield* supervisor.tick();
+        assert.strictEqual(yield* mismatch, evidence);
+        // The restart reads again. A short page and a partial answer prove no absence.
+        state.pages.push(page([]), { ...page([first, second]), errors: [{ type: "FORBIDDEN" }] });
+        yield* (yield* Supervisor.make()).tick();
+        assert.isUndefined(yield* mismatch);
+        assert.isEmpty(state.pages);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
 
