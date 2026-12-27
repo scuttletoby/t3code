@@ -62,6 +62,12 @@ Per project, once a night, inside the project's window (UTC, from its config):
    on the issue once per version, never skipped silently. The night reads its issue before it can finish, so it never
    closes over a posted report.
 
+   Writers mention small leftovers only in their PR. Only owner decisions, real risks, large or blocked work may
+   get separate issues. For everything else each writer posts one comment starting with `<!-- nightly-audit-leftovers -->`
+   on the report. The locked audit collects these into one `Nightly audit <night>: leftovers` issue, only when
+   needed. Each source link identifies one entry, so edits update it even after the night ends. Closing reports
+   leaves leftovers open. A manually closed leftovers issue still receives updates and stays closed.
+
 5. **End of the night** (suites done and every lens reported, also after the window): the markers move, the report
    issue gets a summary, and a clean night closes its issue and the earlier open ones.
 
@@ -125,7 +131,7 @@ Read at the target commit; no file means the project is off. See [project.exampl
 | `criticalPaths`, `ignorePaths`                     | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
 | `areas`, `areaDepth`                               | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
 | `lensPrompt`                                       | a path in the project the lenses also apply                                                                |
-| `labels`                                           | labels every issue the night opens also gets (report and decision issues): the project's required ones     |
+| `labels`                                           | the project's required labels on report, decision and leftovers issues                                     |
 | `lens`, `writer`                                   | `{"priority": n}`; writer also `capacityMb` and `fixPriority` (blocker/major fixes, default 8)             |
 | `auditFrom`                                        | a full commit SHA: every change after it is audited; set it earlier to have a night review older merges    |
 | `upstream`, `upstreamBranch`                       | the `owner/name` a fork follows (branch `main`): commits reachable from it are upstream's, never audited   |
@@ -135,9 +141,11 @@ Read at the target commit; no file means the project is off. See [project.exampl
 
 See [nightly-audit.example.json](nightly-audit.example.json). `projects[]`: `name`, `repo`, optional `checkout` (a
 path the briefs name), `item` (fields added to every queued item, such as the slot filler's `repo` or
-`parentThreadId`), `config` (another path of the project config). `slotFiller`: the filler command (argv, without
-`add`). `reportAuthors` (optional): the GitHub logins the lenses post as, when that is not the login `gh api user`
-names (an App's `name[bot]`).
+`parentThreadId`), `writerItem` (overrides `item` field by field for writers only), `config` (another path of the
+project config). Put `"writerItem": {"machines": ["build"]}` beside `item` and omit `item.machines` to let any
+eligible machine review while only `build` writes. `slotFiller`: the filler command (argv, without
+`add`). `reportAuthors` (optional): the GitHub logins trusted to post lens reports and
+writer leftovers. Defaults to the login `gh api user` names (an App's `name[bot]`).
 
 The slot filler needs the `audit-second` job kind in its `modelTiers` (Neon high first, then Opus high; not
 `requiresDifferentFamily`, which would make the second reviewer wait for Neon):
