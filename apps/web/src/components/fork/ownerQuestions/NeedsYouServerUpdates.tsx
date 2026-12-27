@@ -19,6 +19,7 @@ import {
   serverUpdatesTitle,
   type ServerUpdatesView,
 } from "./serverUpdates.logic";
+import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 export function useServerUpdatesNeedingYou(
   environments: ReadonlyArray<EnvironmentPresentation>,
@@ -55,15 +56,12 @@ export function NeedsYouServerUpdates({
       {view.rows.map((row) => {
         const serverConfig = configOf.get(row.environmentId);
         return (
-          <div
-            key={row.environmentId}
-            className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
-          >
+          <div key={row.environmentId} className={NEEDS_YOU_ROW}>
             <CircleArrowUpIcon
               className={`mt-0.5 size-4 shrink-0 ${row.kind === "failed" ? "text-destructive" : "text-warning"}`}
               aria-hidden
             />
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
               <p className="text-sm">
                 T3 on {row.machineLabel} is {row.serverVersion}, not {row.targetVersion}
               </p>
