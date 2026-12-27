@@ -769,6 +769,28 @@ class QueueTests(unittest.TestCase):
         t.data['mb'] = 1000
         self.assertEqual(real.owed([t]), 500 * MB)
 
+    def test_mode_real_keeps_a_place_until_its_holder_exits(self):
+        # The work runs outside the holder's scope. Four old rows have no peak time, the fifth does.
+        self.measured('build.holder', [(300, 1)] * 4, code=3)
+        self.measured('build.holder', [(300, 1)], code=3, peakAtS=0.4)
+        real = self.queue(modeReal=True)
+        job = self.running('build.holder', 3072, 1, 1)
+        for age in (1, 1200, None):
+            with self.subTest(age=age):
+                job.data['admittedAt'] = None if age is None else self.clock.now() - age
+                self.assertEqual(real.owed([job]), 3071 * MB)
+
+    def test_mode_real_only_successful_runs_count_toward_five(self):
+        self.measured('test', [(300, 100)] * 4, step='unit')
+        self.measured('test', [(300, 100)], step='unit', code=1)
+        self.measured('test', [(300, 100)], step='unit', code=None)
+        real = self.queue(modeReal=True)
+        job = self.running('test', 3072, 100, 1)
+        job.data['step'] = 'unit'
+        self.assertEqual(real.owed([job]), 2972 * MB)
+        self.measured('test', [(300, 1000)], step='other')
+        self.assertEqual(real.owed([job]), 1052 * MB, 'the kind has five successes, the step still has four')
+
     def test_mode_real_newest_restartable_job_gives_way_when_memory_stays_tight(self):
         old = self.rig('test.old', 500)
         new = self.rig('test.new', 500)
