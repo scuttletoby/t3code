@@ -9,6 +9,7 @@ import {
   type ForkFleetUsageInput,
   ForkUsageSnapshot,
 } from "@t3tools/contracts";
+import { withPreviousWeeklyCosts } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -55,6 +56,7 @@ export interface FleetDeps {
 
 /** The shared round, cached for `ROUND_TTL`, and each machine's last snapshot for silent rounds. */
 export const makeCollector = Effect.fn("ForkFleetUsage.makeCollector")(function* (deps: FleetDeps) {
+  const previous = yield* Ref.make<ForkFleetUsageAnswer | undefined>(undefined);
   const lastAnswers = yield* Ref.make(
     new Map<EnvironmentId, { readonly snapshot: ForkUsageSnapshot; readonly receivedAt: number }>(),
   );
@@ -93,10 +95,14 @@ export const makeCollector = Effect.fn("ForkFleetUsage.makeCollector")(function*
                 snapshotHere === null ? null : { snapshot: snapshotHere, receivedAt: startedAt },
             },
           ];
-    return mergeFleet({
+    const answer = mergeFleet({
       answeredAt: yield* Clock.currentTimeMillis,
       linked: others.length > 0,
       machines: [...hereRound, ...remote],
+    });
+    return yield* Ref.modify(previous, (last) => {
+      const next = withPreviousWeeklyCosts(answer, last);
+      return [next, next] as const;
     });
   }).pipe(Effect.withSpan("ForkFleetUsage.round"));
   const cached = yield* Effect.cachedWithTTL(round, ROUND_TTL);

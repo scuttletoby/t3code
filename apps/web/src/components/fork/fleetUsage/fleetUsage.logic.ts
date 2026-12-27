@@ -22,6 +22,7 @@ import {
   type LimitPresentations,
   providersWithLimits,
   withKnownWeeklyCosts,
+  withPreviousWeeklyCosts,
 } from "@t3tools/shared/usageLimits";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
@@ -67,6 +68,7 @@ export function receiveFleetUsage(
   answer: ForkFleetUsageAnswer,
   receivedAt: number,
 ): ReceivedFleetUsage {
+  answer = withPreviousWeeklyCosts(answer, previous?.answer);
   if (previous !== null && previous.answer.answeredAt === answer.answeredAt) {
     return { answer, receivedAt: Math.min(previous.receivedAt, receivedAt) };
   }
@@ -283,6 +285,7 @@ interface DirectRef {
   readonly baseHash: string | null;
   readonly exactKey: string | null;
   readonly localFleetKey: string;
+  readonly plan: string | undefined;
   readonly usable: boolean;
   readonly ageMs: number | null;
   readonly windows: ServerProviderUsageLimits["windows"];
@@ -296,8 +299,8 @@ interface GroupDecision {
 /**
  * Fold linked-machine usage readings into upstream's `LimitPresentations` so the original
  * per-provider pooled bars render every account once (freshest reading wins, direct account details
- * and reset-credit controls preserved). When no linked machine exists, returns `presentations`
- * untouched.
+ * and reset-credit controls preserved). Direct connections can share a learned cost even
+ * before the first fleet answer arrives.
  */
 export function mergeFleetPresentations(
   presentations: LimitPresentations,
@@ -305,10 +308,16 @@ export function mergeFleetPresentations(
   now: number,
   scope?: UsageScope,
 ): MergedFleetUsage {
-  const answer = agedFleetUsage(received, now);
-  if (!answer?.linked || received === null) return { presentations };
-
-  const elapsed = Math.max(0, now - received.receivedAt);
+  const fleet = agedFleetUsage(received, now);
+  const answer: ForkFleetUsageAnswer = fleet?.linked
+    ? fleet
+    : {
+        linked: false,
+        machines: [],
+        accounts: [],
+        answeredAt: now,
+      };
+  const elapsed = received === null ? 0 : Math.max(0, now - received.receivedAt);
   const hereEnvId = answer.machines.find((machine) => machine.here)?.environmentId;
   const envNowMs = (environmentId: EnvironmentId): number => {
     if (environmentId === hereEnvId && Number.isFinite(answer.answeredAt)) {
@@ -367,6 +376,7 @@ export function mergeFleetPresentations(
         baseHash,
         exactKey,
         localFleetKey,
+        plan: provider.auth.label,
         usable: hasUsableWindows(provider.usageLimits),
         ageMs: directAgeMs(environmentId, provider.usageLimits.checkedAt),
         windows: provider.usageLimits.windows,
@@ -399,12 +409,22 @@ export function mergeFleetPresentations(
           baseHash,
           exactKey,
           localFleetKey,
+          plan: account.plan,
           usable: hasUsableWindows(account.usageLimits),
           ageMs: directAgeMs(environmentId, account.usageLimits.checkedAt),
           windows: account.usageLimits.windows,
         });
       }
     }
+  }
+
+  // With no fleet, leave upstream's direct selection alone. Only fill the costs
+  // on the same account's windows when two direct reports can supply one.
+  if (
+    !answer.linked &&
+    !directRefs.some((ref) => ref.windows.some((w) => w.weeklyCostPercent !== undefined))
+  ) {
+    return { presentations };
   }
 
   // Proven account matching only: exact proven identity first, then compatible workspace match by
@@ -491,17 +511,14 @@ export function mergeFleetPresentations(
   for (const ref of directRefs) {
     refsByRowKey.set(ref.rowKey, [...(refsByRowKey.get(ref.rowKey) ?? []), ref]);
   }
-  const decisionByRowKey = new Map<string, GroupDecision>();
+  const decisions = new Map<string, GroupDecision>();
 
-  for (const [rowKey, refs] of refsByRowKey) {
-    let bestDirect: {
-      ageMs: number | null;
-      windows: ServerProviderUsageLimits["windows"];
-    } | null = null;
+  for (const refs of refsByRowKey.values()) {
+    let bestDirect: DirectRef | null = null;
     for (const ref of refs) {
       if (!ref.usable) continue;
       if (bestDirect === null || isMoreRecentAge(ref.ageMs, bestDirect.ageMs)) {
-        bestDirect = { ageMs: ref.ageMs, windows: ref.windows };
+        bestDirect = ref;
       }
     }
     let bestFleet: FreshFleetAccount | null = null;
@@ -516,21 +533,28 @@ export function mergeFleetPresentations(
     const fleetWins =
       bestFleet !== null &&
       (bestDirect === null || isMoreRecentAge(bestFleet.ageMs, bestDirect.ageMs));
-    const freshestWindows =
-      fleetWins && bestFleet !== null
-        ? bestFleet.windows
-        : bestDirect !== null
-          ? bestDirect.windows
-          : null;
-    // The freshest reading may come from a machine that has not learned the weekly cost yet.
+    const freshest = fleetWins ? bestFleet : bestDirect;
+    // The local provider and the fleet can have learned slightly different ratios.
+    // Probe timing decides whose meters to show, never whose estimate to use.
+    const sources = refs.toSorted(
+      (a, b) =>
+        Number(b.environmentId === hereEnvId) - Number(a.environmentId === hereEnvId) ||
+        a.refKey.localeCompare(b.refKey),
+    );
+    if (!answer.linked) {
+      for (const ref of refs) {
+        decisions.set(ref.refKey, {
+          hasUsableDirect: true,
+          winningWindows: withKnownWeeklyCosts(ref, sources),
+        });
+      }
+      continue;
+    }
     const winningWindows =
-      freshestWindows === null
+      freshest === null
         ? null
-        : [...refs.map((ref) => ref.windows), bestFleet?.windows ?? []].reduce(
-            withKnownWeeklyCosts,
-            freshestWindows,
-          );
-    decisionByRowKey.set(rowKey, { hasUsableDirect, winningWindows });
+        : withKnownWeeklyCosts(freshest, bestFleet ? [...sources, bestFleet] : sources);
+    for (const ref of refs) decisions.set(ref.refKey, { hasUsableDirect, winningWindows });
   }
 
   // Extra machine memberships to attach to matched native direct accounts (so the popover lists
@@ -565,7 +589,7 @@ export function mergeFleetPresentations(
       const refKey = `${environmentId}:${provider.instanceId}`;
       const ref = refByRefKey.get(refKey);
       if (!ref) return provider;
-      const decision = decisionByRowKey.get(ref.rowKey);
+      const decision = decisions.get(refKey);
       const fleetAccount = directMatchByRefKey.get(refKey);
       let nextProvider = provider;
 
@@ -655,7 +679,7 @@ export function mergeFleetPresentations(
         const refKey = `${environmentId}:${source.id}:${account.id}`;
         const ref = refByRefKey.get(refKey);
         if (!ref) return account;
-        const decision = decisionByRowKey.get(ref.rowKey);
+        const decision = decisions.get(refKey);
         if (
           decision !== undefined &&
           decision.winningWindows !== null &&

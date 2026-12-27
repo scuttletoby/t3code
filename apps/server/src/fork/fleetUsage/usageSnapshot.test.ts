@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -42,6 +43,7 @@ import {
   readSnapshot,
 } from "./usageSnapshot.ts";
 import {
+  attachWeeklyCosts,
   layer as weeklyCostLayer,
   layerClientRegistry,
   learnWeeklyCosts,
@@ -127,6 +129,28 @@ describe("usage snapshot", () => {
       ]);
       expect(shot?.accounts).toHaveLength(1);
       expect(shot?.accounts[0]?.checkedAt).toBe("2026-11-27T11:59:00.000Z");
+    }),
+  );
+
+  it.effect("keeps a provider's learned cost when a newer hub read wins on the same plan", () =>
+    Effect.gen(function* () {
+      const known = account({
+        limits: limits({ windows: [{ ...limits().windows[0]!, weeklyCostPercent: 16 }] }),
+      });
+      const newer = limits({ checkedAt: "2026-11-27T12:00:00.000Z" });
+      for (const plan of ["Max", "Pro"]) {
+        const hub = account({ limits: newer, plan });
+        for (const entries of [
+          [known, hub],
+          [hub, known],
+        ]) {
+          const shot = yield* readSnapshot([source(entries)]);
+          expect(shot?.accounts[0]?.checkedAt).toBe(newer.checkedAt);
+          expect(shot?.accounts[0]?.windows[0]?.weeklyCostPercent).toBe(
+            plan === "Max" ? 16 : undefined,
+          );
+        }
+      }
     }),
   );
 
@@ -396,6 +420,9 @@ describe("weekly cost of a 5-hour window", () => {
     expect(costOf(windowsOf(12, 25))).toBe(25);
     expect(costOf(windowsOf(4, 25))).toBeUndefined();
     expect(costOf([])).toBeUndefined();
+    expect(
+      costOf(windowsOf(12, 25).map((reading) => ({ ...reading, account: "previous" }))),
+    ).toBeUndefined();
   });
 
   it("starts again after a plan change, named by the provider or only seen in the numbers", () => {
@@ -409,29 +436,62 @@ describe("weekly cost of a 5-hour window", () => {
     expect(costOf(change(12, undefined))).toBe(5);
   });
 
-  it.effect("reaches clients only: the registry the server decides on stays as reported", () =>
-    Effect.gen(function* () {
-      const raw = ProviderRegistry.of({
-        getProviders: Effect.succeed([provider]),
-        streamChanges: Stream.empty,
-        subscribeChanges: Effect.succeed(Stream.empty),
-      } as unknown as ProviderRegistry["Service"]);
-      const services = weeklyCostLayer.pipe(
-        Layer.provideMerge(
-          Layer.mergeAll(
-            Layer.succeed(ProviderRegistry, raw),
-            Layer.succeed(
-              UsageReadingsHistory,
-              UsageReadingsHistory.of({
-                record: () => Effect.void,
-                readings: () => Effect.succeed(windowsOf(12, 25)),
-                readingsOfAccount: () => Effect.succeed([]),
-                compact: Effect.void,
-              }),
-            ),
+  const costServices = (
+    changes: Stream.Stream<ReadonlyArray<ServerProvider>>,
+    readings: () => ReadonlyArray<HistoryReading>,
+  ) => {
+    const raw = ProviderRegistry.of({
+      getProviders: Effect.succeed([provider]),
+      refreshInstance: () => Effect.succeed([provider]),
+      refresh: () => Effect.succeed([{ ...provider, auth: { ...provider.auth, label: "Free" } }]),
+      reloadSecretsAndRefresh: () =>
+        Effect.succeed([{ ...provider, auth: { ...provider.auth, email: "other@example.test" } }]),
+      streamChanges: Stream.empty,
+      subscribeChanges: Effect.succeed(changes),
+    } as unknown as ProviderRegistry["Service"]);
+    return weeklyCostLayer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          Layer.succeed(ProviderRegistry, raw),
+          Layer.succeed(
+            UsageReadingsHistory,
+            UsageReadingsHistory.of({
+              record: () => Effect.void,
+              readings: () => Effect.sync(readings),
+              readingsOfAccount: () => Effect.succeed([]),
+              compact: Effect.void,
+            }),
           ),
         ),
+      ),
+    );
+  };
+
+  it.effect("keeps a cost through a thin history read and drops it on a plan or login change", () =>
+    Effect.gen(function* () {
+      const changed = { ...provider, auth: { ...provider.auth, label: "Free" } };
+      const other = { ...provider, auth: { ...provider.auth, email: "other@example.test" } };
+      const done = yield* Deferred.make<void>();
+      const changes = Stream.concat(
+        Stream.fromEffect(TestClock.adjust(31 * 60_000).pipe(Effect.as([provider]))),
+        Stream.fromEffectDrain(Deferred.succeed(done, undefined)),
       );
+      let reads = 0;
+      const services = costServices(changes, () => windowsOf(++reads === 1 ? 12 : 1, 25));
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(done);
+        const [current, nextPlan, nextLogin] = yield* attachWeeklyCosts([provider, changed, other]);
+        expect(reads).toBe(2);
+        expect(nextPlan?.usageLimits?.windows[0]?.weeklyCostPercent).toBeUndefined();
+        expect(nextLogin?.usageLimits?.windows[0]?.weeklyCostPercent).toBeUndefined();
+        expect(current?.usageLimits?.windows[0]?.weeklyCostPercent).toBe(25);
+      }).pipe(Effect.provide(services));
+    }),
+  );
+
+  it.effect("reaches clients only: the registry the server decides on stays as reported", () =>
+    Effect.gen(function* () {
+      const services = costServices(Stream.empty, () => windowsOf(12, 25));
       yield* Effect.gen(function* () {
         const costs = yield* WeeklyWindowCosts;
         const client = yield* ProviderRegistry.pipe(Effect.provide(layerClientRegistry));
@@ -447,6 +507,16 @@ describe("weekly cost of a 5-hour window", () => {
         expect(yield* (yield* ProviderRegistry).getProviders).toEqual([provider]);
         const snapshot = yield* readSnapshot([providerSource]);
         expect(snapshot?.accounts[0]?.windows[0]?.weeklyCostPercent).toBe(25);
+        expect(
+          (yield* client.refreshInstance(provider.instanceId))[0]?.usageLimits?.windows[0]
+            ?.weeklyCostPercent,
+        ).toBe(25);
+        expect(
+          (yield* client.refresh())[0]?.usageLimits?.windows[0]?.weeklyCostPercent,
+        ).toBeUndefined();
+        expect(
+          (yield* client.reloadSecretsAndRefresh())[0]?.usageLimits?.windows[0]?.weeklyCostPercent,
+        ).toBeUndefined();
       }).pipe(Effect.provide(services));
     }),
   );

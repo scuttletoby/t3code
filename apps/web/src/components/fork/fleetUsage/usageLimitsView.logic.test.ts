@@ -828,13 +828,32 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
         headline: window.headlineDisplayedPercent,
         blocked: window.blockedPercent,
         shares: window.slices.map((slice) => slice.displayedPercent),
-        reported: window.slices.map((slice) => slice.weeklyCap?.reportedPercent),
         widths: window.slices.map((slice) => slice.widthPercent),
         paceLeft: window.pace?.remainingPercent,
         restores: window.poolWindow.resets.map((reset) => reset.restoresPercent),
       }
     );
   };
+
+  it("keeps account widths in the same order when the reported reset times cross", () => {
+    const first = plan({ id: "a1", weeklyUsed: 97, cost: 25 });
+    const second = plan({ id: "a2", weeklyUsed: 87, cost: 25 });
+    const shifted = (seconds: number) => ({
+      ...first,
+      usageLimits: {
+        ...first.usageLimits!,
+        windows: first.usageLimits!.windows.map((window) =>
+          window.kind === "session"
+            ? {
+                ...window,
+                resetsAt: new Date(FRI_2300_UTC + 5 * HOUR + seconds * 1000).toISOString(),
+              }
+            : window,
+        ),
+      },
+    });
+    expect(fiveHour([shifted(1), second])?.widths).toEqual(fiveHour([shifted(-1), second])?.widths);
+  });
 
   it("shows only what the week still allows, in the bar, the headline and the pace", () => {
     const two = [
@@ -845,7 +864,6 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
       headline: 32,
       blocked: 68,
       shares: [12, 52],
-      reported: [100, 100],
       widths: [6, 26],
       paceLeft: 32,
       // A new 5-hour window gives nothing back while the week is what limits it.
@@ -863,11 +881,11 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
         plan({ id: "a1", weeklyUsed: 10, fiveHourUsed: 40, cost: 25 }),
         plan({ id: "a2", weeklyUsed: 87, fiveHourUsed: 20, cost: 25 }),
       ]),
-    ).toMatchObject({ headline: 56, blocked: 14, shares: [60, 52], reported: [undefined, 80] });
+    ).toMatchObject({ headline: 56, blocked: 14, shares: [60, 52] });
   });
 
   it("keeps the provider's own number without a learned cost, and once the week has reset", () => {
-    const uncapped = { headline: 100, blocked: 0, shares: [100], reported: [undefined] };
+    const uncapped = { headline: 100, blocked: 0, shares: [100] };
     // An older linked server sends no cost.
     expect(fiveHour([plan({ id: "a1", weeklyUsed: 97 })])).toMatchObject(uncapped);
     const resetsSoon = [plan({ id: "a1", weeklyUsed: 97, cost: 25, weeklyResetHours: 2 })];
@@ -878,6 +896,6 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
   it("leaves an account with a spent week nothing to use, with or without a learned cost", () => {
     expect(
       fiveHour([plan({ id: "a1", weeklyUsed: 100 }), plan({ id: "a2", weeklyUsed: 0, cost: 25 })]),
-    ).toMatchObject({ headline: 50, blocked: 50, shares: [100, 0] });
+    ).toMatchObject({ headline: 50, blocked: 50, shares: [0, 100] });
   });
 });

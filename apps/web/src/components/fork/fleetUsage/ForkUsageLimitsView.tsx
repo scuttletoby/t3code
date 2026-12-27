@@ -37,7 +37,6 @@ import {
   accountPickerInitials,
   buildAccountInstanceIdsMap,
   prepareProviderPool,
-  type BarSlice,
   type PaceInfo,
   type PreparedPoolWindow,
   type PreparedProviderPool,
@@ -291,35 +290,6 @@ function ForkResetPill({
   );
 }
 
-/** Why the weekly limit stops these accounts before their 5-hour limit does (fork issue 2781). */
-function WeeklyCapPopup({ slices }: { readonly slices: readonly BarSlice[] }) {
-  return (
-    <PopoverPopup side="top" sideOffset={6} width="auto" padding="none">
-      <div data-fork-ul="pop" data-testid="fork-weekly-cap-popover">
-        <div data-fork-ul="pop-title">The weekly limit comes first</div>
-        <div data-fork-ul="pop-cap">
-          {slices.flatMap((slice) =>
-            slice.weeklyCap
-              ? [
-                  <p key={slice.accountKey}>
-                    <strong>{slice.accountName}</strong>{" "}
-                    {slice.weeklyCap.weekRemainingPercent === 0
-                      ? "has nothing left of its week, so this window cannot be used."
-                      : `has ${slice.weeklyCap.weekRemainingPercent}% of its week left, enough for ${slice.remainingPercent}% of a full window.`}{" "}
-                    <span>
-                      The provider&apos;s own number for this window is{" "}
-                      {slice.weeklyCap.reportedPercent}% left.
-                    </span>
-                  </p>,
-                ]
-              : [],
-          )}
-        </div>
-      </div>
-    </PopoverPopup>
-  );
-}
-
 function ForkUsageWindowCard({
   windowModel,
   color,
@@ -353,7 +323,6 @@ function ForkUsageWindowCard({
     hasOverflow && !expanded && hoveredSlice !== null && hoveredIndex >= OVERFLOW_CAP;
 
   const { blockedPercent, blockedWidthPercent } = windowModel;
-  const cappedSlices = windowModel.slices.filter((slice) => slice.weeklyCap !== null);
   const sliceWidth = windowModel.activeSlices.reduce((sum, slice) => sum + slice.widthPercent, 0);
   const barStyle = { "--fork-ul-provider": color } as CSSProperties;
 
@@ -394,56 +363,26 @@ function ForkUsageWindowCard({
               if (hoveredKey !== null) setHoveredKey(null);
             }}
           >
-            {windowModel.activeSlices.map((slice) => {
-              const props = {
-                "data-fork-ul": "slice",
-                "data-lit": hoveredKey === slice.accountKey ? "true" : undefined,
-                "data-testid": "fork-usage-slice",
-                "data-account-key": slice.accountKey,
-                "data-shorthand": slice.shorthand,
-                style: { width: `${slice.widthPercent}%` },
-                onMouseEnter: interactiveBar ? () => setHoveredKey(slice.accountKey) : undefined,
-              };
-              return slice.weeklyCap ? (
-                <Popover key={slice.accountKey}>
-                  <PopoverTrigger
-                    openOnHover
-                    delay={0}
-                    closeDelay={150}
-                    render={
-                      <button
-                        type="button"
-                        aria-label={`${slice.accountName}: ${slice.displayedPercent}% ${showUsed ? "used" : "left"}, the weekly limit comes first`}
-                        {...props}
-                      />
-                    }
-                  />
-                  <WeeklyCapPopup slices={[slice]} />
-                </Popover>
-              ) : (
-                <div key={slice.accountKey} {...props} />
-              );
-            })}
+            {windowModel.activeSlices.map((slice) => (
+              <div
+                key={slice.accountKey}
+                data-fork-ul="slice"
+                data-lit={hoveredKey === slice.accountKey ? "true" : undefined}
+                data-testid="fork-usage-slice"
+                data-account-key={slice.accountKey}
+                data-shorthand={slice.shorthand}
+                style={{ width: `${slice.widthPercent}%` }}
+                onMouseEnter={interactiveBar ? () => setHoveredKey(slice.accountKey) : undefined}
+              />
+            ))}
             {blockedPercent > 0 ? (
-              <Popover>
-                <PopoverTrigger
-                  openOnHover
-                  delay={0}
-                  closeDelay={150}
-                  render={
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      aria-hidden="true"
-                      data-fork-ul="blocked"
-                      data-flush={sliceWidth + blockedWidthPercent > 99.5 ? "true" : undefined}
-                      data-testid="fork-usage-blocked"
-                      style={{ width: `${blockedWidthPercent}%` }}
-                    />
-                  }
-                />
-                <WeeklyCapPopup slices={cappedSlices} />
-              </Popover>
+              <div
+                aria-hidden="true"
+                data-fork-ul="blocked"
+                data-flush={sliceWidth + blockedWidthPercent > 99.5 ? "true" : undefined}
+                data-testid="fork-usage-blocked"
+                style={{ width: `${blockedWidthPercent}%` }}
+              />
             ) : null}
           </div>
           <div data-fork-ul="bar-inner">
@@ -512,24 +451,10 @@ function ForkUsageWindowCard({
           ) : null}
 
           {blockedPercent > 0 ? (
-            <Popover>
-              <PopoverTrigger
-                openOnHover
-                delay={0}
-                closeDelay={150}
-                render={
-                  <button
-                    type="button"
-                    data-fork-ul="blocked-legend"
-                    data-testid="fork-blocked-legend"
-                  />
-                }
-              >
-                <span data-fork-ul="blocked-swatch" aria-hidden="true" />
-                {blockedPercent}% blocked by the weekly limit
-              </PopoverTrigger>
-              <WeeklyCapPopup slices={cappedSlices} />
-            </Popover>
+            <span data-fork-ul="blocked-legend" data-testid="fork-blocked-legend">
+              <span data-fork-ul="blocked-swatch" aria-hidden="true" />
+              {blockedPercent}% blocked by the weekly limit
+            </span>
           ) : null}
         </div>
       </div>

@@ -88,6 +88,7 @@ const compareAge = (a: number | null, b: number | null): number => {
 };
 
 interface Seen {
+  readonly here: boolean;
   readonly machine: ForkFleetMachineRef;
   readonly reading: ForkUsageReading;
   readonly shared: boolean;
@@ -99,7 +100,15 @@ interface Seen {
 
 const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccount => {
   const byAge = seen.toSorted((a, b) => compareAge(a.ageMs, b.ageMs));
-  const named = byAge.find((entry) => entry.current) ?? byAge[0]!;
+
+  const fresh = byAge.find(
+    (entry): entry is Seen & { readonly ageMs: number } =>
+      entry.current &&
+      entry.reading.unavailable === undefined &&
+      entry.ageMs !== null &&
+      entry.ageMs <= STALE_AFTER_MS,
+  );
+  const named = fresh ?? byAge.find((entry) => entry.current) ?? byAge[0]!;
   const sharedBase = seen.find((entry) => entry.shared && entry.reading.base !== undefined)?.reading
     .base;
   const machines = [
@@ -113,22 +122,21 @@ const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccoun
     ...(named.reading.plan ? { plan: named.reading.plan } : {}),
     machines,
   };
-  const fresh = byAge.find(
-    (entry): entry is Seen & { readonly ageMs: number } =>
-      entry.current &&
-      entry.reading.unavailable === undefined &&
-      entry.ageMs !== null &&
-      entry.ageMs <= STALE_AFTER_MS,
-  );
   if (fresh !== undefined) {
     return {
       ...base,
       state: "known",
       readFrom: fresh.machine,
       ageMs: Math.round(fresh.ageMs),
-      windows: byAge.reduce(
-        (windows, entry) => withKnownWeeklyCosts(windows, entry.reading.windows),
-        fresh.reading.windows,
+      windows: withKnownWeeklyCosts(
+        fresh.reading,
+        seen
+          .toSorted(
+            (a, b) =>
+              Number(b.here) - Number(a.here) ||
+              a.machine.environmentId.localeCompare(b.machine.environmentId),
+          )
+          .map((entry) => entry.reading),
       ),
     };
   }
@@ -183,6 +191,7 @@ export const mergeFleet = (input: {
       const resolved = sharedKey(reading);
       const key = resolved ?? `${round.environmentId}:${reading.key}`;
       const entry: Seen = {
+        here: round.here,
         machine: ref,
         reading,
         shared: resolved !== null,

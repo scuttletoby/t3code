@@ -78,6 +78,33 @@ describe("mergeFleet", () => {
     ]);
   });
 
+  it("does not switch estimates with reading age or borrow from a different plan", () => {
+    const session = reading().windows[0]!;
+    const known = machine("here", {
+      here: true,
+      snapshot: snapshot([reading({ windows: [{ ...session, weeklyCostPercent: 16 }] })]),
+    });
+    const cost = (age: number, plan: string, weeklyCostPercent?: number) =>
+      mergeFleet({
+        answeredAt: NOW,
+        linked: true,
+        machines: [
+          machine("b", {
+            snapshot: snapshot([
+              reading({
+                plan,
+                checkedAt: iso(NOW - age),
+                windows: [{ ...session, weeklyCostPercent }],
+              }),
+            ]),
+          }),
+          known,
+        ],
+      }).accounts[0]?.windows[0]?.weeklyCostPercent;
+    expect(cost(0, "Max", 18)).toBe(cost(2 * MINUTE, "Max", 18));
+    expect(cost(0, "Pro")).toBeUndefined();
+  });
+
   it("shows an account two machines use once, from the fresher reading, naming both machines", () => {
     const answer = mergeFleet({
       answeredAt: NOW,

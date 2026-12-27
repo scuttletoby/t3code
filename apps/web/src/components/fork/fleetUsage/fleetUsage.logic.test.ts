@@ -152,6 +152,93 @@ describe("mergeFleetPresentations", () => {
     });
   });
 
+  it("keeps the cost from a direct connection while the fleet answer is missing", () => {
+    const direct = makeProvider();
+    const known = makeProvider({
+      usageLimits: {
+        ...direct.usageLimits!,
+        checkedAt: new Date(NOW - 11 * MINUTE).toISOString(),
+        windows: [{ ...direct.usageLimits!.windows[0]!, usedPercent: 60, weeklyCostPercent: 16 }],
+      },
+    });
+    const both = new Map(directPresentations());
+    both.set(laptopId, {
+      entry: { target: { label: "Peer" } },
+      serverConfig: { providers: [known] },
+    });
+    const merged = mergeFleetPresentations(both, null, NOW);
+    expect(collectLimitAccounts(merged.presentations)[0]?.limits.windows[0]).toMatchObject({
+      usedPercent: 70,
+      weeklyCostPercent: 16,
+    });
+  });
+
+  it("keeps a learned cost when a mixed-version fleet sends the same account without it", () => {
+    const round = (plan: string, cost?: number) =>
+      answer({
+        answeredAt: cost ? NOW : NOW + MINUTE,
+        accounts: [97.27, 98.11].map((usedPercent, i) => ({
+          ...answer().accounts[0]!,
+          key: `account-${i}`,
+          driver: "antigravity",
+          plan,
+          windows: [
+            {
+              id: "gemini-5h",
+              label: "Session",
+              kind: "session",
+              usedPercent: 0,
+              weeklyCostPercent: cost,
+            },
+            { id: "gemini-weekly", label: "Weekly", kind: "weekly", usedPercent },
+          ],
+        })),
+      });
+    const known = receiveFleetUsage(null, round("Pro", 27), NOW);
+    const remaining = (plan: string) => {
+      const next = receiveFleetUsage(known, round(plan), NOW + MINUTE);
+      const { presentations } = mergeFleetPresentations(new Map(), next, NOW + MINUTE);
+      const [pool] = collectLimitPools(collectLimitAccounts(presentations), NOW + MINUTE);
+      return pool?.windows.find((window) => window.kind === "session")?.remainingPercent;
+    };
+    expect(remaining("Pro")).toBe(9);
+    expect(remaining("Free")).toBe(100);
+  });
+
+  it("keeps the same cost as direct and linked reads trade places, only within a plan", () => {
+    const direct = makeProvider();
+    const session = direct.usageLimits!.windows[0]!;
+    const cost = (ageMs: number, plan: string, weeklyCostPercent?: number) => {
+      const data = received({
+        accounts: [
+          {
+            ...answer().accounts[0]!,
+            key: hashShared(identity),
+            plan,
+            ageMs,
+            windows: [{ ...session, weeklyCostPercent }],
+          },
+        ],
+      });
+      const { presentations } = mergeFleetPresentations(
+        directPresentations([
+          {
+            ...direct,
+            usageLimits: {
+              ...direct.usageLimits!,
+              windows: [{ ...session, weeklyCostPercent: 16 }],
+            },
+          },
+        ]),
+        data,
+        NOW,
+      );
+      return collectLimitAccounts(presentations)[0]?.limits.windows[0]?.weeklyCostPercent;
+    };
+    expect(cost(0, "Max", 18)).toBe(cost(15 * MINUTE, "Max", 18));
+    expect(cost(0, "Pro")).toBeUndefined();
+  });
+
   it("dedupes shared accounts using the freshest reading, preserves direct details, and adds fleet-only accounts", () => {
     const data = received();
     const [claude, codex] = data.answer.accounts;
