@@ -6,7 +6,7 @@ releases and T3's `cliReleaseAssetUrl`: `<base>/v<version>/SHA256SUMS` and
 `<base>/v<version>/t3-<version>-<platform>.tar.gz`).
 
 Safety invariants:
-- Idempotent: if `live.staged_build(stage_dir, version)` already passes, nothing is downloaded or written.
+- Idempotent: if `live.staged_build(stage_dir, version)` already passes, no release files change.
 - Only `https://` requests and `https://` redirects are allowed (never downgrades to http or file).
 - Archive SHA256 is verified against the release's `SHA256SUMS` before a single file is extracted.
 - Extraction strips the top-level directory (`--strip-components=1`) and refuses absolute paths, `..`, symlinks,
@@ -214,11 +214,18 @@ def _clean_stale_staging(stage_dir):
 
 
 @contextlib.contextmanager
-def _stage_lock(state_dir):
+def _stage_lock(state_dir, create=True):
     """Exclusive flock on `<stateDir>/stage.lock` so two stage runs never race on `stageDir` or `SHA256SUMS`."""
-    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    if create:
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
     path = os.path.join(state_dir, STAGE_LOCK)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fd = os.open(path, (os.O_CREAT | os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield  # read-only preview on an old installation without a lock file
+        return
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -272,8 +279,10 @@ def _ensure_staged(cfg, version, say, fetch_bytes, fetch_file):
     if not isinstance(target, str) or not EXACT_VERSION.match(target):
         raise journal.Refused(f'{target!r} is not an exact version')
     try:
-        binary, sha = live.staged_build(cfg.stage_dir, target)
-        return binary, sha, False
+        # A cache hit must not race a prune while checking the archive and extracted files.
+        with _stage_lock(cfg.state_dir, create=cfg.keep_staged is not None):
+            binary, sha = live.staged_build(cfg.stage_dir, target)
+            return binary, sha, False
     except live.NotLive:
         pass
     if not cfg.release_base_url:
@@ -328,11 +337,11 @@ def _ensure_staged(cfg, version, say, fetch_bytes, fetch_file):
             _merge_sums(cfg.stage_dir, archive_name, expected_sha, tmp)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        binary, sha = live.staged_build(cfg.stage_dir, target)
-    except live.NotLive as e:
-        raise journal.Refused(f'staged t3 {target} failed final check: {e}') from None
-    if sha != expected_sha:
-        raise journal.Refused(f'staged t3 {target} hash changed ({sha} != {expected_sha})')
-    say(f'staged t3 {target}: {binary} (sha256 {sha[:12]}...)')
-    return binary, sha, True
+        try:
+            binary, sha = live.staged_build(cfg.stage_dir, target)
+        except live.NotLive as e:
+            raise journal.Refused(f'staged t3 {target} failed final check: {e}') from None
+        if sha != expected_sha:
+            raise journal.Refused(f'staged t3 {target} hash changed ({sha} != {expected_sha})')
+        say(f'staged t3 {target}: {binary} (sha256 {sha[:12]}...)')
+        return binary, sha, True

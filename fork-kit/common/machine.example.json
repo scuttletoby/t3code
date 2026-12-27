@@ -100,7 +100,8 @@
     "quietWaitSeconds": 7200,
     "stopLimitSeconds": 1800,
     "rehearsalMaxAgeHours": 72,
-    "keepCopies": 1
+    "keepCopies": 1,
+    "keepStaged": 2
   },
   "clock": {
     "role": "system",

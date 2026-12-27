@@ -580,6 +580,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--target', help='switch to this exact version instead of golive.targetVersion')
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    p = sub.add_parser('stage-plan', help='list staged releases a verified switch would remove, with byte counts')
+    p.add_argument('--keep', type=int, help='preview keeping this many extra releases, even when cleanup is off')
+    p.add_argument('--target', help='also protect this exact target version')
     p = sub.add_parser('stage', help='download, verify and extract a release into stageDir',
                        description='Download SHA256SUMS and the release archive from golive.releaseBaseUrl, verify '
                                    'checksums, extract safely and verify byte-for-byte into stageDir.')
@@ -650,8 +653,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         print(f't3-golive: {e}\nThe machine file needs a "golive" section like this (placeholder values):\n'
               f'{config_mod.TEMPLATE}', file=err)
         return 2
-    if args.command not in ('status', 'quiet') and (why := journal.as_root_problem(cfg.home, cfg.state_dir)):
-        print(f't3-golive: {why}', file=err)   # status and quiet write nothing: they may run as root
+    if args.command not in ('status', 'quiet', 'stage-plan') and (
+            why := journal.as_root_problem(cfg.home, cfg.state_dir)):
+        print(f't3-golive: {why}', file=err)
         return 2
     if args.command == 'settle':
         return _settle(cfg, args.reason, out, err)
@@ -670,6 +674,14 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         from golive import coldcopy, pause  # no run lock; an adapter only for a unit's state
         return pause.main(args, cfg, lambda path: coldcopy._run_hook(path, cfg.home, coldcopy.HOOK_TIMEOUT),
                           osadapter.for_this_os, out, err)
+    if args.command == 'stage-plan':
+        from golive import prune
+        try:
+            prune.preview_stage(cfg, args.keep, lambda line: print(line, file=out))
+        except (journal.Refused, journal.Busy, journal.Damaged, live.NotLive, osadapter.Unsupported, OSError) as e:
+            print(f't3-golive: stage-plan: {e}', file=err)
+            return 1
+        return 0
     if args.command == 'stage':
         from golive import stage
         try:
