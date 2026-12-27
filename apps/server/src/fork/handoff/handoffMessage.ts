@@ -33,9 +33,9 @@ const HANDOFF_TRANSCRIPT_BUDGET = 8_000;
 const EFFORT_OPTION_IDS = ["effort", "reasoningEffort"];
 
 /** What part 2's begin and end lines name: the command's output, or the old session's notes. */
-export const HANDOFF_NEXT_MESSAGE_FENCE = "next queued message";
 export const HANDOFF_COMMAND_FENCE = "handoff command output";
 export const HANDOFF_AGENT_FENCE = "handoff from the old session";
+const HANDOFF_NEXT_MESSAGE_FENCE = "next queued message";
 
 /** Part 2's begin or end line for `what`, with this message's `token`. */
 export const fenceLine = (kind: "begin" | "end", what: string, token: string) =>
@@ -97,7 +97,7 @@ const HANDOFF_LOOK_FOR_NEWER =
  * Instead of `HANDOFF_RULES`, when the next queued message is in this one: it is this turn's work.
  * `more`: the messages after it.
  */
-export const handoffNextMessageRules = (next: NewerMessage, more: number, newToken: () => string) =>
+const handoffNextMessageRules = (next: NewerMessage, more: number, newToken: () => string) =>
   [
     fencedText(
       HANDOFF_NEXT_MESSAGE_FENCE,
