@@ -41,10 +41,14 @@ fork-cleaner compare # its plan next to the old tools' dry runs; deletes nothing
 fork-cleaner daily   # what the timer runs (cleaner.daily.mode)
 ```
 
-`plan` writes no file, takes no lock and makes no log. `run` takes a lock (one run at a time), plans, then reads
-everything about each item **again** just before its delete, dropping every answer the plan read: the files
-themselves, git, `git ls-remote`, the process list (with command lines and file locks), the mount list, the
-systemd unit files, the pull request lists and Docker's list.
+`plan` prints each checkout's result as it goes. It writes no file, takes no lock and makes no log. `run` takes
+a lock (one run at a time), plans, then checks each item **again** just before its delete. It rereads the files,
+git refs, `git ls-remote`, the process list (with command lines and file locks), the mount list, the systemd
+unit files, the pull request lists and Docker's list.
+
+Worktrees share one list of local commits and tags for the run. This avoids looking up missing pull request
+heads in a partial clone. If the list fails or a local tip is newer than the list, the checkout stays. The
+next run builds a fresh list.
 
 **When GitHub is asked.** The pull request lists of a repository are read once for the plan, and again before
 every worktree or clone delete of that repository (never for a temp entry or a volume). Each read is two `gh pr

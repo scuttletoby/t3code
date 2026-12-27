@@ -29,7 +29,7 @@ for _common in (os.path.join(KIT, 'common'), os.path.join(os.path.dirname(KIT), 
     if os.path.isfile(os.path.join(_common, 'machine_file.py')):
         sys.path.insert(0, _common)
         break
-import alert, machine_file  # noqa: E401,E402
+import alert, git_objects, machine_file  # noqa: E401,E402
 from machine_file import REQUIRED, MachineFileError  # noqa: E402
 
 NAME = 'checkout-cleanup'
@@ -269,30 +269,6 @@ class Remotes:
             else:
                 found |= self.answers[url]
         return found, silent
-
-
-class Local:
-    """The commits and tags each repository holds, listed once per repository and run. A partial clone lacks most
-    commits a remote names (other pull requests), and git asked for a missing object fetches it by itself, one process
-    each (protocol.allow=never only refuses it; GIT_NO_LAZY_FETCH needs git 2.44). So no git call here names an object
-    that may be missing: what is here is listed, and compared in Python. A list that fails raises Unreadable."""
-
-    def __init__(self):
-        self.lists = {}
-
-    def objects(self, cwd):
-        common = same(os.path.join(cwd, git(cwd, 'rev-parse', '--git-common-dir').rstrip('\n')))
-        if common not in self.lists:
-            found = set()
-            for line in git(cwd, 'cat-file', '--batch-all-objects', '--unordered',
-                            '--batch-check=%(objecttype) %(objectname)').splitlines():
-                what, _, oid = line.partition(' ')
-                if not OID.match(oid):
-                    raise Unreadable(f'git cat-file: an object list line it cannot read ({line[:80]})')
-                if what in ('commit', 'tag'):
-                    found.add(oid)
-            self.lists[common] = found
-        return self.lists[common]
 
 
 # --- the folder -----------------------------------------------------------------------------------------------------
@@ -664,7 +640,8 @@ class Checkout:
 class Run:
     def __init__(self, settings, really, say, now=None):
         self.cfg, self.really, self.say, self.now = settings, really, say, now or time.time()
-        self.remotes, self.local, self.threads, self.pulls = Remotes(), Local(), None, PullRequests(settings.github)
+        self.remotes, self.local = Remotes(), git_objects.Local(git, Unreadable)
+        self.threads, self.pulls = None, PullRequests(settings.github)
         self.trouble, self.unread = [], []      # for a person (also an alert); no answer this time (log only)
         self.deleted = self.kept = 0
         self.journaled = set()                  # same() of every half-deleted folder a journal names

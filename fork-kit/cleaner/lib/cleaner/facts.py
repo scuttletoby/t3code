@@ -6,6 +6,8 @@ remove_branch and remove_volume, which the engine calls after every check has pa
 """
 import calendar, errno, fnmatch, ipaddress, json, os, pwd, re, signal, socket, stat, subprocess, time
 
+import git_objects
+
 UNIT_DIRS = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/etc/systemd/user',
              '~/.config/systemd/user', '/run/user/{uid}/systemd/user', '/run/user/{uid}/systemd/transient')
 GIT, GH, DOCKER = 'git', 'gh', 'docker'    # tests put stubs here
@@ -1155,17 +1157,6 @@ def origin_url(cwd):
     return url
 
 
-def present(cwd, oids, bare=False):
-    """Those of `oids` that this repository has as objects."""
-    oids = sorted(set(oids))
-    if not oids:
-        return set()
-    out = git(cwd, 'cat-file', '--batch-check', stdin='\n'.join(oids) + '\n', bare=bare).splitlines()
-    if len(out) != len(oids):
-        raise Unreadable('cat-file: did not answer for every commit')
-    return {oid for oid, line in zip(oids, out) if not line.endswith(' missing')}
-
-
 def reflog(cwd, *what):
     """Every commit a reflog names: of HEAD (this worktree's own), or of e.g. --branches."""
     return sorted({line for line in git(cwd, 'log', '-g', '--format=%H', *what).split() if OID.match(line)})
@@ -1584,9 +1575,10 @@ def read_workspaces(globs):
 # --- one view of it all -------------------------------------------------------------------------------------------
 class Facts:
     """What one run knows. While planning, the process list and the mounts are read again when they are older than
-    PROCESS_SECONDS, and units and pull request lists are read once. `forget` drops every answer: the engine calls
+    PROCESS_SECONDS, and units and pull request lists are read once. `forget` drops the mutable answers: the engine calls
     it before the last check of each delete, so that check reads the process list, the mounts, the units, the pull
-    request lists and Docker's list anew. A reader that failed keeps failing until then."""
+    request lists and Docker's list anew. A reader that failed keeps failing until then. The local object list
+    lasts the whole run, including failures."""
 
     def __init__(self, cfg, processes=None, units=None, prs=None, dangling=None, now=None, mounts=None, transcripts=None,
                  workspaces=None, checkpoints=None):
@@ -1600,6 +1592,7 @@ class Facts:
         self._read_workspaces = workspaces or (lambda: read_workspaces(cfg.clone_workspaces))
         self._read_checkpoints = checkpoints
         self.dangling = dangling or docker_dangling
+        self.local = git_objects.Local(git, Unreadable)
         self.admins = AdminIndex()      # checks itself before each answer, so `forget` keeps it
         self.forget()
 
@@ -1654,6 +1647,16 @@ class Facts:
                 reader = lambda: _checkpoints.read_checkpoint_state(self.cfg.checkpoint_workspaces)
             self._checkpoints = (self._answer(reader),)
         return self._give(self._checkpoints[0])
+
+    def present(self, cwd, oids, bare=False, *, required=()):
+        """Only these local commits and tags can prove work is pushed. A fresh local tip missing from the
+        inventory means it is incomplete or predates the tip, even if a PR names that exact commit."""
+        if not oids and not required:
+            return set()
+        local = self.local.objects(cwd, bare=bare)
+        if any(oid not in local for oid in required):
+            raise Unreadable('git cat-file: local tip missing from the object list')
+        return local.intersection(oids)
 
     def prs(self, repo):
         if repo not in self._prs:

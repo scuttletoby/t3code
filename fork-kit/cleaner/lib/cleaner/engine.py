@@ -259,6 +259,16 @@ def half_deleted(cfg, entries, facts=None):
 
 
 # --- deleting -----------------------------------------------------------------------------------------------------
+def show_planned(item, out):
+    would = rules.WORDS[item.kind][0] if item.kind in rules.WORDS else 'would delete'
+    out(f'{would} {item.label} ({human(item.size)}, {item.rule}: {item.why})')
+    look = item.look
+    for name, size in (look.keep_first if look is not None else ()):
+        out(f'  would keep first {item.path}/{name} ({human(size)})')
+    for name, size in (look.keep_named if look is not None else ()):
+        out(f'  would name only {item.path}/{name} ({human(size)}, too large to copy)')
+
+
 def delete_all(cfg, facts, items, really, out, log=None, journal=None, budget=None):
     """Goes through the plan's items; returns how many deletes failed. Each item gets `done`: deleted, refused or
     failed (None in a plan), or left (a run whose `budget` ran out before it: never started, so nothing of it is
@@ -270,17 +280,11 @@ def delete_all(cfg, facts, items, really, out, log=None, journal=None, budget=No
             item.done = 'left'
             budget.left += 1
             continue
-        told = f'{item.label} ({human(item.size)}, {item.rule}: {item.why})'
-        would, doing, done = rules.WORDS.get(item.kind, ('would delete', 'deleting', 'deleted'))
-        journaled = item.kind not in rules.UNJOURNALED
         if not really:
-            out(f'{would} {told}')
-            look = item.look
-            for name, size in (look.keep_first if look is not None else ()):
-                out(f'  would keep first {item.path}/{name} ({human(size)})')
-            for name, size in (look.keep_named if look is not None else ()):
-                out(f'  would name only {item.path}/{name} ({human(size)}, too large to copy)')
+            show_planned(item, out)
             continue
+        _, doing, done = rules.WORDS.get(item.kind, ('would delete', 'deleting', 'deleted'))
+        journaled = item.kind not in rules.UNJOURNALED
         facts.forget()                  # the last check reads the machine anew, not what the plan saw
         refusal = rules.recheck(cfg, facts, item)
         if refusal is not None:
@@ -364,6 +368,19 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, 
         if log is not None:
             log.write(line)
 
+    printed = set()
+
+    def show_kept(kept):
+        shown = f'docker volume {kept.path}' if kept.rule == 'docker' and kept.path != 'docker' else kept.path
+        say(one_line(f'kept {shown} ({kept.rule}: {kept.code}{": " + kept.detail if kept.detail else ""})'))
+
+    def progress(result):
+        if isinstance(result, rules.Kept):
+            show_kept(result)
+        else:
+            show_planned(result, out)
+        printed.add(result)
+
     try:
         entries = read_journal(cfg)
     except Unreadable as ex:
@@ -398,7 +415,8 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, 
             plan.temp_deadline += budget.seconds / 4
             rules.plan_scratch(cfg, facts, plan, measure=False)
         else:
-            plan = rules.plan(cfg, facts, measure=not really, skip=halves)
+            plan = rules.plan(cfg, facts, measure=not really, skip=halves,
+                              progress=None if really or unread_journal else progress)
         plan.items += finish
     if unread_journal:              # a plan only: anything may be half deleted, so nothing would be deleted
         plan.kept += [rules.Kept(item.label, item.rule, 'could not read', 'the journal of deletes in progress cannot '
@@ -408,11 +426,12 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, 
     plan.items = [item for item in plan.items if item.kind == 'volume' or item.path not in halves or item in finish]
     plan.kept = [kept for kept in plan.kept if kept.rule == 'docker' or kept.path not in halves] + half
     for kept in sorted(plan.kept, key=lambda k: (k.rule, k.path)):
-        shown = f'docker volume {kept.path}' if kept.rule == 'docker' and kept.path != 'docker' else kept.path
-        say(one_line(f'kept {shown} ({kept.rule}: {kept.code}{": " + kept.detail if kept.detail else ""})'))
+        if kept not in printed:
+            show_kept(kept)
     for note in plan.notes:
         say(one_line(note))
-    failed = delete_all(cfg, facts, plan.items, really, out, log, journal, budget)
+    remaining = [i for i in plan.items if i not in printed] if printed else plan.items
+    failed = delete_all(cfg, facts, remaining, really, out, log, journal, budget)
     if really:
         for after in plan.after:
             problem = after()

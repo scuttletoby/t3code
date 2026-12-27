@@ -9,7 +9,7 @@ import fnmatch, os, stat
 
 from .config import REGENERABLE, must_keep_match
 from .facts import (Processes, Unreadable, elsewhere, git, git_code, local_tags, lonely, mount_id_of, orphan_doubt,
-                    orphaned_worktree, own_mounts, present, remote_refs, remote_urls, remotes, worktree_list)
+                    orphaned_worktree, own_mounts, remote_refs, remote_urls, remotes, worktree_list)
 
 LOCK_NAMES = ('*.lock', 'lock', '.lock', '*.lck')
 # Names that look like they hold a key, a token or a password. Compared without regard to upper and lower case.
@@ -334,7 +334,7 @@ def _lstat_or_none(path, dir_fd=None):
         return None
 
 
-def _unpushed(where, shown, bare):
+def _unpushed(facts, where, shown, bare, worktrees):
     """A refusal when a commit or a tag of this git folder is on no other machine. A remote counts only with a
     live answer (`git ls-remote`), never by the folder's own remote-tracking refs, which go stale when a branch is
     deleted or force-pushed there; a remote that is a folder on this machine does not count at all."""
@@ -347,7 +347,9 @@ def _unpushed(where, shown, bare):
         has.update(refs.values())
         for ref, oid in refs.items():
             tags.setdefault(ref, set()).add(oid)
-    alone = lonely(where, ['--all', '--reflog'], sorted(present(where, has, bare)), bare)
+    tips = [e['HEAD'] for e in worktrees if e.get('HEAD', '').strip('0')]
+    here = facts.present(where, has, bare, required=tips)
+    alone = lonely(where, ['--all', '--reflog'], sorted(here), bare)
     if alone:  # tmp
         return Refusal('git: unpushed commits', f'{shown}: {alone[:10]} (git log --all --reflog)')
     missing = sorted(ref[len('refs/tags/'):] for ref, oid in local_tags(where, bare).items() if oid not in tags.get(ref, ()))
@@ -387,7 +389,7 @@ def module_repos(git_dir):
     return sorted(out)
 
 
-def modules_refusal(path, git_dir):
+def modules_refusal(facts, path, git_dir):
     """For every submodule repository under a git folder (rules.py asks for a clone's and a worktree's own): does
     it hold anything that exists only here?"""
     try:
@@ -395,13 +397,13 @@ def modules_refusal(path, git_dir):
     except Unreadable as ex:
         return Refusal('could not read', f'git: {ex}')
     for where in found:
-        refusal = _git_refusal(path, where, True)
+        refusal = _git_refusal(facts, path, where, True)
         if refusal is not None:
             return refusal
     return None
 
 
-def _git_refusal(path, where, bare):
+def _git_refusal(facts, path, where, bare):
     """For a git folder inside a path a rule wants to delete: does it hold anything that exists only here?"""
     shown = os.path.relpath(where, path)
     try:
@@ -412,7 +414,7 @@ def _git_refusal(path, where, bare):
         worktrees = worktree_list(where, bare)
         if len(worktrees) > 1:
             return Refusal('git: worktrees', f'{shown} has, or is, a linked worktree')
-        return _unpushed(where, shown, bare)
+        return _unpushed(facts, where, shown, bare, worktrees)
     except Unreadable as ex:
         return Refusal('could not read', f'git in {shown}: {ex}')
 
@@ -564,9 +566,9 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                                                      f'elsewhere: {doubt}')
                 look.orphans.append((os.path.relpath(where, path), gone))
                 continue
-            refusal = _git_refusal(path, where, bare)
+            refusal = _git_refusal(facts, path, where, bare)
             if refusal is None and (bare or os.path.isdir(os.path.join(where, '.git'))):
-                refusal = modules_refusal(path, where if bare else os.path.join(where, '.git'))
+                refusal = modules_refusal(facts, path, where if bare else os.path.join(where, '.git'))
             if refusal is not None:
                 return refusal
     else:
