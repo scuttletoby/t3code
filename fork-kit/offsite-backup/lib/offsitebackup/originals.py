@@ -48,6 +48,7 @@ class Inventory:
         self.chain = hmac.new(key, digestmod="sha256")
         self.latest = {}
         self.observed = {}
+        self.pruned = set()
         self.longest = {}
         self.native = set()
         self.bound = set()
@@ -80,9 +81,12 @@ class Inventory:
         require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
         registry = self.latest.get(("registry", "", "", "", "sources", ""))
         if registry:
-            buf = io.BytesIO()
-            self.read(registry, buf)
-            self.registered = {tuple(record) for record in json.loads(buf.getvalue())}
+            self.registered = {tuple(record) for record in self.read_row(registry)}
+
+    def read_row(self, item):
+        buf = io.BytesIO()
+        self.read(item, buf)
+        return json.loads(buf.getvalue())
 
     def seal(self, state):
         chain = self.chain.copy()
@@ -264,10 +268,13 @@ class Inventory:
         self.add(identity, "", io.BytesIO(encode(data)))
 
     def reconcile(self):
+        absent = self.latest.keys() - self.observed.keys()
+        pruned = absent & self.pruned
         self.counts.update(
             sourceItems=sum(k[0] != "registry" for k in self.observed),
             destinationItems=sum(k[0] != "registry" for k in self.latest),
-            missing=len(self.latest.keys() - self.observed.keys()),
+            missing=len(absent - pruned),
+            prunedEvents=len(pruned),
             nativeSessions=len(self.native),
             unbound=len(self.native - self.bound),
             missingNative=len(self.bound - self.native),

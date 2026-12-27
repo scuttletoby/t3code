@@ -181,8 +181,13 @@ Keep the configuration private, outside the checkout. For example, with invented
   pair, unexpected schema or unknown media layout leaves coverage incomplete.
 - T3 reads version 2 user `message.updated` payloads from `orchestration_events`
   with event IDs and sequence numbers, checks the latest prompt against projections
-  and retains run, thread, instance and native references. Projection-only prompts
-  are saved with an ordering gap. Attachment references travel with prompts. Back up
+  and retains run, thread, instance and native references. Each scan counts an
+  absent archived event in `prunedEvents` only at or below T3's published
+  `event-log-pruned-through` boundary, with a newer row in the same thread stream,
+  no retained prompt reference, and a matching projected user message. The latest
+  update across archived and surviving events must match the projected prompt.
+  Without that evidence the event stays `missing`. A projection with no proven
+  event still has an ordering gap. Attachment references travel with prompts. Back up
   external T3 attachments with the app data. Use a consistent read-only source
   snapshot when available to avoid long readers on the live WAL.
 
