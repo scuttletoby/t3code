@@ -2356,6 +2356,77 @@
       "expect": { "level": "severe", "admit": false }
     },
     {
+      "name": "#2850: a quiet job slice can restart one job above its floor",
+      "why": "A job that fits the normal budget and cores need not wait the full minute of elevated recovery.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "#2850: a recovering slice cannot release the whole queue",
+      "why": "With a second job running the elevated hold applies again.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [
+          { "kind": "job-test", "demandMb": 768 },
+          { "kind": "job-test", "demandMb": 768 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
+    },
+    {
+      "name": "#2850: recovery cannot borrow from a reservation",
+      "why": "The extra job must fit after the reservation.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }],
+        "reservations": [{ "mb": 8000, "useMb": 0 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "#2850: elevated recovery needs quiet raw machine PSI",
+      "why": "A discounted stall cannot open another place.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }],
+        "psi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 },
+        "capPsi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 }
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
+    },
+    {
+      "name": "#2850: a recovering job must wait for an independent read",
+      "why": "A burst of calm samples less than 25 seconds apart counts as one.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1024999,
+      "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
+    },
+    {
       "name": "severe steps down after 120 s",
       "why": "No severe reading since 1000000 ms, now 1120000: 120 s, so one step down to elevated (not to ok).",
       "facts": "measured-host-now",

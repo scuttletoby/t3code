@@ -390,14 +390,17 @@ def _unreadable_level(previous):
     return level, {'level': level, 'calmSinceMs': None}
 
 
+def _quiet_psi(rule, psi):
+    calm = rule['pressure']['calm']
+    return (isinstance(psi, dict) and psi['someAvg10Pct'] < calm['psiSomeAvg10Pct']
+            and psi['fullAvg10Pct'] < calm['psiFullAvg10Pct'])
+
+
 def _pressure_of(rule, r, margin, previous, now_ms):
     """capacityRule.ts pressureOf: the next pressure state, with this read's swap free for the next read's trend."""
     prev_swap = previous.get('swapFreeMb') if isinstance(previous, dict) else None
     raw = raw_level(rule['pressure'], r, margin, prev_swap, now_ms)
-    calm = rule['pressure']['calm']
-    idle = (r['idleJobBox'] and r['boxPsi'] is None and isinstance(r['psi'], dict)
-            and r['psi']['someAvg10Pct'] < calm['psiSomeAvg10Pct']
-            and r['psi']['fullAvg10Pct'] < calm['psiFullAvg10Pct'])
+    idle = r['idleJobBox'] and r['boxPsi'] is None and _quiet_psi(rule, r['psi'])
     p = next_pressure(rule['pressure'], raw, previous, now_ms, idle)
     return dict(p, swapFreeMb=r['swap']['freeMb'] if isinstance(r['swap'], dict) else None), raw[4]
 
@@ -509,7 +512,13 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
 
     def fail():
         if pressure['level'] != 'ok':
-            return 'elevated'
+            # During a quiet recovery allow one job above the floor, still paying its full cost.
+            since = pressure['calmSinceMs']
+            if not (spec['group'] == 'job' and 0 < group_live == rule['floors']['job']
+                    and is_num(since) and is_num(now_ms)
+                    and now_ms - since >= rule['pressure']['elevatedConfirmSeconds'] * 1000
+                    and _quiet_psi(rule, r['psi']) and _quiet_psi(rule, r['boxPsi'])):
+                return 'elevated'
         if spec['group'] == 'job':
             job_cores = sum(p['cost']['centiCores'] for p in live if p['group'] == 'job')
             if job_cores + cost['centiCores'] > core_limit:

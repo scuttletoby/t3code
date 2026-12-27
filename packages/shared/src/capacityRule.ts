@@ -377,6 +377,15 @@ function unreadableLevel(previous: PressureState | null | undefined): {
   return { level, pressure: { level, calmSinceMs: null } };
 }
 
+function quietPsi(rule: CapacityRule, psi: PressureReadings["psi"]): boolean {
+  return (
+    psi !== null &&
+    psi !== "unreadable" &&
+    psi.someAvg10Pct < rule.pressure.calm.psiSomeAvg10Pct &&
+    psi.fullAvg10Pct < rule.pressure.calm.psiFullAvg10Pct
+  );
+}
+
 function pressureOf(
   rule: CapacityRule,
   readings: Readings,
@@ -384,14 +393,8 @@ function pressureOf(
   input: { readonly previous?: PressureState | null; readonly nowMs?: number },
 ): { readonly pressure: PressureState; readonly signals: ReadonlyArray<string> } {
   const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb, input.nowMs);
-  const { psi } = readings;
   const idle =
-    readings.idleJobBox === true &&
-    readings.boxPsi === null &&
-    psi !== null &&
-    psi !== "unreadable" &&
-    psi.someAvg10Pct < rule.pressure.calm.psiSomeAvg10Pct &&
-    psi.fullAvg10Pct < rule.pressure.calm.psiFullAvg10Pct;
+    readings.idleJobBox === true && readings.boxPsi === null && quietPsi(rule, readings.psi);
   const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs, idle);
   // The swap free of this read, for the next one's trend (`swapFillingMb`).
   const swap = readings.swap;
@@ -545,7 +548,20 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
 
   const coreLimit = Math.floor((readings.centiCores * rule.jobCoresPercent) / 100);
   const fail = ((): CapacityReason | null => {
-    if (pressure.level !== "ok") return "elevated";
+    if (pressure.level !== "ok") {
+      // During a quiet recovery allow one job above the floor, still paying its full cost.
+      const since = pressure.calmSinceMs;
+      const recovering =
+        spec.group === "job" &&
+        groupLive > 0 &&
+        groupLive === rule.floors.job &&
+        isFiniteNumber(since) &&
+        isFiniteNumber(input.nowMs) &&
+        input.nowMs - since >= rule.pressure.elevatedConfirmSeconds * 1000 &&
+        quietPsi(rule, readings.psi) &&
+        quietPsi(rule, readings.boxPsi);
+      if (!recovering) return "elevated";
+    }
     if (spec.group === "job") {
       const jobCores = live.reduce(
         (sum, piece) => sum + (piece.group === "job" ? piece.cost.centiCores : 0),
