@@ -61,6 +61,10 @@ class Busy(Exception):
     """Another fork-align run is doing what this one would: this one has nothing to add."""
 
 
+class NotYet(Exception):
+    """Git and the protected branch API still show different releases."""
+
+
 # ---- config ---------------------------------------------------------------------------------------------------
 
 def _repo(v):
@@ -372,8 +376,9 @@ class Env:
 
 
 @contextlib.contextmanager
-def release_tree(env, repo, parent, sha):
+def release_tree(env, repo, parent, latest, tags):
     """Check the exact protected tip before running any release code. Extract the mirror's archive only once."""
+    sha = latest['sha']
     folder, mirror = os.path.join(parent, 'releases'), os.path.join(parent, 'mirror.git')
     try:
         # The lock lives beside both folders. Check the entire path before using a persistent mirror as root.
@@ -390,7 +395,13 @@ def release_tree(env, repo, parent, sha):
             raise Unreadable(f'cannot read ci-release: {r.stderr.strip()[-200:]}')
         try:
             branch = json.loads(r.stdout)
-            if branch['protected'] is not True or branch['commit']['sha'] != sha or not SHA_RE.fullmatch(sha):
+            tip = branch['commit']['sha']
+            if branch['protected'] is not True or not SHA_RE.fullmatch(sha) or not SHA_RE.fullmatch(tip):
+                raise Unreadable(f'{sha} is not the protected ci-release tip')
+            if tip != sha:
+                if tip in tags and tags[tip][0] < latest['n']:
+                    raise NotYet(f'{latest["tag"]} not yet confirmed: protected ci-release still shows {tags[tip][1]}, '
+                                 'no kit changed')
                 raise Unreadable(f'{sha} is not the protected ci-release tip')
         except (ValueError, KeyError, TypeError):
             raise Unreadable('invalid ci-release branch response') from None
@@ -414,20 +425,28 @@ def release_tree(env, repo, parent, sha):
 
 def latest_release(env, source):
     """{'tag', 'sha', 'n', 'releaseTip'}: the highest ci/vN (its commit) and the ci-release branch tip."""
+    return releases(env, source)[0]
+
+
+def releases(env, source):
+    """Read the Git tip and all release commits together. An annotated tag names its peeled commit."""
     refs = env.ls_remote(source, 'refs/tags/ci/v*', 'refs/heads/ci-release')
-    best = None
+    best, tags = None, {}
     for ref, sha in refs.items():
         name = ref[len('refs/tags/'):] if ref.startswith('refs/tags/') else ''
         peeled = name.endswith('^{}')
-        m = TAG_RE.match(name[:-3] if peeled else name)
-        if not m:
+        tag = name[:-3] if peeled else name
+        m = TAG_RE.fullmatch(tag)
+        if not m or ref + '^{}' in refs:
             continue
         n = int(m.group(1))
+        tags[sha] = (n, tag)
         if best is None or n > best[0] or (n == best[0] and peeled):
-            best = (n, name[:-3] if peeled else name, sha)
+            best = (n, tag, sha)
     if best is None:
         raise Unreadable(f'{source} has no ci/vN tag')
-    return {'n': best[0], 'tag': best[1], 'sha': best[2], 'releaseTip': refs.get('refs/heads/ci-release', '')}
+    latest = {'n': best[0], 'tag': best[1], 'sha': best[2], 'releaseTip': refs.get('refs/heads/ci-release', '')}
+    return latest, tags
 
 
 def on_release_branch(env, source, latest):
@@ -773,7 +792,7 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
                 'kits': {k['dir']: {'result': (have.get(k['dir']) or {}).get('status', 'missing'),
                                     'sha': (have.get(k['dir']) or {}).get('sha', '')} for k in cfg['kits']}}
     try:
-        latest = latest_release(env, cfg['source'])
+        latest, tags = releases(env, cfg['source'])
     except Unreadable as e:
         raise Unreadable(f'{e}; no kit changed') from None
     sha, parent = latest['sha'], os.path.dirname(path)
@@ -806,7 +825,7 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
                 continue
             if top is None:
                 try:
-                    top = stack.enter_context(release_tree(env, cfg['source'], parent, sha))
+                    top = stack.enter_context(release_tree(env, cfg['source'], parent, latest, tags))
                 except Unreadable as e:
                     raise Unreadable(f'{e}; no kit changed') from None
             prev = rec.get('from', '') if pending else (have or {}).get('sha', '')
@@ -928,6 +947,9 @@ def main(argv):
             print(json.dumps(s, indent=1, sort_keys=True))
             return 2 if any(k.get('result') in ('failed', 'rolled-back') and k.get('at') == s.get('at')
                             for k in s.get('kits', {}).values()) else 0
+    except NotYet as e:
+        print(f'fork-align: {e}')
+        return 0
     except Busy as e:
         print(f'fork-align: skipped, run in progress: {e}')
         return 0

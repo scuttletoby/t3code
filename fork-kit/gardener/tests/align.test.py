@@ -419,7 +419,8 @@ class Kits(Base):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
         old = {'version': 1, 'kits': {'other': {'result': 'installed'}}}
         align.write_json(self.cfg['kitsState'], old)
-        for protected, sha, error in ((True, SHA[8], '403'), (False, SHA[8], 'protected'), (True, SHA[7], 'tip')):
+        for protected, sha, error in ((True, SHA[8], '403'), (False, SHA[8], 'protected'),
+                                      (False, SHA[7], 'protected'), (True, SHA[9], 'tip')):
             self.env.branch = {'protected': protected, 'commit': {'sha': sha}}
             with self.assertRaisesRegex(align.Unreadable, f'{error}.*no kit changed'):
                 align.apply_kits(self.cfg, self.env, NOW)
@@ -427,6 +428,28 @@ class Kits(Base):
             self.assertEqual(self.current('heavy'), SHA[5])
             self.assertEqual(self.downloads(), [])
             self.env.api_limit = 1
+
+        # Git advertises ci/v8 as the branch tip, but the protected branch API still reports ci/v7.
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[7]}}
+        out = io.StringIO()
+        with mock.patch.object(align, 'load', return_value=self.cfg), \
+                mock.patch.object(align, 'Env', return_value=self.env), \
+                mock.patch.object(align.os, 'geteuid', return_value=0), contextlib.redirect_stdout(out):
+            self.assertEqual(align.main(['kits', '--apply']), 0)
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertIn('ci/v8', out.getvalue())
+        self.assertIn('ci/v7', out.getvalue())
+        self.assertEqual(align.read_state(self.cfg['kitsState']), old)
+        self.assertEqual(self.downloads(), [])
+        self.assertEqual(self.boots(), [])
+        for kit in ('heavy', 'gardener'):
+            self.assertEqual(self.current(kit), SHA[5])
+
+        self.env.api_limit = 1
+        self.env.branch['commit']['sha'] = SHA[8]
+        align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=1))
+        for kit in ('heavy', 'gardener'):
+            self.assertEqual(self.current(kit), SHA[8])
 
     def test_app_token_refusal_precedes_other_kits_and_does_not_block_the_next_round(self):
         self.env.switch('gh-apps', SHA[5])
@@ -586,6 +609,7 @@ class Kits(Base):
         self.env.tip = SHA[7]
         s = align.apply_kits(self.cfg, self.env, NOW)
         self.assertIn('not the ci-release tip', s['note'])
+        self.assertEqual(self.downloads(), [])
         self.assertEqual(self.boots(), [])
 
     def test_a_dry_run_writes_nothing(self):
