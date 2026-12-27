@@ -249,7 +249,7 @@ GATE_TIERS = ('full', 'machine', 'macos')
 # Windows has no kit by design, so no gate waits there: free memory alone decides, by this filler's own check
 # (mem_room) and then that machine's T3 slot rule. So its reading must be a fresh one (stale_reading).
 WINDOWS_TIER = 'windows'
-READING_MAX_AGE_S = 120   # a Windows machine's memory reading older than this starts nothing there that needs memory
+READING_MAX_AGE_S = 120   # maximum age for starts that rely on free memory alone
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'
@@ -1299,6 +1299,9 @@ def load_config(path):
             if k in m and (whole_mb(m[k]) is None or m[k] < 0):
                 raise ConfigError(f'config {path}: "machines.{name}.{k}" must be a whole number, 0 or more (or left '
                                   f'out: {"no count cap, memory decides" if k != "memoryFloorMb" else "memory.floorMb"})')
+        if 'noKitByDesign' in m and (not m.get('environmentId') or m['noKitByDesign'] is not True):
+            raise ConfigError(f'config {path}: "machines.{name}.noKitByDesign" must be true on a linked machine '
+                              'or left out')
         if 'host' in m and not (isinstance(m['host'], str) and m['host'].strip()):
             raise ConfigError(f'config {path}: "machines.{name}.host" must name the computer it shares with other '
                               'machines of this config')
@@ -4874,7 +4877,7 @@ class Filler:
             a = got.get(env)
             if not isinstance(a, dict):
                 self.readings[name] = f'{name} gave no memory reading; skipped this pass'
-            elif a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER:
+            elif a.get('noMemory') is True and a.get('capacityTier') is None:
                 self.readings[name] = None     # an older T3 there reports no memory: its count decides, if it has one
             elif a.get('error') or whole_mb(a.get('availableMb')) is None:
                 self.readings[name] = f'{name} memory unreadable ({str(a.get("error") or "no availableMb")[:120]}); ' \
@@ -5407,18 +5410,20 @@ class Filler:
         """Why a linked machine's capacity gate cannot pass the item, by what the gate says there (its facts'
         capacityTier, GATE_TIERS), or None. Only for an item that waits on the gate there: a writer (before its
         tests) or one with capacityMb. This machine's gate is its `capacity` rule, which the filler runs itself with
-        the item's MB. A T3 too old to say (no capacityTier, or no reading) is placed as before. Windows has no gate:
-        its fresh reading passes here, and mem_room then prices the start."""
+        the item's MB. Where there is no kit by design, require fresh memory and let mem_room price the start.
+        An older T3 without a tier keeps its count fallback unless the machine requires memory by design."""
         if not self.cfg['machines'][name].get('environmentId'):
             return None
         if it.get('kind') != 'writer' and it.get('capacityMb') is None:
             return None
         r = self.reading(name)
         tier = r.get('capacityTier') if isinstance(r, dict) else None
+        if tier == WINDOWS_TIER or (tier in (None, 'none') and self.cfg['machines'][name].get('noKitByDesign')):
+            if not isinstance(r, dict):
+                return r or f'{name} has no memory reading'
+            return self.stale_reading(name, r)
         if tier is None or tier in GATE_TIERS:
             return None
-        if tier == WINDOWS_TIER:
-            return self.stale_reading(name, r)
         return f"{name}'s capacity gate cannot pass (its kit's tier: {str(tier)[:40]})"
 
     def stale_reading(self, name, r):
@@ -5427,10 +5432,10 @@ class Filler:
         words stay the same while the age moves, so an item that waits logs once."""
         at = whole_mb(r.get('sampledAt'))
         if at is None:
-            return f'{name} memory reading has no time (sampledAt), and only fresh free memory decides on Windows'
+            return f'{name} memory reading has no time (sampledAt), and fresh free memory is required'
         if not -FUTURE_SKEW_S <= self.w.now().timestamp() - at / 1000 <= READING_MAX_AGE_S:
             return (f'{name} memory reading is not from the last {READING_MAX_AGE_S} s (or its clock is wrong), and '
-                    'only fresh free memory decides on Windows')
+                    'fresh free memory is required')
         return None
 
     def lacks_system(self, name, it):
