@@ -1,10 +1,17 @@
 {
-  "why": "Required checks that have not reported yet (#2764, see gitHubPullRequestJson.ts's entry): the merge rule ref's refUpdateRule may come without requiresLinearHistory (the core read asks it for requiredStatusCheckContexts only), and the check page reread passes the core's required checks to pullRequestChecksFromContexts. Drop this seam with that one.",
+  "why": "Required checks that have not reported yet (#2764, see gitHubPullRequestJson.ts's entry): the merge rule ref's refUpdateRule may come without requiresLinearHistory (the core read asks it for requiredStatusCheckContexts only), and the check page reread passes the core's required checks to pullRequestChecksFromContexts. Drop this seam with that one. Repeated approval polls charge a REST request for every page even when unchanged. Drop the approval revalidation seam when upstream revalidates the action_required list.",
   "added": [
     "readonly refUpdateRule?:",
     "| { readonly requiresLinearHistory?: boolean | undefined }",
     "| null",
     "| undefined;",
     "...pullRequestChecksFromContexts(all.contexts, core.requiredChecks),"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "// Revalidate each approval page with the same credential as the original read.",
+      "const restRead = revalidatedRestRead;"
+    ]
+  }
 }
