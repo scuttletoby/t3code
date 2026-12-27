@@ -21,7 +21,7 @@ FORK = fake_sigstore.FORK
 AUTO = {**CONFIG, 't3ReleaseBaseUrl': f'https://github.com/{FORK}/releases/download',
         'autoUpdate': {'enabled': True, 'follow': FORK}}
 VERSIONS = '/opt/pc-agents/t3/runtime/versions'
-GROUP = '/sys/fs/cgroup/system.slice/t3code-agents.service'   # T3's unit's control group (the fake systemctl's)
+GROUP = '/sys/fs/cgroup/pcagents.slice/t3code-agents.service'   # T3's unit's control group (the fake systemctl's)
 # The fake processes a test puts in /proc (process()): T3's own helper, work in T3's unit, a process outside it. Their
 # PIDs are above Linux's PID_MAX_LIMIT, which no real process has: T3's main PID here is a real one (the fake
 # systemctl's own, fake_distro.py), and the kit skips T3's main PID as T3 itself, so a fake process with the PID the

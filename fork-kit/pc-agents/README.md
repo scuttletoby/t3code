@@ -491,9 +491,18 @@ than `cpuQuota`), then `pc-agents setup`, after a kit release that knows the key
 reporter ([pc-in-use](../pc-in-use/README.md)) starts `pc-agents give-way` in the distro as root and writes to it
 whether someone plays. Unless the answer is `free` (so also for 2 minutes after a game: `settling`), T3's unit and every `as-agent` unit are held to that CPU share;
 nothing is paused or stopped. The cap is set in the running units' control groups (`cpu.max`), so the unit files and the
-walls stay as they are. The 2-minute walls check sets it too: for a T3 that started since, and when the reporter went
-silent (`unknown` caps too). So with `giveWay` on and no reporter, T3 stays capped. Take the key out and the
-next check gives the full share back.
+walls stay as they are. The 2-minute walls check sets it too: for a T3 that started since, and when a reporter that had
+connected went silent (`unknown` caps too). Take the key out and the next check gives the full share back.
+
+While no reporter has connected since the distro started, T3 has its full `cpuQuota`, and the check says so in its
+journal every 2 minutes (`journalctl -u pc-agents-walls`): nothing would ever lift a cap set then. The price is that
+after a start of the distro in the middle of a game, T3 is not capped until the reporter connects, up to 2 minutes.
+
+**Its own slice.** T3's unit and the `as-agent` units run in `pcagents.slice`, not in `system.slice`. Before WSL 3.1 all
+distros of a PC share one control group tree, and the systemd of another distro that starts takes the CPU controller
+out of `system.slice`: `giveWay` and `cpuQuota` were then both gone, and a restart of T3 did not bring them back. That
+systemd does not know `pcagents.slice`. The first start of T3 in the new slice can still come up without its cap when
+another distro is running, so the 2-minute check sets `cpuQuota` again too, also without `giveWay`.
 
 ## The file cache goes back to Windows while make-room holds the PC
 
