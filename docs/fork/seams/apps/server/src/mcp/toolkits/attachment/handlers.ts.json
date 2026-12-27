@@ -3,12 +3,5 @@
   "added": [
     "import * as AgentSlotRoutes from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
     "yield* AgentSlotRoutes.checkSendSlot(caller?.id, projection.thread.id); // Fork: agent slots"
-  ],
-  "announced": {
-    "since": "2026-12-26",
-    "added": [
-      "import { linkedReceiver } from \"../../../fork/linkedAttachmentReceiver.ts\";",
-      "...linkedReceiver(sendToThread, uploadOwners, attachmentSendIds, resolveAttachmentReferences),"
-    ]
-  }
+  ]
 }
