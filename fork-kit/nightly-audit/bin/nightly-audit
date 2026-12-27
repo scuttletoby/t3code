@@ -1381,11 +1381,11 @@ class Audit:
                 '- A finding that is wrong: say why in one comment on the report issue, change nothing for it.',
                 f'- Something only the owner can decide: an issue labelled `{DECISION_LABEL}`, recommendation first.',
                 *([] if alerts else [
-                    '- Mention small leftovers only in the pull request. Apart from owner decisions, only real risks '
-                    'and large or blocked work may have their own issues.',
-                    f'- For all other leftovers post ONE comment on report #{issue}. Put `{LEFTOVERS}` alone on the '
-                    'first line, then list the work and link your PR. Edit that comment for corrections. If there are '
-                    'none, post nothing. Never create the nightly leftovers issue yourself.']),
+                    '- Fix a small leftover in this pull request instead of filing it. Apart from owner decisions, '
+                    'only real risks and large or blocked work may have their own issues.',
+                    f'- For what really cannot go in it post ONE comment on report #{issue}. Put `{LEFTOVERS}` alone '
+                    'on the first line, then list the work and link your PR. Edit that comment for corrections. If '
+                    'there are none, post nothing. Never create the nightly leftovers issue yourself.']),
                 '- Final result: PR URL, head SHA, checks state.']
 
     def fix_brief(self, p, cur, g, new):
