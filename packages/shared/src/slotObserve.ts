@@ -15,6 +15,7 @@ import {
   type CapacityPerGroup,
   type CapacityPiece,
   type CapacityRule,
+  type AgentGrowthPoint,
   type PressureState,
 } from "./capacityRule.ts";
 import { isFiniteNumber } from "./capacityFormat.ts";
@@ -925,6 +926,8 @@ export interface EnforceInput {
   readonly peaks?: AgentPeaks;
   /** The host kit's learned agent costs, which replace those of `peaks` (`agentCostMb`). */
   readonly kitCosts?: KitAgentCosts;
+  /** What the kit measured all agents to grow together, in its mode `real` (`CapacityRule`). */
+  readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
 }
 
 /**
@@ -954,7 +957,11 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   const decision = readOnlyGate(
     facts ?? NO_FACTS,
     capacityDecision(
-      { ...levelRule(rule, input.strictBefore ?? input.settledBefore), ceilings },
+      {
+        ...levelRule(rule, input.strictBefore ?? input.settledBefore),
+        ceilings,
+        ...(input.agentGrowth === undefined ? {} : { agentGrowth: input.agentGrowth }),
+      },
       {
         facts: facts === null ? NO_FACTS : { ...facts, pieces },
         ask: { kind: input.ask },

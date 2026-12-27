@@ -284,8 +284,10 @@ def _read_facts(rule, facts):
     pieces = []
     for piece in facts['pieces']:
         rec = piece if isinstance(piece, dict) else {}
+        demand = rec.get('demandMb')
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
-                       'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
+                       'demandMb': reading(demand), 'unread': not (is_num(demand) and 0 <= demand <= total_raw),
+                       'declaredMb': rec.get('declaredMb'),
                        'unlearned': rec.get('unlearned') is True})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
@@ -384,14 +386,31 @@ def usual_mb(rule, kind):
     return _ceil_div(spec['startMb'] * rule['learnedBounds']['minPercent'], 100)
 
 
+def agent_growth_mb(points, agents):
+    """What `agents` agents grow together by the measured `points` ([{agents, mb}], both rising): the next measured
+    count's amount; above the highest one its amount in proportion to the count. In proportion because that is the
+    most it can be when each further agent grows like the ones measured (all at once); never less for more agents."""
+    last = points[-1]
+    if agents > last['agents']:
+        return _ceil_div(last['mb'] * agents, last['agents'])
+    return next(p['mb'] for p in points if p['agents'] >= agents)
+
+
 def owed_of(rule, live):
     """(owed, debts): what live pieces are still likely to grow (README "The rule"). Each job owes its whole debt (its
     cost less its demand: jobs reach their peak within their short run). Each agent owes its usual use (its kind's
     measured usualMb, else the lowest cost it can learn: learnedBounds.minPercent of its start cost) less its
     demand, never more than its debt; beside that only the largest
     rests (debt less usual) of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) agents are owed: agents hardly
-    ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start."""
+    ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start.
+    With agentGrowth (#2850: agent_growth_mb) all agents that were read owe the one amount measured for as many agents
+    as run, never more than their debts; one not read yet (just started) still owes its whole debt, so starts in a
+    row never share one room."""
     debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
+    if rule.get('agentGrowth'):
+        amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
+        pooled = sum(debt for p, debt in zip(live, debts) if p['group'] == 'agent' and not p['unread'])
+        return sum(debts) - pooled + min(pooled, amount), debts
     room = rule['growthRoom']
     agents = sum(p['group'] == 'agent' for p in live)
     growths = max(room['keptGrowths'], _ceil_div(agents, room['agentsPerKeptGrowth']))
@@ -424,7 +443,7 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb']})
+                     'demandMb': p['demandMb'], 'unread': p['unread']})
     owed, debts = owed_of(rule, live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
@@ -555,7 +574,7 @@ def run_vector(rule, vectors, vector):
         facts = vectors['factSets'][facts]
     if ('ask' in vector) == ('fill' in vector):
         raise ValueError(f'{vector["name"]}: needs exactly one of ask and fill')
-    rule = dict(rule, growthBlocks=vector.get('growthBlocks') is True,
+    rule = dict(rule, growthBlocks=vector.get('growthBlocks') is True, agentGrowth=vector.get('agentGrowth'),
                 floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']),
                 growthRoom=rule['growthRoom'] if vector.get('shippedGrowthRoom') is True   # these hold the shipped one
                 else {**rule['growthRoom'], **vectors.get('growthRoom', {})})

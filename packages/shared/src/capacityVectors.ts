@@ -25,6 +25,7 @@ export interface CapacityVector {
   /** Run with the rule's own growth room, not the file's: these vectors hold the shipped value. */
   readonly shippedGrowthRoom?: boolean;
   readonly growthBlocks?: boolean;
+  readonly agentGrowth?: CapacityRule["agentGrowth"];
   readonly expect: Readonly<Record<string, unknown>>;
 }
 
@@ -63,6 +64,7 @@ export function runCapacityVector(
     floors: vector.floors ?? rule.floors,
     ceilings: vector.ceilings ?? rule.ceilings,
     growthBlocks: vector.growthBlocks === true,
+    ...(vector.agentGrowth === undefined ? {} : { agentGrowth: vector.agentGrowth }),
     growthRoom:
       vector.shippedGrowthRoom === true
         ? rule.growthRoom
