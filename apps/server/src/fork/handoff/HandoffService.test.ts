@@ -2634,7 +2634,11 @@ describe("HandoffService", () => {
     }),
   );
 
-  it.effect("waits while the thread is busy and sends a settle after the work ends", () =>
+  // After a restart nothing of the first wait is left: the turn's end, reported again, decides anew.
+  it.effect.each([
+    { when: "", restart: undefined },
+    { when: ", also after a restart", restart: { touchedAgoMs: MINUTE_MS } },
+  ])("waits while the thread is busy and sends a settle after the work ends$when", ({ restart }) =>
     Effect.gen(function* () {
       const quiet = projection({ usedTokens: 160_000 });
       const busy = {
@@ -2643,17 +2647,21 @@ describe("HandoffService", () => {
           { id: RuntimeRequestId.make("request-1"), status: "pending" },
         ] as unknown as OrchestrationV2ThreadProjection["runtimeRequests"],
       };
-      const state = { data: busy, settings: on };
-      const { sent, emit } = yield* harness(state);
-      yield* emit(runUpdated(run()), "readThread", 1);
+      const state = { data: busy, settings: on, ...(restart === undefined ? {} : { restart }) };
+      const { sent, emit, ended, events } = yield* harness(state);
+      const reads = () => ended.get("HandoffService.readThread") ?? 0;
+      if (restart !== undefined) yield* emit(null, "rearm", 1);
+      yield* emit(runUpdated(run()), "readThread", reads() + 1);
       expect(sent).toEqual([]);
       // Something else changed, still busy: it reads again and keeps waiting.
-      yield* emit(threadChanged(state.data), "readThread", 2);
+      yield* emit(threadChanged(state.data), "readThread", reads() + 1);
+      yield* emit(lateRun1(), "readThread", reads() + 1);
       expect(sent).toEqual([]);
       yield* TestClock.adjust(MINUTE_MS);
       state.data = quiet;
       // The relay's "finished" alert for the turn starts its hold only now: the settle starts here.
-      yield* emit(threadChanged(state.data), "readThread", 3);
+      yield* emit(threadChanged(state.data), "readThread", reads() + 1);
+      yield* Queue.offer(events, lateRun1());
       yield* TestClock.adjust(HANDOFF_SETTLE_MS - 1);
       expect(sent).toEqual([]);
       yield* TestClock.adjust(1);
