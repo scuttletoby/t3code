@@ -415,6 +415,9 @@ describe("the kept assistant's thread", () => {
         instanceId: ProviderInstanceId.make(instanceId),
         driver: ProviderDriverKind.make(driver),
         enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
         availability: "available",
         models: models.map((model) => ({ ...model, name: model.slug, isCustom: false })),
         ...extra,
@@ -437,6 +440,27 @@ describe("the kept assistant's thread", () => {
       assistantModelSelection([provider("codex", "codex", [{ slug: "gpt" }])]),
       { instanceId: "codex", model: "gpt" } as never,
     );
+    // A bundled catalog can be present at startup before setup, or after sign-out.
+    const pending = provider("claudeAgent", "claudeAgent", [{ slug: "c" }], {
+      installed: false,
+      status: "warning",
+      auth: { status: "unknown" },
+    });
+    const signedOut = provider("claudeWork", "claudeAgent", [{ slug: "c" }], {
+      auth: { status: "unauthenticated" },
+    });
+    const empty = provider("claudeEmpty", "claudeAgent", []);
+    const checking = provider("checking", "claudeAgent", [{ slug: "c" }], {
+      status: "warning",
+      auth: { status: "unknown" },
+    });
+    const warning = provider("warning", "claudeAgent", [{ slug: "c" }], { status: "warning" });
+    assert.isNull(assistantModelSelection([pending, signedOut, empty, checking]));
+    assert.strictEqual(assistantModelSelection([warning])?.instanceId, "warning");
+    assert.deepStrictEqual(assistantModelSelection([pending, signedOut, empty, providers[0]!]), {
+      instanceId: "codex",
+      model: "gpt",
+    } as never);
     // Providers that do not apply servers: [] (such as opencode) are not picked.
     assert.isNull(assistantModelSelection([provider("oc", "opencode", [{ slug: "m" }])]));
     const off = provider("claudeAgent", "claudeAgent", [{ slug: "c" }], { enabled: false });

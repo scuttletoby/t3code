@@ -27,7 +27,7 @@ export function assistantThreadState(
 export function assistantThreadText(state: AssistantThreadState): string {
   switch (state.kind) {
     case "none":
-      return "T3 is making the assistant's thread. It needs a Claude provider that is on and available.";
+      return "The Assistant needs Claude or Codex. Set up and sign in to one of them in Settings → Providers.";
     case "inactive":
       return `The assistant is thread ${state.threadId}, which this app does not show yet: T3 unarchives it, or makes a new one if it is gone.`;
     case "ok":

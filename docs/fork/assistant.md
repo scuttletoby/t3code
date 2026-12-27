@@ -10,20 +10,22 @@ tools ([#879](https://github.com/scuttletoby/t3code/issues/879)).
 
 ## Making it
 
-**Settings → Fork**, section Assistant: switch on **Keep an assistant thread** (`assistant.enabled`).
+**Keep an assistant thread** is on by default in **Settings → Fork → Assistant**.
 T3 makes the thread itself ([#1528](https://github.com/scuttletoby/t3code/issues/1528)); there is no
 button. The server's keeper (`apps/server/src/fork/assistantKeep.ts`) runs at start, after every
-settings change and every 5 minutes. When no thread holds the role, it:
+settings change, when a provider becomes usable and every 5 minutes. When no thread holds the role, it:
 
 1. saves the MCP profile pick `assistant` for the thread id (`mcpThreadProfiles`),
 2. makes a thread named "Assistant" with that id in the Scratch project (the project with no
-   folder), on an on and available Claude instance (the default one first) — or a Codex instance if
-   no Claude instance is usable — with that driver's default model,
+   folder), preferring a usable Claude instance (the default one first) and otherwise Codex,
+   with the driver's default model,
 3. names it the assistant (`threadRoles.assistant`).
 
 The pick comes first, so a thread called "Assistant" never runs with a wider profile, even if a run
 stops half-way. Without a usable Claude or Codex instance it makes nothing and tries again at the
-next run.
+next run. T3 waits for an installed provider with models. It must report that it is ready, or
+confirm sign-in if it reports a warning. Signing in to another provider leaves an existing
+thread on its chosen account.
 Settings shows which thread it is, with **Open**.
 
 **It is always there.** While the switch is on:
