@@ -27,19 +27,19 @@ export const PLACEMENT_MODE_OPTIONS: ReadonlyArray<{
   {
     value: "off",
     label: "Off",
-    description: "Off: no rule picks a machine; an agent names one, as upstream's do.",
+    description: "Off: work runs on this computer unless the agent names another one.",
   },
   {
     value: "advise",
     label: "Advise",
     description:
-      "Advise: each new delegate_task reply says where a worktree child would run and why, and which machines were left out by which rule. Nothing is moved.",
+      "Advise: the agent is told which computer the rules would pick and why. Nothing is moved.",
   },
   {
     value: "enforce",
     label: "Enforce",
     description:
-      "Enforce: a worktree child whose call names no machine is sent to the machine the rules pick, from the parent's pushed commit. A retry goes to the same machine.",
+      "Enforce: a sub-agent with its own checkout goes to the computer the rules pick, from the last pushed commit, unless the agent names one. A retry goes to the same computer.",
   },
 ];
 

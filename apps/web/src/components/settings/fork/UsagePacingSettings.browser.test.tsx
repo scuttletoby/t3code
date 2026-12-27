@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
       instanceId: string;
       driver: string;
       displayName: string;
+      installed?: boolean;
       models?: Array<{ slug: string; aliases?: Array<string> }>;
     }>;
     managedPolicy?: ManagedPolicySummary;
@@ -112,6 +113,7 @@ function setup(file: object, managedPolicy?: ManagedPolicySummary) {
           models: [{ slug: "claude-opus-5-5", aliases: ["opus"] }],
         },
         { instanceId: "codex-b", driver: "codex", displayName: "Codex B" },
+        { instanceId: "kiro", driver: "kiro", displayName: "Kiro", installed: false },
       ],
       ...(managedPolicy ? { managedPolicy } : {}),
     },
@@ -138,6 +140,7 @@ describe("UsagePacingSettings", () => {
 
     await expect.element(screen.getByText("Reserve on Claude A")).toBeVisible();
     await expect.element(screen.getByText("Reserve on Codex B")).toBeVisible();
+    expect(screen.getByText("Reserve on Kiro").query()).toBeNull();
     const reserve = screen.getByRole("textbox", { name: "Reserve on Codex B in percent" });
     await expect.element(reserve).toHaveValue("0");
     // The number field saves when it loses focus.
@@ -155,9 +158,16 @@ describe("UsagePacingSettings", () => {
 
   it("reads a stored entry, resets it, and removes one for an account that was removed", async () => {
     setup({
-      usagePacing: { "claude-a": { reservePercent: 15, noLimits: true }, old_account: {} },
+      usagePacing: {
+        "claude-a": { reservePercent: 15, noLimits: true },
+        kiro: { reservePercent: 5 },
+        old_account: {},
+      },
     });
     await using screen = await render(<UsagePacingSettings />);
+
+    // Saved before its agent was removed from this computer: still listed.
+    await expect.element(screen.getByText("Reserve on Kiro")).toBeVisible();
 
     await expect
       .element(screen.getByRole("textbox", { name: "Reserve on Claude A in percent" }))

@@ -109,9 +109,13 @@ function setup(
 const patches = () => state.update.mock.calls.map((call) => call[0]);
 
 describe("PlacementSettings", () => {
-  it("shows Off from an empty settings file and saves only the mode a person picks", async () => {
+  it("folds with no linked computer and nothing set, and saves only the mode a person picks", async () => {
     setup({});
     await using screen = await render(<PlacementSettings isProjectScope={false} />);
+
+    expect(screen.getByRole("combobox", { name: "Placement mode" }).query()).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Labels the work needs" }).query()).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show anyway" }));
 
     const mode = screen.getByRole("combobox", { name: "Placement mode" });
     await expect.element(mode).toHaveTextContent("Off");

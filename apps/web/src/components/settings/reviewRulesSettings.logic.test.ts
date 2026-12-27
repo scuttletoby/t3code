@@ -34,7 +34,7 @@ describe("old, empty and bad settings files", () => {
     expect(reviewRulesState(value)).toBe("on");
     expect(reviewRulesSummary(value)).toBe("On: recommended preset");
     expect(reviewRulesDescription(value, environment)).toBe(
-      "On: agents can start the review lenses a pull request still needs (lens_start), with the values below. Off: agents get no way to start them here and nothing is checked. Default: recommended.",
+      "Needs GitHub. On: agents can start a review of a pull request by another agent (a review lens), with the models below. No review starts by itself just because this is on. Off: agents cannot start one here and nothing is checked. Default: recommended.",
     );
     expect(effectiveReviewRulesRows(value).length).toBeGreaterThan(0);
     const off = fromFile({ preset: "off" });
@@ -177,10 +177,10 @@ describe("the effective values", () => {
   it("names the project's override, or that it uses the environment's", () => {
     const on = fromFile({ preset: "recommended" });
     expect(reviewRulesDescription(on, { isProjectScope: true, projectOverrides: true })).toMatch(
-      /^This project overrides the environment's review rules\. On:/u,
+      /^This project overrides the environment's review rules\. Needs GitHub\. On:/u,
     );
     expect(reviewRulesDescription(on, { isProjectScope: true, projectOverrides: false })).toMatch(
-      /^This project uses the environment's review rules\. On:/u,
+      /^This project uses the environment's review rules\. Needs GitHub\. On:/u,
     );
   });
 });

@@ -241,7 +241,7 @@ function ForkStatusSection() {
     <SettingsSection id="fork-status-section" title="Overview">
       <SettingsRow
         {...searchableSetting("fork-status")}
-        description="Features this fork adds. Change them here or in the settings file. Below: what is on (a project or thread turning one on counts)."
+        description="What this version adds to T3 Code, and what is on now (also when only one project or thread uses it). The defaults suit one person on one computer: you do not have to change anything here."
       >
         <ul className="grid gap-x-8 gap-y-1 pb-2 text-xs sm:grid-cols-2">
           {statuses.map((status) => (

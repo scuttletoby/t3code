@@ -31,15 +31,15 @@ const LABELS: Record<ForkFeature, string> = {
   agentSlots: "Limit on running agents",
   stopFinishedChildren: "Stop finished sub-agents",
   childPullRequestWatch: "Watch sub-agents' pull requests (settings file only)",
-  armedSweep: "Armed pull request sweep",
+  armedSweep: "Watch pull requests with auto-merge",
   limitReportOnce: "Report a sub-agent's usage limit once (settings file only)",
   waitFor: "Agent waits",
   modelPolicy: "Models agents may use",
-  handoff: "Handoff instead of compaction",
+  handoff: "Fresh session instead of compaction",
   reviewRules: "Review rules",
   playtest: "Playtest sessions",
   automaticUpdates: "Automatic updates",
-  activityProbe: "Busy check (settings file only)",
+  activityProbe: "Tell local programs what is running (settings file only)",
 };
 
 /** The page's order: the groups below it, top to bottom. */

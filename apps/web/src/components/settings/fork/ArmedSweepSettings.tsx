@@ -135,7 +135,7 @@ export function ArmedSweepSettings() {
       <ForkRow
         serverScoped
         {...searchableSetting("armed-sweep")}
-        description={`On: every few minutes T3 lists the open pull requests with auto-merge on and wakes the thread that owns one that is red, conflicted, stalled, turned off or closed, once per push. Dry run: it lists them in wait_list and logs what it would send, and sends nothing. ${defaultIs("armedSweep")}`}
+        description={`Needs GitHub. "Armed" means a pull request with auto-merge on. On: every few minutes T3 looks at them and wakes the thread that owns one that has failed checks, a conflict or no progress, or was turned off or closed, once per push. Dry run: it only logs what it would send. ${defaultIs("armedSweep")}`}
         settingKeys={["armedSweep"]}
         lockPaths={["armedSweep"]}
         mixed={differs("mode")}
@@ -152,7 +152,7 @@ export function ArmedSweepSettings() {
       <ForkRow
         serverScoped
         {...searchableSetting("armed-sweep-scope")}
-        description="Linked: only pull requests a thread linked. All: also pull requests armed by hand, which wake the project's orchestrator thread."
+        description="Linked: only pull requests a thread linked. All: also pull requests armed by hand, which wake the project's orchestrator thread (the thread you gave that role)."
         settingKeys={["armedSweep"]}
         lockPaths={["armedSweep"]}
         mixed={differs("scope")}

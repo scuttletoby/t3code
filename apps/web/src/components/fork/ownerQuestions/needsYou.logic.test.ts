@@ -141,16 +141,16 @@ describe("needsYouMachines", () => {
 
 describe("needsYouCountText", () => {
   it("keeps the owner-question line when nothing waits on a machine", () => {
-    expect(needsYouCountText(1, 0, 0)).toBe("1 open owner question across your projects.");
-    expect(needsYouCountText(0, 0, 0)).toBe("0 open owner questions across your projects.");
+    expect(needsYouCountText(1, 0, 0)).toBe("1 open question across your projects.");
+    expect(needsYouCountText(0, 0, 0)).toBe("No open questions across your projects.");
   });
 
   it("adds the sign-ins that wait on the owner's machines", () => {
     expect(needsYouCountText(0, 1, 0)).toBe(
-      "0 open owner questions across your projects, and 1 sign-in on your machines.",
+      "No open questions across your projects, and 1 sign-in on your machines.",
     );
     expect(needsYouCountText(2, 3, 0)).toBe(
-      "2 open owner questions across your projects, and 3 sign-ins on your machines.",
+      "2 open questions across your projects, and 3 sign-ins on your machines.",
     );
   });
 
@@ -164,16 +164,16 @@ describe("needsYouCountText", () => {
 
   it("adds the steps a person must take at a machine", () => {
     expect(needsYouCountText(0, 0, 1)).toBe(
-      "0 open owner questions across your projects, and 1 step on your machines.",
+      "No open questions across your projects, and 1 step on your machines.",
     );
   });
 
   it("counts sign-ins and machine steps in one line, so neither drops the other", () => {
     expect(needsYouCountText(1, 1, 1)).toBe(
-      "1 open owner question across your projects, and 1 sign-in and 1 step on your machines.",
+      "1 open question across your projects, and 1 sign-in and 1 step on your machines.",
     );
     expect(needsYouCountText(2, 3, 4)).toBe(
-      "2 open owner questions across your projects, and 3 sign-ins and 4 steps on your machines.",
+      "2 open questions across your projects, and 3 sign-ins and 4 steps on your machines.",
     );
   });
 });
@@ -196,14 +196,14 @@ describe("waitingEmptyTitle", () => {
   });
 
   it("stays neutral while a sign-in or a step waits", () => {
-    expect(waitingEmptyTitle(1, steps(true))).toBe("No owner question is waiting");
-    expect(waitingEmptyTitle(0, steps(false, 1))).toBe("No owner question is waiting");
+    expect(waitingEmptyTitle(1, steps(true))).toBe("No question is waiting");
+    expect(waitingEmptyTitle(0, steps(false, 1))).toBe("No question is waiting");
   });
 
   it("stays neutral while the steps load or cannot be read", () => {
     expect(waitingEmptyTitle(0, { ...steps(false), problem: "cannot be read" })).toBe(
-      "No owner question is waiting",
+      "No question is waiting",
     );
-    expect(waitingEmptyTitle(0, steps(false))).toBe("No owner question is waiting");
+    expect(waitingEmptyTitle(0, steps(false))).toBe("No question is waiting");
   });
 });

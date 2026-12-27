@@ -21,7 +21,7 @@ import { useSearchableSetting } from "../settingsSearch";
 
 const READ_EVERY_MS = 10_000;
 const LEAD =
-  "Drain stops new work on this machine before it goes away: placement sends delegated work to other machines, and work already here waits instead of starting. Undrain lets it start again. A laptop's sleep drains it on its own and its wake ends that drain; a drain from here stays through a wake.";
+  "Stop new work on this computer before you shut it down or need it for yourself. New work waits here or goes to a linked computer until you press Undrain. Sleep does this by itself and waking ends it; a drain from here stays.";
 
 export function MachineDrainRow() {
   const searchableSetting = useSearchableSetting();

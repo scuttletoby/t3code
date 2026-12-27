@@ -162,7 +162,7 @@ export function HandoffPrimaryRows({ isProjectScope }: { readonly isProjectScope
         settingKeys={["handoff"]}
         lockPaths={["handoff"]}
         onResetOverride={() => clearScopedSettings(["handoff"])}
-        description={`Move long threads to a fresh session with a written handoff instead of compacting. ${defaultIs("handoff")}${scopeNote}`}
+        description={`When a thread gets long, start a fresh session with a written summary instead of compacting the old one. ${defaultIs("handoff")}${scopeNote}`}
         resetAction={
           !isProjectScope && shown.mode !== DEFAULT_HANDOFF_SETTINGS.mode ? (
             <SettingResetButton
@@ -195,7 +195,7 @@ export function HandoffPrimaryRows({ isProjectScope }: { readonly isProjectScope
             />
           ) : null)
         }
-        description={`Mode for the assistant and each project's orchestrator. A thread's own choice still wins. ${defaultIs("handoffRoles")}`}
+        description={`Mode for threads that run for a long time: the Assistant, and a project's orchestrator (a thread you give that role from its menu). A thread's own choice still wins. ${defaultIs("handoffRoles")}`}
         control={
           <RolesSelect
             value={shown.roles ?? "inherit"}

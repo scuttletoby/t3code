@@ -34,7 +34,7 @@ export function StopFinishedChildrenSettings() {
       <ForkRow
         serverScoped
         {...searchableSetting("stop-finished-children")}
-        description={`On: once a delegated task is finished and its thread has sat idle for a while, its agent program (Claude, Codex) is stopped so it frees memory; a later message starts it again with its history. A thread that works, waits or asks is never stopped. Off: finished sub-agents keep running until T3's own idle stop. ${defaultIs("stopFinishedChildren")}`}
+        description={`Saves memory. On: a sub-agent that finished its work and sat idle for a while has its program (Claude, Codex) stopped; a later message starts it again with its history. A thread that works, waits or asks is never stopped. Off: finished sub-agents keep running until T3 Code's normal idle stop. ${defaultIs("stopFinishedChildren")}`}
         settingKeys={["stopFinishedChildren"]}
         lockPaths={["stopFinishedChildren"]}
         mixed={enabledMixed}

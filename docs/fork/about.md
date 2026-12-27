@@ -61,7 +61,8 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   about to run out, T3 starts a fresh session in the same thread with a written handoff. The thread
   keeps its id, its running sub-agents, its watched pull requests and its waits, so a long-running
   orchestrator stays small without losing track of its work. **Hand off now** in a thread's menu
-  does it at once. Settings → Fork → Handoff instead of compaction ([handoff.md](handoff.md)).
+  does it at once. Settings → Fork → Fresh session instead of
+  compaction ([handoff.md](handoff.md)).
 - **Thread roles.** Name one orchestrator per project from a thread's menu (**Role**); T3 sets the
   assistant when you switch it on. Roles are what the calm sidebar, the assistant and the badges in
   the thread header read, and an orchestrator can pass its role to another thread of its project
@@ -220,7 +221,7 @@ Linked environments are upstream's (Settings → Labs). The fork makes work acro
 - `t3 serve --hold-work`: try a build on a copy of a T3 home with all agent work held.
 - Fork report: `t3 __fork-report --base-dir <home>` prints which fork features are on, and where,
   without changing anything; `--activity` says whether T3 is busy.
-- Busy check: a local read-only "is T3 busy?" answer. Settings file only (`activityProbe`).
+- Tell local programs what is running: a local read-only "is T3 busy?" answer. Settings file only (`activityProbe`).
 - Run records: one line per finished agent run (model, effort, times, tokens) and a weekly summary
   ([run-records.md](run-records.md)). Always on.
 - Delegate prepare: a script merges the base, installs and runs the baseline tests of the touched
