@@ -308,6 +308,8 @@ class Case(unittest.TestCase):
             files['proc/net/route'] = 'Iface\tDestination\tGateway\tFlags\nboth\t00000000\t011014AC\t0003\n'
         files['proc/1/ns/net'] = ''   # the host's network namespace (a file here; the kit compares inodes)
         files['proc/sys/net/ipv4/ip_forward'] = '0\n'
+        files['proc/sys/vm/watermark_scale_factor'] = '10\n'   # the kernel's defaults
+        files['proc/sys/vm/compaction_proactiveness'] = '20\n'
         files['proc/sys/kernel/random/boot_id'] = '0f8e4f9c-1b6a-4d2e-9a57-3c1d2e4f5a6b\n'
         files['log/'] = files['opt/'] = files['etc/systemd/system/'] = ''   # as in a fresh Ubuntu
         files['log/packages/nftables'] = 'install ok installed'   # and no libatomic1 or unzip, as in a fresh Ubuntu

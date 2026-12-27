@@ -35,6 +35,14 @@ NETNS_MADE = '/run/pc-agents/netns.made'   # NETNS_PATH's device and inode when 
 HOST_IP, AGENT_IP = '169.254.211.1', '169.254.211.2'
 IP = '/usr/bin/ip'   # iproute2's (Debian and Ubuntu: /usr/bin/ip, with /usr/sbin/ip a link to it)
 IP_FORWARD = '/proc/sys/net/ipv4/ip_forward'
+# WSL2 only: the VM's memory settings (vm.* is one kernel for every distro of the VM). Each new Hyper-V socket (every
+# wsl.exe call from Windows) needs a 512 KB contiguous block (order 7) in the VM; agents fill the VM's memory cap with
+# file cache, and with too few free pages compaction cannot make such a block, so wsl.exe times out (0x8007274c).
+# kswapd keeps ~2 % of memory free instead of ~0.1 % (watermark_scale_factor 200 of 10000), and background compaction
+# runs sooner (compaction_proactiveness 50, kernel default 20). systemd-sysctl applies the file at each start of the
+# distro; setup sets the values now (and again on every run).
+VM_SYSCTL = '/etc/sysctl.d/60-pc-agents-vm-memory.conf'
+VM_SETTINGS = (('vm.watermark_scale_factor', '200'), ('vm.compaction_proactiveness', '50'))
 T3 = OPT + '/t3'   # T3's runtime, downloaded, checked and unpacked by root (never run by it): the agent cannot change it
 UNIT, WALLS, UPDATE = 't3code-agents.service', 'pc-agents-walls', 'pc-agents-update'
 NETWORK = 'pc-agents-network.service'   # loads the firewall and makes NETNS before T3's unit starts (Wants=)
@@ -723,6 +731,28 @@ Nice=10
     }
 
 
+def vm_files(c):
+    """The VM's memory settings file (VM_SYSCTL; wsl2 only). T3 does not run with it: no restart for it."""
+    if c['platform'] != 'wsl2':
+        return {}
+    why = '# Room in the WSL VM for wsl.exe connections (fork-kit/pc-agents/README.md, "Memory for wsl.exe")\n'
+    return {VM_SYSCTL: (HEAD + why + ''.join(f'{key} = {value}\n' for key, value in VM_SETTINGS), 0o644)}
+
+
+def load_vm_settings(c):
+    """Set VM_SETTINGS in the running kernel now (wsl2 only), as the file says; why not, or None."""
+    if c['platform'] != 'wsl2':
+        return None
+    for key, value in VM_SETTINGS:
+        path = '/proc/sys/' + key.replace('.', '/')
+        try:   # written in place: /proc takes no new file and rename
+            with open(ROOT + path, 'w', encoding='ascii') as f:
+                f.write(value + '\n')
+        except OSError as e:
+            return f'cannot set {key} ({path}): {e}'
+    return None
+
+
 def render(c):
     """{path: (text, mode)} of every file the kit owns, from the config alone (the same every run)."""
     settings = {**KIT_SETTINGS, **c['lockedSettings']}
@@ -816,6 +846,7 @@ WantedBy=multi-user.target
                                  'WantedBy=timers.target\n', 0o644),
         **report_files(c),
         **cleanup_files(c),
+        **vm_files(c),
     }
 
 

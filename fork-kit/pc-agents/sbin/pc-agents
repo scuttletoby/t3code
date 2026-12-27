@@ -567,8 +567,8 @@ def setup(source, sha):
             put(f'{version}/{dst}', f.read(), mode)
     put(f'{k.OPT}/current', sha, None, link=True)
     done = k.record()
-    # the reporter's and the cleanup's files: T3 does not run with them (no restart for them)
-    quiet = {*k.report_files(c), *k.cleanup_files(c)}
+    # the reporter's, the cleanup's and the VM memory files: T3 does not run with them (no restart for them)
+    quiet = {*k.report_files(c), *k.cleanup_files(c), *k.vm_files(c)}
     for path, (text, mode) in files.items():   # recorded old and new before the write, new alone after it
         if same(path, text, mode):
             continue
@@ -580,6 +580,8 @@ def setup(source, sha):
         put(path, text, mode, restart=path not in quiet)
         done[path] = {k.sha(text)}
         keep(done)
+    if why := k.load_vm_settings(c):   # every run: also after a run stopped past the write, or a changed value
+        return say(why) or 1
     # The packages after the files (apt-get resolves through the kit's own resolv.conf, the machine file's nameservers
     # as they are now) and before the firewall loads (nftables is one of them)
     if why := install_packages(('openssh-client',) if c['caretakerReport'] else ()):
