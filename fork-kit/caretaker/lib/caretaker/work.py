@@ -4,7 +4,7 @@ children whose title names the pull request. Read the same way catch-up-rebase a
 
 When T3 cannot be asked, nothing is known: `names()` answers "unknown", and the caretaker starts no writer for
 anybody (fail closed)."""
-import glob, json, os, re
+import json, os, re
 
 QUEUE_DIRS = ('', 'held', 'held-pacing', 'held-neon', 'held-offline', 'held-after-writer', 'parked')
 EXTRA_PARENTS = 32
@@ -37,6 +37,30 @@ class Work:
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
         self.error = None
         self._briefs = {}
+        self.incomplete = False     # pruning must distinguish unreadable work from an empty queue
+
+    def refresh(self):
+        return Work(self.queue_dir, self.default_repo, self.parents, self.t3).load()
+
+    def _entries(self, folder):
+        try:
+            names = sorted(os.listdir(folder))
+        except FileNotFoundError:
+            if folder == self.queue_dir:
+                self.incomplete = True
+            return
+        except OSError:
+            self.incomplete = True
+            return
+        for name in names:
+            if name.startswith('.') or not name.endswith('.json'):
+                continue
+            path = os.path.join(folder, name)
+            item = _read(path)
+            if isinstance(item, dict):
+                yield path, item
+            else:
+                self.incomplete = True
 
     def start_stamp(self):
         """The filler publishes a start by atomic rename into started/, even when reusing an item id."""
@@ -50,19 +74,16 @@ class Work:
         if self.queue_dir and os.path.isdir(self.queue_dir):
             self.starts = self.start_stamp()
             for sub in QUEUE_DIRS:
-                for p in sorted(glob.glob(os.path.join(self.queue_dir, sub, '*.json'))):
-                    it = _read(p)
-                    if isinstance(it, dict):
-                        self.items.append((sub or 'queue', p, it))
+                for path, item in self._entries(os.path.join(self.queue_dir, sub) if sub else self.queue_dir):
+                    self.items.append((sub or 'queue', path, item))
             back = os.path.join(os.path.dirname(self.queue_dir.rstrip('/')), 'backlog')
-            for p in sorted(glob.glob(os.path.join(back, '*.json'))):
-                it = _read(p)
-                if isinstance(it, dict):
-                    self.items.append(('backlog', p, it))
-            for p in glob.glob(os.path.join(self.queue_dir, 'started', '*.json')):
-                it = _read(p)
-                if isinstance(it, dict):
-                    self.started.append(it)
+            self.items.extend(('backlog', path, item) for path, item in self._entries(back))
+            for _, item in self._entries(os.path.join(self.queue_dir, 'started')):
+                if not item.get('taskId'):
+                    self.incomplete = True
+                self.started.append(item)
+        elif self.queue_dir:
+            self.incomplete = True
         if self.t3 is None:
             self.live = None
             self.error = 'no T3 server configured'
@@ -93,9 +114,13 @@ class Work:
                         raise ValueError('invalid child status')
                     if k['live']:
                         live.add(k.get('taskId'))
-                        titles.append(k.get('title') or '')
+                        if not isinstance(k.get('title'), str):
+                            self.incomplete = True
+                        titles.append(str(k.get('title') or ''))
                         if k.get('environmentId'):
                             envs.add(k['environmentId'])
+            if uncertain:
+                self.incomplete = True
             # No answer for one parent: hold its own items without stopping unrelated work.
             for it in self.started:
                 parent = it.get('parentThreadId')
@@ -110,13 +135,20 @@ class Work:
         return self
 
     def _brief(self, path):
-        if not path or not isinstance(path, str):
+        if not path:
+            return ''
+        if not isinstance(path, str):
+            self.incomplete = True
             return ''
         if path not in self._briefs:
             try:
                 with open(path, encoding='utf-8', errors='replace') as f:
-                    self._briefs[path] = f.read(BRIEF_MAX)
-            except OSError:
+                    text = f.read(BRIEF_MAX + 1)
+                    if len(text) > BRIEF_MAX:
+                        self.incomplete = True
+                    self._briefs[path] = text[:BRIEF_MAX]
+            except (OSError, ValueError):
+                self.incomplete = True
                 self._briefs[path] = ''
         return self._briefs[path]
 
