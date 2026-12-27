@@ -148,11 +148,17 @@ export function claudeMcpProfilePlan(
   t3ServerNames: ReadonlyArray<string>,
 ): ClaudeMcpProfilePlan | ClaudeMcpProfileError {
   const plan = claudeBuiltinToolsPlan(resolved.name, resolved.profile, t3ServerNames);
-  // By where the thread comes from, not by its profile's name: the assistant on a narrower pick
-  // of its own, and every thread it started, get the rule too.
-  const ownerRule = resolved.assistantLineage || resolved.name === MCP_PROFILE_ASSISTANT;
-  return isRefusal(plan) || !ownerRule ? plan : withOwnerRule(plan);
+  return isRefusal(plan) || !ownerRuleApplies(resolved) ? plan : withOwnerRule(plan);
 }
+
+/**
+ * Whether a thread gets {@link ASSISTANT_OWNER_RULE}, on every driver that applies profiles: by
+ * where the thread comes from, not by its profile's name, so the assistant on a narrower pick of its
+ * own, and every thread it started, get the rule too.
+ */
+export const ownerRuleApplies = (
+  resolved: Pick<McpProfileResolved, "name" | "assistantLineage">,
+): boolean => resolved.assistantLineage || resolved.name === MCP_PROFILE_ASSISTANT;
 
 /**
  * The assistant's rule (the owner's decision): permission to act comes only from the owner,
