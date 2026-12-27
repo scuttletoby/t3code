@@ -199,9 +199,17 @@ def show(systemctl, unit, props):
     return out
 
 
+def controller(name):
+    """The service delegated to the caller, else the usual systemctl executable."""
+    service = delegation.current()
+    return delegation.Service(service, name) if service else tool('systemctl')
+
+
 def check_slice(systemctl, name, limits=None):
     """The slice's cgroup path ('' while it is not active). Refuses anything that would run the command uncapped.
     `limits` (a dict) gets the slice's MemoryHigh and MemoryMax in bytes (None for infinity)."""
+    if isinstance(systemctl, delegation.Service):
+        return systemctl.prepare(limits)
     p = show(systemctl, name, ['LoadState', 'ActiveState', 'ControlGroup', 'MemoryMax', 'MemoryHigh',
                                'FragmentPath', 'DropInPaths'])
     # systemd makes up any missing slice on the fly (loaded, no file, no limits): that is "no unit" too
@@ -247,7 +255,7 @@ def ci_origin(environ=None, cgroup=None):
     cg = own_cgroup() if cgroup is None else cgroup
     if env.get('GITHUB_ACTIONS') != 'true' or not any(env.get(k) for k in CI_JOB_ENV) or not cg:
         return None
-    return None if AGENT_CGROUP_RE.search(cg) else 'ci'
+    return None if AGENT_CGROUP_RE.search(cg) or delegation.current() else 'ci'
 
 
 def heavy_scope_of(cgroup, slice_cg):
@@ -385,6 +393,9 @@ def describe(pids):
 
 def scope_state(systemctl, unit):
     """(cgroup path, pids) of the scope; ('', []) once it is gone."""
+    if isinstance(systemctl, delegation.Service):
+        cg = systemctl.group + '/' + unit
+        return cg, cgroup_pids(cg)
     for attempt in range(3):
         try:
             p = show(systemctl, unit, ['ActiveState', 'ControlGroup'])
@@ -452,11 +463,12 @@ def stop_scope(systemctl, unit, cg, grace):
     or none of the pids still in the scope) only a short settle (SETTLE seconds), not the grace time: nothing heavy
     did would end them sooner, but systemd's own failed stop may already have signalled them, and those are not
     named as still running while they end. Returns the pids still alive afterwards (empty when all are gone)."""
-    try:
-        subprocess.run([systemctl, '--user', 'stop', unit], stdin=subprocess.DEVNULL, capture_output=True,
-                       timeout=grace * 2 + 30)
-    except (subprocess.SubprocessError, OSError):
-        pass
+    if not isinstance(systemctl, delegation.Service):
+        try:
+            subprocess.run([systemctl, '--user', 'stop', unit], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=grace * 2 + 30)
+        except (subprocess.SubprocessError, OSError):
+            pass
     left = cgroup_pids(cg) or []
     if left:
         for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
@@ -472,6 +484,8 @@ def stop_scope(systemctl, unit, cg, grace):
                 time.sleep(0.05)
             if not left:
                 break
+    if isinstance(systemctl, delegation.Service):
+        systemctl.remove(unit)
     return left
 
 
@@ -1319,11 +1333,16 @@ def same_group(pid):
         return False
 
 
-def child_setup(restore_ignored, mask):
+def child_setup(restore_ignored, mask, membership=None):
     prctl = load_prctl()
     parent = os.getpid()
 
     def setup():
+        if membership is not None:
+            # Write our own pid before any user code runs. A failed move aborts Popen before exec.
+            fd = os.open(membership, os.O_WRONLY)
+            os.write(fd, b'0')
+            os.close(fd)
         for sig in restore_ignored:
             signal.signal(sig, signal.SIG_IGN)
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -1379,7 +1398,8 @@ def queue_root():
     root = os.environ.get('HEAVY_QUEUE_ROOT')
     if root and not os.path.isabs(root):
         raise Refused(f'HEAVY_QUEUE_ROOT {root!r} is not an absolute path')
-    return root or None
+    # No /run/user with a masked manager. PrivateTmp belongs to this service and is cleared on stop.
+    return root or (f'/tmp/heavy-queue-{os.getuid()}' if delegation.current() else None)
 
 
 def queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=None, settings=None):
@@ -1556,8 +1576,8 @@ def run_once(argv, cfg, job, attempt=0, call=None):
         settings = queue_module().settings()
         if job['kind'] not in settings['firstKinds']:
             raise Refused(f'--first is not allowed for --kind {job["kind"]!r} (see heavy.queue.firstKinds)')
-    systemctl = tool('systemctl')
-    systemd_run = tool('systemd-run')
+    systemctl = controller(cfg['slice'])
+    systemd_run = None if isinstance(systemctl, delegation.Service) else tool('systemd-run')
     keep = os.environ.get('HEAVY_KEEP') == '1'
     limits = {}
     slice_cg = check_slice(systemctl, cfg['slice'], limits)
@@ -1712,8 +1732,9 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     give_marks(env, marks)
     if docker and not keep:     # a `docker run --rm` of its own: the job's container, counted and removed (#2707)
         argv = own_label(argv, owner_value(unit), lambda: note_own(marks, unit))
-    cmd = [systemd_run, '--user', '--scope', '--quiet', '--collect', f'--slice={cfg["slice"]}', f'--unit={unit}',
-           '-p', f'TimeoutStopSec={grace:g}s', '--', *argv]
+    cmd = argv if systemd_run is None else [
+        systemd_run, '--user', '--scope', '--quiet', '--collect', f'--slice={cfg["slice"]}', f'--unit={unit}',
+        '-p', f'TimeoutStopSec={grace:g}s', '--', *argv]
     containers = None
     if docker and watch_box is not None:
         containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler)
@@ -1721,14 +1742,19 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks, systemd_run, env)
     probe = GroupProbe(list(WATCH + FORWARD))
     try:
-        child = subprocess.Popen(cmd, close_fds=False, env=env,
-                                 preexec_fn=child_setup(restore, old_mask if child_mask is None else child_mask))
-    except OSError as e:
+        membership = systemctl.start(unit) if systemd_run is None else None
+        setup = child_setup(restore, old_mask if child_mask is None else child_mask, membership)
+        child = subprocess.Popen(cmd, close_fds=False, env=env, preexec_fn=setup)
+    except (OSError, subprocess.SubprocessError) as e:
         probe.close()
         if guard is not None:
             guard.done()
         forget(marks, unit)         # heavy's own note (#2707): nothing started, nothing labelled
-        say(f'cannot start systemd-run: {e}')
+        if systemd_run is None:
+            systemctl.remove(unit)
+            say(f'cannot start {argv[0]} in {unit}: {e}')
+        else:
+            say(f'cannot start systemd-run: {e}')
         return 1
     try:
         if started is not None:     # the command runs: heavy's admission ends once its scope can be counted
@@ -1739,6 +1765,8 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
                               marks, queued)
     finally:
         probe.close()
+        if systemd_run is None:
+            systemctl.remove(unit)
         if containers is not None:  # the job ended: its containers are its no more (removed, or outside every job)
             containers.done()
         if guard is not None:       # an error on the way: heavy cleaned up nothing, the guard does
@@ -1874,6 +1902,8 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         return result()
 
     why = f'{signal.Signals(got).name}: ' if got is not None else ''   # the command ended after a signal to heavy
+    stop = (f'echo 1 > {systemctl.folder / unit}/cgroup.kill' if isinstance(systemctl, delegation.Service)
+            else f'systemctl --user stop {unit}')
 
     left, problem = [], ''
     cg, pids = scope_state(systemctl, unit)
@@ -1881,13 +1911,13 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         unchecked(why, unit)
     elif pids is None:                               # the scope is still there, but its cgroup cannot be read
         if keep and got is None:
-            say(f'kept {unit} (HEAVY_KEEP=1; its processes cannot be read); stop it with: systemctl --user stop {unit}')
+            say(f'kept {unit} (HEAVY_KEEP=1; its processes cannot be read); stop it with: {stop}')
         else:
             left = stop_scope(systemctl, unit, cg, grace)
             say(f'{why}stopped {unit} (its processes cannot be read)' + (f'; {len(left)} still running' if left else ''))
     elif pids:
         if keep and got is None:
-            say(f'kept {describe(pids)} in {unit} (HEAVY_KEEP=1); stop them with: systemctl --user stop {unit}')
+            say(f'kept {describe(pids)} in {unit} (HEAVY_KEEP=1); stop them with: {stop}')
         else:
             text = describe(pids)
             left = stop_scope(systemctl, unit, cg, grace)
@@ -1930,7 +1960,7 @@ def self_check():
     try:
         cfg = load_config()
         print(f'config: slice {cfg["slice"]}, grace {cfg["grace_seconds"]:g}s')
-        check_slice(tool('systemctl'), cfg['slice'])
+        check_slice(controller(cfg['slice']), cfg['slice'])
         print(f'slice {cfg["slice"]}: loaded, has a memory limit')
     except (Refused, subprocess.SubprocessError, OSError) as e:
         problems.append(str(e))
@@ -2083,7 +2113,7 @@ def queue_verb(verb, args):
         cfg = load_config()
         if verb == 'waits':
             return hq.waits_main(hq.Box(cfg['slice'], '', None).state_dir, args)
-        systemctl = tool('systemctl')
+        systemctl = controller(cfg['slice'])
         limits = {}
         slice_cg = check_slice(systemctl, cfg['slice'], limits)
         return hq.queue_main(queue_for(hq, cfg, systemctl, slice_cg, limits), args, rule_answer)
@@ -2103,7 +2133,7 @@ def reservation_verb(args):
         cgroup = own_cgroup()
         if not cgroup:
             raise Refused('cannot read the cgroup of this process')
-        slice_cg = check_slice(tool('systemctl'), cfg['slice'])
+        slice_cg = check_slice(controller(cfg['slice']), cfg['slice'])
         scope, ticket, why = heavy_scope_of(cgroup, slice_cg), None, 'not inside a heavy job'
         if scope:
             hq = queue_module()
@@ -2132,6 +2162,14 @@ def main(argv):
         except (OSError, ImportError, SyntaxError) as e:
             say(f'{argv[0]}: cannot load the sweep ({e})')
             return 1
+        if argv[0] != 'docker-label' and delegation.current():
+            sweep = mod.Sweep()
+            try:
+                sweep.service = controller(load_config()['slice'])
+            except Refused as e:
+                say(str(e))
+                return 1
+            return (mod.sweep_main if argv[0] == 'sweep' else mod.leftovers_main)(argv[1:], sweep=sweep)
         return {'sweep': mod.sweep_main, 'leftovers': mod.leftovers_main,
                 'docker-label': mod.label_main}[argv[0]](argv[1:])
     if argv[:1] in (['queue'], ['waits']):
@@ -2188,6 +2226,9 @@ def main(argv):
     except subprocess.TimeoutExpired:
         say(f'the systemd user manager did not answer; not running {argv[0]}')
         return 1
+
+
+delegation = kit_module('heavy_delegation')
 
 
 if __name__ == '__main__':

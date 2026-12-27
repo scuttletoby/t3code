@@ -365,6 +365,38 @@ class Heavy(unittest.TestCase):
 
     # --- leftovers -----------------------------------------------------------------------------------------------
 
+    def test_jobs_stay_under_a_delegated_service_without_a_user_bus(self):
+        # The manager starts only the disposable service. Even a nested heavy has no manager to ask.
+        env = self.isolated(dict(self.env, HEAVY_SYSTEMCTL='/bin/false', HEAVY_SLICE='heavy.slice'))
+        private = [f'{k}={env[k]}' for k in (*STATE_SETTINGS, 'PATH', 'HEAVY_CONFIG', 'HEAVY_TESTING',
+                                             'HEAVY_CHECK_HEAVY', 'HEAVY_SYSTEMCTL', 'HEAVY_DOCKER',
+                                             'HEAVY_SLICE', 'HEAVY_GRACE')]
+        script = """
+            set -eu
+            group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+            mkdir "$group/heavy-agents"
+            echo 0 > "$group/heavy-agents/cgroup.procs"
+            "$1" --self-check
+            "$1" queue --json
+            "$1" --kind test --mb 256 --wait 10 "$1" sh -ec '
+                cat /proc/self/cgroup
+                "$1" reservation --json
+                sleep 60 </dev/null >/dev/null 2>&1 &
+            ' sh "$1"
+            test -z "$(find "$group/$HEAVY_SLICE" -name 'heavy-*.scope')"
+            "$1" leftovers --json
+            HEAVY_KEEP=1 "$1" --wait 10 sh -c 'sleep 60 </dev/null >/dev/null 2>&1 &'
+            test -n "$(find "$group/$HEAVY_SLICE" -name 'heavy-keep-*.scope')"
+        """
+        r = subprocess.run(['systemd-run', '--user', '--quiet', '--pipe', '--wait', '--collect',
+                            '-p', 'Delegate=memory', '-p', 'MemoryMax=2G', '--', '/usr/bin/env', '-i', *private,
+                            'sh', '-ec', script, 'sh', HEAVY], cwd=self.dir, env=env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('/heavy.slice/heavy-', r.stdout)
+        self.assertIn('"inHeavy": true', r.stdout)
+        self.assertIn('"kind": "test"', r.stdout)
+
     def test_leftover_child_is_stopped_and_named(self):
         # #981 leftover 7: without settled() the shell can exit before its children exec, and heavy names them "sh"
         r = self.heavy('sh', '-c', f'{self.spin} & {self.sleeper} & {self.settled(2, "spin sleeper")}; exit 0')

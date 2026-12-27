@@ -11,7 +11,27 @@ heavy: stopped 3 leftover processes (sleep, java)
 Nothing is printed when nothing was left. The line is there so a leak is seen and fixed where it starts (a test
 that forgets its background job, a server a script never stops), instead of piling up for hours.
 
-Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library only.
+Linux with systemd and cgroup v2 only. Python 3 standard library only.
+
+## Inside a delegated service
+
+A service with a masked user manager can run the same commands. Set `Delegate=memory`,
+`DelegateSubgroup=heavy-agents`, a finite `MemoryMax` and `PrivateTmp=yes` on the service. When using
+`ProtectControlGroups=yes`, allow writes only under the service's cgroup. See [pc-agents](../pc-agents/README.md)
+for the WSL setup. Install the kit without user slice or timer options. Leave the user manager masked.
+
+The service root stays empty. T3 and its agents share `heavy-agents`. Each command enters a new group under the
+sibling `heavy.slice` before it executes. The slice shares the service's hard memory ceiling. The service limit
+covers T3 and the jobs together, even if a process changes a child limit. User slice unit files apply only to the
+user manager. The queue lives in the service's private temporary directory. The full tier reads job use and the
+room left under the whole service cap. Agents sharing one group have no individual scope measurements.
+
+Run `heavy --self-check`, `heavy facts --fresh` and `heavy queue --json` inside the service. The one-file
+installer's `check --user` checks the delegation from outside without running anything as that user.
+A missing controller, a busy service root or an unlimited service refuses work. Repeating a check or starting
+another job reuses the slice. A killed wrapper's guard stops its job. Run `heavy sweep --json` inside the
+service to inspect orphan jobs. The sweep uses the configured stop rules only within that slice. Stopping the
+service ends even kept jobs and drops the private queue.
 
 ## Use
 
@@ -126,7 +146,7 @@ the capacity check cannot run: ...`) instead of waiting `--wait` for nothing; a 
 warning, and the wait goes on with the default queue settings (a queued job is refused, as its admission needs
 them). The machine file's `heavy.queue.capacityCheck: false` turns it off.
 
-**Never uncapped.** heavy refuses (exit 1, the reason on stderr, the command not run) when the systemd user
+**Never uncapped.** On the user manager path, heavy refuses (exit 1, the reason on stderr, the command not run) when the systemd user
 manager cannot be reached, when the slice has no unit file (systemd would make an empty one up on the fly, with no
 limits), or when the slice has neither `MemoryMax` nor `MemoryHigh`.
 
@@ -1700,7 +1720,7 @@ FILE sha                              # the release it holds
 What the machine needs, each refused or reported in one line with what to do: root for `install` (and for
 `check --user`); systemd as PID 1 (WSL: `[boot] systemd=true`); cgroup v2 with the memory controller (WSL:
 `kernelCommandLine = cgroup_no_v1=all` in `.wslconfig` where the distro mounts v1); `systemctl` and `systemd-run`;
-`python3`. Per user whose jobs run under heavy (`check --user`): its systemd user manager runs (`loginctl
+`python3`. For a user-manager install, `check --user` verifies that the manager runs (`loginctl
 enable-linger`, or the runner starts `user@<uid>.service`), the memory controller is delegated to it, and as that
 user `heavy --self-check` (the slice is loaded and capped: install with `--memory-auto` or `--memory-max`, then that
 user's manager reloads or starts again) and `heavy queue --json` (the machine file) pass. No umask is needed: the file
