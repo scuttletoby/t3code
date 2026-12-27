@@ -629,7 +629,9 @@ start: the new launcher then idled and verify waited for minutes.
   rule of "held on every poll for 100 ms" could not tell frequent probes from the launcher when load stretched the
   polls (#546). For an older build the kit lets go just before the start, as before (its server would meet the
   kit's lock and idle). The kit lets go at its first look (every 20 ms) after the launcher's claim, well inside
-  the 250 ms its server waits for the owner lock (#534). The look is a read of `/proc/locks` and nothing else:
+  the 250 ms its server waits for the owner lock (#534). The look is a read of `/proc/locks`, and of the main
+  process's own `/proc/<pid>/fdinfo` when it is not listed there (the kernel hands `/proc/locks` out a page at a
+  time, so a lock held all along can be left out when another one goes away meanwhile), and nothing else:
   the service (`systemctl show`, the adapter's usual timeout) is read by a thread of its own, about once a second
   while it does not run, at once when a look finds the serving lock held, and no more once it runs: its MainPID
   is kept while that process lives (#550, #580). A slow `systemctl` delays only the answer it brings, never a

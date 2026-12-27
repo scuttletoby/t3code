@@ -31,8 +31,9 @@ waited through the copy found the home free for the second before the new launch
   that come often enough (or a poll stretched by load) look like a lock held the whole time. The service is read
   (`systemctl show`) by a thread of its own, never by the look: about once a second while it does not run, at once
   when a look finds someone holding the serving lock, and not at all once it runs: its MainPID is kept while that
-  process lives, so a look after the claim is a read of /proc/locks, no subprocess (#550, #580). Before the stop,
-  and before the run touches anything (its pre hooks), the kit checks that it can see the launcher in /proc/locks
+  process lives, so a look after the claim is a read of /proc/locks (lock_holders), no subprocess (#550, #580).
+  Before the stop, and before the run touches anything (its pre hooks), the kit checks that it can see the launcher
+  in /proc/locks
   (handover_blind): where the running build takes the serving lock, that its launcher holds it now, by the very
   look the handover makes (nobody holding it, a claim that gave up: that the service's main process is in this
   /proc, in its unit, and a lock of its own; /proc/locks leaves out the locks of another pid namespace); for an
@@ -171,7 +172,7 @@ def launcher_serving(home, svc, holders=None):
     so the answer is about the look that saw them; None: read them now."""
     pid = svc.get('mainPid') if svc.get('active') else None
     if holders is None:
-        holders = lock_holders(os.path.join(home, 'runtime', SERVING_LOCK))
+        holders = lock_holders(os.path.join(home, 'runtime', SERVING_LOCK), pid)
     return bool(pid) and holders is not None and pid in holders
 
 
@@ -239,7 +240,7 @@ def sees_own_lock(home):
             fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
             return f'a lock on a file in {os.path.join(home, "runtime")} cannot be taken: {e}'
-        holders = lock_holders(f'/proc/self/fd/{f.fileno()}')
+        holders = lock_holders(f'/proc/self/fd/{f.fileno()}', os.getpid())
     if holders is None:
         return '/proc/locks cannot be read'
     if os.getpid() not in holders:
@@ -266,23 +267,23 @@ def launcher_unseen(home, service):
     except Exception as e:  # noqa: BLE001  (the stop needs systemctl too: refuse with what it said)
         return _ServiceUnread(f'the boot service cannot be read: {e}')
     serving = os.path.join(home, 'runtime', SERVING_LOCK)
-    holders = lock_holders(serving)
+    main = svc.get('mainPid') if svc.get('active') else None
+    holders = lock_holders(serving, main)
     if launcher_serving(home, svc, holders):
         return None
     if holders:  # not the launcher: maybe an SSH launch's probe, there for a moment
         _pause(PROBE_RELOOK)
-        holders = lock_holders(serving)
+        holders = lock_holders(serving, main)
         if launcher_serving(home, svc, holders):
             return None
     if holders is None:
         return '/proc/locks cannot be read'
-    pid = svc.get('mainPid') if svc.get('active') else None
-    if not pid:
+    if not main:
         return 'the boot service has no running main process'
     if not holders:
-        return in_unit(pid) or sees_own_lock(home)
+        return in_unit(main) or sees_own_lock(home)
     return (f'/proc/locks lists pid {", ".join(map(str, sorted(holders)))} as the holder of runtime/{SERVING_LOCK}, '
-            f'not the boot service\'s main process (pid {pid}), twice {PROBE_RELOOK:g} s apart: a /proc of another '
+            f'not the boot service\'s main process (pid {main}), twice {PROBE_RELOOK:g} s apart: a /proc of another '
             'pid namespace, a launcher that is not the service\'s main process or takes another kind of lock, or an '
             'SSH launch\'s probe that held it that long (then the same command again goes on)')
 
@@ -418,7 +419,8 @@ class Gap:
             try:
                 while not done.is_set():
                     began = time.monotonic()
-                    holders = lock_holders(serving)  # someone holds it: the launcher, or an SSH launch's probe
+                    # Someone holds it: the launcher, or an SSH launch's probe.
+                    holders = lock_holders(serving, svc[0].get('mainPid'))
                     if holders and launcher_serving(self.home, svc[0], holders):
                         outcome['how'] = 'launcher'
                         self.let_go()
@@ -605,20 +607,11 @@ def _cmdline(pid):
         return ''
 
 
-def lock_holders(path):
-    """The pids that hold a lock on the file `path` (SQLite's locks are POSIX locks, listed with their process in
-    /proc/locks): an empty set when none does or the file is missing, None when /proc/locks cannot be read."""
-    try:
-        ino = os.stat(path).st_ino
-    except OSError:
-        return set()
-    try:
-        with open('/proc/locks', encoding='ascii', errors='replace') as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return None
+def _listed(text, ino):
+    """The pids that hold a lock on the inode `ino` in lines as /proc/locks has them."""
     pids = set()
-    for line in lines:  # "1: POSIX  ADVISORY  WRITE 4242 08:02:131 1073741824 1073741825"; waiters: "1: -> POSIX ..."
+    # "1: POSIX  ADVISORY  WRITE 4242 08:02:131 1073741824 1073741825"; waiters: "1: -> POSIX ..."
+    for line in text.splitlines():
         parts = line.split()[1:]
         if len(parts) < 5 or parts[0] == '->':
             continue
@@ -628,6 +621,43 @@ def lock_holders(path):
         except ValueError:
             continue
     return pids
+
+
+def _own_locks(pid):
+    """The locks process `pid` holds, as lines of /proc/locks: /proc/<pid>/fdinfo lists them whole per open file. ''
+    when there is no such process here or it may not be read."""
+    out = []
+    try:
+        for fd in os.listdir(f'/proc/{pid}/fdinfo'):
+            try:
+                with open(f'/proc/{pid}/fdinfo/{fd}', encoding='ascii', errors='replace') as f:
+                    out += [line.removeprefix('lock:') for line in f if line.startswith('lock:')]
+            except OSError:  # closed since
+                continue
+    except OSError:
+        pass
+    return ''.join(out)
+
+
+def lock_holders(path, *pids):
+    """The pids that hold a lock on the file `path` (SQLite's locks are POSIX locks, listed with their process in
+    /proc/locks): an empty set when none does or the file is missing, None when /proc/locks cannot be read. pids: the
+    processes the caller asks about. The kernel hands /proc/locks out one page at a time, so when any lock on the host
+    goes away between two pages, one held all along can be left out; each of `pids` that is not listed is therefore
+    looked up in its own list (_own_locks), which has no such gap."""
+    try:
+        ino = os.stat(path).st_ino
+    except OSError:
+        return set()
+    try:
+        with open('/proc/locks', encoding='ascii', errors='replace') as f:
+            found = _listed(f.read(), ino)
+    except OSError:
+        return None
+    for pid in pids:
+        if pid and pid not in found:
+            found |= _listed(_own_locks(pid), ino) & {pid}
+    return found
 
 
 def holder_unit(home):
@@ -656,11 +686,16 @@ def find_holder(home):
     """The pid of the kit's holder that keeps this home owned (#530): a process with the holder's command line for
     this home among the owner lock's holders. None when there is none (a reboot dropped it) or /proc/locks cannot be
     read (the kit then never starts one: it could not tell it holds)."""
-    pids = lock_holders(os.path.join(home, 'userdata', OWNER_LOCK))
-    for pid in sorted(pids or ()):
-        if pid != os.getpid() and _is_holder(pid, home):
-            return pid
-    return None
+    owner = os.path.join(home, 'userdata', OWNER_LOCK)
+
+    def among(pids):
+        return next((p for p in sorted(pids or ()) if p != os.getpid() and _is_holder(p, home)), None)
+    listed = lock_holders(owner)
+    if listed is None:
+        return None
+    # Not listed is not enough to say there is none (lock_holders): ask about each process that runs as the holder.
+    return among(listed) or among(lock_holders(
+        owner, *(p for p in map(int, filter(str.isdigit, os.listdir('/proc'))) if _is_holder(p, home))))
 
 
 class Holder:
@@ -683,7 +718,7 @@ class Holder:
                 return
             end = time.monotonic() + wait
             while time.monotonic() < end:
-                holders = lock_holders(owner)
+                holders = lock_holders(owner, pid)
                 if holders is None or pid not in holders:
                     return
                 time.sleep(HOLDER_POLL)
@@ -767,7 +802,7 @@ def serve_holder(home, wait=None):
 def holds_lock(pid, path):
     """True when process `pid` holds a lock on the file `path`, False when it does not or the file is missing, None
     when /proc/locks cannot be read."""
-    holders = lock_holders(path)
+    holders = lock_holders(path, pid)
     return None if holders is None else pid in holders
 
 

@@ -153,8 +153,8 @@ def kit_meets_probes(test):
     from golive import handoff
     met, real = threading.Event(), handoff.lock_holders
 
-    def spy(path):
-        pids = real(path)
+    def spy(path, *asked):
+        pids = real(path, *asked)
         if pids and path.endswith(handoff.SERVING_LOCK) and pids - {os.getpid()}:
             met.set()
         return pids
@@ -335,8 +335,8 @@ def kit_cannot_see_its_own_lock(test):
     (A kit in a child pid namespace with a /proc of its own is another case: kit_in_a_child_pid_namespace.)"""
     real = handoff.lock_holders
 
-    def other_pids(path):
-        got = real(path)
+    def other_pids(path, *asked):
+        got = real(path, *asked)
         if got is not None and (path.startswith('/proc/self/fd/') or os.path.basename(path) == handoff.SERVING_LOCK):
             return {OTHER_NS + pid for pid in got}
         return got
@@ -353,10 +353,10 @@ def kit_in_a_child_pid_namespace(test, main_unit=None):
     another unit (main_unit: that unit). Every other lock reads as before."""
     real = handoff.lock_holders
 
-    def left_out(path):
+    def left_out(path, *asked):
         if os.path.basename(path) == handoff.SERVING_LOCK:
             return set() if real(path) is not None else None
-        return real(path)
+        return real(path, *asked)
     patcher = mock.patch.object(handoff, 'lock_holders', left_out)
     patcher.start()
     test.addCleanup(patcher.stop)
@@ -1568,6 +1568,35 @@ class Marker(unittest.TestCase):
         g.starting(start, NEW, service)
         self.assertEqual(g.handover, 'launcher')
         self.assertLess(time.monotonic() - began, 5)
+
+    def test_a_lock_the_paged_proc_locks_leaves_out_is_still_found(self):
+        """The kernel hands /proc/locks out a page at a time, so a read can leave out a lock held all along when another
+        one goes away between two pages. Modelled: no read here lists any lock. The processes the kit asks about are
+        found by their own list, one that let go or never held is not, and neither is one nobody asked about."""
+        serving = self.m.path('home/runtime/service-serving.lock')
+        owner = self.m.path(f'home/userdata/{self.h.OWNER_LOCK}')
+        me, main = os.getpid(), lambda **_: {'active': True, 'mainPid': os.getpid()}
+        os.makedirs(self.m.path('home/userdata'), exist_ok=True)
+        lock = coldcopy.hold_owner_lock(self.m.path('home/userdata'), 0)
+        conn = sqlite3.connect(serving, isolation_level=None)
+        conn.execute('BEGIN EXCLUSIVE')
+        real = open
+
+        def paged(path, *args, **kw):
+            return real(os.devnull if path == '/proc/locks' else path, *args, **kw)
+        with mock.patch.object(self.h, 'open', paged, create=True):
+            self.assertEqual(self.h.lock_holders(serving), set())
+            self.assertEqual(self.h.lock_holders(serving, me, os.getppid(), None), {me})
+            self.assertIsNone(self.h.launcher_unseen(self.m.home, main))
+            self.assertIsNone(self.h.sees_own_lock(self.m.home))
+            self.assertTrue(self.h.holds_lock(me, owner))
+            with mock.patch.object(self.h, '_is_holder', lambda pid, home: pid == me), \
+                    mock.patch.object(self.h.os, 'getpid', return_value=0):
+                self.assertEqual(self.h.find_holder(self.m.home), me)
+            lock.close()
+            conn.close()
+            self.assertFalse(self.h.holds_lock(me, owner))
+            self.assertEqual(self.h.lock_holders(serving, me), set())
 
     def test_the_running_launcher_must_show_as_serving_before_the_stop(self):
         """#580 (lens B): the pre-stop look made on the real launcher where the running build takes the serving lock:
