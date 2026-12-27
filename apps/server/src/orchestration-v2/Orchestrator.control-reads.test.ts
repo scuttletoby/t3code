@@ -5171,6 +5171,9 @@ it.effect("sending a queued message closes a running run whose attempt already e
     const promoted = after.runs.find((candidate) => candidate.id === queuedRun.id);
     assert.isUndefined(promoted?.steerWhenReadyRunId);
     assert.notEqual(promoted?.status, "cancelled");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect.each(["cancels", "settles"] as const)(
   "keeps a parent run completed while its delivery %s",
   (step) => {
