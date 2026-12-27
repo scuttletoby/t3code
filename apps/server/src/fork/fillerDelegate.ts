@@ -21,6 +21,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -518,6 +519,8 @@ export interface FillerChild {
   readonly childThreadId: string | null;
   readonly providerInstanceId: string;
   readonly model: string | null;
+  /** `make-room` stops the newest first. */
+  readonly startedAt: string | null;
 }
 
 /** The parent's own (app-owned) children, newest state as the store has it. */
@@ -530,6 +533,7 @@ export const childrenOf = (
     readonly childThreadId: string | null;
     readonly providerInstanceId: string;
     readonly model: string | null;
+    readonly startedAt: DateTime.Utc | null;
     readonly remoteChild?: { readonly environmentId: string } | undefined;
   }>,
 ): ReadonlyArray<FillerChild> =>
@@ -544,6 +548,7 @@ export const childrenOf = (
       childThreadId: task.childThreadId,
       providerInstanceId: task.providerInstanceId,
       model: task.model,
+      startedAt: task.startedAt === null ? null : DateTime.formatIso(task.startedAt),
     }));
 
 const json = (status: number, body: unknown) =>

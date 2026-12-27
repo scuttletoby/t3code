@@ -63,6 +63,7 @@ KEEP_VERSIONS = 3   # T3 version folders kept after an automatic update: the new
 UPDATE_TRIES = 3   # a switch to a new version stopped half-way this often is rolled back, not finished
 SETUP_TRIES = 3   # a release whose switch failed for another reason than T3 itself this often is not tried again
 QUIET_WAIT_DAYS = 7   # an update that waited this long (for a quiet point, or for GitHub's rate limit) is an alert
+ROOM = '/.t3/runtime/machine-drain.json'   # under HOME: who holds T3's new work (apps/server/src/workAdmission.ts)
 DB_DIR = '/.t3/userdata'   # under HOME: T3's state database (T3CODE_HOME=HOME/.t3; apps/server/src/config.ts)
 DB_FILES = ('statev2.sqlite', 'statev2.sqlite-wal', 'statev2.sqlite-shm', 'state.sqlite', 'state.sqlite-wal',
             'state.sqlite-shm')   # the database and its write-ahead log, and the older one a start imports
@@ -1196,6 +1197,27 @@ def give_way(c):
     if off and not bad:
         os.unlink(record)
     return 'the CPU cap was not set: ' + '; '.join(bad) if bad else None
+
+
+def give_cache_back(c):
+    """While the slot filler's make-room holds this T3, drops the distro's file cache, so that WSL gives that memory
+    back to Windows. WSL's own autoMemoryReclaim waits for an idle distro, and one with agents hardly ever is. The
+    agent can write that file: all it could get is this drop. Returns why it could not, or None."""
+    if c['platform'] != 'wsl2':
+        return None
+    try:
+        fd = os.open(ROOT + HOME + ROOM, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, encoding='utf-8') as f:
+            held = json.loads(f.read(4096)).get('by') == 'slot-filler make-room'
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None             # not held, or nothing anyone can read
+    if held:
+        try:
+            with open(ROOT + '/proc/sys/vm/drop_caches', 'w', encoding='ascii') as f:
+                f.write('1\n')
+        except OSError as e:
+            return f'the file cache was not given back to Windows: {e}'
+    return None
 
 
 def gid(group):

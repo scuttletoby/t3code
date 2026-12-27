@@ -336,6 +336,7 @@ describe("the children list", () => {
       childThreadId: null,
       providerInstanceId: "claudeAgent",
       model: "m",
+      startedAt: null,
     };
     expect(
       FillerDelegate.childrenOf([
@@ -420,6 +421,7 @@ const liveChild = {
   childThreadId: "thread:c",
   providerInstanceId: "claudeAgent",
   model: "claude-opus-5-5",
+  startedAt: DateTime.makeUnsafe("2026-11-30T00:00:00.000Z"),
 };
 
 const earlierRun = {
@@ -1264,6 +1266,7 @@ describe("the slot filler routes in the server's router", () => {
             childThreadId: "thread:c",
             providerInstanceId: "claudeAgent",
             model: "claude-opus-5-5",
+            startedAt: "2026-11-30T00:00:00.000Z",
           },
         ]);
         expect(JSON.parse(listed.text).parentSettled).toBe(false);
