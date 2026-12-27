@@ -833,8 +833,8 @@
     },
     {
       "test": ".github/scripts/fork-test-names-check.test.cjs",
-      "reads": [".github/**", "docs/fork/tooling-tests.md"],
-      "why": "the test-name checker, its allowlist and tooling test rules"
+      "reads": [".github/**", "docs/fork/tooling-tests.md", "fork-ci/**", "fork-kit/**"],
+      "why": "the test-name checker, its allowlist and tooling test rules, and every tooling test file (its last case lists the names of the whole tree)"
     },
     {
       "test": ".github/scripts/fork-check-record.test.py",
