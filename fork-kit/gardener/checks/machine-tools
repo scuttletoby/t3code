@@ -18,6 +18,8 @@ Options:
            of the gardener's user
   ignore   [glob] entry names that need no source (default: snapd's generated units and __pycache__)
   etc      "/etc": the folder of the kits' etc folders
+  installList  project install list (default installed.tsv if present at the project root)
+  installHost  host column to use (default this machine's short hostname)
   sources  [folder] in git checkouts ("/..." or "~/...", default []): a plain file whose content is that of a file
            committed there (at HEAD, matched by git's own object id) is a copy of it, which has review and history:
            no finding. A file named like a file committed at the top of such a folder (its path relative to
@@ -225,6 +227,62 @@ def in_git(target):
     return folder, 'tracked' if os.path.relpath(target, folder) in files else 'untracked'
 
 
+def project_copies():
+    """Installed path -> (repository path, committed blob id). Generated files only declare their source."""
+    root = ctx['project'].get('root')
+    name = opt.get('installList', 'installed.tsv')
+    host = opt.get('installHost', os.uname().nodename.split('.')[0])
+    if not isinstance(name, str) or not name.strip() or not isinstance(host, str) or not host.strip():
+        raise SystemExit('machine-tools: "installList" and "installHost" must be non-empty strings')
+    if not root and not a_path(name):
+        if 'installList' in opt:
+            raise SystemExit('machine-tools: a relative "installList" needs a project root')
+        return {}
+    path = os.path.join(root or '', os.path.expanduser(name))
+    files, generated = {}, set()
+    try:
+        with open(path, encoding='utf-8') as f:
+            for n, line in enumerate(f, 1):
+                row = line.split()
+                if not row or row[0].startswith('#') or (row[0] == 'ignore' and len(row) >= 4):
+                    continue
+                kind, _, source = row[-1].partition(':')
+                if (len(row) != 3 or not a_path(row[1]) or not source or '\0' in line
+                        or kind not in ('file', 'link', 'tree', 'heredoc', 'heredoc-sh', 'printf', 'setprop',
+                                        'routes', 'none')
+                        or source.startswith('/') or '..' in source.split('/')):
+                    emit('machine-tools.install-list', 'warn', f'invalid install list row {n}', path)
+                    continue
+                if row[0] == host and kind != 'none':
+                    dest = logical(row[1])
+                    if kind in ('file', 'link'):
+                        files[dest] = source
+                    else:
+                        generated.add(dest)
+    except (OSError, UnicodeError) as e:
+        if 'installList' in opt or not isinstance(e, FileNotFoundError) or os.path.lexists(path):
+            emit('machine-tools.install-list', 'warn', f'cannot read the install list ({e})', path)
+        return {}
+    declared.update(generated)
+    if not files:
+        return {}
+    try:
+        tree = subprocess.run(['git', '-C', os.path.dirname(path), '--literal-pathspecs', 'ls-tree', '-z',
+                               '--full-tree', 'HEAD', '--', *sorted(set(files.values()))],
+                              capture_output=True, timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError):
+        emit('machine-tools.source-unreadable', 'warn', 'git cannot read the committed install sources', path)
+        declared.update(files)
+        return {}
+    blobs = {}
+    for entry in filter(None, os.fsdecode(tree.stdout).split('\0')):
+        meta, rel = entry.split('\t', 1)
+        mode, kind, oid = meta.split()
+        if kind == 'blob' and mode != '120000':
+            blobs[rel] = oid
+    return {dest: (rel, blobs.get(rel)) for dest, rel in files.items()}
+
+
 def read_sources():
     """({(format, object id): folder/path}, {name: [folder/name]}) of the files committed at HEAD under each
     "sources" folder; the names only of those at its top (a path relative to the folder that is just the name). A
@@ -259,25 +317,49 @@ def read_sources():
     return ids, names
 
 
+installed = project_copies()
 copies, copy_names = read_sources() if sources else ({}, {})
+
+
+def blob_id(data, fmt):
+    head = b'blob %d\0' % len(data)
+    return (hashlib.sha256 if fmt == 'sha256' else hashlib.sha1)(head + data).hexdigest()
+
+
+def read_copy(target):
+    try:
+        if not os.path.islink(prefix + target) and os.path.isfile(prefix + target) \
+                and os.path.getsize(prefix + target) <= MAX_COPY:
+            with open(prefix + target, 'rb') as f:
+                return f.read(MAX_COPY + 1)
+    except OSError:
+        return None
 
 
 def copy_of(target):
     """(the committed file `target` is a copy of, None) or (None, [same-named committed files])."""
-    try:
-        if os.path.islink(prefix + target) or not os.path.isfile(prefix + target) \
-                or not 0 < os.path.getsize(prefix + target) <= MAX_COPY:
-            return None, []
-        with open(prefix + target, 'rb') as f:
-            data = f.read(MAX_COPY + 1)
-    except OSError:
+    data = read_copy(target)
+    if not data:
         return None, []
-    head = b'blob %d\0' % len(data)
     for fmt in {f for f, _ in copies}:
-        oid = (hashlib.sha256 if fmt == 'sha256' else hashlib.sha1)(head + data).hexdigest()
+        oid = blob_id(data, fmt)
         if (fmt, oid) in copies:
             return copies[(fmt, oid)], []
     return None, copy_names.get(os.path.basename(target), [])
+
+
+def check_installed(path, target):
+    source, oid = installed[path]
+    if not oid:
+        emit('machine-tools.source-unreadable', 'warn', f'{source} is not a committed file at HEAD', path)
+        return
+    data = read_copy(target)
+    if data is None:
+        emit('machine-tools.unreadable', 'warn', f'cannot compare {path} with {source}', path)
+        return
+    if blob_id(data, 'sha256' if len(oid) == 64 else 'sha1') != oid:
+        emit('machine-tools.drift', 'warn', f'{path} differs from its committed source {source}', path,
+             'install it again from the committed file')
 
 
 for folder in dict.fromkeys(logical(x) for x in scan):
@@ -293,7 +375,7 @@ for folder in dict.fromkeys(logical(x) for x in scan):
     here = real(folder)
     for name in names:
         path = os.path.join(folder, name)
-        if any(fnmatch.fnmatchcase(name, g) for g in ignore) or path in declared or name == '.git':
+        if any(fnmatch.fnmatchcase(name, g) for g in ignore) or name == '.git':
             continue                # .git: the checkout's own data; its entries are checked against it
         is_link = os.path.islink(prefix + path)
         if units and name.endswith(UNIT_DIRS) and not is_link and os.path.isdir(prefix + path):
@@ -301,6 +383,11 @@ for folder in dict.fromkeys(logical(x) for x in scan):
         target = real(path) if is_link else path
         if units and is_link and target == '/dev/null':
             continue                # a mask (systemctl mask): the system's own
+        if path in installed:
+            check_installed(path, target)
+            continue
+        if path in declared:
+            continue
         if from_a_kit(path, target):
             continue
         if is_link and target.startswith(SYSTEM) and not target.startswith('/usr/local/'):
