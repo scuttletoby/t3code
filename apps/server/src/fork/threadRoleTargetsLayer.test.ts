@@ -23,6 +23,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -280,18 +281,30 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
               projectId: ProjectId.make("project-scratch"),
             } as never),
           });
+          // No usable provider at startup. Setup completes without changing settings.
+          const checked = yield* Deferred.make<void>();
+          let providers: ReadonlyArray<ServerProvider> = [];
           const mockRegistry = Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([
-              {
-                instanceId: ProviderInstanceId.make("claudeAgent"),
-                driver: ProviderDriverKind.make("claudeAgent"),
-                enabled: true,
-                availability: "available",
-                models: [
-                  { slug: "claude-opus-5-5", name: "Opus", isDefault: true, isCustom: false },
-                ],
-              } as unknown as ServerProvider,
-            ]),
+            getProviders: Effect.sync(() => providers),
+            subscribeChanges: Effect.succeed(
+              Stream.fromEffect(
+                Effect.gen(function* () {
+                  yield* Deferred.await(checked);
+                  providers = [
+                    {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      driver: ProviderDriverKind.make("codex"),
+                      enabled: true,
+                      installed: true,
+                      status: "ready",
+                      auth: { status: "authenticated" },
+                      models: [{ slug: "gpt", name: "GPT", isDefault: true, isCustom: false }],
+                    } as unknown as ServerProvider,
+                  ];
+                  return providers;
+                }),
+              ),
+            ),
           });
           // Mirror ForkLayers.layerRuntimeServices: provideMerge gives AssistantKeeper ThreadRoleTargets.
           const keeperLayer = AssistantKeeper.layer.pipe(
@@ -315,7 +328,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
                   ? entry.message.map(String).join(" ")
                   : String(entry.message);
                 if (text.startsWith("Assistant keeper")) {
-                  Deferred.doneUnsafe(settled, Effect.succeed(text));
+                  if (providers.length === 0) Deferred.doneUnsafe(checked, Effect.void);
+                  else Deferred.doneUnsafe(settled, Effect.succeed(text));
                 }
               }),
             ],

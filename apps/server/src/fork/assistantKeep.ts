@@ -6,6 +6,7 @@
 import {
   assistantHomeIsElsewhere,
   DEFAULT_MODEL_BY_PROVIDER,
+  isProviderAvailable,
   MCP_PROFILE_ASSISTANT,
   type ModelSelection,
   type OrchestrationV2ServerCommand,
@@ -110,10 +111,18 @@ export function assistantModelSelection(
   providers: ReadonlyArray<ServerProvider>,
   defaultInstanceId: string = CLAUDE,
 ): ModelSelection | null {
+  // A pending Claude probe already lists bundled models, even before the CLI is installed.
   const usableFor = (driver: ServerProvider["driver"]) =>
     providers.filter(
       (provider) =>
-        provider.driver === driver && provider.enabled && provider.availability !== "unavailable",
+        provider.driver === driver &&
+        provider.enabled &&
+        provider.installed &&
+        isProviderAvailable(provider) &&
+        provider.models.length > 0 &&
+        provider.auth.status !== "unauthenticated" &&
+        (provider.status === "ready" ||
+          (provider.status === "warning" && provider.auth.status === "authenticated")),
     );
   const claude = usableFor(CLAUDE);
   const codex = usableFor(CODEX);
@@ -185,7 +194,7 @@ export type AssistantKeeperOutcome =
   | { readonly _tag: "Unsettled"; readonly threadId: ThreadId }
   | { readonly _tag: "Adopted"; readonly threadId: ThreadId }
   | { readonly _tag: "Made"; readonly threadId: ThreadId }
-  /** No Claude instance that is on: nothing made; the next run tries again. */
+  /** No usable Claude or Codex instance. The next run tries again. */
   | { readonly _tag: "NoModel" }
   /** Every fixed id is used by a thread that cannot be the assistant. */
   | { readonly _tag: "NoId" };
