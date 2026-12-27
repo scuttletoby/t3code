@@ -945,24 +945,36 @@ def _clear(top, names, look, shown):
     there, so nothing the check did not judge is removed. With `look.checked` (agent scratch: when the last
     liveness check began), an entry whose inode changed since then also stops it: a new file can get the inode
     number of one just deleted (ext4 gives it out again at once), and only its inode time shows it is new. A file
-    with several hard links is let through: deleting one of its names changes the inode time of the others."""
-    stack = [(top, sorted(names, reverse=True), None, shown)]
+    with several hard links is let through: deleting one of its names changes the inode time of the others.
+    Only the folder it works in is open (and for a moment the next one), so no tree is too deep for the open file
+    limit. The way back up is `..` of the emptied folder, which must be the folder it came down from: one moved
+    elsewhere meanwhile stops the delete there."""
+    here = os.dup(top)
     try:
-        while stack:
-            here, left, done, where = stack[-1]
+        st = os.fstat(here)
+        ident, left = (st.st_dev, st.st_ino), sorted(names, reverse=True)
+        above = []              # for each folder on the way down: its (device, inode), its names left, the one entered
+
+        def where(name):        # made only for a message: a path for every level of a deep tree would fill the memory
+            return '/'.join([shown, *(entered for _, _, entered in above), name])
+        while left or above:
             if not left:
-                stack.pop()
-                if done is not None:
-                    os.close(here)
-                    os.rmdir(done[1], dir_fd=done[0])
+                below, emptied = here, ident
+                here = os.open('..', DIR_FLAGS, dir_fd=below)
+                os.close(below)
+                ident, left, name = above.pop()
+                ust = os.fstat(here)
+                if (ust.st_dev, ust.st_ino) != ident:  # back up
+                    raise Unreadable(f'{where(name)}: moved while it was deleted: the delete stopped')
+                _rmdir(name, here, emptied, where(name))
                 continue
             name = left.pop()
             st = os.stat(name, dir_fd=here, follow_symlinks=False)
             if st.st_dev != look.ident[0] or st.st_ino not in look.seen:  # seen
-                raise Unreadable(f'{where}/{name}: not there at the last check (moved in, made or mounted since): the delete stopped')
+                raise Unreadable(f'{where(name)}: not there at the last check (moved in, made or mounted since): the delete stopped')
             if (look.checked is not None and st.st_ctime >= look.checked and  # made since
                     (stat.S_ISDIR(st.st_mode) or (st.st_nlink == 1 and st.st_ino not in look.linked))):
-                raise Unreadable(f'{where}/{name}: changed after the last check (a new file can reuse an inode '
+                raise Unreadable(f'{where(name)}: changed after the last check (a new file can reuse an inode '
                                  'number): the delete stopped')
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(name, dir_fd=here)
@@ -971,13 +983,22 @@ def _clear(top, names, look, shown):
             sst = os.fstat(sub)
             if (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
                 os.close(sub)
-                raise Unreadable(f'{where}/{name}: changed while it was deleted: the delete stopped')
+                raise Unreadable(f'{where(name)}: changed while it was deleted: the delete stopped')
+            here, up = sub, here
+            os.close(up)
             writable(sub, sst)
-            stack.append((sub, sorted(os.listdir(sub), reverse=True), (here, name), f'{where}/{name}'))
+            above.append((ident, left, name))
+            ident, left = (sst.st_dev, sst.st_ino), sorted(os.listdir(sub), reverse=True)
     finally:
-        for here, _, done, _ in stack:
-            if done is not None:
-                os.close(here)
+        os.close(here)
+
+
+def _rmdir(name, dir_fd, ident, shown):
+    """Removes the folder `name` in the open folder `dir_fd` when it is still the one just emptied (`ident`)."""
+    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if (st.st_dev, st.st_ino) != ident:  # emptied
+        raise Unreadable(f'{shown}: another entry took its place while it was deleted: the delete stopped')
+    os.rmdir(name, dir_fd=dir_fd)
 
 
 # Linux's CLOCK_REALTIME_COARSE (Python names no constant for it): the clock the kernel stamps file times with.
@@ -1064,7 +1085,7 @@ def remove_tree(path, look, last=None):
             _clear(top, [n for n in names if n == last], look, path)
         finally:
             os.close(top)
-        os.rmdir(name, dir_fd=parent)
+        _rmdir(name, parent, look.ident, path)
     finally:
         os.close(parent)
 

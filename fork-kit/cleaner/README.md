@@ -47,8 +47,9 @@ git refs, `git ls-remote`, the process list (with command lines and file locks),
 unit files, the pull request lists and Docker's list.
 
 Worktrees share one list of local commits and tags for the run. This avoids looking up missing pull request
-heads in a partial clone. If the list fails or a local tip is newer than the list, the checkout stays. The
-next run builds a fresh list.
+heads in a partial clone. A local tip newer than the list (other work committed meanwhile) is looked up by itself,
+without a fetch. If the list or that look-up fails, or the tip is not there, the checkout stays. The next run builds a
+fresh list.
 
 **When GitHub is asked.** The pull request lists of a repository are read once for the plan, and again before
 every worktree or clone delete of that repository (never for a temp entry or a volume). Each read is two `gh pr

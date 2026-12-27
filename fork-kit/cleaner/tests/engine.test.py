@@ -4,7 +4,7 @@ in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/cleaner/tests/engine.test.py
 """
-import fcntl, json, os, re, shutil, subprocess, sys, time, unittest
+import fcntl, json, os, re, resource, shutil, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -398,6 +398,79 @@ class Tmp(Case):
         self.assertIn('half deleted', failed[0])                  # data.bin went first: a person looks at the rest
         with open(os.path.join(d, 'sub', 'notes.txt')) as f:
             self.assertEqual(f.read(), 'notes\n')
+
+    def rmdirs(self, before):
+        """The delete's `os`, with before(name, dir_fd) called ahead of each rmdir."""
+        class Os:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            def rmdir(self, name, dir_fd=None):
+                before(name, dir_fd)
+                os.rmdir(name, dir_fd=dir_fd)
+        return mock.patch.object(self.c.rules, 'os', Os())
+
+    def test_a_tree_deeper_than_the_open_file_limit_goes_whole(self):
+        """Also one an earlier run left half deleted."""
+        cfg, levels = self.tmp_cfg(), 200
+        d = self.old_dir('job-1')
+        for path in (os.path.join(d, *['d'] * n) for n in (levels // 2, levels)):
+            self.file(os.path.join(path, 'f'))
+            self.mkdir('tmp', os.path.relpath(path, self.tmp), 'z')
+        self.age(d, 30)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir('/dev/fd')) + 30, hard))
+        done = []
+
+        def stops(name, dir_fd):
+            done.append(name)
+            if len(done) > levels // 2:
+                raise OSError(5, 'Input/output error')
+        with self.rmdirs(stops):
+            code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 1, lines)
+        self.assertIn('half deleted', [line for line in lines if line.startswith('FAILED ')][0])
+        self.assertTrue(os.path.isdir(os.path.join(d, 'd')))
+        self.age(d, 30)                                           # the pattern's days count again from the first try
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual((code, os.listdir(self.tmp)), (0, []), lines)
+        self.assertFalse(os.path.exists(cfg.journal_file))
+
+    def test_a_folder_swapped_or_moved_during_the_walk_stops_the_delete(self):
+        """job-1/a/b/c: when c is about to be removed, a folder above it is moved away and a link to a folder that
+        must be kept, or that folder itself, takes its place. Nothing more is deleted in either."""
+        cfg = self.tmp_cfg()
+        precious = os.path.dirname(self.precious())
+        other = os.path.dirname(self.file(self.path('elsewhere', 'other', 'notes.txt'), 'notes\n'))
+        empty = self.mkdir('elsewhere', 'empty')
+        d, out, beside = self.path('tmp', 'job-1'), self.path('moved'), self.path('tmp', 'job-1', 'moved')
+        gone, taken = 'moved while it was deleted', 'another entry took its place'
+        for swapped, to, by, said in (
+                ('a', out, precious, f'a: {gone}'), ('a', out, other, f'a: {gone}'), ('a/b', out, None, f'a/b: {gone}'),
+                ('a', beside, precious, f'a: {taken}'), ('a', beside, empty, f'a: {taken}'),
+                ('.', out, empty, f'job-1: {taken}')):
+            with self.subTest(swapped=swapped, to=to, by=by):
+                self.file(os.path.join(d, 'a', 'b', 'c', 'f'))
+                self.age(d, 30)
+                at, link = os.path.normpath(os.path.join(d, swapped)), by == precious
+
+                def swap(name, dir_fd):
+                    if name == 'c':
+                        os.rename(at, to)
+                        if by is not None:
+                            (os.symlink if link else os.rename)(by, at)
+                with self.rmdirs(swap):
+                    code, lines = self.run_cleaner(cfg)
+                self.assertEqual(code, 1, lines)
+                self.assertIn(said, [line for line in lines if line.startswith('FAILED ')][0])
+                if by is not None:
+                    self.assertEqual(os.path.islink(at), link)
+                    os.unlink(at) if link else os.rename(at, by)
+                shutil.rmtree(to)
+                shutil.rmtree(d, ignore_errors=True)
+                self.assertEqual([os.listdir(p) for p in (precious, other, empty)],
+                                 [['session.jsonl'], ['notes.txt'], []])
 
 
 class Docker(Case):
@@ -1160,6 +1233,12 @@ MUTATIONS = {
                                                     Tmp, 'test_a_folder_moved_into_an_entry_after_the_last_check_is_not_deleted'),
     'delete: the folder opened is the one compared': ('rules', 'if (tst.st_dev, tst.st_ino) != look.ident:', 'if False:', Tmp,
                                                       'test_an_entry_swapped_between_its_check_and_its_open_is_not_entered'),
+    'delete: back up in the folder it came from': ('rules', 'if (ust.st_dev, ust.st_ino) != ident:  # back up', 'if False:', Tmp,
+                                                   'test_a_folder_swapped_or_moved_during_the_walk_stops_the_delete'),
+    'delete: the folder removed is the one emptied': ('rules', 'if (st.st_dev, st.st_ino) != ident:  # emptied', 'if False:', Tmp,
+                                                      'test_a_folder_swapped_or_moved_during_the_walk_stops_the_delete'),
+    'delete: one open folder at a time': ('rules', '            here, up = sub, here\n            os.close(up)', '            here = sub', Tmp,
+                                          'test_a_tree_deeper_than_the_open_file_limit_goes_whole'),
     'delete: a read-only folder of its own': ('rules', 'writable(top, tst)', 'pass', Engine,
                                               'test_a_read_only_folder_of_its_own_is_deleted_whole'),
     'delete: a read-only folder inside': ('rules', 'writable(sub, sst)', 'pass', Engine,

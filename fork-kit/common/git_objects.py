@@ -1,6 +1,7 @@
 """The commits and tags available locally, shared by checkout-cleanup and fork-cleaner."""
 import os, re, sys
 
+OID = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
 OBJECT = re.compile(r'(commit|tag|blob|tree) ([0-9a-f]{40}(?:[0-9a-f]{24})?)\n')
 
 
@@ -29,9 +30,36 @@ class Local:
             raise self.unreadable(answer)
         return answer
 
+    def with_tips(self, cwd, tips, **options):
+        """objects(), after a look at each of these local tips it misses: other work may have committed since the list
+        was read. A tip that is really there joins the list; one that is not stays missing."""
+        found = self.objects(cwd, **options)
+        missing = sorted(set(tips) - found)
+        if missing:
+            found |= self._look_up(cwd, missing, **options)
+        return found
+
+    def _look_up(self, cwd, oids, **options):
+        """Which of these are commits or tags here. `rev-parse --disambiguate` only searches the local packs and loose
+        objects, so a missing one costs no walk and no fetch; `cat-file` is then asked only about what is there."""
+        if not all(OID.fullmatch(oid) for oid in oids):
+            raise self.unreadable('git rev-parse: a local tip is no object id')
+        listing = self.git(cwd, 'rev-parse', *(f'--disambiguate={oid}' for oid in oids), **options)
+        here = sorted(set(oids).intersection(listing.splitlines()))
+        if not here:
+            return set()
+        return self._commits(self.git(cwd, 'cat-file', '--batch-check=%(objecttype) %(objectname)',
+                                      stdin=''.join(f'{oid}\n' for oid in here), **options)).intersection(here)
+
     def _read(self, cwd, **options):
         listing = self.git(cwd, 'cat-file', '--batch-all-objects', '--unordered',
                            '--batch-check=%(objecttype) %(objectname)', **options)
+        found = self._commits(listing)
+        if not found:
+            raise self.unreadable('git cat-file: no commits or tags listed')
+        return found
+
+    def _commits(self, listing):
         found, end = set(), 0
         while end < len(listing):
             match = OBJECT.match(listing, end)
@@ -40,6 +68,4 @@ class Local:
             if match[1] in ('commit', 'tag'):
                 found.add(match[2])
             end = match.end()
-        if not found:
-            raise self.unreadable('git cat-file: no commits or tags listed')
         return found
