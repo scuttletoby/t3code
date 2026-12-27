@@ -332,6 +332,28 @@ report. A test the stop catches while it is judged counts as not checked, and a 
 only lets the cleanup finish. Not seen: folder listings (the files read after them
 are), files read by a process the test did not start, and files git reads.
 
+### One wrapper around the whole trace
+
+On a machine where work waits in a queue or runs in a capped slice, set `wrapper`: the whole trace then runs behind
+that one command, so there is one admission instead of one per test.
+
+```yaml
+- id: trace
+  uses: scuttletoby/t3code/fork-ci/actions/test-select/trace@<release sha> # ci/vN
+  with:
+    wrapper: heavy --kind test --mb 1536 --
+```
+
+Do not put the queue in `run`: every test would wait for its own turn, and strace would count the files the queue tool
+reads as inputs of every test. With `wrapper`, strace starts inside, so those files are never an input.
+
+- The trace command is added at the end of `wrapper`, which is split into words as bash does. Use `env NAME=value ...`
+  to set a variable. `;`, `|` and `&&` are errors.
+- The wrapper must run the command it is given in the same folder and environment, and end with its exit code. The
+  step fails when the wrapper ends well but the report shows no clean trace.
+- A step's `timeout-minutes` also counts the time in the queue. Where the wait has no end, let the wrapper limit the
+  run and leave the step without one.
+
 ## What it saves
 
 It depends on how the tests are built. A test runs when its import closure reaches the change, so a helper module

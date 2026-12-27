@@ -13,6 +13,15 @@ nothing.
 
 ## After ci/v14
 
+### test-select/trace: `wrapper` runs the whole trace behind one command (SkyRPG #2064)
+
+With `wrapper: <command>` the trace command runs once at the end of that command: one place in a queue or one capped
+slice for all tests, with strace inside it, so the files the wrapper reads are no test's input. The step fails when the
+wrapper ends well without a clean trace. Without it nothing changes.
+
+**Upgrade**: when you set it, take the queue's waiting time out of the step's `timeout-minutes`
+([test-select README](actions/test-select/README.md#one-wrapper-around-the-whole-trace)).
+
 ### ci-demand: `export.py` verifies the modules of one repository apart (#2740)
 
 New optional `ciDemand.export.module`: a pattern whose group (else match) in a release tag names the module, for a
