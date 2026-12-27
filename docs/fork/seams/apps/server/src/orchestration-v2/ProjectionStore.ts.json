@@ -1,8 +1,12 @@
 {
-  "why": "#350: a completed quiet handoff run (the fork's relay of a finished run to the agent that handed off) reads as upstream's stopped run (latestRunStopRequested) in both thread shell reads, the JavaScript one and the SQL one, so the browser's turn notice and the relay stay quiet through upstream's own gates. The rule is in apps/server/src/fork/handoff/handoffShell.ts; tested in apps/server/src/fork/handoff/handoffShell.test.ts. Drop it if upstream gets its own quiet mark for a run.",
+  "why": "#350: a completed quiet handoff run (the fork's relay of a finished run to the agent that handed off) reads as upstream's stopped run (latestRunStopRequested) in both thread shell reads, the JavaScript one and the SQL one, so the browser's turn notice and the relay stay quiet through upstream's own gates. The rule is in apps/server/src/fork/handoff/handoffShell.ts; tested in apps/server/src/fork/handoff/handoffShell.test.ts. Drop it if upstream gets its own quiet mark for a run. Probe recent completed runs first for waiting link cards. Reuse the normal event time update when the provider thread is already active.",
   "added": [
     "import * as ForkHandoffShell from \"../fork/handoff/handoffShell.ts\"; // Fork: quiet handoff runs",
     "...ForkHandoffShell.quietHandoffShellMark(projection, latestRun), // Fork: reads as stopped",
-    "${ForkHandoffShell.quietHandoffRunOrSql(sql, \"presented\")}"
+    "${ForkHandoffShell.quietHandoffRunOrSql(sql, \"presented\")}",
+    "AND (thread_id IS NOT ${event.threadId} OR active_provider_thread_id IS NOT ${event.payload.id})",
+    "AND ( -- Check recent runs first for old cards.",
+    "ORDER BY later.ordinal DESC LIMIT 1",
+    ") IS NULL"
   ]
 }
