@@ -46,6 +46,37 @@
   --fork-assistant-dot: #a1a1aa;
 }
 
+/* A chosen color theme paints the bubbles with its own colors; the neutral greys are the standard look's. */
+html[data-theme-id]:not([data-theme-id=""]) [data-fork-look="assistant"] {
+  --primary: var(--app-theme-message-action);
+  --color-primary: var(--app-theme-message-action);
+  --primary-foreground: var(--app-theme-message-action-foreground);
+  --color-primary-foreground: var(--app-theme-message-action-foreground);
+  --ring: var(--app-theme-focus);
+  --color-ring: var(--app-theme-focus);
+  --message-action: var(--app-theme-message-action);
+  --message-action-foreground: var(--app-theme-message-action-foreground);
+  --fork-assistant-bubble-bg: var(--app-theme-surface-raised);
+  --fork-assistant-bubble-border: var(--app-theme-border);
+  --fork-assistant-user-bg: var(--app-theme-message-surface);
+  --fork-assistant-user-border: var(--app-theme-border);
+  --fork-assistant-activity-bg: var(--app-theme-muted);
+  --fork-assistant-activity-border: var(--app-theme-border);
+  --fork-assistant-dot: var(--app-theme-muted-foreground);
+}
+
+/* The theme's muted text is made for its page; on its message color it is mixed from the message text. */
+html[data-theme-id]:not([data-theme-id=""])
+  [data-fork-look="assistant"]
+  [data-timeline-row-kind="message"][data-message-role="user"]
+  [data-user-message-bubble].bg-message {
+  --contrast-muted-foreground: color-mix(
+    in srgb,
+    var(--app-theme-message-foreground) 80%,
+    var(--app-theme-message-surface)
+  );
+}
+
 /* Assistant message row: the face in the left column. */
 [data-fork-look="assistant"] [data-timeline-row-kind="message"][data-message-role="assistant"] {
   position: relative;
