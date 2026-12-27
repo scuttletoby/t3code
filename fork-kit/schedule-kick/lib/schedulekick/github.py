@@ -35,7 +35,7 @@ deadline(seconds) bounds every later call of the client, its retries and its own
 deadline for the whole pass, shared by every repository, so a pass ends and saves its state well inside its unit's
 TimeoutStartSec); a call once it has passed fails at once as a passing fault.
 """
-import json, re, subprocess, time, urllib.error, urllib.parse, urllib.request
+import json, os, re, socket, subprocess, time, urllib.error, urllib.parse, urllib.request
 
 API = 'https://api.github.com'
 LIST_LIMIT = 100            # the most one page holds: pull_request or push runs can come first
@@ -195,6 +195,33 @@ REST_BUDGET = ('remaining', 'reset')
 GRAPHQL_BUDGET = ('graphql_remaining', 'graphql_reset')     # a budget of its own: never written into the REST one
 
 
+def journal_response(status, headers, method, path):
+    """Fixed labels and numeric counters only. A missing or busy journal cannot block a request."""
+    if not os.environ.get('JOURNAL_STREAM'):
+        return
+    try:
+        name = next(
+            (
+                name
+                for name in ('workflows', 'jobs', 'runs', 'permissions', 'branches')
+                if '/' + name in path.split('?', 1)[0]
+            ),
+            'other',
+        )
+        row = {'t': time.time(), 'k': 'rest', 'u': 'schedule-kick', 'route': method + ' ' + name, 'status': status}
+        if (headers or {}).get('x-ratelimit-resource') == 'core':
+            row['resource'] = 'core'
+        for key in ('limit', 'remaining', 'used', 'reset'):
+            value = (headers or {}).get('x-ratelimit-' + key)
+            if value and str(value).isascii() and str(value).isdigit():
+                row[key] = int(value)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(b'<14>fork-github: ' + json.dumps(row).encode(), '/dev/log')
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
 class TokenApi(_Deadline):
     def __init__(self, token, base=API, timeout=30, sleep=time.sleep, clock=time.monotonic):
         self.token, self.base, self.timeout = token, base, timeout
@@ -232,11 +259,15 @@ class TokenApi(_Deadline):
             **({'If-None-Match': etag} if etag is not None else {})})
         try:
             with self.opener.open(req, timeout=timeout) as r:
+                if budget == REST_BUDGET:
+                    journal_response(getattr(r, 'status', 200), r.headers, method, path)
                 self._limits(r.headers, budget)
                 text = self._read(r)
                 return r.status if isinstance(getattr(r, 'status', None), int) else 200, \
                     json.loads(text) if text.strip() else None, r.headers or {}
         except urllib.error.HTTPError as e:
+            if budget == REST_BUDGET:
+                journal_response(e.code, e.headers, method, path)
             if e.code == 304 and etag is not None:      # urllib raises it; it is the answer asked for
                 self._limits(e.headers, budget)
                 return 304, None, e.headers or {}
