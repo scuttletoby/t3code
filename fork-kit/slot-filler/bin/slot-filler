@@ -104,12 +104,12 @@ BLOCKED_FILE = 'blocked.json'
 RESULT_RULE = ('\n\nYour final result goes to your parent thread: at most five short lines (what, PR and SHA, state, '
                'anything the parent must do). Details go in the pull request or a comment, not in the result.')
 DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
-                'Read {brief} fully and do what it says. It is your whole brief.' + RESULT_RULE)
+                'Read {brief} fully and do what it says. It is your whole brief.')
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
-               'machine that queued this task).\n\n{preamble}{text}' + RESULT_RULE)
+               'machine that queued this task).\n\n{preamble}{text}')
 # An item with `template` + `vars` (in place of `brief`): its brief is <briefTemplates>/<template>.md with each `{name}`
 # replaced by its var; `${name}` is left for the shell. It always goes inline, after the machine's preamble.
-TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief follows.\n\n{preamble}{text}' + RESULT_RULE
+TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief follows.\n\n{preamble}{text}'
 # Added to a new start's task on a machine of tier `windows`, after the brief, whose rules may name these commands.
 WINDOWS_NO_KIT = ('\n\nThis machine runs Windows: the commands `t3-capacity` and `heavy` do not exist here, whatever '
                   'the text above says.{tests}\n')
@@ -1702,6 +1702,38 @@ def recovery_script(iid):
     return RECOVERY_SH.replace('@ID@', iid).replace('@BRANCH@', RECOVERY_PREFIX + iid)
 
 
+BUNDLE_DELIVERY = r"""
+
+## Bundle delivery (from the slot filler)
+
+Do not push, open a PR or write to GitHub, even if the brief asks you to. The parent handles all GitHub writes.
+Before your first change, run `git rev-parse HEAD` and save that base SHA. After the first commit and after each
+larger step, send a complete copy to the parent thread so the work survives loss of this machine. Use the same
+base SHA each time, including for the final report.
+
+```sh
+set -e
+base=REPLACE_WITH_SAVED_BASE_SHA
+head=$(git rev-parse HEAD)
+file="$(mktemp -d)/$head.bundle"
+git bundle create "$file" "$base..HEAD"
+git bundle verify "$file"
+printf 'base %s\nhead %s\n' "$base" "$head"
+if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi
+base64 < "$file" | tr -d '\r\n' > "$file.b64"
+wc -c < "$file.b64"
+```
+
+Include the base SHA, head SHA, bundle SHA-256 and base64 (`cat "$file.b64"`) in each copy and the final report.
+Use `t3_thread_send` for up to 100,000 base64 characters (120,000 total message limit). Above that, send the
+.bundle file to the parent as a T3 attachment with `t3_thread_send_attachments` and report its name and SHA-256
+in place of the base64. Keep both commit SHAs in the report."""
+
+
+def push_writer(it):
+    return it.get('kind') == 'writer' and it.get('delivery') != 'bundle'
+
+
 def writer_safety(iid):
     """What a writer on another machine is told on top of its brief: that machine's disk is out of reach."""
     branch = RECOVERY_PREFIX + iid
@@ -2142,6 +2174,10 @@ class Filler:
                                       and len([n for n in needs if n in OS_NEEDS]) <= 1):
             return None, (f'"needs" must list what the item needs of its machine, from: {", ".join(NEEDS + OS_NEEDS)} '
                           '(one system at most)')
+        if it.get('delivery', 'push') not in ('push', 'bundle'):
+            return None, '"delivery" must be "push" or "bundle"'
+        if it.get('delivery') == 'bundle' and 'workflowPush' in (needs or []):
+            return None, '"delivery": "bundle" cannot be combined with "workflowPush" in "needs"'
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
         if 'provider' in it:
@@ -3464,7 +3500,8 @@ class Filler:
             return 'it picks issues by area, and the config has no "areas"'
         started = list(self.started_records().values())
         left = self.read_left_out()
-        ended = [r for r in started if isinstance(r.get('issues'), list) and r.get('taskId') not in left['runs']
+        ended = [r for r in started if isinstance(r.get('issues'), list) and r.get('delivery') != 'bundle'
+                 and r.get('taskId') not in left['runs']
                  and r.get('taskId') not in self.live_tasks and not self.young(r.get('startedAt'), BATCH_FRESH_S)]
         try:
             issues, taken = self.open_work(started, fresh=bool(ended))
@@ -3473,8 +3510,9 @@ class Filler:
         parked = self.note_left_out(left, started, ended, issues, taken)
         taken |= set(self.busy_prs(self.children_now, self.cfg.get('repo'), issues=True))
         for rec in started:
+            grace = PICK_RETRY_S if rec.get('delivery') == 'bundle' else BATCH_FRESH_S
             if isinstance(rec.get('issues'), list) and (rec.get('taskId') in self.live_tasks
-                                                        or self.young(rec.get('startedAt'), BATCH_FRESH_S)):
+                                                        or self.young(rec.get('startedAt'), grace)):
                 taken.update(rec['issues'])
         skip, cap = {x.lower() for x in conf.get('skipLabels') or []}, int(conf.get('maxIssues') or WRITER_BATCH_MAX)
         waits = []
@@ -3492,20 +3530,25 @@ class Filler:
         more, got = len(got) - cap, got[:cap]
         with open(it['brief'], encoding='utf-8', errors='replace') as f:
             rules = f.read()
+        if push_writer(it):
+            action, report = 'Open ONE pull request', "the pull request's description"
+        else:
+            action, report = 'Prepare ONE bundle', 'your report to the parent'
         text = (f'{rules.rstrip()}\n\n-----\nTASK: one pull request for the area `{area}` of {self.cfg.get("repo")}. It '
                 f'takes these {len(got)} open issues:\n\n'
                 + ''.join(f'- #{n}: {" ".join(str(title).split())[:160]}\n' for n, title in got)
-                + '\nRead each issue on GitHub first. Open ONE pull request for the whole area and fold every item above '
+                + f'\nRead each issue on GitHub first. {action} for the whole area and fold every item above '
                 'into it, also the small ones: never one pull request per issue. Stop at this list'
                 + (f' (the cap; {more} more open in this area come in a later run)' if more > 0 else '')
-                + ': take no other issue. Name every issue in the pull request\'s description, with a closing word only '
+                + f': take no other issue. Name every issue in {report}, with a closing word only '
                 'when it is finished. Leave out an issue that is closed by now, that needs an owner decision or that '
                 'does not fit one reviewable pull request, and say which and why.\n')
         brief = os.path.join(self.q, 'briefs', it['id'] + '.md')
         self.write_brief(brief, text)
         it.update(area=area, issues=[n for n, _ in got], brief=brief,
                   title=number_title(f'{it["title"][:40]}, area {area}', [n for n, _ in got]))
-        if any(glob_re(g).fullmatch(WORKFLOWS_PATH + 'x.yml') for g in areas[area].get('paths') or []):
+        if push_writer(it) and any(glob_re(g).fullmatch(WORKFLOWS_PATH + 'x.yml')
+                                   for g in areas[area].get('paths') or []):
             it['needs'] = ['workflowPush']       # its writer may change a workflow: a push another machine is refused
         return None
 
@@ -4887,7 +4930,7 @@ class Filler:
         """After a start: its cost counts there now, and this machine is read again before the next start here. A
         writer also takes hostedJobsPerWriter of its repository's run-cap room for this pass."""
         self.pending.append((name, it, it.get('id'), False))
-        room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
+        room = self.run_rooms.get(self.item_repo(it)) if push_writer(it) else None
         if isinstance(room, list):
             if room[0] <= 0:     # only run_cap_hold's longest hold lets a writer get here without room
                 cap = self.run_cap()
@@ -4973,7 +5016,7 @@ class Filler:
             since = now - datetime.timedelta(minutes=10)
             begun = [parse_time(rec.get('startedAt'))
                      for rec in (self.recs if self.recs is not None else self.started_records()).values()
-                     if rec.get('kind') == 'writer' and self.item_repo(rec) == repo]
+                     if push_writer(rec) and self.item_repo(rec) == repo]
             begun = sum(t is not None and since <= t <= now for t in begun)
             self.run_rooms[repo] = [min(cap['maxHostedJobsPer10Minutes'] - recent, cap['maxHostedJobsPerHour'] - hour)
                                     - begun * cap['hostedJobsPerWriter'], recent, hour, begun]
@@ -4986,7 +5029,7 @@ class Filler:
         also while the jobs cannot be counted (#2438: a count that keeps failing must not hold writers for good, nor
         open the cap: the others wait)."""
         repo = self.item_repo(it)
-        if it['kind'] != 'writer' or not repo:
+        if not push_writer(it) or not repo:
             return None
         room = self.run_room(repo)
         if not isinstance(room, str) and room[0] > 0:
@@ -5053,6 +5096,8 @@ class Filler:
         """Whether the item's child must push from a machine that can push workflow files: it says so (`needs`), or,
         for an item the filler did not write (those get `needs` from their PR's files) and that is no lens, its brief
         or prompt names .github/workflows/, or a PR of its `pr`/`prs` changes a file there (gh unsure: yes)."""
+        if it.get('delivery') == 'bundle':
+            return False
         self.settle_workflow_push(it)
         if 'workflowPush' in (it.get('needs') or []):
             return True
@@ -5099,7 +5144,7 @@ class Filler:
                 self.note(f'recovery/started/{n}', f'started/{n} is not a JSON object: skipped by the recovery check')
                 continue
             t = parse_time(rec.get('startedAt'))
-            if (rec.get('kind') == 'writer' and rec.get('machine') in linked and t is not None
+            if (push_writer(rec) and rec.get('machine') in linked and t is not None
                     and 0 <= now - t.timestamp() < RECOVERY_WINDOW_S):
                 return True
         return False
@@ -5136,11 +5181,13 @@ class Filler:
             if not (ref.startswith('refs/heads/' + RECOVERY_PREFIX) and ID_RE.match(iid) and isinstance(sha, str)
                     and os.path.isfile(rec_path)):
                 continue                       # not ours: another writer's or a person's
-            st['seen'][iid] = sha
             try:
                 rec = read_json(rec_path)
             except (OSError, ValueError):
                 rec = {}
+            if isinstance(rec, dict) and rec.get('delivery') == 'bundle':
+                continue
+            st['seen'][iid] = sha
             ours.append((iid, sha, rec if isinstance(rec, dict) else {}))
         for iid, sha, rec in ours:
             machine = rec.get('machine')
@@ -5962,6 +6009,8 @@ class Filler:
         no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' and prompt is None else ''
         no_kit = self.no_kit_note(name, it) if prompt is None else ''
         inline = m.get('inlineBrief', bool(m.get('environmentId')))
+        bundle = prompt is None and it['kind'] == 'writer' and it.get('delivery') == 'bundle'
+        result = '' if bundle else RESULT_RULE
         if prompt is not None:
             pass
         elif inline or it.get('template'):
@@ -5983,12 +6032,12 @@ class Filler:
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
             head = TEMPLATE_TASK if it.get('template') else INLINE_TASK
-            prompt = (head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + no_tests + no_kit
-                      + fmt)
-            if it['kind'] == 'writer' and inline:
+            prompt = (head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
+                      + result + no_tests + no_kit + fmt)
+            if push_writer(it) and inline:
                 prompt += writer_safety(it['id'])
         else:
-            prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
+            prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK + result).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id']) + no_tests + no_kit
             if fmt:
                 text = ''
@@ -5996,6 +6045,8 @@ class Filler:
                     with open(it['brief'], encoding='utf-8') as f:
                         text = f.read(MAX_INLINE + 1)
                 prompt += lens_format_tail(fmt, text + prompt)
+        if bundle:
+            prompt += BUNDLE_DELIVERY
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         if it.get('role'):
             task['role'] = it['role']
@@ -8118,7 +8169,7 @@ ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, a
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'template', 'vars', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
               'isolation', 'capacityMb', 'pr', 'prs', 'issue', 'area', 'lens', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
-              'otherReviewerFamily', 'soleReviewer', 'round', 'important') + PARENT_KEYS
+              'otherReviewerFamily', 'soleReviewer', 'round', 'important', 'delivery') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
 # cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
 START_PICKS = ('account', 'provider', 'model', 'effort')
