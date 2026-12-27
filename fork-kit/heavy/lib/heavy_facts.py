@@ -909,18 +909,20 @@ def reserve_dir_spec(required):
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...], 'reserveDirs': [...],
-    'ceilings': {group: n}, 'growthBlocks': bool, 'mode': one of MODES}. The trial requires literal true, and any
-    other `mode` is "reserve" (#2850: a typing mistake never turns the new rule on or keeps it on). A broken safety
+    'ceilings': {group: n}, 'growthBlocks': bool, 'zeroAgentGrowth': bool, 'mode': one of MODES}. Trials require
+    literal true. An unknown mode means "reserve" (#2850: a typo cannot keep the new rule on). A broken safety
     setting raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
     machine's safety stop for a broken reading (#882 S7), in place of the rule's; memory and pressure still decide."""
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False, 'mode': 'reserve'}
+        return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False,
+                'zeroAgentGrowth': False, 'mode': 'reserve'}
     section = mf.fields(section, section_spec, f'{where}: heavy')
     # A bad opt-in value cannot turn the trial on. Keep strict validation of every other setting.
     raw = dict(section.get('capacity') or {})
     blocks = raw.pop('growthBlocks', False) is True
+    zero = raw.pop('zeroAgentGrowth', False) is True
     mode = raw.pop('mode', 'reserve')
     mode = mode if isinstance(mode, str) and mode in MODES else 'reserve'
     cap = mf.fields(raw, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
@@ -954,7 +956,8 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
         if any(d['user'] == o['user'] for o in dirs):
             raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
         dirs.append(d)
-    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks, 'mode': mode}
+    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks,
+            'zeroAgentGrowth': zero, 'mode': mode}
 
 
 MODES = ('reserve', 'shadow', 'real')   # heavy.capacity.mode (#2850): agents hold room one by one; the same, with both
@@ -3638,11 +3641,16 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             readings['notes'] += apply_caps(readings['facts'], caps)
         points = None
         if settings['mode'] != 'reserve':       # #2850: per call, so the setting counts at once, both ways
-            points, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
-            if points is None:
-                readings = dict(readings, notes=list(readings['notes']) + [
-                    f'capacity mode {settings["mode"]}: {seen_s // 3600} h of agent growth seen, less than a day (or '
-                    'none that grew): agents hold room one by one, as in mode reserve'])
+            # A nonempty curve keeps the shared rule even with no history. Only already measured
+            # agents owe zero. Unread starts, job debts, the margin and pressure checks still count.
+            if settings['zeroAgentGrowth']:
+                points = [{'agents': 1, 'mb': 0}]
+            else:
+                points, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
+                if points is None:
+                    readings = dict(readings, notes=list(readings['notes']) + [
+                        f'capacity mode {settings["mode"]}: {seen_s // 3600} h of agent growth seen, less than a day (or '
+                        'none that grew): agents hold room one by one, as in mode reserve'])
         step_cost = None
         if '--step' in opts:        # #2650: the asked job's step, read now (its own charge is never a cached one)
             step_notes = []

@@ -359,6 +359,8 @@ const growthPoints = (value: unknown): ReadonlyArray<AgentGrowthPoint> | null =>
   const points: Array<AgentGrowthPoint> = [];
   for (const entry of value as Array<unknown>) {
     const { agents, mb } = (entry ?? {}) as Record<string, unknown>;
+    // The kit explicitly disabled shared growth. A missing curve would restore per-agent debts.
+    if (value.length === 1 && agents === 1 && mb === 0) return [{ agents, mb }];
     const last = points.at(-1) ?? { agents: 0, mb: 0 };
     const rises = (next: unknown, from: number): next is number =>
       Number.isSafeInteger(next) && (next as number) > from;
