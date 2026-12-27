@@ -203,7 +203,9 @@ class CachedGet:
         """(HTTP status, etag, JSON body) through `gh api --include`."""
         args = [path, '--include'] + (['-H', f'If-None-Match: {etag}'] if etag else [])
         try:
-            p = self.gh.run([self.gh.gh, 'api', *args], capture_output=True, text=True, timeout=self.gh.timeout)
+            p = self.gh.run(
+                [*self.gh.reader(path), 'api', *args], capture_output=True, text=True, timeout=self.gh.timeout
+            )
         except (OSError, subprocess.TimeoutExpired) as e:
             raise GhError(f'gh api {path}: {e}')
         head, _, body = (p.stdout or '').replace('\r\n', '\n').partition('\n\n')
@@ -227,7 +229,11 @@ class CachedGet:
 
     def get(self, path, project=lambda x: x):
         key = CACHE_V + path
+        if hasattr(self.gh, 'reader') and self.gh.reader(path)[0] == 'gh-as':
+            key = CACHE_V + 'app ' + path
         old = self.cache.get(key) if isinstance(self.cache.get(key), dict) else None
+        if old is not None and ('value' not in old or not isinstance(old.get('etag'), str)):
+            old = None
         code, etag, data = self.fetch(path, (old or {}).get('etag'))
         if code == 304:
             if old is None:
