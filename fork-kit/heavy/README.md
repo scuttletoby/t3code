@@ -1234,6 +1234,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   an update, or other settings), nothing carries, so the call starts "elevated" (only the rule's floors admit; never
   straight to "ok"). Cache files of other settings or versions older than 5 minutes are removed.
 
+- **Pressure changes** go to `pressure.jsonl` beside `agent-growth.jsonl`. A fresh sample that changes a
+  group's level records the time in milliseconds, group, old and new levels, and the signal that decided it.
+  A step down records the completed recovery timer. The log uses the standard history rotation and never
+  feeds admission decisions.
+
 Two thin callers come with it:
 
 - `bin/t3-capacity [--kind KIND] [--long] [MB]`: **one line** by default (#1150), the answer first, so nobody pipes
