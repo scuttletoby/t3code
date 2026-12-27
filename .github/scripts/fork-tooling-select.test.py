@@ -964,6 +964,18 @@ class RealMap(unittest.TestCase):
         mutated = self.pick(self.drop('fork-ci/actions/git-clean/**', read='fork-ci/actions/**'), changed)
         self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
 
+    def test_a_change_to_one_tooling_test_picks_the_test_name_check(self):
+        # Fork checks skips a light-lane pull request, so there this test alone refuses a name with an issue number.
+        test = '.github/scripts/fork-test-names-check.test.cjs'
+        roots = json.loads((ROOT / '.github/fork-test-names.json').read_text())['roots']
+        self.assertTrue(roots)
+        for root in roots:
+            changed = min(t for t in self.tracked if t.startswith(root) and t.endswith('.test.py'))
+            with self.subTest(changed=changed):
+                chosen = self.pick(self.cfg, [changed])
+                self.assertIsNotNone(chosen)
+                self.assertIn(test, chosen)
+
     def test_the_jobs_that_run_tooling_tests_are_named(self):
         fts = load_script()
         self.assertEqual(fts.runner_jobs(str(ROOT)), set(fts.NARROW_JOBS) | set(fts.WIDE_JOBS))
