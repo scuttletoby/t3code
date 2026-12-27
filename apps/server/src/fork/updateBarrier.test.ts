@@ -112,13 +112,25 @@ describe("whyNotPaused", () => {
       input: {},
     });
     expect(whyNotPaused(projection({ turnItems: [childOf, wait] }))).toBeNull();
-    expect(
-      whyNotPaused(
-        projection({
-          runtimeRequests: [{ status: "pending", createdAt: at("2026-12-22T10:02:00Z") }],
-        }),
-      ),
-    ).toEqual({ why: "waiting for an approval or answer", since: "2026-12-22T10:02:00.000Z" });
+    // An approval is asked again after the restart, and its call has not started. Another call has.
+    const asks = projection({
+      runtimeRequests: [
+        {
+          status: "pending",
+          createdAt: at("2026-12-22T10:02:00Z"),
+          nativeRequestRef: { nativeId: "call-1" },
+        },
+      ],
+      turnItems: [item({ nativeItemRef: { nativeId: "call-1" } })],
+    });
+    expect(whyNotPaused(asks)).toBeNull();
+    const both = { ...(asks as object), turnItems: [item({ nativeItemRef: { nativeId: "x" } })] };
+    expect(whyNotPaused(both as never)?.why).toBe("tool call running: npm run build");
+    // A machine drain holds no answer, so there the request still counts.
+    expect(whyNotPaused(asks, new Set(), () => true, true)).toEqual({
+      why: "waiting for an approval or answer",
+      since: "2026-12-22T10:02:00.000Z",
+    });
     expect(whyNotPaused(projection({ runs: [run("run-1", "starting")] }))?.why).toBe(
       "turn starting",
     );

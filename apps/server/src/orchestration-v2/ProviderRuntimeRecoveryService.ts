@@ -50,6 +50,7 @@ import {
   type HeldForUpdate,
   type HeldPreparation,
 } from "../workAdmission.ts";
+import { closeRequestsForUpdate, runGoesOnAfterUpdate } from "../fork/updateBarrierRequests.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
@@ -516,6 +517,7 @@ export const make = Effect.gen(function* () {
         unstartedRuns,
         queuedRuns,
         bufferedMessageIds,
+        goesOn: yield* runGoesOnAfterUpdate(heldForUpdate, projection, projections, outbox),
       });
       // The CLI and agents launch threads for the user too. A delegated task or a workflow step
       // reports its cancelled run to whoever waits for it instead.
@@ -1590,6 +1592,7 @@ export const make = Effect.gen(function* () {
       threadIds,
       (threadId) =>
         Effect.gen(function* () {
+          yield* closeRequestsForUpdate(threadId, { admission, projections, eventSink, ids });
           const projection = yield* projections.getRuntimeRecoveryProjection(threadId);
           if (
             !resolveProjectSettings(enabled, projection.thread.projectId).settings

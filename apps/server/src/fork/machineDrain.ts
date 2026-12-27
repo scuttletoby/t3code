@@ -148,7 +148,7 @@ export const makeMachineDrain = (deps: {
     const startingWork = yield* gate.inFlight;
     // A drain holds no tool call (only the update barrier does), so a turn between model outputs
     // reads as drained on every provider, as before the barrier's safe points.
-    const notPaused = (yield* readThreadsAtStop(projections, () => true)).flatMap(
+    const notPaused = (yield* readThreadsAtStop(projections, () => true, true)).flatMap(
       (thread) => thread.notPaused,
     );
     return {

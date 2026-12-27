@@ -1,11 +1,7 @@
 {
   "why": "An update behind the barrier (#886 S12): the continued run is told to ask an unanswered approval again and gets an answer the restart kept from it. One import and one spread in the dispatch, from the fork file fork/updateBarrierRequests.ts; nothing is added when the update closed no request.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { closedRequestsPrompt } from \"../fork/updateBarrierRequests.ts\";",
-      "...(yield* closedRequestsPrompt(text, threads, input, source)),"
-    ]
-  }
+  "added": [
+    "import { closedRequestsPrompt } from \"../fork/updateBarrierRequests.ts\";",
+    "...(yield* closedRequestsPrompt(text, threads, input, source)),"
+  ]
 }

@@ -245,6 +245,7 @@ describe("work held for an automatic update", () => {
               runRecoveryOnce: Effect.succeed(false),
             }),
             Layer.mock(EffectOutbox.EffectOutboxV2)({
+              get: () => Effect.succeedNone,
               reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
               listByCommandId: () => Effect.succeed([]),
               cancelUnsettled: () => Effect.succeed([]),

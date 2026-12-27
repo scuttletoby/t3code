@@ -99,6 +99,8 @@ export const takeRunsHeldForUpdate = <Run extends HoldableRun>(
     readonly unstartedRuns: Array<Run>;
     readonly queuedRuns: Array<Run>;
     readonly bufferedMessageIds: ReadonlySet<string>;
+    /** The run the stop cut goes on by itself after it (`runGoesOnAfterUpdate`). */
+    readonly goesOn?: boolean;
   },
 ): ReadonlyArray<{
   readonly runId: Run["id"];
@@ -128,9 +130,9 @@ export const takeRunsHeldForUpdate = <Run extends HoldableRun>(
     ...thread.unstartedRuns,
     ...thread.runs.filter((run) => run.status === "preparing"),
   ].filter(held);
-  // Queued runs start behind the held run they wait for. With none on this thread nothing would
-  // start them, so they take the upstream path (the visible held queue) instead.
-  if (startsAndPreparations.length === 0) return [];
+  // Queued runs start behind the held run or the continued one they wait for. With neither on this
+  // thread nothing would start them, so they take the upstream path (the visible held queue).
+  if (startsAndPreparations.length === 0 && thread.goesOn !== true) return [];
   const heldRuns = [...startsAndPreparations, ...thread.queuedRuns.filter(held)];
   const heldIds = new Set(heldRuns.map((run) => run.id));
   for (const list of [thread.runs, thread.unstartedRuns, thread.queuedRuns]) {

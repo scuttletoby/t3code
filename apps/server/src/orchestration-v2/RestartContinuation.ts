@@ -35,6 +35,7 @@ import {
   restartContinuationBlockReason,
   restartContinuationNote,
 } from "./RestartBackgroundNote.ts";
+import { closedRequestsPrompt } from "../fork/updateBarrierRequests.ts";
 
 const CONTINUE_PROMPT =
   "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
@@ -338,6 +339,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         // A client send would release all holds. An agent's source distinguishes manual and idle compactions.
         creationSource: compact?.createdBy === "agent" ? compact.creationSource : "server",
         restartContinuationOfRunId: input.sourceRunId,
+        ...(yield* closedRequestsPrompt(text, threads, input, source)),
       })
       .pipe(
         Effect.flatMap(({ storedEvents, replayed }) => {

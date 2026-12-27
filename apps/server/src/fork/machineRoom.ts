@@ -132,7 +132,8 @@ export const makeMachineRoom = (deps: {
                   {
                     threadId: String(threadId),
                     title: projection.thread.title,
-                    why: whyNotPaused(projection, new Set(), () => true)?.why ?? "turn running",
+                    why:
+                      whyNotPaused(projection, new Set(), () => true, true)?.why ?? "turn running",
                   },
                 ],
           ),

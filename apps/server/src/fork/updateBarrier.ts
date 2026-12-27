@@ -112,9 +112,9 @@ const holdsAtSafePoint = (providerThread: BarrierProviderThread | undefined, thr
   (providerThread?.driver === "codex" && codexHasSafePoint(threadId));
 
 /**
- * Why a stop now would cut this thread's work, or null at a safe point: nothing running, asked or
- * starting, and a live turn between model outputs whose next call `holds` (the restart continues
- * it), or a call held before it starts (`heldNativeIds`). With no such hold, only an ended turn is.
+ * Why a stop now would cut this thread's work, or null at a safe point: nothing starts or runs, and
+ * a live turn's next call `holds` or is held before it starts (`heldNativeIds`). An open question or
+ * approval is asked again after the restart; `asksBlock`: for a caller that holds no answer back.
  */
 export function whyNotPaused(
   projection: BarrierProjection,
@@ -123,12 +123,14 @@ export function whyNotPaused(
     providerThread: BarrierProviderThread | undefined,
     threadId: string,
   ) => boolean = holdsAtSafePoint,
+  asksBlock = false,
 ): { readonly why: string; readonly since: string | null } | null {
   const runs = projection.runs.filter((run) => run.status !== "rolled_back");
   const starting = runs.find((run) => run.status === "preparing" || run.status === "starting");
   if (starting !== undefined) return { why: "turn starting", since: iso(starting.requestedAt) };
-  const request = projection.runtimeRequests.find((entry) => entry.status === "pending");
-  if (request !== undefined) {
+  const requests = projection.runtimeRequests.filter((entry) => entry.status === "pending");
+  const request = requests[0];
+  if (request !== undefined && asksBlock) {
     return { why: "waiting for an approval or answer", since: iso(request.createdAt) };
   }
   const liveRunIds = new Set(
@@ -139,6 +141,8 @@ export function whyNotPaused(
   const rolledBack = new Set(
     projection.runs.filter((run) => run.status === "rolled_back").map((run) => String(run.id)),
   );
+  // A call whose approval or answer is still open has not started. The barrier holds the answer too.
+  const asking = new Set(requests.map((entry) => entry.nativeRequestRef?.nativeId));
   const working = projection.turnItems.filter(
     (item) =>
       SESSION_WORK_TYPES.has(item.type) &&
@@ -147,7 +151,8 @@ export function whyNotPaused(
       (BACKGROUND_TYPES.has(item.type) ||
         (item.runId != null && liveRunIds.has(String(item.runId)))) &&
       !survivesStop(item) &&
-      !heldNativeIds.has(item.nativeItemRef?.nativeId ?? ""),
+      !heldNativeIds.has(item.nativeItemRef?.nativeId ?? "") &&
+      !(item.nativeItemRef != null && asking.has(item.nativeItemRef.nativeId)),
   );
   const itemIds = new Set(
     projection.turnItems.flatMap((item) => [String(item.id), item.nativeItemRef?.nativeId ?? ""]),
@@ -271,6 +276,7 @@ export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop
     "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
   >,
   holds: Parameters<typeof whyNotPaused>[2] = holdsAtSafePoint,
+  asksBlock = false,
 ) {
   const threadIds = yield* projections.getRecoveryThreadIds("runtime");
   const { nativeIds } = heldAtUpdateBarrier();
@@ -279,7 +285,7 @@ export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop
     (threadId) =>
       projections.getRuntimeRecoveryProjection(threadId).pipe(
         Effect.map((projection) => {
-          const why = whyNotPaused(projection, nativeIds, holds);
+          const why = whyNotPaused(projection, nativeIds, holds, asksBlock);
           return {
             notPaused:
               why === null
