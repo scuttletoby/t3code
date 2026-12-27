@@ -2345,7 +2345,7 @@ class Sampler:
     def __init__(self, queue, ticket):
         self.queue, self.ticket, self.peak = queue, ticket, 0
         self.status = None              # the command's wait status, which heavy sets before record()
-        self.high_water = False         # the peak includes the kernel's high-water mark (no spike missed)
+        self.high_water = False         # the measurer saw the kernel's high-water mark
         self.old_step = None            # the step's key in older kits (old_step_key), whose runs move to it
         self.outside = False            # its labelled containers were seen using memory (#2698)
 
