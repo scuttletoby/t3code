@@ -258,7 +258,9 @@ after it), by the `[T3 handoff N]` header its text starts with and by its fresh 
 turn's prompt by its id (`handoff-write:<thread>:<run>`, with its marks) and the line that asks for
 the `[T3 handoff notes]` marker, and the notes reply by its `[T3 handoff notes]` first line inside
 a confirmed write turn (partial history without the run or write prompt stays visible). Any other message keeps upstream's look. Display only: the stored items keep their
-full text, so `t3_thread_read`, the handoff itself and exports read it all; whether the line is
+full text, so `t3_thread_read`, the handoff itself and exports read it all (a thread reading itself
+gets a line in place of the handoff message its own session started from, and the whole text with
+that `itemId`); whether the line is
 open is the row's own state and is not kept. Each fork element sits first in its upstream row and
 hides its later siblings with CSS while marking them out of thread find; when thread find selects a
 hidden request, notes, or identical `:retry1` row, the hidden row redirects the virtual list to the
@@ -678,7 +680,8 @@ The new session's first message has these parts:
    stop; older history is in the thread (`t3_thread_read`). Part 1 always has a line for each of
    those four: the open child tasks, the open waits (`wait_for`; "off" where the server has waits
    off), the watched PRs and the thread's scheduled tasks (enabled ones whose runs come back to
-   this thread). A waits or scheduled-tasks list that cannot be read within 2 seconds, or at all,
+   this thread; a one-time task whose run was read is over and left out, one that failed or still
+   waits in the queue stays). A waits or scheduled-tasks list that cannot be read within 2 seconds, or at all,
    says "unread" and names the tool to check with, so the new session never sets a second wake
    because a list was missing.
 
