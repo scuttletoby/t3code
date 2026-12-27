@@ -98,9 +98,11 @@ class Setup(Case):
     def test_second_run_changes_nothing(self):
         self.ready()
         before = self.snapshot()
+        self.write('/log/units/pc-agents-update.service.limit', '')   # an earlier timer lost the setup lock
         os.unlink(self.path('/log/systemctl'))
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(self.path('/log/units/pc-agents-update.service.limit')))
         self.assertEqual(self.snapshot(), before)
         self.assertFalse([line for line in self.log() if line.startswith('restart')])
         self.assertEqual(len(self.log('install')), 1)   # T3 downloaded once
