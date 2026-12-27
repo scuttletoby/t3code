@@ -128,7 +128,7 @@ export function messageText(entry: LedgerEntry): string {
     entry.level === 1
       ? "it goes to the thread a person reads for you, if there is one"
       : entry.person === undefined
-        ? "it stays in the supervisor's rows (wait_list); nobody else is told"
+        ? "it stays in the supervisor's rows (wait_list with supervisor: true); nobody else is told"
         : "it goes to the owner (Waiting on you, and a push)";
   return `T3 supervisor (${entry.kind}, ${entry.subject}): ${entry.evidence}${earlier} ${ACTIONS[entry.kind]} It is read again first: if it is over by then, nothing more happens. If it is still so when this turn ends, ${next}.`;
 }
