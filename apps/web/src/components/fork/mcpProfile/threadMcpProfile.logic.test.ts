@@ -1,4 +1,4 @@
-import { ServerSettings } from "@t3tools/contracts";
+import { ServerSettings, mcpProfilePickReason } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -452,5 +452,22 @@ describe("what only the server knows of a thread's profile (fork.mcpProfileFacts
       "grandchild",
       "parent",
     ]);
+  });
+});
+
+describe("the model pickers' providers for a thread's profile (#879)", () => {
+  it("shows a provider that cannot run the assistant's profile as not available, with why", () => {
+    const settings = fromFile({ threadRoles: { assistant: "assistant" } });
+    const profile = threadMcpProfile(settings, "assistant", [shell("assistant")], NO_FACTS);
+    if (profile._tag !== "Resolved") throw new Error(`not resolved: ${profile._tag}`);
+    expect(profile.name).toBe("assistant");
+    expect(mcpProfilePickReason(profile, "antigravity")).toBe(
+      'Not available: this thread\'s MCP profile "assistant" runs only on Claude or Codex.',
+    );
+    expect(mcpProfilePickReason(profile, "claudeAgent")).toBeNull();
+    expect(mcpProfilePickReason(profile, "codex")).toBeNull();
+    const other = threadMcpProfile(settings, "other", [shell("other")], NO_FACTS);
+    if (other._tag !== "Resolved") throw new Error(`not resolved: ${other._tag}`);
+    expect(mcpProfilePickReason(other, "antigravity")).toBeNull();
   });
 });
