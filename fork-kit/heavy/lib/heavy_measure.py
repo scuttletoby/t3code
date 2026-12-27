@@ -12,9 +12,10 @@ used + (memory.peak - memory.current): a spike between two looks still counts, l
 that grew after it. The scope's files are gone (ENODEV) as soon as its last process ends, so growth after the last
 look (under a second) is missed. When the command ends one JSON line goes to ~/.local/state/heavy/measured.jsonl
 (the user's home from the password database; HEAVY_STATE_DIR names another folder for --measure, for tests): the
-kind, usedMb, peakMb, needMb, how long it ran, how it ended (exited or stopped) and its exit code. Lines are
-appended with one write each (two jobs that end together keep both lines); past 256 KiB the file is rotated to
-measured.jsonl.1 (at most two files). A nested heavy and HEAVY_KEEP=1 record nothing.
+kind, usedMb, peakMb, needMb, how long it ran, how it ended (exited or stopped) and its exit code, and what joins and
+explains it (README, What a row holds): the call's id, as in waits.log, its program, step, repository and commit,
+processor seconds, seconds to the peak and use at the end. Rows stay 60 days (lib/heavy_history.py). A nested heavy
+and HEAVY_KEEP=1 record nothing.
 
 capacity: the front of the machine's capacity check. The check program gets the caller's arguments unchanged,
 except that a first argument that is a kind name becomes the number of MB that kind needs:
@@ -37,7 +38,7 @@ HEAVY_CAPACITY_KIND (the kind, or empty) and HEAVY_CAPACITY_FRONT=1; a check tha
 The kinds file is the project's: its own file, or the "capacity" object of a larger project config. Standard
 library only.
 """
-import datetime, errno, fcntl, json, math, os, pwd, re, stat, sys, time
+import datetime, json, math, os, pwd, re, sys, time
 
 _LIB = os.path.dirname(os.path.realpath(__file__))
 sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
@@ -47,6 +48,7 @@ import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 # the history's folder, 0700 with the folders above it (lib/heavy_folders.py, #2189)
 private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file__).private_folders
+hist = kit_load.load('heavy_history', 'lib/heavy_history.py', __file__)     # the log files, kept by age (#2850)
 
 VERSION = 1
 MB = 1 << 20
@@ -54,16 +56,15 @@ KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*
 LEGACY_KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 WHOLE_RE = re.compile(r'^[0-9]+\Z')
 HISTORY = 'measured.jsonl'
-LOCK = 'measured.lock'
-MAX_BYTES = 256 << 10           # rotate past this; at most this file and one rotated file are kept
-READ_MAX = 1 << 20              # a reader reads at most the last MiB of each file
+READ_MAX = 1 << 20              # a reader reads at most the last MiB of each piece
+READ_LINES = 2000               # ... of the newest pieces that hold this many lines together, never the 60 days
 MAX_LINE = 4000                 # one record is far smaller; one write of it is never split by another writer
 SAMPLE_SECONDS = 1              # look at the scope this often while the job runs (two small reads)
 FIRST_LOOK = 0.2                # until the scope's memory.peak is open, look this often (a short job is caught)
 FIRST_TRIES = 50                # ... at most this many times (10 s), then every SAMPLE_SECONDS
 CORRUPT_SHARE = 10              # more than one bad line and more than 1 in this many: the history is not trusted
-READ_TRIES = 5                  # a read that meets a rotation half-way starts again, at most this many times
-MAX_RECENT = 1000               # recentRuns at most this (the window stays small; two files hold about 2500 lines)
+MAX_RECENT = 1000               # recentRuns at most this (the window stays small: READ_LINES)
+PEAK_SHARE = 0.95               # peakAtS: when the job first held this share of the most it ever held
 FRONT_ENV = 'HEAVY_CAPACITY_FRONT'
 EXIT_USAGE = 2
 
@@ -132,94 +133,14 @@ def _iso(t):
 # ---------- the history ----------
 
 def append(folder, record):
-    """Append one record as one line with one write (O_APPEND: lines of two writers never mix). A file that does not
-    end in a newline (a writer cut off half-way) gets one first, so the cut line costs only itself. Returns None, or
-    a note when the line was written but the file could not be rotated; raises when the line was not written."""
-    line = json.dumps(record, sort_keys=True, separators=(',', ':')).encode() + b'\n'
-    if len(line) > MAX_LINE:
-        raise ValueError('record too long')
+    """Append one record as one line with one write (heavy_history.append). Returns None, or a note when the line was
+    written but the file could not be rotated; raises when the line was not written."""
     private_folders(folder)
-    path = os.path.join(folder, HISTORY)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, f'{path} is not a plain file')
-        if st.st_size and _last_byte(path) not in (b'\n', None):
-            line = b'\n' + line
-        if os.write(fd, line) != len(line):
-            raise OSError(errno.EIO, f'short write to {path}')
-        size = st.st_size + len(line)
-    finally:
-        os.close(fd)
-    if size > MAX_BYTES:
-        try:
-            rotate(folder)
-        except OSError as e:
-            return f'recorded, but {path} could not be rotated ({e.strerror or e})'
-    return None
-
-
-def _last_byte(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        size = os.fstat(fd).st_size
-        return os.pread(fd, 1, size - 1) if size else None
-    finally:
-        os.close(fd)
-
-
-def rotate(folder):
-    """measured.jsonl -> measured.jsonl.1 (the older one goes). One rotator at a time (a lock nobody waits for); a
-    writer that still has the old file open appends to the rotated one, so its line is kept. A lock file that cannot
-    be opened (a folder in its place, no permission) does not stop the rotation: the history stays bounded, and two
-    rotators at once can at worst drop the older file's runs (fewer runs: never a smaller ask than the floor)."""
-    path = os.path.join(folder, HISTORY)
-    try:
-        fd = os.open(os.path.join(folder, LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except OSError:
-        fd = None
-    try:
-        if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return                      # another writer rotates now
-        _rotate_if_big(path)
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-
-def _rotate_if_big(path):
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if stat.S_ISREG(st.st_mode) and st.st_size > MAX_BYTES:     # not rotated by someone just before
-        os.replace(path, path + '.1')
-
-
-def _open_ro(path):
-    """A read-only fd of a plain file, None when it is not there. Raises OSError when it is there but cannot be read
-    (a folder, a link, no permission)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise OSError(errno.EINVAL, f'{path} is not a plain file')
-    return fd
+    return hist.append(os.path.join(folder, HISTORY), record, MAX_LINE)
 
 
 def _tail(fd):
     """The last READ_MAX bytes of an open file (from a line start)."""
-    if fd is None:
-        return b''
     size = os.fstat(fd).st_size
     start = max(0, size - READ_MAX)
     data = os.pread(fd, size - start, start)
@@ -228,35 +149,44 @@ def _tail(fd):
     return data
 
 
-def _read_both(path):
-    """The rotated file and the current one, as one consistent view: both are opened (the current one first) and
-    the current name must still be the file opened, else a rotation came in between and the read starts again
-    (without this a reader could see the same file twice and miss the older one). None after READ_TRIES."""
-    for _ in range(READ_TRIES):
-        cur = old = None
-        try:
-            cur = _open_ro(path)
-            old = _open_ro(path + '.1')
-            if cur is not None:
-                try:
-                    same = os.lstat(path).st_ino == os.fstat(cur).st_ino
-                except FileNotFoundError:
-                    same = False
-                if not same:
-                    continue
-            return _tail(old) + b'\n' + _tail(cur)
-        finally:
-            for fd in (cur, old):
-                if fd is not None:
-                    os.close(fd)
-    return None
+def _read_recent(path):
+    """The newest pieces of the history that hold READ_LINES lines together, as one view (heavy_history.pieces). None
+    when it kept rotating while it was read."""
+    found, lines = {}, [0]
 
-
-def _record(raw):
-    try:
-        r = json.loads(raw)
-    except ValueError:
+    def enough(fd):
+        found[fd] = _tail(fd)
+        lines[0] += found[fd].count(b'\n')
+        return lines[0] >= READ_LINES
+    fds = hist.pieces(path, enough)
+    if fds is None:
         return None
+    try:
+        return b'\n'.join(found[fd] for fd in fds)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def _parsed(lines):
+    """Each line's JSON value, None where it is none. All in one go when every line is good: half the time."""
+    try:
+        out = json.loads(b'[' + b','.join(lines) + b']')
+        if len(out) == len(lines):
+            return out
+    except ValueError:
+        pass
+    out = []
+    for raw in lines:
+        try:
+            out.append(json.loads(raw))
+        except ValueError:
+            out.append(None)
+    return out
+
+
+def _record(r):
+    """r when it is a record of this version, else None."""
     if not (isinstance(r, dict) and r.get('v') == VERSION and isinstance(r.get('kind'), str)
             and LEGACY_KIND_RE.match(r['kind']) and r.get('end') in ('exited', 'stopped')):
         return None
@@ -277,16 +207,13 @@ def read_history(folder):
     be read, or more than one line and more than 1 in CORRUPT_SHARE is not a record. No history: ([], None)."""
     path = os.path.join(folder, HISTORY)
     try:
-        data = _read_both(path)
+        data = _read_recent(path)
     except OSError as e:
         return None, f'the history {path} cannot be read ({e.strerror or e}): every kind uses its fallback'
     if data is None:
         return None, f'the history {path} kept rotating while it was read: every kind uses its fallback'
     good, bad = [], 0
-    for raw in data.split(b'\n'):
-        if not raw.strip():
-            continue
-        r = _record(raw)
+    for r in map(_record, _parsed([raw for raw in data.split(b'\n') if raw.strip()])):
         if r is None:
             bad += 1
         else:
@@ -437,6 +364,17 @@ def _read_int(fd):
         return None
 
 
+def _cpu_seconds(cg):
+    try:
+        with open(os.path.join(cg, 'cpu.stat'), 'rb') as f:
+            for line in f:
+                if line.startswith(b'usage_usec '):
+                    return int(line.split()[1]) / 1e6
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
 class Measurer:
     """Looks at a job's scope while it runs and appends one record when it ends. It has the queue's Sampler
     interface (interval, sample, record, record_soon; heavy sets `status` to the command's wait status before it
@@ -444,13 +382,18 @@ class Measurer:
     fails is a line on stderr, never a failed job."""
 
     def __init__(self, box, scope, kind, folder, used_of, inner=None, now=time.time, monotonic=time.monotonic,
-                 out=say):
+                 out=say, row=None, containers=None):
         self.box, self.scope, self.kind, self.folder, self.used_of = box, scope, kind, folder, used_of
         self.inner, self.now, self.monotonic, self.out = inner, now, monotonic, out
         self.peak_fd = self.current_fd = None
         self.peak = self.used = self.need = self.tries = 0
         self.done, self.status = False, None
         self.start = monotonic()
+        self.row = row or {}            # what names the job in its record (bin/heavy job_row)
+        self.containers = containers    # () -> bytes its labelled containers hold now (#2698)
+        self.outside = self.most = self.last = 0
+        self.highs = []                 # [(seconds, MB)]: the new highs from PEAK_SHARE of the highest one on
+        self.cpu_s, self.over = 0.0, False
 
     @property
     def interval(self):
@@ -463,6 +406,26 @@ class Measurer:
             self.inner.sample()
         self.tries += 1
         self._look()
+
+    def ended(self, cpu_s=None, gave_way=False):
+        """The command ended or is about to be stopped: a later look sees leftovers, not the job's use at its end.
+        cpu_s: the kernel's figure for the command and the children it waited for, which includes the time after the
+        last look but not a process it left behind (the scope's own figure has those): the higher one counts."""
+        self.over = True
+        self.cpu_s = max(self.cpu_s, cpu_s or 0.0)
+        if gave_way:
+            self.row = dict(self.row, gaveWay=True)
+
+    def _hold(self, held):
+        """What the job holds now, its containers too: the most, when it first held PEAK_SHARE of that, the last."""
+        if not self.over:
+            self.last = held
+        mb = int(math.ceil(held / MB))
+        if mb > self.most:
+            self.most = mb
+            self.highs.append((round(self.monotonic() - self.start, 1), mb))
+            while self.highs[0][1] < PEAK_SHARE * mb:
+                self.highs.pop(0)
 
     def _look(self):
         """One look: memory.current, then memory.peak, then `used` (in this order a figure read later is never the
@@ -490,6 +453,11 @@ class Measurer:
                 self.used = max(self.used, used)
                 above = peak - current if peak and current is not None and peak > current else 0
                 self.need = max(self.need, used + above)
+            self.cpu_s = max(self.cpu_s, _cpu_seconds(cg))
+            outside = (self.containers() if self.containers is not None else 0) or 0
+            self.outside = max(self.outside, outside)
+            if used or outside:
+                self._hold((used or 0) + outside)
         except Exception:
             pass
 
@@ -534,6 +502,11 @@ class Measurer:
                'usedMb': mb(self.used), 'peakMb': mb(self.peak), 'needMb': mb(max(self.need, self.used))}
         if rec['usedMb'] is None and rec['peakMb'] is None:
             return                      # the scope was never seen (a very short job): nothing to learn
+        more = dict(self.row, cpuS=round(self.cpu_s, 2) or None, endMb=mb(self.last),
+                    peakAtS=self.highs[0][0] if self.highs else None)
+        if self.outside:                # labelled containers were seen; no field: none seen, never a proof of none
+            more.update(containersMb=mb(self.outside), mostMb=self.most)
+        rec.update((k, v) for k, v in more.items() if v is not None and k not in rec)
         try:
             note = append(self.folder, rec)
         except Exception as e:
