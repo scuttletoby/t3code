@@ -4,7 +4,7 @@ children whose title names the pull request. Read the same way catch-up-rebase a
 
 When T3 cannot be asked, nothing is known: `names()` answers "unknown", and the caretaker starts no writer for
 anybody (fail closed)."""
-import glob, json, os, re
+import json, os, re
 
 QUEUE_DIRS = ('', 'held', 'held-pacing', 'held-neon', 'held-offline', 'held-after-writer', 'parked')
 EXTRA_PARENTS = 32
@@ -37,6 +37,30 @@ class Work:
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
         self.error = None
         self._briefs = {}
+        self.gaps = []     # what was not read (pruning tells unreadable work from an empty queue: no tag goes)
+
+    def refresh(self):
+        return Work(self.queue_dir, self.default_repo, self.parents, self.t3).load()
+
+    def _entries(self, folder):
+        try:
+            names = sorted(os.listdir(folder))
+        except FileNotFoundError:
+            if folder == self.queue_dir:
+                self.gaps.append('the queue folder is missing')
+            return
+        except OSError as e:
+            self.gaps.append(f'{os.path.basename(folder)}: {e.strerror or e}')
+            return
+        for name in names:
+            if name.startswith('.') or not name.endswith('.json'):
+                continue
+            path = os.path.join(folder, name)
+            item = _read(path)
+            if isinstance(item, dict):
+                yield path, item
+            else:
+                self.gaps.append(f'{name} not read')
 
     def start_stamp(self):
         """The filler publishes a start by atomic rename into started/, even when reusing an item id."""
@@ -50,19 +74,13 @@ class Work:
         if self.queue_dir and os.path.isdir(self.queue_dir):
             self.starts = self.start_stamp()
             for sub in QUEUE_DIRS:
-                for p in sorted(glob.glob(os.path.join(self.queue_dir, sub, '*.json'))):
-                    it = _read(p)
-                    if isinstance(it, dict):
-                        self.items.append((sub or 'queue', p, it))
+                for path, item in self._entries(os.path.join(self.queue_dir, sub) if sub else self.queue_dir):
+                    self.items.append((sub or 'queue', path, item))
             back = os.path.join(os.path.dirname(self.queue_dir.rstrip('/')), 'backlog')
-            for p in sorted(glob.glob(os.path.join(back, '*.json'))):
-                it = _read(p)
-                if isinstance(it, dict):
-                    self.items.append(('backlog', p, it))
-            for p in glob.glob(os.path.join(self.queue_dir, 'started', '*.json')):
-                it = _read(p)
-                if isinstance(it, dict):
-                    self.started.append(it)
+            self.items.extend(('backlog', path, item) for path, item in self._entries(back))
+            self.started.extend(item for _, item in self._entries(os.path.join(self.queue_dir, 'started')))
+        elif self.queue_dir:
+            self.gaps.append('the queue folder is missing')
         if self.t3 is None:
             self.live = None
             self.error = 'no T3 server configured'
@@ -78,13 +96,15 @@ class Work:
                     latest[parent] = max(latest.get(parent, ''), str(it.get('startedAt') or ''))
             extra = sorted(latest, key=latest.get, reverse=True)
             parents.extend(extra[:EXTRA_PARENTS])
-            uncertain = set(extra[EXTRA_PARENTS:])
+            uncertain = set(extra[EXTRA_PARENTS:])     # only their started items are known: they are held below
             for parent in parents:
                 data = self.t3.children(parent)
                 if data.get('state') == 'refused' and (
                     data.get('code') != 'parent_missing' or not isinstance(data.get('children'), list)
                 ):
                     uncertain.add(parent)
+                    if parent in self.parents:     # children started by hand under it are unknown
+                        self.gaps.append(f'T3 refused the children of parent {parent[:24]}')
                     continue
                 if not isinstance(data.get('children'), list):
                     raise ValueError('missing child list')
@@ -93,7 +113,9 @@ class Work:
                         raise ValueError('invalid child status')
                     if k['live']:
                         live.add(k.get('taskId'))
-                        titles.append(k.get('title') or '')
+                        if not isinstance(k.get('title'), str):
+                            self.gaps.append(f'live task {str(k["taskId"])[:24]} has no title')
+                        titles.append(str(k.get('title') or ''))
                         if k.get('environmentId'):
                             envs.add(k['environmentId'])
             # No answer for one parent: hold its own items without stopping unrelated work.
@@ -110,13 +132,20 @@ class Work:
         return self
 
     def _brief(self, path):
-        if not path or not isinstance(path, str):
+        if not path:
+            return ''
+        if not isinstance(path, str):
+            self.gaps.append('a brief path is not text')
             return ''
         if path not in self._briefs:
             try:
                 with open(path, encoding='utf-8', errors='replace') as f:
-                    self._briefs[path] = f.read(BRIEF_MAX)
-            except OSError:
+                    text = f.read(BRIEF_MAX + 1)
+                    if len(text) > BRIEF_MAX:
+                        self.gaps.append(f'brief {os.path.basename(path)} is over {BRIEF_MAX} characters')
+                    self._briefs[path] = text[:BRIEF_MAX]
+            except (OSError, ValueError) as e:
+                self.gaps.append(f'brief {os.path.basename(path)}: {getattr(e, "strerror", None) or e}')
                 self._briefs[path] = ''
         return self._briefs[path]
 
