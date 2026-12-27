@@ -6,7 +6,7 @@ file, a fixed clock and recorded signals. No root, no systemd, no Docker; nothin
 RedCheck breaks each stop or report rule in a copy of lib/heavy_sweep.py and shows the test for that rule fails.
 One test sends real signals, to a child process this test starts.
 """
-import fcntl, importlib.machinery, importlib.util, io, json, os, re, shutil, signal, subprocess, sys
+import contextlib, fcntl, importlib.machinery, importlib.util, io, json, os, re, shutil, signal, subprocess, sys
 import tempfile, time, types, unittest
 from unittest import mock
 
@@ -181,6 +181,7 @@ class SweepTests(unittest.TestCase):
         # docker-label's notes: this test's folders, never the user's (the fake host's scopes are not the real ones)
         s.note_dirs = self.note_dirs
         s.mountinfo = self.mountinfo      # never the machine's own tmpfs mounts (a real /dev/shm/.pnpm-store)
+        s.pnpm = os.path.join(self.root, 'no-pnpm')       # never the user's own pnpm
         sampled = []
 
         def sleep(_seconds):
@@ -1571,6 +1572,102 @@ class SweepTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(store))
         os.chmod(fd_2010, 0o700)
 
+    def disk_store(self):
+        """A store at the root of a fake ext4 mount: one file a checkout links, one no checkout links (8 KiB)."""
+        disk = os.path.join(self.root, 'disk')
+        files = os.path.join(disk, '.pnpm-store', 'v11', 'files', '00')
+        os.makedirs(files)
+        os.makedirs(os.path.join(disk, 'wt', 'node_modules'))
+        with open(os.path.join(files, 'linked'), 'w') as f:
+            f.write('x')
+        os.link(os.path.join(files, 'linked'), os.path.join(disk, 'wt', 'node_modules', 'linked'))
+        with open(os.path.join(files, 'unlinked'), 'wb') as f:
+            f.write(b'y' * 8192)
+        with open(self.mountinfo, 'a') as f:
+            f.write(f'40 21 8:2 / {disk} rw - ext4 /dev/sdb1 rw\n')
+        pnpm = os.path.join(self.root, 'pnpm')
+        with open(pnpm, 'w') as f:      # pnpm's prune: drop the store files no checkout links (link count 1)
+            f.write(f"""#!{sys.executable} -I
+import os, sys
+open({os.path.join(self.root, 'pnpm-calls')!r}, 'a').write(' '.join(sys.argv[1:]) + chr(10))
+store = sys.argv[sys.argv.index('--store-dir') + 1] + '/v11'
+if sys.argv[1:3] == ['store', 'path']:
+    print(store)
+elif sys.argv[1:3] == ['store', 'prune']:
+    for root, _, names in os.walk(store + '/files'):
+        for n in names:
+            if os.lstat(os.path.join(root, n)).st_nlink == 1:
+                os.unlink(os.path.join(root, n))
+""")
+        os.chmod(pnpm, 0o755)
+        return disk, os.path.join(disk, '.pnpm-store'), files, pnpm
+
+    def pnpm_calls(self):
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(self.root, 'pnpm-calls')) as f:
+            return [line.split()[1] for line in f]
+        return []
+
+    def disk_sweep(self, pnpm):
+        s = self.sweep()
+        s.pnpm = pnpm
+        return s
+
+    def test_a_pnpm_store_on_disk_is_pruned_of_what_no_checkout_links_never_removed(self):
+        # 12-27: a worktree image's store held 4.9 GB that no checkout linked, and the image took no more agents
+        disk, store, files, pnpm = self.disk_store()
+        code, out, _ = self.run_sweep(sweep=self.disk_sweep(pnpm))      # under the default 1024 MiB: not named
+        self.assertNotIn(store, out)
+        self.cfg['storePruneMiB'] = 0
+        self.write_machine()
+        code, out, _ = self.run_sweep('--dry-run', sweep=self.disk_sweep(pnpm))
+        self.assertIn(f'would prune: {store}', out)
+        self.assertEqual(self.pnpm_calls(), [])
+        code, out, _ = self.run_sweep(sweep=self.disk_sweep(pnpm))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'pruned, ', out)
+        self.assertIn('1 pnpm stores pruned', out)
+        self.assertEqual(self.pnpm_calls(), ['path', 'prune'])
+        self.assertFalse(os.path.exists(os.path.join(files, 'unlinked')))
+        self.assertTrue(os.path.exists(os.path.join(files, 'linked')))
+        self.assertTrue(os.path.isdir(store))
+        code, out, _ = self.run_sweep(sweep=self.disk_sweep(pnpm))      # again: nothing unlinked, nothing to do
+        self.assertNotIn(store, out)
+        # A second mount point that reaches the same store (a bind mount) names it once.
+        with open(os.path.join(files, 'unlinked'), 'wb') as f:
+            f.write(b'y' * 8192)
+        os.symlink(disk, os.path.join(self.root, 'bind'))
+        with open(self.mountinfo, 'a') as f:
+            f.write(f'41 21 8:2 / {os.path.join(self.root, "bind")} rw - ext4 /dev/sdb1 rw\n')
+        code, out, _ = self.run_sweep('--dry-run', sweep=self.disk_sweep(pnpm))
+        self.assertEqual(out.count('would prune'), 1, out)
+
+    def test_a_pnpm_store_on_disk_in_use_or_without_pnpm_is_not_pruned(self):
+        disk, store, files, pnpm = self.disk_store()
+        self.cfg['storePruneMiB'] = 0
+        self.write_machine()
+        manager_fd = os.path.join(self.host.proc, str(MANAGER), 'fd')    # the user manager's caps hide its /proc
+        os.makedirs(manager_fd, exist_ok=True)
+        os.chmod(manager_fd, 0o000)
+        self.addCleanup(os.chmod, manager_fd, 0o700)
+        self.orphan(2001, 'node /usr/lib/pnpm.cjs install')     # an install in a worktree on that disk
+        os.symlink(os.path.join(disk, 'wt'), os.path.join(self.host.proc, '2001', 'cwd'))
+        code, out, _ = self.run_sweep(sweep=self.disk_sweep(pnpm))
+        self.assertIn(f'report only: {store}', out)
+        self.assertIn('runs pnpm on', out)
+        self.assertEqual(self.pnpm_calls(), [])
+        self.assertTrue(os.path.exists(os.path.join(files, 'unlinked')))
+        self.host.kill(2001)
+        code, out, _ = self.run_sweep('--dry-run', sweep=self.disk_sweep(pnpm))
+        self.assertIn(f'would prune: {store}', out)
+        code, out, _ = self.run_sweep(sweep=self.disk_sweep(os.path.join(self.root, 'no-pnpm')))
+        self.assertEqual(code, 1)
+        self.assertIn('not pruned: no pnpm found', out)
+        self.assertTrue(os.path.exists(os.path.join(files, 'unlinked')))
+        sweep = self.disk_sweep(pnpm)
+        sweep.uid = UID + 1                                     # another user's store: not even named
+        code, out, _ = self.run_sweep(sweep=sweep)
+        self.assertNotIn(store, out)
+
 
 class Label(unittest.TestCase):
     def setUp(self):
@@ -1804,6 +1901,12 @@ MUTATIONS = {
                              'test_a_pnpm_store_in_use_or_not_this_users_is_kept'),
     'pnpm between two store files keeps it': ("return f'pid {p.pid} {p.comm} runs pnpm on {mount}'", 'pass',
                                               'test_a_pnpm_store_in_use_or_not_this_users_is_kept'),
+    'a store on disk is pruned only past storePruneMiB': ('if unused < max(floor, 1):', 'if unused < 1:',
+        'test_a_pnpm_store_on_disk_is_pruned_of_what_no_checkout_links_never_removed'),
+    "the user manager is no store user": ("if p.comm == 'systemd' and p.cgroup.endswith(", 'if False and (',
+        'test_a_pnpm_store_on_disk_in_use_or_without_pnpm_is_not_pruned'),
+    'a store on disk in use is not pruned': ("'action': 'report' if busy else 'prune'", "'action': 'prune'",
+        'test_a_pnpm_store_on_disk_in_use_or_without_pnpm_is_not_pruned'),
     "a live scope's note stays": ('if not is_heavy_scope(name) or name in known:', 'if not is_heavy_scope(name):',
                                   'test_old_notes_of_gone_scopes_are_removed_and_no_other'),
     'a young note stays': ('and st.st_mtime < before:', ':',
