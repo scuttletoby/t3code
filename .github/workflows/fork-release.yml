@@ -1124,6 +1124,13 @@ jobs:
           . .github/scripts/fork-git-retry.sh
           GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$BASE_TAG:refs/upstream/$BASE_TAG"
           {
+            echo "## Install this fork"
+            echo
+            echo 'Under **Assets**, choose **-x64.exe** for Windows x64, **-arm64.dmg** for Apple silicon or **T3-Code-x86_64.AppImage** for Linux x64.'
+            echo "See the [install guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REF/docs/fork/README.md#install-the-fork-today) for checksums, security warnings, command-line downloads and how to keep existing data safe."
+            echo
+            echo "## Changes"
+            echo
             echo "Upstream [$BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) with this fork's changes on top:"
             echo
             git log --reverse --format='- %s (%h)' "refs/upstream/$BASE_TAG..$REF"
