@@ -201,9 +201,9 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   runs it from an upstream commit and reads the head's list; without it a base with no list is
   refused, and an upstream that is itself a fork with a list is still judged by this fork's list.
 - [`serverSettings.forkDefaults.test.ts`](../../apps/server/src/serverSettings.forkDefaults.test.ts)
-  loads the settings the way a server does and checks every fork setting is at its row's default
-  with no file, `{}`, a file an upstream build wrote, a file cut off half-way and a file with a bad
-  value. A file that cannot be read gives no settings at all, and the update loop then does nothing
+  checks the defaults with no file, `{}`, a file an upstream build wrote and a file with a bad
+  value. It also checks that a file cut off half-way blocks agents from choosing models.
+  A file that cannot be read gives no settings at all, and the update loop then does nothing
   (`autoUpdate.test.ts`).
 
 ### Adding a seam line
@@ -359,7 +359,8 @@ A key written straight into `settings.ts` is refused by the seam check, whatever
 
 | State on the machine                                                          | Result                                                                                                                                                                                                                                                                                                             |
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| No settings file, `{}`, or a file that cannot be parsed                       | Every fork setting at its default: updates off, also when an admin policy defaults them on (only a locked policy value turns them on).                                                                                                                                                                             |
+| No settings file or `{}`                                                      | Server updates default to off, even when an admin policy defaults them on. A locked policy value can turn them on.                                                                                                                                                                                                 |
+| A zero-byte file or one cut off mid-JSON                                      | The server starts with updates off unless locked on. It preserves the file and refuses [agent model picks](settings/server.modelPolicy.md) until you repair it. Restore a valid backup or use `{}` for a new file.                                                                                                 |
 | A file that cannot be read at all                                             | No settings are served; the update loop skips every tick.                                                                                                                                                                                                                                                          |
 | A machine that ran an upstream build in between                               | Upstream writes only values that differ from its defaults, and its updater defaults on, so the key is not in the file: back on the fork, updates are off. An upstream "off" is written as `false` and stays off.                                                                                                   |
 | A file saved before the rename (`autoUpdateServer`, `autoUpdateQuietCommand`) | Read under the new names; the next save writes only the new names.                                                                                                                                                                                                                                                 |
