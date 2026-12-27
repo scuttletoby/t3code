@@ -60,6 +60,16 @@ The `checkout-cleanup` section of the [machine file](../common/README.md), or th
 | `diskPaths`     | the home folder's disk; in WSL also `C:`   | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                                                                                                                                                                                                                                                                                                                                  |
 | `stateDir`      | `~/.local/state/fork-kit/checkout-cleanup` | the lock and `cleanup.log`                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
+The defaults cover `.ruff_cache`, `.pytest_cache` and `.mypy_cache` even when their own `.gitignore` makes Git
+list each entry separately. If you replace `regenerable`, include both the folder name and its contents
+(for example, `".ruff_cache"` and `".ruff_cache/*"`). A plain name such as `build` still covers only that entry.
+
+Use `regenerableByRepository` to add ignored build folders for a single GitHub repository. Replace
+`example/t3code` in the example with the lowercase owner and repository from its `origin`. Each folder is a
+literal, case-sensitive path from the checkout root, with no trailing slash. The rule covers that folder and
+its ignored contents only. It requires a single matching GitHub origin URL, checked again after the rename.
+Omit the setting for no additions. Older versions refuse the new key.
+
 The low-disk warning (`low-disk`) and what needs a person (`needs-a-person`) go to the log, and through the machine
 file's [alert channel](../common/README.md#the-alert-channel) when there is one (with `--config`: that file's own
 `alert` section).

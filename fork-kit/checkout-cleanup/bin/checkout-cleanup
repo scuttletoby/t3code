@@ -44,11 +44,10 @@ GITHUB = re.compile(r'^(?:https://(?:[^@/]*@)?github\.com/|ssh://git@github\.com
                     r'([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$', re.I)
 LOG_BYTES = 1 << 20
 OID = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
-# Ignored files and folders that a build or a tool makes again, matched against the ignored entry's own name (or
-# trailing path parts, with a slash), never against a parent folder name. Any other ignored file (.env, a local
-# database) keeps its checkout.
+# A cache's own .gitignore makes git list individual entries. Only multi-part patterns cover descendants.
+TOOL_CACHES = ('.pytest_cache', '.mypy_cache', '.ruff_cache')
 REGENERABLE = ['node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', 'out', 'target', 'coverage', '.turbo',
-               '.next', '.vite', '.cache', '.gradle', '.pytest_cache', '.mypy_cache', '.ruff_cache', '*.pyc',
+               '.next', '.vite', '.cache', '.gradle', *TOOL_CACHES, *(f'{name}/*' for name in TOOL_CACHES), '*.pyc',
                '*.tsbuildinfo', '.husky/_', *GENERATED_HOOKS, '.DS_Store', 'Thumbs.db']
 UNFINISHED = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply',
               'sequencer', 'index.lock')
@@ -77,6 +76,17 @@ def _strings(value):
     return None if all(isinstance(x, str) and x for x in value) else 'must be a list of strings'
 
 
+def _repository_folders(value):
+    for repo, folders in value.items():
+        if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', repo):
+            return 'each key must be a lowercase GitHub owner/repository'
+        if not isinstance(folders, list) or _strings(folders) or any(
+                any(c in folder for c in '*?[]\\') or any(part in ('', '.', '..') for part in folder.split('/'))
+                for folder in folders):
+            return f'{repo} must list literal folder paths relative to the checkout'
+    return None
+
+
 def _patterns(value):
     """`match`: names, never paths. An empty list or an empty name is refused, so no slip can widen a root."""
     if not value:
@@ -96,6 +106,7 @@ SPEC = {
     'githubCommand': (list, ['gh'], lambda v: _strings(v) or (None if v else 'must name a program')),
     't3Databases': (list, ['~/.t3/userdata/statev2.sqlite'], _strings),
     'regenerable': (list, REGENERABLE, _strings),
+    'regenerableByRepository': (dict, {}, _repository_folders),
     'minFreeGB': ((int, float), 50, lambda v: None if v >= 0 else 'must be 0 or more'),
     'diskPaths': (list, None, _strings),
     'stateDir': (str, '~/.local/state/fork-kit/checkout-cleanup', None),
@@ -188,6 +199,7 @@ class Settings:
                 raise Refused(f'{where}.roots: {path} is on a Windows drive: run this tool on Windows for it')
             self.roots.append((real, root['depth'], root['match']))
         self.regenerable, self.min_free, self.github = values['regenerable'], values['minFreeGB'], values['githubCommand']
+        self.repository_folders = values['regenerableByRepository']
         self.databases = [expand(p, f'{where}.t3Databases') for p in values['t3Databases']]
         self.state = expand(values['stateDir'], f'{where}.stateDir')
         if values['diskPaths'] is None:
@@ -321,13 +333,15 @@ def worktree_admin(path):
     return admin
 
 
-def linked_worktrees(git_dir):
+def linked_worktrees(git_dir, planned):
     """Keep when a worktree still hangs off this clone. One whose folder is gone while its parent is there was
     deleted; with the parent gone too it may be on a disk that is not mounted."""
     top = os.path.join(git_dir, 'worktrees')
     for name in sorted(os.listdir(top)) if os.path.isdir(top) else ():
         admin = os.path.join(top, name)
         folder = os.path.dirname(os.path.join(admin, first_line(os.path.join(admin, 'gitdir'))))
+        if planned and (same(admin), same(folder)) in planned:
+            continue
         if os.path.lexists(folder) or os.path.exists(os.path.join(admin, 'locked')) \
                 or not os.path.isdir(os.path.dirname(folder)):
             raise Keep(f'a worktree hangs off it ({folder})')
@@ -339,7 +353,7 @@ def git_state(path, kind, git_dir):
     return head, git(path, 'for-each-ref') if kind == 'clone' else ''
 
 
-def no_changes(path, regenerable):
+def no_changes(path, cfg):
     """Keep for an uncommitted, untracked, hidden or precious ignored file."""
     changed, ignored = [], []
     fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching',
@@ -352,7 +366,16 @@ def no_changes(path, regenerable):
             (ignored if field[:2] == '!!' else changed).append(field[3:])
     if changed:
         raise Keep(f'uncommitted or untracked changes ({len(changed)}: {changed[0]}, ...)')
-    precious = [name for name in ignored if not made_again(name, regenerable)]
+    precious = [name for name in ignored if not made_again(name, cfg.regenerable)]
+    if precious and cfg.repository_folders:
+        urls = git(path, 'config', '--null', '--get-all', 'remote.origin.url').split('\0')
+        if len(urls) != 2 or urls[1]:
+            raise Unreadable('expected one origin URL')
+        origin = GITHUB.fullmatch(urls[0])
+        if origin:
+            repo = '/'.join(origin.groups()).lower()
+            prefixes = tuple(folder + '/' for folder in cfg.repository_folders.get(repo, ()))
+            precious = [name for name in precious if not name.startswith(prefixes)]
     if precious:
         raise Keep(f'ignored files that are only here ({len(precious)}: {precious[0]}, ...)')
     for field in git(path, 'ls-files', '-v', '-z').split('\0'):
@@ -631,6 +654,7 @@ class Run:
         self.trouble, self.unread = [], []      # for a person (also an alert); no answer this time (log only)
         self.deleted = self.kept = 0
         self.journaled = set()                  # same() of every half-deleted folder a journal names
+        self.planned_worktrees = set()          # worktrees a dry run would already have removed
 
     def checkouts(self):
         """Every folder with a `.git` below the roots, to each root's depth; never through a link. Folders an
@@ -722,14 +746,14 @@ class Run:
         if os.path.isdir(os.path.join(git_dir, 'modules')):
             raise Keep('it has submodules')
         if checkout.kind == 'clone':
-            linked_worktrees(git_dir)
+            linked_worktrees(git_dir, self.planned_worktrees)
             if same(os.path.join(git_dir, 'objects')) in borrowed:
                 raise Keep(f'a clone borrows its objects ({borrowed[same(os.path.join(git_dir, "objects"))]})')
         nothing_inside(path)
         if run_git(path, 'rev-parse', '-q', '--verify', 'HEAD').returncode:
             raise Keep('HEAD has no commit')
         checkout.state = git_state(path, checkout.kind, git_dir)
-        no_changes(path, self.cfg.regenerable)
+        no_changes(path, self.cfg)
         all_pushed(path, checkout.kind, self.remotes, self.local)
         pull = self.pulls.check(path, checkout.state[0], ended is not None)
         when = 'its threads ended' if ended is not None else f'no thread known, pull request #{pull} ended'
@@ -770,7 +794,7 @@ class Run:
         gone = entry['gone']
         if git_state(gone, entry['kind'], entry['gitDir']) != tuple(entry['state']):
             raise Keep('a commit or ref in it changed during the check')
-        no_changes(gone, self.cfg.regenerable)
+        no_changes(gone, self.cfg)
         now = Threads(self.cfg.databases)       # read again: a thread may have taken the folder since the first look
         now.ended(same(entry['path']), same(entry['root']))
         for folder in working_folders():
@@ -888,6 +912,8 @@ class Run:
                 if self.really:
                     self.delete(checkout)
                     self.say(f'deleted {checkout.path}')
+                elif checkout.kind == 'worktree':
+                    self.planned_worktrees.add((same(checkout.git_dir), same(checkout.path)))
                 self.deleted += 1
             except Keep as ex:
                 self.kept += 1
