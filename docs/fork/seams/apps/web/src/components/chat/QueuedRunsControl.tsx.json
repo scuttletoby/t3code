@@ -17,8 +17,6 @@
   ],
   "announced": {
     "since": "2026-12-27",
-    "added": [
-      "className=\"font-medium text-foreground\""
-    ]
+    "added": ["className=\"font-medium text-foreground\""]
   }
 }
