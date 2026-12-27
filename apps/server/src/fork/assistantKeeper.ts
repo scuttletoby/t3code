@@ -30,6 +30,7 @@ import {
   assistantModelSelection,
   ensureAssistant,
 } from "./assistantKeep.ts";
+import { holdAutoSettle } from "./ownCommandSettleHold.ts";
 import { ThreadRoleTargets } from "./threadRoleTargets.ts";
 
 /** How often the keeper looks again without a settings change. */
@@ -183,12 +184,15 @@ export const skipAutoSettleOfKeptAssistant = (
       : orchestrator.dispatch(command),
 });
 
-/** Wired in `ForkLayers.handoffThreadsSkipIdleCompaction` for `layerThreadSettlementWorker`. */
+/**
+ * Wired in `ForkLayers.handoffThreadsSkipIdleCompaction` for `layerThreadSettlementWorker`. Also
+ * holds a settle that would end the agent's own background command (ownCommandSettleHold.ts).
+ */
 export const skipAutoSettleLayer = Layer.effect(
   Orchestrator.OrchestratorV2,
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const settings = yield* ServerSettingsService;
-    return skipAutoSettleOfKeptAssistant(orchestrator, settings);
+    return skipAutoSettleOfKeptAssistant(holdAutoSettle(orchestrator), settings);
   }),
 );

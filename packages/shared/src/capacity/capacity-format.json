@@ -129,6 +129,10 @@
         "ceilings?": "@perGroup",
         "shippedGrowthRoom?": "bool",
         "growthBlocks?": "bool",
+        "agentGrowth?": {
+          "minItems": 1,
+          "array": { "object": { "agents": "uint", "mb": "uint" } }
+        },
         "expect": {
           "object": {
             "admit?": "bool",

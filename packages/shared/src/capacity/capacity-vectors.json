@@ -182,6 +182,160 @@
   },
   "vectors": [
     {
+      "name": "One amount: between two measured counts the higher one's holds",
+      "why": "Four agents ran too seldom to be measured: they hold what six do, 3400. Free 9000 - 1572 - 3400.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [
+        { "agents": 3, "mb": 2000 },
+        { "agents": 6, "mb": 3400 }
+      ],
+      "expect": { "owedMb": 3400, "freeMb": 4028, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One amount: above the highest measured count it grows with the number of agents",
+      "why": "Six agents grew 3400 together, so ten hold 3400 x 10 / 6 = 5667 (rounded up). Free 9000 - 1572 - 5667.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [
+        { "agents": 3, "mb": 2000 },
+        { "agents": 6, "mb": 3400 }
+      ],
+      "expect": { "owedMb": 5667, "freeMb": 1761, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One amount: ten idle agents hold it once",
+      "why": "Ten writers at 150 MB could each grow 2922; together they were measured to grow 2700. The margin is 1572, free 4728.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "expect": { "owedMb": 2700, "freeMb": 4728, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One amount: the same ten agents under today's rule",
+      "why": "Each owes 234 to its usual use and two growths of 2688 are kept: 7716. Free is under zero. The running job keeps the first-job allowance out.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "job-test", "demandMb": 1000 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "expect": { "owedMb": 7716, "freeMb": -288, "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "One amount: never more than the agents can still grow, and a job owes its whole debt",
+      "why": "The writer can grow 1000, less than the 2700. The job at 400 still owes 368.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 2072 },
+          { "kind": "job-test", "demandMb": 400 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "expect": { "owedMb": 1368, "freeMb": 6060, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One amount: an agent with no reading yet owes its whole cost beside it",
+      "why": "Two writers were read and hold the 2700 together; the one that just started owes 3072.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": null }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "expect": { "owedMb": 5772, "freeMb": 1656, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One amount: starts in a row do not share one room",
+      "why": "Free is 4728 + 3000 = 7728. One writer fits and owes its whole 3072; for 11 agents the amount is 2970: free 4386, a second one fits. For 12 it is 3240: free 1044, the third does not.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 12000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "fill": [{ "kind": "agent-writer", "count": 5 }],
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "expect": { "admitted": [2], "stoppedBy": ["budget"] }
+    },
+    {
       "name": "Uncapped growth keeps both rests",
       "why": "Two writers each lack 184 usual and 2688 growth. The job still owes 368. Free 1444.",
       "facts": "idle-agents-16gb",

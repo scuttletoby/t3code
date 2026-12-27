@@ -127,8 +127,16 @@ const runUpdated = (payload: OrchestrationV2Run): OrchestrationV2DomainEvent => 
   payload,
 });
 
+const itemUpdated = (payload: ReturnType<typeof turnItem>): OrchestrationV2DomainEvent => ({
+  id: EventId.make(`event:item:${payload.id}`),
+  type: "turn-item.updated",
+  threadId,
+  occurredAt: at(),
+  payload,
+});
+
 let changes = 0;
-/** Any other event of the thread: it wakes a waiting handoff. */
+/** Metadata wakes the general handoff waits, but not a running write turn. */
 const threadChanged = (data: OrchestrationV2ThreadProjection) =>
   ({
     id: EventId.make(`event:changed:${(changes += 1)}`),
@@ -3713,6 +3721,39 @@ describe("HandoffService, agent source", () => {
     SHORT_TIMEOUT_MS,
   );
 
+  it.effect(
+    "a running write turn skips metadata and reply updates without losing its wake",
+    () =>
+      Effect.gen(function* () {
+        const state: Parameters<typeof harness>[0] = {
+          data: projection(usage.size),
+          settings: on,
+          write: { status: "running" },
+        };
+        const { emit, events, reads } = yield* harness(state);
+        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "HandoffDispatch.dispatch", 1);
+        yield* TestClock.adjust(1_000);
+        const before = reads.count;
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* Queue.offer(
+          events,
+          itemUpdated(
+            turnItem(writeOf(state).id, 3, {
+              type: "assistant_message",
+              text: "Writing",
+            }),
+          ),
+        );
+        yield* TestClock.adjust(1_000);
+        expect(reads.count).toBe(before);
+        yield* endWrite(state, events);
+        yield* emit(null, "finishWrite", 1);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
   it.effect.each(["still waits", "was started by upstream"] as const)(
     "a write turn that ends later, its queued handoff %s: one write turn, one handoff",
     (then) =>
@@ -3770,7 +3811,7 @@ describe("HandoffService, agent source", () => {
                     : one,
           ),
         };
-        yield* emit(threadChanged(state.data), "finishWrite", 1);
+        yield* emit(runUpdated(done), "finishWrite", 1);
         if (then === "was started by upstream") {
           // Nothing sent twice, and the person's message follows.
           expect(sent.slice(2).map((one) => one.type)).toEqual(["queue.resume"]);
@@ -3878,7 +3919,11 @@ describe("HandoffService, agent source", () => {
               }),
             ],
           };
-          yield* emit(threadChanged(state.data), "HandoffDispatch.dropBehindWrite", 1);
+          yield* emit(
+            itemUpdated(state.data.turnItems.at(-1)!),
+            "HandoffDispatch.dropBehindWrite",
+            1,
+          );
           // At once, while the write turn still runs: upstream cannot start it at the turn's end.
           expect(cancels()).toEqual([queued.id]);
           yield* endWrite(state, events);
@@ -3895,7 +3940,7 @@ describe("HandoffService, agent source", () => {
               }),
             ],
           };
-          yield* Queue.offer(events, threadChanged(state.data));
+          yield* Queue.offer(events, itemUpdated(state.data.turnItems.at(-1)!));
           yield* TestClock.adjust(1_000);
           expect(cancels()).toEqual([queued.id]);
           const stopped = {
@@ -4433,7 +4478,7 @@ describe("HandoffService, agent source", () => {
             turnItem(next.id, 2, { type: "user_message", messageId: "joined", text: "And X?" }),
           ],
         };
-        yield* Queue.offer(events, threadChanged(state.data));
+        yield* Queue.offer(events, itemUpdated(state.data.turnItems.at(-1)!));
         yield* TestClock.adjust(1_000);
         // While the continuation still runs.
         expect(sent.filter((one) => one.type === "queued-run.cancel")).toMatchObject([
@@ -4770,7 +4815,7 @@ describe("HandoffService, agent source", () => {
         const done = put({ ...next, status: "completed", completedAt: at() }, "No marker.");
         // Its end wakes the loop through another event of the thread, so no late run update
         // starts a second loop that would judge it again.
-        yield* Queue.offer(events, threadChanged(state.data));
+        yield* Queue.offer(events, itemUpdated(state.data.turnItems[0]!));
         yield* emit(null, "finishWrite", 1);
         expect(sent).toEqual([]);
         // Long after (past its timeout), at the size backstop, a restart reports it again: it ended
