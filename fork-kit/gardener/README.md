@@ -690,18 +690,16 @@ or the release changed.
   secret of its own. Once per release; the next ticks only look at that pull request. One **closed without
   merging** is reported (`align.bump-closed`), never reopened: close it only with a hold. A failed bump is tried
   again after `retryMinutes`.
-- `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root): each kit in `kits` whose `current`
-  link is not the latest release is installed with that kit's own bootstrap (which refuses a commit not on the
-  protected `ci-release` branch; fork-align also installs nothing when the latest tag is not that branch's tip),
-  then its `selfCheck` runs. A failed bootstrap or self-check installs the release it had before again and is
-  reported; that (kit, release) is not tried again until a newer release. The gardener kit (this code) goes last.
-  Each release a run needs is fetched with git into `mirror.git` beside `kitsState` (a bare copy only root can
-  change, kept between runs, so a new release brings only what changed), and its archive is written once from
-  there into `releases/`, root's alone and emptied at the start and end of every run. Each bootstrap installs
-  from that archive (`--archive`) after its own release check. A large anonymous codeload download per release
-  was refused with 429 on a network whose own CI runners download the fork's archive many times an hour (#2543).
-  A failed fetch or a broken archive stops the run and marks no kit failed: the next run tries again. A mirror git
-  cannot read is removed and made again.
+- `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root) compares the latest tag with
+  the `ci-release` tip. When a kit needs an upgrade, one GitHub branch read must confirm that exact commit is
+  still the protected tip. The run fetches it with git into the existing root-only `mirror.git` beside
+  `kitsState` and extracts one archive into a private `releases/` folder. A failed read or broken archive
+  stops the round before any install. The next run discards leftover files and tries again.
+  Each kit uses its own installer from that tree. GitHub Apps goes first because its token test can need
+  GitHub before switching. Gardener goes last. The run records the old `current` before each upgrade and keeps
+  it through interrupted installs and later checks. If installation or `selfCheck` fails, the run verifies the
+  old version on disk, restores it locally and checks it again. A failed upgrade is reported and waits for a
+  newer release. A first install has no previous copy.
   Without `--apply` it lists what it would do and writes nothing.
 - `fork-align check` reads and reports only; `fork-align report` prints the last report.
 
@@ -747,7 +745,7 @@ Config: the machine file's `"fork-align"` section (placeholder names):
 | `t3Home`       | `~/.t3`                         | the T3 home whose `runtime/service-state.json` names the build in use          |
 | `retryMinutes` | `60`                            | wait after a failed bump                                                       |
 
-A `kits` entry: `dir` (its folder under `libexec`), `bootstrap` (the script's path in the release, default
+A `kits` entry: `dir` (its folder under `libexec`), `bootstrap` (selects the installer layout, default
 `fork-kit/common/bootstrap.sh`), `args` (never `--repo`, `--sha` or `--source`: fork-align sets them, before `args`)
 and `selfCheck` (a command run after the install, and after a rollback is judged by it too: make it the kit's own
 self-check). A kit installed by hand is reported behind until it has an entry; set it up with the options it was
@@ -762,7 +760,7 @@ State: every file is written whole (a temporary file, then a rename), so a stop 
 version; a missing, broken or other-version `cache.json` or kit record is read as empty (everything is read again;
 a bump already open is found again by its branch). One run at a time, per lock (`<stateDir>/lock` for `check` and
 `tick`, `kits.lock` beside `kitsState` for `kits --apply`): the holder names itself in `<lock>.holder` (pid, command,
-release, and by when its current step ends: each git, gh, bootstrap or self-check call moves that on by its own
+release, and by when its current step ends: each git, gh, installer or self-check call moves that on by its own
 timeout). A second run that would do the same (same command, same release) prints `skipped, run in progress` and
 exits 0; any other waits while the holder keeps within its time, then runs. It exits 1 only for a holder past its
 time (stuck) or a lock held, twice in a row, with no live record (not a fork-align run). A holder that dies releases
