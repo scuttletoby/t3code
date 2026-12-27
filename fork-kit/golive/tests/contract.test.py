@@ -168,7 +168,10 @@ REHEARSE_UPSTREAM = [
      'const layerStorage = Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerCliConfig);',
      'R2: auth commands open the database through layerCliConfig'),
     ('apps/server/src/persistence/Sqlite.ts', 'export const layerCliConfig = makeLayerConfig(\n  '
-     'makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),', 'R2: layerCliConfig migrates as owner'),
+     'makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner(), { cli: true }), {',
+     'R2: layerCliConfig migrates as owner'),
+    ('apps/server/src/persistence/Sqlite.ts', 'if (latest < BUILD_MIGRATION_HEAD) {\n          '
+     'yield* sql`PRAGMA temp_store = FILE;`;\n          yield* migrate;', 'R2: the CLI migrates when one is pending'),
     ('apps/server/src/cli/serverCommand.ts', 'const holdWorkFlag = Flag.Boolean("hold-work")', 'R3 serve --hold-work'),
     ('apps/server/src/cli/serverFlags.ts', 'const portFlag = Flag.Int("port")', 'R3 --port'),
     ('apps/server/src/cli/serverFlags.ts', 'const hostFlag = Flag.String("host")', 'R3 --host'),

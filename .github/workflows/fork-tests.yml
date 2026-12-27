@@ -847,6 +847,8 @@ jobs:
             /packages/contracts/src/desktopBootstrap.ts
             /packages/contracts/src/modelPolicy.ts
             /packages/provider-acp-registry/src/client.ts
+            /packages/provider-copilot/src/client.ts
+            /packages/provider-copilot/src/server/models.ts
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
@@ -1051,6 +1053,8 @@ jobs:
             /packages/contracts/src/desktopBootstrap.ts
             /packages/contracts/src/modelPolicy.ts
             /packages/provider-acp-registry/src/client.ts
+            /packages/provider-copilot/src/client.ts
+            /packages/provider-copilot/src/server/models.ts
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts

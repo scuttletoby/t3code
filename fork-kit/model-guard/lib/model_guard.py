@@ -71,6 +71,7 @@ DRIVER_EFFORT_IDS = {
     CLAUDE_DRIVER: 'effort',          # apps/server/src/claudeModelOptions.ts
     'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
     'fx': 'effort',                   # packages/provider-fx/src/server/constants.ts FX_EFFORT_CONFIG_ID
+    'githubCopilot': 'reasoningEffort',  # packages/provider-copilot/src/server/models.ts copilotInference
     'grok': 'reasoningEffort',        # retired built-in, still used by older linked servers
     'kiro': 'reasoningEffort',        # packages/provider-kiro/src/server/adapter.ts applyKiroEffort
     'muse': 'reasoningEffort',        # packages/provider-muse/src/server/adapter.ts selectionEffort
