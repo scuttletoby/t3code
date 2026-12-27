@@ -947,6 +947,9 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   less than 2 minutes ago), `"unknown"` (no record, an old or a broken one), or both. `in use` never does. It is read again right before each start. A start
   there without a clear answer is only looked up meanwhile, and asked again once the computer is free. Running agents
   go on. `status` prints the state and why.
+- `hosts.<host>.roomFloorMb` (optional): the MB `make-room` frees there ([Make room](#make-room)).
+  `hosts.<host>.memoryOf` (optional): the machine of that host whose T3 reads the whole computer's memory, for a PC with
+  WSL the one on the Windows side. Without it that is the one with the most memory, and all of them must answer.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
@@ -1575,6 +1578,51 @@ failed)`, from the kept lines: the numbers to set the 3 s read limit and to judg
 
 A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
 more), so an item written during a run does not wait for the timer.
+
+## Make room
+
+For a computer its people need now (a game, a video call), from any shell on the filler's machine:
+
+```sh
+slot-filler make-room HOST [--floor-mb 8192]   # HOST: a "host" of the config; default: hosts.HOST.roomFloorMb
+slot-filler give-back HOST
+```
+
+`make-room`, in this order:
+
+1. Drains every T3 on that host ([the machine drain](../../docs/fork/README.md#machine-drain-route-apiforkmachine-drain)),
+   so nothing new starts there from anyone: not this filler, not a `delegate_task` or `t3_thread_launch` of an agent there
+   or on a linked machine (refused `slots_full`), not a scheduled run. Messages to threads there wait, its people's own
+   too; the app's **Undrain** opens that machine at once.
+2. Gives the host `--floor-mb` as its floor and reads its free memory. If that is too little and the host has more than
+   one machine, it waits up to 150 s for the WSL distro to hand its file cache back to Windows
+   ([pc-agents](../pc-agents/README.md#the-file-cache-goes-back-to-windows-while-make-room-holds-the-pc)): that stops nobody.
+3. Still too little: stops the running children of its parents there, newest first, up to 30 s apart, until enough is
+   free. A stopped job keeps its thread, branch and uncommitted files. Its slot stays taken in the filler's counts, so
+   nothing starts a second job for its work, and its parent is told once.
+4. Prints what it stopped, what still runs there and how much is free. Exit 1 when a machine could not be drained or
+   there is still too little.
+
+Left running, and named: a thread that is no child of one of the filler's parents, a job whose turn is only starting, one
+that waits for an answer (a question, an approval, a secret), and one whose provider has no session to resume. With
+memory it cannot read it stops nothing.
+
+`give-back` ends those drains (never one someone else set), puts the config's floor back and sends each stopped job a
+message to go on in its own thread; T3 records that as a new task of the same parent, and the item's `started/` record
+moves to it. Commands and servers a job had running are gone, and the message says so.
+
+With [`inUse`](../pc-in-use/README.md) set for the host, `give-back` starts nothing while its people use it. As long as
+the PC is `in use` its T3s stay drained, because the end of a drain starts at once what waited there. The drains end when
+it is `settling`, `unknown` or `free`; a stopped job goes on when the filler may start such a job there (`free`, or a
+state in `alsoStartWhen`; a light one with `lightAgents`). Every run looks again, so nobody has to repeat the command.
+
+**The state question.** `<stateDir>/room.json` names each held host and its stopped jobs, and is written before each stop.
+Run either command again at any time: a job is stopped, told and continued once. After a kill half-way the same command
+finishes the work, and `give-back` undoes a half-done `make-room`. What cannot be undone yet (a sleeping machine, no free
+slot, a job T3 still ends) stays in the file, shows in `status`, and each run tries it again. No file means nothing is
+held; one that cannot be read stops the runs, since a stopped job would otherwise start twice. A T3 without the route
+(older) is named as not held; there only this filler starts nothing. Both commands wait for a run under way, and no run
+starts while they work.
 
 ## Install
 
