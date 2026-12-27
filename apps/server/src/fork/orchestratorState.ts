@@ -42,13 +42,28 @@ export type StateScheduledTasks =
   | ReadonlyArray<Pick<ScheduledTask, "id" | "title" | "schedule" | "nextRunAt">>
   | StateUnread;
 
-/** The enabled scheduled tasks bound to `threadId` whose runs continue it, from all tasks. */
+/**
+ * A one-time task whose run came and was read: no run of it comes any more, though it stays enabled.
+ * One that failed, never ran or still waits in the queue is not over, and stays listed.
+ */
+const isSpent = (task: ScheduledTask) =>
+  task.schedule.type === "once" &&
+  task.nextRunAt === null &&
+  task.lastRunStatus === "succeeded" &&
+  task.lastRunQueued !== true &&
+  task.lastRunInProgress !== true;
+
+/** The enabled scheduled tasks bound to `threadId` whose runs still continue it, from all tasks. */
 export const threadScheduledTasks = (
   tasks: ReadonlyArray<ScheduledTask>,
   threadId: string,
 ): ReadonlyArray<ScheduledTask> =>
   tasks.filter(
-    (task) => task.enabled && task.threadId === threadId && task.threadMode !== "new_thread",
+    (task) =>
+      task.enabled &&
+      task.threadId === threadId &&
+      task.threadMode !== "new_thread" &&
+      !isSpent(task),
   );
 
 /**
@@ -92,6 +107,12 @@ export const readStateLists = Effect.fn("orchestratorState.readLists")(function*
       );
   return { waits, scheduledTasks };
 });
+
+/** When it runs next; a one-time task's own time is said once. */
+const nextRun = (task: Pick<ScheduledTask, "schedule" | "nextRunAt">) =>
+  task.schedule.type === "once" && task.nextRunAt === task.schedule.runAt
+    ? ""
+    : `, next run ${task.nextRunAt ?? "none set"}`;
 
 const whenRuns = (schedule: ScheduledTask["schedule"]) => {
   switch (schedule.type) {
@@ -149,8 +170,7 @@ export function stateLines(input: {
         : [
             "Scheduled tasks for this thread (their runs arrive here):",
             ...scheduled.map(
-              (task) =>
-                `- ${task.id} ${task.title}: ${whenRuns(task.schedule)}, next run ${task.nextRunAt ?? "none set"}`,
+              (task) => `- ${task.id} ${task.title}: ${whenRuns(task.schedule)}${nextRun(task)}`,
             ),
           ].join("\n"),
     prs.length === 0
