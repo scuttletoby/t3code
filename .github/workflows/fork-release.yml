@@ -661,6 +661,11 @@ jobs:
             cp "$manifest" apps/server/dist/client/vite-manifest.release.json
           fi
 
+      # Lets a running server tell whether this build's web files fit it (apps/server/src/fork/liveWeb.ts).
+      - name: Stamp the web build with its contracts
+        shell: bash
+        run: node .github/scripts/fork-contracts-stamp.cjs apps/server/dist/client
+
       - name: Upload JS bundle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
