@@ -5599,6 +5599,8 @@ for label, mutate in {
     "malformed extra row": lambda r, n: leg(r, "workflows", attempt=2)[0]["results"].append(
         [None, "fork-a.test.py", None, PY_OK, []]),
     "missing new upload": lambda r, n: r.pop("fork-test-records-workflows-0-2"),
+    "missing job": lambda r, n: n.pop("tooling_tests"),
+    "failed job": lambda r, n: n["tooling_tests"].update(result="failure"),
     "cancelled": lambda r, n: n["workflows"].update(result="cancelled"),
     "old branch": lambda r, n: leg(r, "workflows", attempt=2)[0].pop("split"),
     "two plans": lambda r, n: leg(r, "workflows", attempt=2)[0]["split"].update(moved=[]),

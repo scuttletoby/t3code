@@ -2550,7 +2550,7 @@ jobs:
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
               'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify'}
+              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -2562,11 +2562,15 @@ jobs:
           if unknown:
               print(f'::warning title=check-record::changes output {", ".join(unknown)} is not known here: every part '
                     'is recorded as selected')
+          # The split changes placement only. Neither job alone proves coverage of its original files.
+          pair = {'workflows', 'tooling_tests'}
+          complete = not unknown and gates.get('split') and all(
+              (needs.get(job) or {}).get('result') == 'success' for job in pair)
           results, coverage = [], []
           for part, (job, full) in PARTS.items():
               result = (needs.get(job) or {}).get('result')
               results.append(f'{part}={result if result in ("success", "failure", "cancelled", "skipped") else "skipped"}')
-              if unknown or any(gates.get(k) != v for k, v in full.items()):
+              if unknown or (part in pair and not complete) or any(gates.get(k) != v for k, v in full.items()):
                   coverage.append(f'{part}=selected')
           print('\n'.join(results + coverage))
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
@@ -3226,7 +3230,7 @@ jobs:
           # scan's own tests run for a scanner change and in Fork tests full only; `light` skips no test job).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url',
-                       'secret_tests', 'shards', 'timings', 'light', 'main_verify'}
+                       'secret_tests', 'shards', 'timings', 'light', 'main_verify', 'split'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run and a push skip (Fork secret scan scans a push), the check record, the timing
           # refresh), or judged apart (the macOS lint, which runs only for some changes).
@@ -3250,6 +3254,8 @@ jobs:
               narrowed = sorted(k for k, want in FULL.items() if gates.get(k, '') != want)
               if narrowed:
                   return '', f'not every job or package ran ({", ".join(narrowed)})'
+              if not gates.get('split') or not {'workflows', 'tooling_tests'} <= results.keys():
+                  return '', 'incomplete tooling split'
               suite = sorted(set(results) - NOT_SUITE - {'changes'})
               if not suite:
                   return '', 'no test job'
