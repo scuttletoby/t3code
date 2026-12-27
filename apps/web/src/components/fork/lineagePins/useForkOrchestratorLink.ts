@@ -19,13 +19,19 @@ import { pinnedUnder } from "./lineagePins.logic";
 const selectTitle = (shell: EnvironmentThreadShell | null) => shell?.title ?? null;
 
 /**
- * Props spread after upstream's own `parentThreadLink`: empty unless the thread is a
- * sub-orchestrator, which is a top thread, so upstream has no parent to show for it anyway.
+ * Props spread after upstream's own origin props: empty unless the thread is a sub-orchestrator,
+ * a top thread, so upstream shows at most the thread that launched it, which the link replaces.
  */
 export interface ForkOrchestratorLink {
-  /** For ChatHeader: its breadcrumb opens a thread of this environment. */
+  /** For ChatHeader: its origin breadcrumb opens the orchestrator. */
   readonly header:
-    | { readonly parentThreadLink: { readonly threadId: ThreadId; readonly title: string } }
+    | {
+        readonly originTitle: string;
+        readonly originDescription: string;
+        readonly onOpenOrigin: () => void;
+        readonly originThreadEnvironmentId: EnvironmentId;
+        readonly originThreadId: ThreadId;
+      }
     | Record<never, never>;
   /** For MessagesTimeline: the parent row above the first message. */
   readonly row:
@@ -51,18 +57,25 @@ export function useForkOrchestratorLink(
     thread == null || lead === null ? null : scopeThreadRef(thread.environmentId, lead);
   const title = useQuietThreadShellSelector(leadRef, selectTitle) ?? "Orchestrator";
   if (leadRef === null) return NONE;
+  const open = (): void => {
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(leadRef),
+    });
+  };
   return {
-    header: { parentThreadLink: { threadId: leadRef.threadId, title } },
+    header: {
+      originTitle: title,
+      originDescription: `Open orchestrator: ${title}`,
+      onOpenOrigin: open,
+      originThreadEnvironmentId: leadRef.environmentId,
+      originThreadId: leadRef.threadId,
+    },
     row: {
       parentThreadLink: {
         title,
         relation: { label: "Sub-orchestrator of", actionLabel: "Open orchestrator" },
-        open: (): void => {
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(leadRef),
-          });
-        },
+        open,
       },
     },
   };

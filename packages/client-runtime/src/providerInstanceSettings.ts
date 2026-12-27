@@ -22,6 +22,7 @@ import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
   disallowedProviderMessage,
+  isRemovedBuiltInProviderInstance,
   requiredScopesForServerSettingsPatch,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -355,6 +356,7 @@ export function deriveProviderInstanceRows(
     if (
       hasDefaultSlot &&
       !slotTakenByOtherDriver &&
+      !isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork
       (ALWAYS_LISTED_DRIVERS.has(driver) ||
         explicitInstance !== undefined ||
         resolveProviderInstanceEnabled({ driver }) ||

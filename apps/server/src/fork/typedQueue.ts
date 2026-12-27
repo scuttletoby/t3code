@@ -7,7 +7,6 @@ import type {
 import * as Effect from "effect/Effect";
 import { isHandoffSend } from "./handoff/handoffFacts.ts";
 import type { ProviderAdapterRegistryV2Shape } from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import { isActiveRun, providerTurnCapabilities } from "../orchestration-v2/CommandPolicy.ts";
 
 type Send = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
@@ -80,18 +79,3 @@ export const parkOnStart = Effect.fn("TypedQueue.parkOnStart")(function* (
   );
 });
 
-type Promotion = Extract<OrchestrationV2ServerCommand, { type: "queued-message.promote-to-steer" }>;
-
-// The queued and target runs may be far apart. Keep both, along with live work and model anchors.
-export const promotionRecords = (
-  command: Promotion,
-  base: ProjectionRecordFilter,
-): ProjectionRecordFilter => ({
-  ...base,
-  recentCommandRuns: {
-    keepRunIds: [command.queuedRunId, command.targetRunId],
-    omitOlderCompletedRuns: "dispatch",
-  },
-  omitSettledSubagents: true,
-  omitSettledSubagentRecords: true,
-});
