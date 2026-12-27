@@ -1,0 +1,55 @@
+name: Fork kit Windows
+
+# Fork only. The fork kit's Windows host scripts run for real on a GitHub-hosted Windows runner (free for a public
+# repository; it runs elevated and has the Windows services the scripts change). A pull request that changes them
+# runs it; a manual run checks main. Never a required check.
+# - set-w32time.ps1: fork-kit/clock/tests/check-set-w32time.ps1 runs it from every state a host can be in when it
+#   runs again (first run, no trigger left, stopped, running, stopped half-way, settings in but stopped) and checks
+#   each run exits 0 and leaves w32time running with the kit's settings.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fork-kit-windows.yml
+      - fork-kit/clock/windows/**
+      - fork-kit/clock/tests/check-set-w32time.ps1
+  workflow_dispatch:
+
+# No token: the checkout is the public repository over plain git.
+permissions: {}
+
+concurrency:
+  group: fork-kit-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  outside_pr:
+    name: Outside pull request
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1
+
+  clock:
+    name: Clock kit on Windows (set-w32time.ps1)
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # No leading slash: Git Bash on Windows rewrites an argument starting with / into a Windows path (MSYS path
+          # conversion) before git sees it, and the checkout then has no files.
+          sparse-checkout: |
+            fork-kit/clock/windows
+            fork-kit/clock/tests
+
+      - name: Run set-w32time.ps1 from each start state
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File fork-kit\clock\tests\check-set-w32time.ps1
