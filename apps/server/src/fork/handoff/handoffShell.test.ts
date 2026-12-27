@@ -13,6 +13,7 @@ import {
   type OrchestrationV2Run,
   ProviderThreadId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -220,7 +221,7 @@ describe("thread projection updates", () => {
       const pending = store
         .getThreadShell(threadId)
         .pipe(Effect.map((shell) => shell?.pendingRuntimeRequest?.id));
-      assert.equal(yield* pending, id);
+      assert.equal(yield* pending, RuntimeRequestId.make(id));
       for (const status of ["running", "failed", "completed"] as const) {
         yield* store.apply({
           id: EventId.make(`later-${status}`),
@@ -229,7 +230,10 @@ describe("thread projection updates", () => {
           occurredAt: at(MINUTE_MS),
           payload: handoffRun({ status, completedAt: status === "running" ? null : at(MINUTE_MS) }),
         });
-        assert.equal(yield* pending, status === "completed" ? undefined : id);
+        assert.equal(
+          yield* pending,
+          status === "completed" ? undefined : RuntimeRequestId.make(id),
+        );
       }
     }).pipe(Effect.provide(storeLayer)),
   );

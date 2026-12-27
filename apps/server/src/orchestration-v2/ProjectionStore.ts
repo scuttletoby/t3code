@@ -12515,7 +12515,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE link.thread_id = t.thread_id
                   AND link.type = 'link_request' AND link.status = 'waiting'
                   -- linkCardStillAsks: a later completed run has moved past the card.
-                  AND ( -- Check recent runs first for old cards.
+                  AND NOT EXISTS (
+                    SELECT 1 WHERE ( -- A scalar subquery keeps SQLite's newest-first order.
                     SELECT 1 FROM orchestration_v2_projection_runs later
                     WHERE later.thread_id = t.thread_id AND later.status = 'completed'
                       AND later.requested_at > COALESCE(
@@ -12523,7 +12524,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       )
                       AND NOT ${isSilentShellRun("later")}
                     ORDER BY later.ordinal DESC LIMIT 1
-                  ) IS NULL
+                    ) = 1
+                  )
                 ORDER BY link.updated_at DESC, link.turn_item_id DESC
                 LIMIT 1
               ) AS pending_link_request_payload_json,

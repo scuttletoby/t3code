@@ -5,8 +5,8 @@
     "...ForkHandoffShell.quietHandoffShellMark(projection, latestRun), // Fork: reads as stopped",
     "${ForkHandoffShell.quietHandoffRunOrSql(sql, \"presented\")}",
     "AND (thread_id IS NOT ${event.threadId} OR active_provider_thread_id IS NOT ${event.payload.id})",
-    "AND ( -- Check recent runs first for old cards.",
+    "SELECT 1 WHERE ( -- A scalar subquery keeps SQLite's newest-first order.",
     "ORDER BY later.ordinal DESC LIMIT 1",
-    ") IS NULL"
+    ") = 1"
   ]
 }
