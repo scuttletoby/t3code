@@ -2355,6 +2355,151 @@ class WaitsFor(Base):
         self.assertIn('free text', why)
 
 
+class IssueLabels(Base):
+    def setUp(self):
+        super().setUp()
+        self.cfg['issueLabel'] = {'Example/App': 'status:in-progress'}
+        self.path = os.path.join(self.state, 'issue-labels.json')
+        self.w.gh_label = self.github
+        self.present = set()
+        self.calls = []
+        self.failure = None
+        self.closed = set()
+        self.moved = set()
+
+    def github(self, args):
+        fields = dict(arg.split('=', 1) for arg in args if '=' in arg)
+        if 'number' in fields:
+            n = int(fields['number'])
+            self.calls.append(('read', n))
+            repo = 'other/app' if n in self.moved else fields['owner'] + '/' + fields['project']
+            issue = {'__typename': 'Issue', 'number': n, 'id': str(n), 'closed': n in self.closed,
+                     'repository': {'nameWithOwner': repo},
+                     'labels': {'nodes': [{'id': 'L'}] if n in self.present else [], 'pageInfo': {'hasNextPage': False}}}
+            label = {'id': 'L'} if fields['name'] == 'status:in-progress' else None
+            return {'data': {'repository': {'issueOrPullRequest': issue, 'label': label}}}
+        n = int(fields['issue'])
+        add = 'addLabelsToLabelable' in fields['query']
+        action = 'addLabelsToLabelable' if add else 'removeLabelsFromLabelable'
+        self.calls.append(('add' if add else 'remove', n))
+        if self.failure:
+            raise RuntimeError(self.failure)
+        if add:
+            self.present.add(n)
+        else:
+            self.present.remove(n)
+        return {'data': {action: {'labelable': {'id': str(n)}}}}
+
+    def test_only_an_explicit_issue_in_an_enabled_repo_counts(self):
+        del self.cfg['issueLabel']
+        self.item('off', issue=1)
+        self.run_filler()
+        self.cfg['issueLabel'] = {'example/other': 'status:in-progress'}
+        self.run_filler()
+        self.w.api.live[0].update(status='completed', live=False)
+        self.cfg['issueLabel'] = {'example/app': 'status:in-progress'}
+        self.w.prs[41] = green()
+        self.item('pr', pr=41)
+        self.item('refused', issue=42, machines=['north'])
+        self.w.api.refuse['env-north'] = ('slot_limit', 'full')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['off', 'pr'])
+        self.assertEqual(self.calls, [])
+
+    def test_only_first_start_and_last_settlement_touch_github(self):
+        self.item('one', issue=7)
+        self.item('two', issue=7)
+        self.run_filler()
+        self.run_filler()
+        self.w.api.live[0].update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(self.calls, [('read', 7), ('add', 7)])
+        self.w.api.live[1].update(status='cancelled', live=False)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.calls, [('read', 7), ('add', 7), ('read', 7), ('remove', 7)])
+        self.assertFalse(self.present)
+
+    def test_preexisting_closed_and_transferred_issues_are_left_alone(self):
+        self.present.add(1)
+        self.closed.add(2)
+        self.moved.add(3)
+        for n in (1, 2, 3):
+            self.item(f'job{n}', issue=n)
+        self.run_filler()
+        for task in self.w.api.live:
+            task.update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(self.calls, [('read', 1), ('read', 2), ('read', 3)])
+        self.assertEqual(self.present, {1})
+
+    def stop_before_save(self):
+        write = sf.write_json
+
+        def stop(path, *args, **kwargs):
+            if path == self.path:
+                raise SystemExit
+            write(path, *args, **kwargs)
+
+        with patch.object(sf, 'write_json', stop), self.assertRaises(SystemExit):
+            self.run_filler()
+
+    def test_crash_after_add_loses_ownership_and_old_state_never_grants_it(self):
+        self.item('job', issue=7)
+        self.stop_before_save()
+        self.assertEqual(self.present, {7})
+        self.run_filler()
+        self.w.api.live[0].update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(self.calls, [('read', 7), ('add', 7), ('read', 7)])
+        old = {'version': 0, 'issues': {'example/app#7': {'tasks': ['task-1'], 'owned': ['7', 'L']}}}
+        sf.write_json(self.path, old)
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(sf.read_json(self.path), old)
+        self.assertEqual(self.present, {7})
+
+    def test_cleanup_rechecks_identity_and_recovers_a_crash_after_removal(self):
+        for n in (1, 2):
+            self.item(f'job{n}', issue=n)
+        self.run_filler()
+        self.closed.add(1)
+        self.moved.add(2)
+        for task in self.w.api.live:
+            task.update(status='completed', live=False)
+        self.stop_before_save()
+        self.run_filler()
+        self.assertEqual(self.present, {2})
+        self.assertEqual([n for action, n in self.calls if action == 'remove'], [1])
+        self.assertEqual(sf.read_json(self.path)['issues'], {})
+
+    def test_even_a_custom_gh_runs_with_the_login_and_without_cached_answers(self):
+        self.cfg['gh'] = [sys.executable, '-c', 'import os, json; print(json.dumps('
+                          '[os.getenv(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_CACHE")]))']
+        with patch.dict(os.environ, GH_TOKEN='workflow', GITHUB_TOKEN='workflow'):
+            self.assertEqual(sf.World(self.cfg).gh_label([]), [None, None, 'off'])
+
+    def test_failed_writes_retry_and_a_requeued_job_waits_for_a_real_restart(self):
+        self.item('job', issue=7, machines=['local'])
+        self.failure = 'offline'
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertFalse(self.present)
+        self.failure = None
+        self.run_filler()
+        self.assertEqual(self.present, {7})
+        self.w.api.live[0].update(status='failed', live=False, firstTurn='unstarted')
+        self.failure = 'offline'
+        self.assertEqual(self.run_filler(), 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.q, 'job.json')))
+        self.failure = None
+        self.run_filler()
+        self.assertFalse(self.present)
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=16)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job', 'job.r2'])
+        self.assertEqual(self.present, {7})
+
+
 class FailedStarts(Base):
     def setUp(self):
         super().setUp()
