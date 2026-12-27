@@ -147,6 +147,26 @@ class Count(unittest.TestCase):
         os.unlink(self.cache)
         self.assertEqual(self.count(), (1, 1))
 
+    def test_a_partial_refresh_never_extends_or_reduces_the_last_complete_count(self):
+        def last(minutes):
+            return hosted_jobs.last_complete(self.cache, REPO, NOW + datetime.timedelta(minutes=minutes),
+                                             datetime.timedelta(minutes=5))
+        self.gh.add(1, 2, [job(1)], status='in_progress')
+        self.assertEqual(self.count(), (1, 1))
+        self.gh.add(2, 1, [job(1)])
+        self.gh.fail = {1}
+        with self.assertRaises(hosted_jobs.CountError):
+            self.count(now=NOW + datetime.timedelta(minutes=3))
+        self.assertEqual(last(4), (2, 2, NOW))
+        self.assertIsNone(last(5))
+        self.assertIsNone(last(-1))
+        with open(self.cache, 'w') as f:
+            f.write('{"format": 1,')
+        self.assertIsNone(last(1))
+        with self.assertRaises(hosted_jobs.CountError):
+            hosted_jobs.count(lambda _: {'total_count': 1, 'workflow_runs': []}, REPO, NOW, self.cache)
+        self.assertIsNone(last(1))
+
     def test_more_runs_than_its_pages_is_no_count(self):
         for rid in range(1, 12):
             self.gh.add(rid, 5, [job(4)])

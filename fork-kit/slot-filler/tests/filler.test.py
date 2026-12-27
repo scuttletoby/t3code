@@ -842,15 +842,42 @@ class Caps(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1', 'w2'])
 
+    def test_a_failed_refresh_reserves_starts_across_passes_and_expires_at_the_original_deadline(self):
+        self.cfg['runCap'] = {'maxHostedJobsPerHour': 29}
+        self.w.runs = [sf.iso(NOW - datetime.timedelta(minutes=20))] * 5
+        self.item('w1')
+        self.run_filler()    # complete count, then one start
+        self.w.runs_down = True
+        self.item('w2', priority=2)
+        self.item('w3', priority=1)
+        self.busy(3)
+        self.run_filler()    # room for 14 more jobs, only one whole writer
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2'])
+        self.assertIn('using the last complete count until 2026-11-21T12:05:00Z', self.status())
+        self.busy(4)
+        self.run_filler()    # the previous pass's start still counts
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2'])
+        self.cfg['runCap'] = {'maxHostedJobsPerHour': 100}
+        self.busy(5)
+        self.run_filler()    # the old count would have room, but expired
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2'])
+        self.assertEqual(len([l for l in self.log_lines() if 'could not count its hosted jobs' in l]), 2)
+        self.w.runs_down = False
+        self.busy(6, runs=0)
+        self.run_filler()
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2', 'w3'])
+
     def test_a_failed_run_count_holds_writer_starts(self):
         self.w.runs_down = True
         self.item('w1')
+        self.item('w2')
         self.item('l1', kind='lens')
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1'])
-        self.assertTrue(any(l.endswith('waiting w1: the run cap holds writer starts: example/app: could not count '
-                                       'its hosted jobs (runs of example/app: gh: HTTP 502)') for l in self.log_lines()),
-                        self.log_lines())
+        holds = [l for l in self.log_lines() if 'could not count its hosted jobs' in l]
+        self.assertEqual(len(holds), 1)
+        self.assertIn('example/app: could not count its hosted jobs (runs of example/app: gh: HTTP 502); '
+                      'no complete count under 5 minutes old', holds[0])
         before = self.log_lines()
         self.w.runs_down = 'gh: HTTP 403\n(request id 7F:21)'    # another error text: the same hold, not logged again
         self.run_filler()

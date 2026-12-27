@@ -22,8 +22,8 @@ wrong count). Only finished runs are kept as final; an unfinished one is read ag
 created before the hour (a long run). Any failed read raises CountError: never a partial count, which would read low
 and open the cap. What was read before the failure is kept, so the next count is cheaper. A failed write only costs
 the cache. A complete refresh renews the count even for an unchanged or empty run list. Callers
-fail closed on CountError but keep their longest-hold escape, so a count that keeps failing
-cannot hold work for good either.
+can ask last_complete for a bounded fallback. A failed refresh never advances its time or replaces it with
+a partial total. Other callers hold work on CountError, with their existing longest-hold escape.
 """
 import datetime
 import json
@@ -143,19 +143,38 @@ def _pages(get, path, key, page, most, what):
         if type(total) is not int or not isinstance(part, list):
             raise CountError(f'{what}: an answer without total_count or {key}')
         rows += part
-        if len(rows) >= total or not part:
+        if len(rows) >= total:
             return rows
+        if not part:
+            raise CountError(f'{what}: got only {len(rows)} of {total} rows')
         if n >= most:
             raise CountError(f'{what}: more than {most * page} rows ({total}); not counted')
         n += 1
+
+
+def _totals(st):
+    ten, hour = st.get('ten'), st.get('hour')
+    if type(ten) is int and type(hour) is int and 0 <= ten <= hour:
+        return {'ten': ten, 'hour': hour}
+
+
+def last_complete(cache_path, repo, now, max_age):
+    """The last complete totals and their original timestamp. Partial reads can only increase the reservation."""
+    st = _load(cache_path, repo, now)
+    at = _time(st.get('at'))
+    totals = _totals(st) or (_totals(st['lastGood']) if isinstance(st.get('lastGood'), dict) else None)
+    if not totals or at is None or now - at >= max_age:
+        return None
+    starts = [_time(s) for e in st['runs'].values() for s in e['starts']]
+    return (max(totals['ten'], sum(t >= now - datetime.timedelta(minutes=10) for t in starts)),
+            max(totals['hour'], sum(t >= now - datetime.timedelta(hours=1) for t in starts)), at)
 
 
 def count(get, repo, now, cache_path, page=100, ttl=None, save=True):
     ttl = COUNT_TTL_S if ttl is None else ttl
     st = _load(cache_path, repo, now)
     at = _time(st.get('at'))
-    if at is not None and (now - at).total_seconds() < ttl and type(st.get('ten')) is int \
-            and type(st.get('hour')) is int:
+    if at is not None and (now - at).total_seconds() < ttl and _totals(st):
         return st['ten'], st['hour']
     hour_ago, ten_ago = now - datetime.timedelta(hours=1), now - datetime.timedelta(minutes=10)
     old = st.get('runs') or {}
@@ -209,6 +228,9 @@ def count(get, repo, now, cache_path, page=100, ttl=None, save=True):
         new.update(ten=ten, hour=hour)
     else:
         new['at'] = st.get('at') or _iso(now)     # no count: the next call counts again (no ten/hour kept)
+        previous = _totals(st) or st.get('lastGood')
+        if previous:
+            new['lastGood'] = previous
     if save and new != st and (failed is None or runs != old):
         _save(cache_path, new)
     if failed is not None:
