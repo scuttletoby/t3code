@@ -278,6 +278,7 @@ per workstream, that each queue their own work and get their own children's resu
 slot-filler add ITEM.json        # or - for stdin
 slot-filler add --backlog ITEM.json
 slot-filler add --check ITEM.json
+slot-filler add --allow-brief-refusal ITEM.json
 slot-filler add --json ITEM.json # one JSON receipt or refusal on stdout
 ```
 
@@ -305,6 +306,13 @@ only find out later:
   uses: an item `foo.r3` (queue or backlog) while the backlog has a repeating `foo`, and a repeating backlog `bar`
   while a queue or backlog item `bar.r<n>` is there. Both would share one `started/` record, and the timer refuses
   that repeating item for as long as the other is there.
+
+Before queueing, `add` checks the brief as each listed machine would receive it, including its preamble and any
+lens format. With no `machines` list it checks every machine that takes the item's kind. If any machine would
+refuse the brief, `add` names the machine and the reason, including any file only this machine can read. Put the
+file's contents in the brief or narrow `machines`. To queue it anyway, use `--allow-brief-refusal`. The receipt
+includes a warning (`warning` with `--json`) and the timer still checks each start. Both `status` and
+`status --parent` check queued briefs again, so an edit can clear the warning without requeueing.
 
 It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
 `--backlog`, and prints the path. `--check` checks only and writes nothing: it takes no lock and creates no folder or
