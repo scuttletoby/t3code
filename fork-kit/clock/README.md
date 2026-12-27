@@ -132,8 +132,8 @@ any distro the owner role.
 It is safe to run again: each step reads first and changes only what differs (the start type only when it is not
 Automatic, the trigger start deleted only when there is one, as `sc.exe triggerinfo w32time delete` fails with 87 when
 there is none). It waits for a starting or stopping w32time to settle before the restart and for Running after it,
-each with a 60 s limit and a clear error. `check-set-w32time.ps1` proves it on a GitHub-hosted Windows runner (workflow
-Fork kit Windows, on each pull request that changes `windows/`): a first run, a second run, w32time stopped, running,
+each with a 60 s limit and a clear error. `tests/check-set-w32time.ps1` proves it on a GitHub-hosted Windows runner (workflow
+Fork kit Windows, on each pull request that changes `windows/` or that script): a first run, a second run, w32time stopped, running,
 stopped half-way (no trigger, start still manual) and settings in but stopped; every run must exit 0 and leave w32time
 Running, Automatic, without a trigger and with the kit's peers and poll values.
 

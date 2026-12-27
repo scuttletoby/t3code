@@ -16,13 +16,14 @@
 #>
 [CmdletBinding()]
 param(
-  # Empty: set-w32time.ps1 next to this script. Resolved below, not here: Windows PowerShell 5.1 leaves $PSScriptRoot
+  # Empty: the kit's windows\set-w32time.ps1. Resolved below, not here: Windows PowerShell 5.1 leaves $PSScriptRoot
   # empty in a param default under powershell -File.
   [string]$Script = ''
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Script) {
-  $Script = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'set-w32time.ps1'
+  $kit = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+  $Script = Join-Path (Join-Path $kit 'windows') 'set-w32time.ps1'
 }
 if (-not (Test-Path -LiteralPath $Script)) {
   [Console]::Error.WriteLine("check-set-w32time: no script at '$Script'")
