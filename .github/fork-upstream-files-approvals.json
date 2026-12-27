@@ -34,6 +34,11 @@
       "pr": 2894,
       "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
       "decision": "https://github.com/scuttletoby/t3code/issues/2901#issuecomment-8111191520"
+    },
+    {
+      "pr": 2944,
+      "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
+      "decision": "https://github.com/scuttletoby/t3code/issues/2962#issuecomment-8122237976"
     }
   ]
 }
