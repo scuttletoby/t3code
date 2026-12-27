@@ -1,3 +1,5 @@
+> **Installing this fork?** [Choose a fork download and set up your first account](../fork/README.md#install-the-fork-today). The install instructions below are for stock T3 Code.
+
 # Install T3 Code
 
 T3 Code runs coding agents on your computer (or server) and lets you control them from the desktop app, web app, or mobile app. Install T3 Code on the machine where your agents will run first.
