@@ -2754,6 +2754,139 @@ class Prune(SwitchBase):
         return [(s['data']['path'], s['data']['kind']) for s in (run or self.last_run())['steps']
                 if (s['step'], s['phase']) == ('prune', 'started')]
 
+    def staged(self, version):
+        # Like stage, preserve earlier checksums (in particular the switch target's).
+        sums = self.m.path('stage/SHA256SUMS')
+        earlier = b''
+        if os.path.exists(sums):
+            with open(sums, 'rb') as f:
+                earlier = f.read()
+        self.m.stage_release(version)
+        with open(sums, 'ab') as f:
+            f.write(earlier)
+        return self.m.path(f'stage/{version}'), self.m.path('stage/' + stage._archive_name(version))
+
+    def test_stage_cleanup_is_opt_in_and_counts_only_nonnegative_integers(self):
+        old = self.staged('0.1.1-nightly.1')
+        self.assertIsNone(config.load().keep_staged)
+        self.rehearsed()
+        self.switch()
+        self.assertTrue(all(os.path.exists(p) for p in old))
+        for bad in (-1, True, 1.5, '2'):
+            self.configure(keepStaged=bad)
+            with self.subTest(bad), self.assertRaisesRegex(config.machine_file.MachineFileError, 'keepStaged'):
+                config.load()
+
+    def test_stage_plan_matches_journal_and_protects_rollback_before_counting_extra_versions(self):
+        self.configure(keepCopies=2, keepStaged=1)
+        backup = '0.1.8-nightly.1.fork.2'
+        folder = self.old_copy('20260101T000000Z')
+        manifest = coldcopy.read_manifest(folder)
+        self.m.write(os.path.join(folder, coldcopy.MANIFEST), json.dumps({**manifest, 'liveVersion': backup}))
+        keep = [fx.LIVE, bx.BASE, '0.1.11', '0.1.12+build-1', backup, back.base_of(backup), '0.1.8-nightly.10']
+        kept = [p for version in keep for p in self.staged(version)]
+        old = self.staged('0.1.8-nightly.2')
+        size = sum(switch.prune._bytes(p) for p in old)
+        sums = self.m.path('stage/SHA256SUMS')
+        before = sha(sums)
+        self.rehearsed()
+        output = io.StringIO()
+        self.assertEqual(check.main(['stage-plan'], out=output), 0)
+        self.assertIn(f'would remove 2 paths ({size} bytes)', output.getvalue())
+        self.assertTrue(all(p in output.getvalue() and os.path.exists(p) for p in old))
+        self.assertFalse(os.path.exists(os.path.join(self.m.state, stage.STAGE_LOCK)))
+        result = self.switch()
+        self.assertEqual(result['pruned'], list(old))
+        self.assertEqual(self.pruned(), [(old[0], 'staged release'), (old[1], 'staged archive')])
+        self.assertTrue(all(d['removed'] for d in self.done('prune')))
+        self.assertTrue(all(os.path.exists(p) for p in kept))
+        self.assertFalse(any(os.path.exists(p) for p in old))
+        self.assertEqual(sha(sums), before)
+        self.assertTrue(live.staged_build(self.m.stage, fx.TARGET))
+
+    def test_stage_plan_with_an_override_protects_live_previous_and_both_targets_even_without_copies(self):
+        old, active, target = ['0.1.7-nightly.1.fork.' + str(i) for i in (1, 2, 3)]
+        self.m.write('home/runtime/service-state.json', json.dumps({'protocol': 3, 'activeVersion': active}))
+        with journal.run(self.m.state, 'switch') as run:
+            with run.step('stopping', version=old, copy='gone'):
+                pass
+            with run.step('verify', version=active):
+                pass
+        for version in (active, old, target, back.base_of(old)):
+            self.staged(version)
+        output = io.StringIO()
+        self.assertEqual(check.main(['stage-plan', '--target', target, '--keep', '0'], out=output), 0)
+        self.assertIn('would remove 0 paths', output.getvalue())
+
+    def test_stage_cleanup_skips_empty_legacy_unknown_linked_and_mounted_entries(self):
+        cfg = config.load()
+        os.rename(cfg.stage_dir, cfg.stage_dir + '.saved')
+        for _ in range(2):
+            self.assertEqual(switch.prune._stage_plan(cfg, 0)['remove'], [])
+            os.makedirs(cfg.stage_dir, exist_ok=True)
+        self.m.write('stage/SHA256SUMS.old', 'untouched')
+        self.m.write('stage/0.1.3-nightly.5/t3', 'no archive')
+        self.staged('0.1.3-nightly.7')
+        self.m.write('stage/.removing-0.1.3-nightly.7/t3', 'no record')
+        self.m.write('stage/unknown/t3', 'unknown')
+        self.m.write('stage/' + stage._archive_name('unknown'), 'not a release')
+        mount, _ = self.staged('0.1.3-nightly.1')
+        linked, _ = self.staged('0.1.3-nightly.2')
+        os.symlink(self.m.home, os.path.join(linked, 'nested'))
+        _, archive = self.staged('0.1.3-nightly.3')
+        os.unlink(archive)
+        os.symlink(self.m.home, archive)
+        _, mounted_file = self.staged('0.1.3-nightly.4')
+        with mock.patch.object(switch.prune.osadapter, 'mount_points', return_value=[mount + '/lib', mounted_file]):
+            plan = switch.prune._stage_plan(cfg, 0)
+        self.assertEqual(plan['remove'], [])
+        self.assertEqual(len(plan['skip']), 5)
+
+    def test_busy_stage_lock_leaves_a_verified_switch_alone(self):
+        self.configure(keepStaged=0)
+        old = self.staged('0.1.2-nightly.1')
+        self.rehearsed()
+        with stage._stage_lock(self.m.state):
+            with self.assertRaises(journal.Busy):
+                stage.ensure_staged(config.load())
+            self.assertEqual(self.switch()['verified'], fx.TARGET)
+        self.assertTrue(all(os.path.exists(p) for p in old))
+        self.assertIn('another golive stage', ' '.join(self.said))
+
+    def test_stage_removal_resumes_after_each_rename_and_then_has_nothing_to_do(self):
+        self.configure(keepStaged=0)
+        folder, archive = self.staged('0.1.2-nightly.1')
+        self.rehearsed()
+        real = shutil.rmtree
+
+        def fail(path, *args, **kw):
+            if os.path.basename(path).startswith(coldcopy.REMOVING):
+                os.unlink(os.path.join(path, 't3'))
+                raise OSError('interrupted')
+            return real(path, *args, **kw)
+
+        with mock.patch.object(shutil, 'rmtree', fail):
+            result = self.switch()
+        self.assertEqual(result['verified'], fx.TARGET)
+        self.assertIn('interrupted', self.done('prune')[-1]['error'])
+        half, pending = [os.path.join(self.m.stage, coldcopy.REMOVING + os.path.basename(p)) for p in (folder, archive)]
+        self.assertTrue(os.path.isdir(half) and os.path.isfile(archive))
+        cfg = config.load()
+        original = os.unlink
+
+        def interrupted(path, *args, **kw):
+            if path == pending:
+                raise OSError('interrupted')
+            return original(path, *args, **kw)
+
+        with journal.run(self.m.state, 'switch') as run, mock.patch.object(os, 'unlink', interrupted):
+            self.assertEqual(switch.prune.after_switch(run, cfg, result['copy'], self.said.append), [half])
+        self.assertTrue(os.path.isfile(pending))
+        for expected in ([pending], []):
+            with journal.run(self.m.state, 'switch') as run:
+                self.assertEqual(switch.prune.after_switch(run, cfg, result['copy'], self.said.append), expected)
+        self.assertFalse(os.path.lexists(pending))
+
     def test_a_verified_switch_prunes_to_keep_copies_last(self):
         self.configure(keepCopies=2)
         a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
@@ -2779,11 +2912,14 @@ class Prune(SwitchBase):
         self.assertEqual([f for f, _ in back.copies(config.load())], [copy, c])
 
     def test_nothing_is_pruned_after_a_failed_verify(self):
+        self.configure(keepStaged=0)
+        old = self.staged('0.1.3-nightly.1')
         a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
         self.rehearsed()
         self.mode = 'never'
         with self.assertRaises(RuntimeError):
             self.switch()
+        self.assertTrue(all(os.path.exists(p) for p in old))
         # Old copies (a, b) beyond keepCopies=1 were pruned before the copy (c stayed as the rollback point);
         # nothing was pruned AFTER the failed verify (c and the switch's own copy stay).
         steps = self.names()
