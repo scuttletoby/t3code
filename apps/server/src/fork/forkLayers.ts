@@ -53,6 +53,7 @@ import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
+import * as LostBackgroundRuns from "./lostBackgroundRuns.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
@@ -243,6 +244,9 @@ export const layerRoutes = Layer.mergeAll(
   // A parent here whose task's linked machine has not answered for 10 minutes: told once, and once
   // when it answers again (placement P10).
   RemoteTaskMachineLost.layer,
+  // A session that ended with the agent's own background work open: its thread and the thread that
+  // waits for it are each told once what was lost (issue 2824).
+  LostBackgroundRuns.layer,
   // POST/GET /api/fork/delegate: the slot filler starts and counts a thread's children; a session token only.
   // Also GET /api/fork/guard-approvals and POST .../decide (issue 1824): a person approves a command
   // an agent guard refused, and the thread is woken through the filler's notify.
