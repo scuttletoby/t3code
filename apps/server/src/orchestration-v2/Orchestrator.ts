@@ -1,3 +1,4 @@
+import * as TypedQueue from "../fork/typedQueue.ts";
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 
 import type {
@@ -2941,6 +2942,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
+        readonly beforeTypedSend?: boolean;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -2988,6 +2990,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection = yield* readCommandProjection(threadId, recentRuns);
         storedQueuedRun = nextQueuedRun(projection);
       }
+      if (options?.beforeTypedSend && TypedQueue.automatic(projection, storedQueuedRun)) return;
       // Fork: a held queue starts only its owner's sends; the rest waits in order (fork/threadQueueGate.ts).
       if (
         forkQueueGate !== undefined &&
@@ -9016,6 +9019,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       goalCommand === null
         ? resolveMessageDispatch(projection, command)
         : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
+    // Fork: auto can be sent from an idle snapshot. Park it for the provider's first step
+    // just like Steer. Explicit Queue, Stop and maintenance commands retain their meaning.
+    const park = TypedQueue.parkOnStart(providerAdapters, command, dispatchMode, projection);
+    if (goalCommand === null && (yield* park))
+      dispatchMode = resolveMessageDispatch(projection, { ...command, deliveryIntent: "steer" });
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -14191,6 +14199,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
+    // oxfmt-ignore
     const projection = yield* loadProjectionForCommand(
       command,
       [
@@ -14206,7 +14215,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "subagents",
       ],
       // User messages measure a restart's model switch. Steering reads root and live nodes only.
+      TypedQueue.promotionRecords(command,
       { turnItemTypes: ["user_message"], messageRoles: ["user"], omitSettledLeafNodes: true },
+      ), // Fork: use the same bounded history as a direct steer.
     );
     if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -19612,11 +19623,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    const typedSend = TypedQueue.typedSend(command);
+    if (typedSend && command.type === "message.dispatch") {
+      yield* mapDispatchError(command)(requeueUnreadSteers(command.threadId));
+      const earlier = startNextQueuedRun(command.threadId, TypedQueue.beforeSend);
+      yield* mapDispatchError(command)(earlier);
+    } // Fork: keep earlier typed sends ahead of this one.
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
+      !typedSend &&
       command.type === "message.dispatch" &&
       command.restartContinuationOfRunId === undefined &&
       command.steerFollowUpOfRunId === undefined &&

@@ -45,6 +45,8 @@ export function queuedRunsInDeliveryOrder(
       left.ordinal - right.ordinal,
   );
   const laneOf = (run: OrchestrationV2Run) => laneByMessageId.get(run.userMessageId) ?? "message";
+  // Fork: scheduled prompts and agent messages also use the ordinary message lane.
+  if (queued.every((run) => laneOf(run) === "message")) noticesLast(queued, projection.messages);
   if (queued.every((run) => laneOf(run) === "message")) return queued;
   const lanes = LANES.map((lane) => ({
     runs: queued.filter((run) => laneOf(run) === lane),

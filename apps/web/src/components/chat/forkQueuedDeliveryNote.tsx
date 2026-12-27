@@ -9,7 +9,13 @@ import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
 import { useQuietThreadProjection } from "~/state/entities";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { queuedDelivery, queuePauseReason, type QueuedDeliveryContext } from "./forkQueuedDelivery";
+import {
+  awaitingDelivery,
+  queuedDelivery,
+  queuePauseReason,
+  sendNowAvailable,
+  type QueuedDeliveryContext,
+} from "./forkQueuedDelivery";
 
 const STEERED_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
 
@@ -43,9 +49,22 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
   };
 }
 
-export function ForkQueuedDeliveryNote({ entry }: { readonly entry: QueuedThreadRun | undefined }) {
+export function ForkQueuedDeliveryNote({
+  entry,
+  sending,
+}: {
+  readonly entry: QueuedThreadRun | undefined;
+  readonly sending: boolean;
+}) {
   const context = useDeliveryContext(entry);
-  const delivery = entry === undefined ? null : queuedDelivery(entry, context);
+  if (sending || entry === undefined) {
+    return (
+      <span role="status" className="me-1 text-xs text-foreground">
+        {awaitingDelivery(sending)}
+      </span>
+    );
+  }
+  const delivery = queuedDelivery(entry, context);
   if (delivery === null) return null;
   return (
     <SharedTooltipTrigger
@@ -61,6 +80,12 @@ export function ForkQueuedDeliveryNote({ entry }: { readonly entry: QueuedThread
       label={delivery.why}
     >
       {delivery.label}
+      {delivery.kind === "queued" && (
+        <span className="hidden text-foreground group-has-[button[aria-busy=false]:enabled]/queued:inline">
+          {" · "}
+          {sendNowAvailable}
+        </span>
+      )}
     </SharedTooltipTrigger>
   );
 }
