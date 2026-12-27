@@ -1,0 +1,7 @@
+{
+  "why": "The test copies a fixed list of files, so the import #3035 added to lib/bootError.ts broke it. One import of the fork file forkUncopiedSource.ts and one plugin line resolve an import missing from the copy from the real source; the fork file also lets vitest --changed pick this test (#3051). Drop both when upstream's test follows its files' imports.",
+  "added": [
+    "import { uncopiedSource } from \"./forkUncopiedSource\"; // Fork: see there",
+    "uncopiedSource(root), // Fork: a new import in the copied files must not break this test"
+  ]
+}

@@ -10,6 +10,8 @@ import react from "@vitejs/plugin-react";
 import { createServer } from "vite-plus";
 import { expect, it } from "vite-plus/test";
 
+import { uncopiedSource } from "./forkUncopiedSource"; // Fork: see there
+
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 it("initializes React refresh before a shared UI chunk runs in bundled dev", async () => {
@@ -55,6 +57,7 @@ export const startup = Promise.resolve().then(() => globalThis.onStarted(Shared(
       experimental: { bundledDev: true },
       plugins: [
         react(),
+        uncopiedSource(root), // Fork: a new import in the copied files must not break this test
         {
           name: "capture-bootstrap-bundle",
           buildEnd(error) {
