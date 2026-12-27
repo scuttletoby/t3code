@@ -104,11 +104,16 @@ without printing it).
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
   (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
+- `delivery` (optional) tells a writer who publishes the work. Leave it out or use `"push"` for the usual prompt.
+  Use `"delivery": "bundle"` when the parent will review the diff, push and open the PR. The writer gets the
+  [bundle instructions](#bundle-delivery) on every machine, including the parent's own. The filler skips workflow
+  push checks even for workflow paths in the brief, prompt or PR. An explicit `"needs": ["workflowPush"]` conflicts
+  with bundle delivery and is refused, as is any other delivery value.
 - `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine can push
   `.github/workflows/` changes (`canPushWorkflows`, see [Workflow push](#workflow-push-canpushworkflows)). A machine
   without it is skipped ("cannot push workflow files"); when no machine has it, the item waits, never placed where its
-  push must fail. An item needs it without saying so when its brief (or `prompt`) names `.github/workflows`, or a PR
-  of its `pr`/`prs` changes a file there (gh cannot list them: it needs it too); lenses never do. A brief that only
+  push must fail. Except for bundles and lenses, the filler infers this need if the brief or `prompt` names
+  `.github/workflows`, or a PR in `pr`/`prs` changes a file there or gh cannot list its files. A brief that only
   says "do not touch .github/workflows/" also waits for such a machine: drop the path from the brief if that matters.
   The fix-red and autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one
   whose PR's files gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine
@@ -181,8 +186,8 @@ without printing it).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
-  your whole brief." (`taskTemplate` changes it), then asks for a final result of at most five short lines (what, PR
-  and SHA, state, anything the parent must do), with the details in the pull request or a comment.
+  your whole brief." (`taskTemplate` changes it). Except for bundle delivery, it asks for at most five short lines
+  (what, PR and SHA, state, anything the parent must do), with details in the pull request or a comment.
 
 A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId`,
 `parentThreadId` and `startedAt`. When a queue file shares an id already in `started/`, the filler checks every
@@ -426,7 +431,9 @@ issues somebody works on: an open pull request names it in its title or after a 
 "Issues", or a queue, held, backlog or running item names it. The task is the item's own brief (the project's writer
 rules) and then the list, with: one pull request for the area, fold every item, stop at the list. The started record has
 the `issues`. Only labelled issues are ever picked, so on a public repository a stranger's issue waits for a label. An
-area whose globs cover `.github/workflows/` gives the run `needs: ["workflowPush"]`.
+area whose globs cover `.github/workflows/` gives the run `needs: ["workflowPush"]` for push delivery.
+A bundle picker prepares one bundle for the parent. Its issues stay taken while it runs and for the first 24 hours
+from its recorded start. A missing PR never counts against that pick.
 
 ```json
 {
@@ -594,10 +601,42 @@ nobody measured counts as "cannot".
 - **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
   sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
 
+## Bundle delivery
+
+A bundle writer commits locally and sends the parent a cumulative Git bundle after the first commit, after each
+larger step and in the final report. The same instructions apply locally so a change of machine keeps delivery
+the same. This is a prompt instruction. It does not revoke permissions. Upgrade every filler reading the queue
+before using it. An older `add` rejects the field, but an older timer ignores it and can still ask for a push.
+
+The report gives the base and head SHAs, the bundle SHA-256 and up to 100,000 base64 characters
+([`t3_thread_send`](../../packages/contracts/src/orchestratorMcp.ts) allows 120,000 characters in total).
+For a larger bundle it gives the T3 attachment name instead of base64. Use the latest complete copy alone.
+
+In a checkout containing the reported base, save just the base64 as `work.b64` and decode it with the first
+command below. For an attachment, save the file as `work.bundle` and skip that command. Replace the three
+placeholders with the reported values. Use an unused branch name for the restored commits.
+
+```sh
+set -e
+python3 -m base64 -d < work.b64 > work.bundle
+base=REPORTED_BASE_SHA
+head=REPORTED_HEAD_SHA
+digest=REPORTED_BUNDLE_SHA256
+printf '%s  work.bundle\n' "$digest" | shasum -a 256 -c -
+git bundle verify work.bundle
+git fetch ./work.bundle HEAD
+test "$(git rev-parse FETCH_HEAD)" = "$head"
+git merge-base --is-ancestor "$base" "$head"
+git branch review-bundle "$head"
+git diff "$base" review-bundle
+```
+
+The parent can now review and publish that branch. `slot-filler restore` is only for refused pushes.
+
 ## Refused pushes (recovery branches)
 
 Nobody can reach a linked machine's disk (no ssh to it by design), so a writer's work that is only there is lost when
-its push is refused. A writer's task text for a machine with an inlined brief ends with a "Push safety" part:
+its push is refused. With push delivery, an inline writer's task ends with a "Push safety" part:
 
 - push the branch early and often (after the first commit and after each fix), not only at the end;
 - when a push is refused, run the shell lines it gives (`RECOVERY_SH` in `bin/slot-filler`) in the checkout. They
@@ -607,12 +646,12 @@ its push is refused. A writer's task text for a machine with an inlined brief en
 - if that push is refused too, send the bundle to the parent thread as a T3 attachment;
 - the final report says where the work is.
 
-While a writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
+While a push writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
 `recovery/*` branches (`gh api repos/<repo>/git/matching-refs/…`, one call). For one that
-belongs to an item in `started/`, it marks the machine's record `refusedAt` and tells the item's parent once per
-branch tip (the same route as the filler's other messages: one T3 did not take is sent again on the next run). This machine is then measured again before its next
-workflow item. A linked machine takes no workflow item for 6 hours while its facts name the same token
-(`refusedToken`). Branches of no started item (another writer's, a person's) are left alone.
+belongs to an item in `started/` without bundle delivery, it marks the machine's record `refusedAt` and tells
+the item's parent once per branch tip. A message T3 did not accept is sent again on the next run.
+This machine is then measured again before its next workflow item. A linked machine takes no workflow item
+for 6 hours while its facts name the same token (`refusedToken`). Branches without a started item are left alone.
 
 To put the work back, on a machine that can push it, in a checkout of the repo:
 
@@ -664,6 +703,8 @@ kept in `stateDir/offline.json`. An offline machine counts no free slots: it is 
 and every machine is then asked as before.
 
 ## Run cap
+
+Bundle writers neither wait for nor reserve hosted jobs. This cap applies to writers that push.
 
 A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it uses too much hosted compute
 (#1858: the fork was blocked at about 400 hosted jobs an hour). So a ready writer item starts only while the item's
