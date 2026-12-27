@@ -327,7 +327,9 @@ T3 still cannot update itself (`limits.updates` stays off, T3 stays root's): roo
   `journalctl -u pc-agents-update`.
 - **Its inputs are root's:** the machine file, the journal, the release over HTTPS and its attestation, T3's own
   answer, and the control group's process list. Setup and the update take one lock (`/run/pc-agents/setup.lock`):
-  never two at once.
+  never two at once. If the timer fires during setup or an update, it logs the skip and waits for the next
+  timer. A second setup or an explicit `--clear` still reports the busy lock. Setup clears the update service's
+  previous failed state and preserves its journal and the saved update result.
 - **Only from the fork it installs from:** with `autoUpdate` on, setup, `check` and the update refuse a
   `t3ReleaseBaseUrl` other than the followed fork's downloads, naming both. With it off, the attestation is not
   checked (the version is yours to pick, step 3), only `SHA256SUMS`.
