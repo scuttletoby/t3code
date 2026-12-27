@@ -61,6 +61,22 @@ def owner(st):
     return st.st_uid
 
 
+def foreign(path):
+    """Skip a different user's path. Behind a permission barrier, only a known foreign ancestor counts.
+    Leave missing paths and unexplained errors to the rule's usual checks."""
+    while path:
+        try:
+            return os.lstat(path).st_uid != os.getuid()
+        except PermissionError:
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+        except OSError:
+            break
+    return False
+
+
 def matches(name, globs):
     name = name.lower()
     return any(fnmatch.fnmatchcase(name, glob) for glob in globs)

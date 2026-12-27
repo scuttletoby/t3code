@@ -36,11 +36,11 @@ period) has passed; the names of the day's files (run-<day>.2.txt and so on) do 
 at once, and a start that ends 0 removes the file (an hourly start with nothing to do is no success and keeps it).
 A machine file that cannot be read names no outDir, so that failure alerts at every start until it is fixed.
 """
-import errno, json, os, re, subprocess, tempfile, time
+import errno, json, os, re, signal, subprocess, tempfile, time
 
 from . import compare as comparing, engine, report as reporting
 from .facts import Facts, Unreadable, run_command
-from .rules import DAY
+from .rules import DAY, SESSION_NAME
 
 SYSTEMCTL = '/usr/bin/systemctl'
 SCOPES = ('--user', '--system')
@@ -305,15 +305,70 @@ def write_status(cfg, status):
     write_json(cfg.daily_dir, STATUS_FILE, status)
 
 
+TEMP_ENTRIES = 64
+TEMP_SECONDS = 300
+
+
+class TempLimit(Exception):
+    """The backstop for a single unusually long tree walk or deletion."""
+
+
+def temp_batch(cfg, facts, say, budget):
+    def expired(signum, frame):
+        raise TempLimit()
+
+    # The normal budget stops between trees. Even one tree cannot take over the hourly service.
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.alarm(2 * TEMP_SECONDS)
+        return engine.execute(cfg, facts, True, say=say, budget=budget, temp_only=True)
+    except TempLimit:
+        say('fork-cleaner daily: temp batch reached its hard limit, will retry from the journal')
+        return 1
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def temp_due(cfg):
+    """Stop counting at the limit. One scratch session can hold a whole checkout."""
+    if cfg.tmp_patterns or cfg.tmp_tests:
+        try:
+            with os.scandir(cfg.tmp_root) as entries:
+                for n, _ in enumerate(entries, 1):
+                    if n >= TEMP_ENTRIES:
+                        return True
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            return True  # let the rule report it
+        if os.path.exists(cfg.tmp_start_file) or read_status(cfg, 'temp-batch.json').get('pending'):
+            return True
+    if cfg.scratch_enabled:
+        try:
+            with os.scandir(cfg.scratch_root) as projects:
+                for project in projects:
+                    if project.is_dir(follow_symlinks=False):
+                        with os.scandir(project.path) as entries:
+                            if any(SESSION_NAME.match(entry.name) for entry in entries):
+                                return True
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            return True
+    return False
+
+
 def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
           free=free_gb, hourly=False, memory=None, budget=None):
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
     "new only". `hourly` (the timer starts it every hour, the low-disk safety net): it runs whole only in run mode
-    and with less than lowFreeGB free, or to go on after a run of the same day that stopped early (else it says so
-    and does nothing except for configured checkpoint retention once a day in run mode). By hand it
+    and with less than lowFreeGB free, or to resume a whole run that stopped early today. On a healthy disk
+    it can run a daily checkpoint pass or a bounded temp batch. By hand it
     always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
     that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
     `budget`: how long it may start deletes (an engine.Budget; RUN_SECONDS from now when not given)."""
+    supplied = budget
     budget = engine.Budget(RUN_SECONDS, first=FIRST_DELETE_SECONDS) if budget is None else budget
     if memory is not None:
         memory.folder = cfg.daily_dir
@@ -329,6 +384,9 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
         if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):
             if cfg.daily_mode == 'run' and cfg.checkpoint_repos and read_status(cfg, CHECKPOINT_FILE).get('day') != today:
                 return _daily(cfg, say, facts, run, systemctl, report, at, today, budget, checkpoints_only=True)
+            if cfg.daily_mode == 'run' and temp_due(cfg):
+                return _daily(cfg, say, facts, run, systemctl, report, at, today,
+                              supplied or engine.Budget(TEMP_SECONDS), temp_only=True)
             say('fork-cleaner daily: hourly start, the low-disk safety net; '
                 + ('compare mode deletes nothing, so only a start by hand runs it' if cfg.daily_mode != 'run' else
                    f'{left:.0f} GB free on {cfg.low_free_path} is not under {cfg.low_free_gb} GB (lowFreeGB)')
@@ -395,7 +453,7 @@ def _stamp(seconds):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
 
 
-def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkpoints_only=False):
+def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkpoints_only=False, temp_only=False):
     mode = cfg.daily_mode
     if mode == 'run':
         try:
@@ -413,6 +471,9 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
     except OSError as ex:
         say(f'fork-cleaner daily: cannot make {cfg.daily_dir} ({ex.strerror}): nothing done')
         return 1
+    if temp_only:
+        say('fork-cleaner daily: tmp and agent-scratch only')
+        return temp_batch(cfg, facts(cfg), say, budget)
     if checkpoints_only:
         say('fork-cleaner daily: checkpoint retention only')
         code = engine.execute(cfg, facts(cfg), True, say=say, budget=budget, checkpoints_only=True, day=today)
