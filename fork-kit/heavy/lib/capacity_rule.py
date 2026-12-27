@@ -177,14 +177,14 @@ def read_psi(value):
 
 def _without_cap(psi, cap):
     """The machine's PSI less the stall of one cgroup at its own memory limit (#2188): that cgroup reclaims its own
-    pages and holds the root's some/full up while the rest of the machine is calm. The severe line never uses it."""
+    pages and holds the root's some/full up while the rest of the machine is calm. Machine severe always uses raw PSI."""
     if not (isinstance(psi, dict) and isinstance(cap, dict)):
         return psi
     return {k: max(0, psi[k] - cap[k]) for k in ('someAvg10Pct', 'fullAvg10Pct')}
 
 
-def raw_level(prule, r, margin, previous_swap_free=None):
-    """(level, calm, trend known, unread). Swap counts by its trend, not its level: nearly full and filling is
+def raw_level(prule, r, margin, previous_swap_free=None, now_ms=None):
+    """(level, calm, trend known, unread, signal). Swap counts by its trend, not its level: nearly full and filling is
     elevated, filling is never calm; with no previous swap read the trend is unknown (see next_pressure). unread: the
     level is "elevated" because a part could not be read (it then goes up at once, see next_pressure). The machine's
     PSI counts without the stall of a cgroup at its own limit (capPsi) except for the severe line. The swap trend
@@ -192,29 +192,44 @@ def raw_level(prule, r, margin, previous_swap_free=None):
     free swap moves by tens of MB a second with nobody waiting (swap full of idle pages refills after a process
     exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %)."""
     el, sev, calm = prule['elevated'], prule['severe'], prule['calm']
-    reads = [p for p in (r['psi'], r['boxPsi']) if isinstance(p, dict)]
-    soft = [p for p in (_without_cap(r['psi'], r.get('capPsi')), r['boxPsi']) if isinstance(p, dict)]
     avail100 = r['availableMb'] * 100
-    if (any(p['fullAvg10Pct'] >= sev['psiFullAvg10Pct'] for p in reads)
-            or avail100 < margin * sev['availableBelowMarginPercent'] or r['osLevel'] == 'severe'):
-        return 'severe', False, True, False
+    # Only the same sample can vouch for a capped descendant and room in its parent slice.
+    box = r['boxPsi']
+    if (is_num(now_ms) and is_num(r.get('boxCapAtMs')) and r['boxCapAtMs'] == now_ms
+            and isinstance(r['psi'], dict) and avail100 >= margin * el['availableBelowMarginPercent']):
+        box = _without_cap(box, r.get('capPsi'))
+    for name, psi in (('machine', r['psi']), ('box', box)):
+        if isinstance(psi, dict) and psi['fullAvg10Pct'] >= sev['psiFullAvg10Pct']:
+            return 'severe', False, True, False, f"{name} full {psi['fullAvg10Pct']:g}%"
+    if avail100 < margin * sev['availableBelowMarginPercent']:
+        return 'severe', False, True, False, f"available {r['availableMb']} MB"
+    if r['osLevel'] == 'severe':
+        return 'severe', False, True, False, 'os severe'
     swap = r['swap'] if isinstance(r['swap'], dict) and r['psi'] is None else None
     trend_known = swap is None or is_num(previous_swap_free)
     filling = (swap is not None and is_num(previous_swap_free)
                and previous_swap_free - swap['freeMb'] > prule['swapFillingMb'])
-    if 'unreadable' in (r['psi'], r['boxPsi'], r['swap'], r['osLevel']):
-        return 'elevated', False, True, True
-    if (r['osLevel'] == 'elevated'
-            or any(p['someAvg10Pct'] >= el['psiSomeAvg10Pct'] or p['fullAvg10Pct'] >= el['psiFullAvg10Pct']
-                   for p in soft)
-            or avail100 < margin * el['availableBelowMarginPercent']
-            or (filling and swap['freeMb'] * 100 < swap['totalMb'] * el['swapFreeBelowPercent'])):
-        return 'elevated', False, True, False
+    for key in ('psi', 'boxPsi', 'swap', 'osLevel'):
+        if r[key] == 'unreadable':
+            return 'elevated', False, True, True, f'{key} unreadable'
+    if r['osLevel'] == 'elevated':
+        return 'elevated', False, True, False, 'os elevated'
+    soft = [('machine', _without_cap(r['psi'], r.get('capPsi'))), ('box', box)]
+    for name, psi in soft:
+        if isinstance(psi, dict):
+            for line, key in (('some', 'psiSomeAvg10Pct'), ('full', 'psiFullAvg10Pct')):
+                pct = psi[line + 'Avg10Pct']
+                if pct >= el[key]:
+                    return 'elevated', False, True, False, f'{name} {line} {pct:g}%'
+    if avail100 < margin * el['availableBelowMarginPercent']:
+        return 'elevated', False, True, False, f"available {r['availableMb']} MB"
+    if filling and swap['freeMb'] * 100 < swap['totalMb'] * el['swapFreeBelowPercent']:
+        return 'elevated', False, True, False, f"swap filling, {swap['freeMb']} MB free"
     quiet = (all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
-                 for p in soft)
+                 for _, p in soft if isinstance(p, dict))
              and avail100 >= margin * calm['availableAtLeastMarginPercent']
              and not filling)
-    return 'ok', quiet, trend_known, False
+    return 'ok', quiet, trend_known, False, None
 
 
 def next_pressure(prule, raw, previous, now_ms):
@@ -222,7 +237,7 @@ def next_pressure(prule, raw, previous, now_ms):
     in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was; reads closer to it,
     elevated or not, are the same sample), at once when a part
     could not be read, without a clock, or with a clock that went back; no previous state: the raw level."""
-    level, calm, trend_known, unread = raw
+    level, calm, trend_known, unread = raw[:4]
     if level == 'severe':
         return {'level': 'severe', 'calmSinceMs': None}
     if previous is None:
@@ -315,7 +330,8 @@ def _read_facts(rule, facts):
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
             'pieces': pieces, 'reservedMb': reserved, 'unusedReservedMb': unused,
             'swap': swap, 'psi': read_psi(facts.get('psi')),
-            'boxPsi': read_psi(facts.get('boxPsi')), 'capPsi': _cap_psi(facts.get('capPsi')), 'osLevel': os_level}
+            'boxCapAtMs': facts.get('boxCapAtMs'), 'boxPsi': read_psi(facts.get('boxPsi')),
+            'capPsi': _cap_psi(facts.get('capPsi')), 'osLevel': os_level}
 
 
 def _cap_psi(value):
@@ -366,18 +382,27 @@ def _unreadable_level(previous):
 def _pressure_of(rule, r, margin, previous, now_ms):
     """capacityRule.ts pressureOf: the next pressure state, with this read's swap free for the next read's trend."""
     prev_swap = previous.get('swapFreeMb') if isinstance(previous, dict) else None
-    p = next_pressure(rule['pressure'], raw_level(rule['pressure'], r, margin, prev_swap), previous, now_ms)
-    return dict(p, swapFreeMb=r['swap']['freeMb'] if isinstance(r['swap'], dict) else None)
+    raw = raw_level(rule['pressure'], r, margin, prev_swap, now_ms)
+    p = next_pressure(rule['pressure'], raw, previous, now_ms)
+    return dict(p, swapFreeMb=r['swap']['freeMb'] if isinstance(r['swap'], dict) else None), raw[4]
 
 
 def level(rule, facts, previous=None, now_ms=None):
-    """capacityLevel: (level, pressure state to keep, margin or None)."""
+    return level_with_signal(rule, facts, previous, now_ms)[:3]
+
+
+def level_with_signal(rule, facts, previous=None, now_ms=None):
+    """capacityLevel: (level, pressure state to keep, margin or None, deciding input)."""
     r = _read_facts(rule, facts)
     if r is None:
-        return (*_unreadable_level(previous), None)
+        return (*_unreadable_level(previous), None, 'facts unreadable')
     margin = _margin(rule, r, facts.get('pieceCaps') is True)
-    p = _pressure_of(rule, r, margin, previous, now_ms)
-    return p['level'], p, margin
+    p, signal = _pressure_of(rule, r, margin, previous, now_ms)
+    old = previous and previous.get('level')
+    if (old, p['level']) in (('severe', 'elevated'), ('elevated', 'ok')):
+        seconds = rule['pressure'][old + 'ClearSeconds']
+        signal = f'{old} clear {seconds}s'
+    return p['level'], p, margin, signal
 
 
 def usual_mb(rule, kind):
@@ -451,7 +476,7 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
                      'demandMb': p['demandMb'], 'unread': p['unread'], 'owesMb': p['owesMb']})
     owed, debts = owed_of(rule, live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
-    pressure = _pressure_of(rule, r, margin, previous, now_ms)
+    pressure, _ = _pressure_of(rule, r, margin, previous, now_ms)
 
     def result(admit, reason):
         return {'admit': admit, 'reason': reason, 'kind': kind, 'level': pressure['level'], 'pressure': pressure,

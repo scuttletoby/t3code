@@ -88,9 +88,9 @@ import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 8                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 9                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
-#                                                 8: a running job's owesMb (#2850)
+#                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -100,7 +100,7 @@ USER_RE = re.compile(r'^user-([0-9]{1,10})\.slice\Z')
 HOLD_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 CG_PART_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\Z')
 CACHE_FILE_RE = re.compile(r'^heavy-facts(-v[0-9]{1,4}-[0-9a-f]{16})?\.json\Z')   # an older kit's: heavy-facts.json
-CACHE_KEYS = {'v', 'key', 'atMs', 'tier', 'facts', 'boxPsi', 'reservations', 'learned', 'carry', 'notes', 'load1',
+CACHE_KEYS = {'v', 'key', 'atMs', 'tier', 'facts', 'boxPsi', 'jobCapAtMs', 'reservations', 'learned', 'carry', 'notes', 'load1',
               'cpu', 'queue', 'pressure'}
 USERS = '/sys/fs/cgroup/user.slice'
 MOUNTS_LIMIT = 1 << 22                          # the mount table read for automounts (#996: longer is a note)
@@ -202,30 +202,35 @@ CAP_WALK_DIRS = 4000      # ... and at most this many cgroups (one read pass sta
 CAP_AT_LIMIT_PERCENT = 90  # a cgroup "sits at its own limit" when its memory.current is at least this share of it
 
 
-def cap_psi(host, m):
-    """#2188: the memory PSI ({someAvg10Pct, fullAvg10Pct}) of the cgroup that sits at its own memory limit and stalls
-    most (its own memory.pressure some avg10), or None: none at its limit, cgroup v1, or nothing could be read. A
-    cgroup whose limit is memory.high or memory.max below "max" and whose memory.current is at least
-    CAP_AT_LIMIT_PERCENT of the smaller one reclaims its own pages: the machine's PSI holds that stall too while the
-    rest of the machine is calm. A cgroup gone mid-walk, an unreadable limit or pressure file: skipped (no discount
-    from it, never calmer). Keeps nothing between reads."""
+def _at_limit(host, rel):
+    """True at the tighter memory limit, False with room, None if we cannot establish either."""
+    folder = rd.CGROUP + rel + '/'
+    limits = []
+    for name in ('memory.high', 'memory.max'):
+        text = (rd._text_of(host, folder + name) or '').strip()
+        if text != 'max':
+            if not re.fullmatch(r'[0-9]{1,19}', text, re.ASCII):
+                return None
+            limits.append(int(text))
+    if not limits:
+        return False
+    current = rd._one_number(rd._text_of(host, folder + 'memory.current'))
+    return None if current is None else current * 100 >= min(limits) * CAP_AT_LIMIT_PERCENT
+
+
+def cap_psi(host, m, job_box):
+    """#2188: the most stalled capped cgroup and whether it is below a job slice with room.
+    Never attribute a sibling's stall or the slice's own reclaim to a job. Keep no paths between reads."""
     if m.get('cgroup') != 'v2':
-        return None
-    best, seen, todo = None, 0, [('', 0)]
+        return None, False
+    best, source, seen, todo = None, None, 0, [('', 0)]
     while todo and seen < CAP_WALK_DIRS:
         rel, depth = todo.pop()
         seen += 1
-        if rel:
-            limits = []
-            for name in ('memory.high', 'memory.max'):
-                text = rd._read_text(host, rd.CGROUP + rel + '/' + name).get('text', '').strip()
-                if text.isdigit():
-                    limits.append(int(text))
-            cur = rd._read_text(host, rd.CGROUP + rel + '/memory.current').get('text', '').strip() if limits else ''
-            if limits and cur.isdigit() and int(cur) * 100 >= min(limits) * CAP_AT_LIMIT_PERCENT:
-                psi = rd._psi_of(rd._read_text(host, rd.CGROUP + rel + '/memory.pressure'))
-                if isinstance(psi, dict) and (best is None or psi['someAvg10Pct'] > best['someAvg10Pct']):
-                    best = psi
+        if rel and _at_limit(host, rel):
+            psi = rd._psi_of(rd._read_text(host, rd.CGROUP + rel + '/memory.pressure'))
+            if isinstance(psi, dict) and (best is None or psi['someAvg10Pct'] > best['someAvg10Pct']):
+                best, source = psi, rel
         if depth >= CAP_WALK_DEPTH:
             continue
         try:
@@ -233,7 +238,9 @@ def cap_psi(host, m):
                 todo.extend((rel + '/' + e.name, depth + 1) for e in it if e.is_dir(follow_symlinks=False))
         except OSError:
             continue
-    return best
+    if not source or not _at_limit(host, source):   # gone or no longer capped by the end of the walk
+        return None, False
+    return best, source.startswith(job_box + '/') and _at_limit(host, job_box) is False
 
 
 def cg(path):
@@ -2508,16 +2515,25 @@ def read_machine(rule, where, carry, now):
     # read by the shared reader: missing or broken is "unreadable".
     box_psi = {'job': rd.read_box_psi(host, m, cg(heavy_box)) if full and mine and own_jobs else None,
                'agent': rd.read_box_psi(host, m, cg(agent_box)) if full and agent_box and agents else None}
-    readings = {'v': CACHE_VERSION, 'key': where['key'], 'atMs': int(now.timestamp() * 1000),
+    cap, in_job = cap_psi(host, m, cg(heavy_box)) if full else (None, False)
+    at_ms = int(now.timestamp() * 1000)
+    readings = {'v': CACHE_VERSION, 'key': where['key'], 'atMs': at_ms, 'jobCapAtMs': at_ms if in_job else None,
                 'tier': tier,
                 'facts': {'totalMb': m['totalMb'], 'availableMb': m['availableMb'], 'cpuCores': m['cpuCores'],
                           'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
-                          'capPsi': cap_psi(host, m) if full else None, 'pieces': pieces},
+                          'capPsi': cap, 'pieces': pieces},
                 'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
                 'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
                 'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
-    readings['pressure'] = {g: cr.level(rule, dict(readings['facts'], boxPsi=box_psi[g]),
-                                        (carry or {}).get(g), readings['atMs'])[1] for g in ('agent', 'job')}
+    readings['pressure'] = {}
+    for group in ('agent', 'job'):
+        previous = (carry or {}).get(group)
+        level, state, _, signal = cr.level_with_signal(rule, group_facts(readings, group), previous, at_ms)
+        readings['pressure'][group] = state
+        old = previous and previous.get('level')
+        if old in ('ok', 'elevated', 'severe') and old != level and where.get('stateDir') and writable_state_home():
+            record_sample(os.path.join(where['stateDir'], 'pressure.jsonl'),
+                          {'atMs': at_ms, 'group': group, 'from': old, 'to': level, 'signal': signal}, make_state=True)
     if write_history:
         box_mb = scope_demand(host, agent_box) if agent_box else None
         record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
@@ -2657,12 +2673,18 @@ def own_piece(readings, group, job):
     return next((p for p in readings['facts']['pieces'] if isinstance(p, dict) and p.get('scope') == job), None)
 
 
+def group_facts(readings, group):
+    """The pressure state and each admission must see the same slice and attribution."""
+    return dict(readings['facts'], boxPsi=readings['boxPsi'][group],
+                boxCapAtMs=readings.get('jobCapAtMs') if group == 'job' else None)
+
+
 def facts_for(readings, group, cwds, job=None):
     """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out, and its
     own heavy job for a job-group ask: own_piece)."""
     res = [{'mb': r['mb'], 'useMb': r['useMb'], 'owedMb': r['owedMb']}
            for r in readings['reservations'] if not own(r, cwds)]
-    facts = dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
+    facts = dict(group_facts(readings, group), reservations=res)
     if own_piece(readings, group, job) is not None:
         facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
     return facts

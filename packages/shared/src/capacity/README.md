@@ -108,7 +108,16 @@ falls at 13 MB/s with PSI under 1 % (12-22); PSI sees real swap traffic as stall
 `memory.high` or `memory.max` (the kit reads it; T3's reader does not yet). Such a cgroup stalls only itself, but
 its stalls show in the machine's PSI. For the `elevated` and `calm` tests the machine PSI counts less that cgroup's
 (`max(0, psi - capPsi)`, some and full apart); the `severe` line keeps the raw machine PSI. A missing or broken
-`capPsi` takes nothing off. `calm` needs no stall, available memory at
+`capPsi` takes nothing off.
+
+**A capped job inside a slice with room (#2850).** The kit sets `boxCapAtMs` for jobs only when the
+capped cgroup is strictly below their slice and the slice is below 90% of both its own limits. Unlimited
+limits count as room. Both limits must be readable. When that timestamp matches the sample, machine PSI
+is readable and available memory meets the elevated threshold, subtract the same stall from slice PSI
+for all three tests. Machine severe still uses the full reading. An expired sample, a vanished child or
+a cap elsewhere gives no slice discount.
+
+`calm` needs no stall, available memory at
 `availableAtLeastMarginPercent` of the margin and swap that is not filling. A read with no swap trend yet (the
 first after a start) may start the calm wait but never ends it: the step down waits for a read that sees the
 trend. PSI is the worst of the machine's (`psi`) and the box's the piece
@@ -167,6 +176,7 @@ numbers. A rule without it has no brake.
 | `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                                  | `"unreadable"`: elevated + wider margin        |
 | `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none             | `"unreadable"`: elevated                       |
 | `boxPsi`                             | the same for the box (cgroup, slice) the asked piece goes into; absent or `null`: no box             | `"unreadable"`: elevated                       |
+| `boxCapAtMs`                         | time of the sample that verified the capped descendant and slice room, in ms                         | absent or mismatched: use raw slice PSI        |
 | `osLevel`                            | `ok`, `elevated`, `severe`; `null`: none                                                             | anything else: elevated                        |
 
 ## Readings (where the facts come from)
