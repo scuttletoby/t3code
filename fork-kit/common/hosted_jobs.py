@@ -21,7 +21,7 @@ file, a time in it that cannot be read or is ahead of the clock: everything is r
 wrong count). Only finished runs are kept as final; an unfinished one is read again each count, also when it was
 created before the hour (a long run). Any failed read raises CountError: never a partial count, which would read low
 and open the cap. What was read before the failure is kept, so the next count is cheaper. A failed write only costs
-the cache. A count that read nothing new writes nothing (its time is not moved: a later count reads again). Callers
+the cache. A complete refresh renews the count even for an unchanged or empty run list. Callers
 fail closed on CountError but keep their longest-hold escape, so a count that keeps failing
 cannot hold work for good either.
 """
@@ -192,6 +192,8 @@ def count(get, repo, now, cache_path, page=100, ttl=None, save=True):
             starts = hosted_starts(jobs)
         except CountError as e:
             failed = failed or e
+            if rid in old:   # keep tracking a long run even after it falls out of the list during an outage
+                runs[rid] = dict(old[rid], done=False)
             continue
         finished = all(isinstance(j, dict) and j.get('status') == 'completed' for j in jobs)
         if done is None:    # not in the list: finished when every job is (GitHub lists them all with filter=all)
@@ -207,7 +209,7 @@ def count(get, repo, now, cache_path, page=100, ttl=None, save=True):
         new.update(ten=ten, hour=hour)
     else:
         new['at'] = st.get('at') or _iso(now)     # no count: the next call counts again (no ten/hour kept)
-    if save and runs != old:    # a pass that read nothing new writes nothing (its count is answered again next time)
+    if save and new != st and (failed is None or runs != old):
         _save(cache_path, new)
     if failed is not None:
         raise failed

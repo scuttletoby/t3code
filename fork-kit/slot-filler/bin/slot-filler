@@ -1352,6 +1352,9 @@ def load_config(path):
             k in KINDS and isinstance(v, str) and v.strip() == v and v for k, v in roles.items())):
         raise ConfigError(f'config {path}: "roleProfiles" must map item kinds ({", ".join(KINDS)}) to the name of an '
                           'MCP profile from T3\'s Settings (each child of that kind starts with it: narrowMcpProfile)')
+    apps = c.get('hostedJobsGhAs', [])
+    if not isinstance(apps, list) or not all(isinstance(r, str) and ITEM_REPO_RE.fullmatch(r) for r in apps):
+        raise ConfigError(f'config {path}: "hostedJobsGhAs" must list repositories as owner/name')
     rc = c.get('runCap')
     if rc is not None and not (isinstance(rc, dict) and all(
             k in RUN_CAP_GONE or k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k]
@@ -4964,8 +4967,14 @@ class Filler:
         started/), else passes 15 s apart would each get the full room. save=False (status): the cache is only read."""
         if repo not in self.run_rooms:
             now, cap = self.w.now(), self.run_cap()
+            # Only these two Actions GETs use an installed App, never PR operations or writes. A failed
+            # App read is a failed count: do not switch identities or spend the user's budget on retries.
+            read = self.w.gh
+            if any(same_repo(repo, r) for r in self.cfg.get('hostedJobsGhAs', [])):
+                app = {'gh': ['/usr/local/bin/gh-as', '--repo', repo, 'gh']}
+                read = lambda args: gh_json(app, args)
             try:
-                recent, hour = hosted_jobs.count(lambda path: self.w.gh(['api', path]), repo, now,
+                recent, hour = hosted_jobs.count(lambda path: read(['api', path]), repo, now,
                                                  os.path.join(self.state, hosted_jobs.cache_name(repo)), save=save)
             except hosted_jobs.CountError as e:     # GitHub down, or a repo gh cannot read: writers wait (fail closed)
                 self.run_rooms[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'

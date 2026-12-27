@@ -679,6 +679,32 @@ class Caps(Base):
                 self.assertEqual(len(counts), 1)          # one count a pass, only once a writer is ready
                 self.assertTrue(counts[0][1].startswith('repos/example/app/actions/runs?'))
 
+    def test_an_app_counts_only_its_repositories_and_never_falls_back_to_the_users_budget(self):
+        self.cfg['hostedJobsGhAs'] = ['Example/App']
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 1}
+        cfg = sf.load_config(self.write('cfg.json', json.dumps(self.cfg)))
+        app_world = FakeWorld()
+        app_world.runs = self.w.runs = [sf.iso(NOW)]
+        calls = []
+
+        def app(argv, **kwargs):
+            calls.append(argv)
+            if len(calls) == 2:    # interrupted between the list and the jobs
+                return subprocess.CompletedProcess(argv, 1, '', 'HTTP 403')
+            result = app_world.gh(argv[4:])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(result), '')
+
+        with patch.object(sf.subprocess, 'run', side_effect=app):
+            self.assertIn('HTTP 403', sf.Filler(cfg, self.w).run_room('example/app'))
+            self.assertEqual(sf.Filler(cfg, self.w).run_room('example/app')[:3], [0, 1, 1])
+            self.assertEqual(self.w.gh_calls, [])
+            self.assertEqual(len(calls), 4)
+            for cmd in calls:
+                self.assertEqual(cmd[:5], ['/usr/local/bin/gh-as', '--repo', 'example/app', 'gh', 'api'])
+                self.assertTrue(cmd[5].startswith('repos/example/app/actions/runs'))
+            self.assertEqual(sf.Filler(cfg, self.w).run_room('other/repo')[:3], [0, 1, 1])
+            self.assertEqual(len(self.w.gh_calls), 2)
+
     def test_a_10_minute_cap_above_30_holds_writer_starts(self):
         # 30 is GitHub's page size when per_page is not a number: the cap needs the full page of 100 (#1858)
         self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 40}
@@ -3060,6 +3086,7 @@ class BrokenQueueFiles(Base):
                     {'parents': [dict(lib, ciCheck=' ')]},
                     {'parents': [lib, dict(lib, id='thread-lib2', ciCheck='build')]},         # one repo, two names
                     {'parents': [dict(lib, repo='Example/App')]},                      # not the config's own name
+                    {'hostedJobsGhAs': 'example/app'}, {'hostedJobsGhAs': ['*']},
                     {'runCap': 5}, {'runCap': {'maxHostedJobsPerHour': 0}},
                     {'runCap': {'maxHostedJobsPer10Minutes': 5001}}, {'runCap': {'hostedJobsPerWriter': 501}},
                     {'runCap': {'maxHostedJobsPerHour': '40'}}, {'runCap': {'perHour': 40}},

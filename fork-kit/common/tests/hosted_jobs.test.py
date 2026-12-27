@@ -93,11 +93,30 @@ class Count(unittest.TestCase):
         self.gh.runs[1] = (dict(self.gh.runs[1][0], run_attempt=2), [job(4), job(0, attempt=2)])  # re-run: read again
         self.assertEqual(self.count(now=later), (4, 4))
 
+    def test_complete_even_empty_counts_renew_once_but_failures_never_renew(self):
+        def at(seconds):
+            return self.count(now=NOW + datetime.timedelta(seconds=seconds), ttl=120)
+        self.assertEqual(at(0), (0, 0))
+        self.assertEqual(at(119), (0, 0))
+        self.assertEqual(at(120), (0, 0))
+        self.gh.fail = {'list'}
+        self.assertEqual(at(239), (0, 0))
+        self.assertEqual(len(self.gh.calls), 2)
+        for t in (240, 241):
+            with self.assertRaises(hosted_jobs.CountError):
+                at(t)
+
     def test_a_long_run_created_before_the_hour_is_read_until_it_finishes(self):
         self.gh.add(1, 50, [job(30, status='in_progress', conclusion=None)], status='in_progress', conclusion=None)
         self.assertEqual(self.count(), (0, 1))
         self.gh.runs[1][1].append(job(-15, status='in_progress', conclusion=None))
-        self.assertEqual(self.count(now=NOW + datetime.timedelta(minutes=20)), (1, 2))   # not listed any more
+        later = NOW + datetime.timedelta(minutes=20)   # not listed any more
+        self.gh.add(2, 1, [job(0)])   # a partial refresh writes the new run while the old one fails
+        self.gh.fail = {1}
+        with self.assertRaises(hosted_jobs.CountError):
+            self.count(now=later)
+        self.gh.fail.clear()
+        self.assertEqual(self.count(now=later, ttl=120), (1, 3))
 
     def test_a_failed_read_is_no_count_and_keeps_what_was_read(self):
         self.gh.add(1, 5, [job(4)])
