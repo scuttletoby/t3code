@@ -703,6 +703,71 @@ class Recording(Base):
                           'end': 'stopped'})
         self.assertEqual(len(self.m.read_history(self.state)[0]), 1)
 
+    def test_limit_uses_successful_peaks_from_before_this_start_and_separates_checkouts(self):
+        def run(checkout, need, status=0):
+            with mock.patch.object(self.m, 'checkout_id', return_value=checkout):
+                m = self.measurer()
+                self.assertEqual(m.plan_limit(), [])
+                self.scope(need, need + 600, need + 600)
+                m.sample()
+                m.status = status
+                m.record()
+                return self.m.read_history(self.state)[0][-1]['softLimit']
+
+        for _ in range(5):   # old need can include dropped file cache
+            self.m.append(self.state, rec('node-tests', 90, 9000, need=9000))
+        for status in (None, 9, 256):
+            self.assertIsNone(run('tree', 3000, status)['limitMb'])
+        for i in range(5):
+            first = run(str(i), 500 + i)
+            self.assertEqual((first['group'], first['runs'], first['limitMb']), ('first', i, None))
+        self.assertEqual(run('tree', 690), {'mode': 'shadow', 'checkout': 'tree', 'group': 'first', 'runs': 5,
+                                           'limitMb': 654, 'over': True, 'overMb': 36})
+        for i in range(20):
+            self.assertEqual(run('tree', 100 if i else 900)['runs'], i)
+        repeat = run('tree', 250)
+        self.assertEqual((repeat['group'], repeat['limitMb'], repeat['over'], repeat['overMb']),
+                         ('repeat', 250, False, 0))
+
+    def test_each_stalled_scope_lifts_its_own_limit_and_retries_a_failed_lift(self):
+        for _ in range(5):
+            self.m.append(self.state, dict(rec('node-tests', 200, 200, need=200), softLimit={'group': 'untracked'}))
+        a, b, shadow = self.measurer(), self.measurer(), self.measurer()
+        b.scope = 'heavy-job-2.scope'
+        with mock.patch.object(self.m, 'checkout_id', return_value=None):
+            for m in (a, b):
+                self.assertEqual(m.plan_limit('/bin/systemctl'), ['-p', f'MemoryHigh={350 * MB}'])
+            self.assertEqual(shadow.plan_limit(), [])
+        folder = self.scope(200, 350, 350)
+        shutil.copytree(folder, b.box.folder(b.scope))
+
+        def pressure(m, high, full):
+            for name, line in [('events', f'high {high}'), ('pressure', f'full avg10=0.00 total={full}')]:
+                with open(os.path.join(m.box.folder(m.scope), 'memory.' + name), 'w') as f:
+                    f.write(line + '\n')
+
+        with mock.patch.object(subprocess, 'run', side_effect=[OSError('busy'), None, None]) as ctl:
+            pressure(a, 0, 90000)   # unrelated pressure
+            pressure(b, 5, 1000)    # a high event alone
+            a.sample()
+            b.sample()
+            ctl.assert_not_called()
+            for m in (a, b, shadow):
+                pressure(m, 10, 61000)
+                m.sample()
+            self.assertEqual(ctl.call_count, 2)
+            for m in (a, b, shadow):
+                m.sample()
+                m.sample()
+                m.record()
+            self.assertEqual([c.args[0] for c in ctl.call_args_list],
+                             [['/bin/systemctl', '--user', 'set-property', '--runtime', scope, 'MemoryHigh=infinity']
+                              for scope in (a.scope, b.scope, a.scope)])
+        events = [r['softLimit'] for r in self.m.read_history(self.state)[0][-3:]]
+        self.assertEqual(events[0]['liftFailures'], 1)
+        self.assertEqual([e.get('liftReason') for e in events], ['stall', 'stall', None])
+        self.assertTrue(all('liftedAtS' in e for e in events[:2]))
+
     def test_the_names_in_a_row_are_never_a_path_or_an_address(self):
         hist, top = self.m.hist, os.path.join(self.dir, 'checkout')
         git = os.path.join(top, '.git')
@@ -727,6 +792,8 @@ class Recording(Base):
         with open(os.path.join(tree, '.git'), 'w') as f:
             f.write(f'gitdir: {git}/worktrees/tree\n')
         self.assertEqual(hist.repository(os.path.join(tree, 'src')), ('project', 'd' * 40))
+        self.assertNotEqual(self.m.checkout_id(top), self.m.checkout_id(tree))
+        self.assertEqual(self.m.checkout_id(tree), self.m.checkout_id(os.path.join(tree, 'src')))
         put('.git/config', '[remote "origin"]\n\turl = https://token@host.example\n')
         self.assertIsNone(hist.repository(top)[0])
 

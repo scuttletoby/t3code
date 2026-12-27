@@ -238,6 +238,7 @@ SETTINGS = {
     'swapFreeMinMb': (int, 1024, _at_least(0)),             # 0: no swap check; skipped on a machine without swap
     'pressureFull10': ((int, float), 5, _at_least(0, 100)),
     'pressureSome60': ((int, float), 10, _at_least(0, 100)),
+    'softLimit': (str, 'shadow', lambda v: None if v in ('shadow', 'real') else 'expected shadow or real'),
     'tinyPass': (str, 'off', lambda v: None if v in ('off', 'log', 'on') else 'expected off, log or on'),
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
     'passLimitJobs': (int, 10, _at_least(0)),               # #2742: or once this many later jobs passed it

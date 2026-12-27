@@ -648,6 +648,27 @@ since the record is written before the scope stop), so fast failures can be told
 `HEAVY_KEEP=1` record nothing. A failed write is one `heavy:` line on stderr, never a failed job. The fields that
 name and explain the job are in [The log files](#the-log-files).
 
+**Job soft limits (#2850).** `heavy.queue.softLimit` defaults to `"shadow"`. Each measured job writes
+`softLimit` in its normal row with the mode, group, number of earlier qualifying runs, `limitMb`, `over` and
+`overMb`. Compare the scope's own `needMb` with that limit. A tie is zero over. Unknowns are null. A job that
+ends before a single sample logs the unknown result on stderr and adds no unusable row to the history.
+
+The limit is the nearest-rank 95th percentile of the same kind and group in the recent measured history plus
+150 MB for file cache. Five successful exits with a measured need are required. The first success of each
+kind in a Git checkout trains the first-run group across checkouts. Later starts there use the repeat group.
+A hash of the Git directory path, device and inode identifies a checkout without logging the path. Outside
+Git there is a separate untracked group. Missing or rotated-out evidence of a prior success means first run
+again. Old rows lack a checkout group and may count evicted cache in need. They do not train these limits.
+
+Only `"real"` passes `MemoryHigh` when systemd creates the command's own transient scope. The delegated
+service without a user manager stays in shadow. Each active limiter checks its own scope every second.
+After a high event and 50 ms of cumulative full memory stall it lifts the limit for the rest of the run.
+Unreadable counters after two seconds also lift it. A failed runtime change gets a one-second timeout and
+another try at the next sample. The log includes high events, stall time, lift reason, time and failed attempts
+where applicable. A reload retains the unit property. Changing kits or settings leaves running scopes with
+their original monitor until exit. The guard still cleans up if heavy dies. No hard limit, signal, freeze or
+change to job reservations is part of this trial. **Agents and containers outside the scope are not limited.**
+
 **What the need can miss** (the margin is the only cover for these):
 
 - growth after the last look: the scope's files fail with `ENODEV` as soon as its last process ends, so up to one
@@ -1479,6 +1500,12 @@ The setting is read at every check, so the way back is `reserve` (or `shadow`): 
 the kit's answer (`agentGrowth` in `heavy facts`) within about a minute, and never starts what the kit refuses. The
 slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
 
+- **Zero shared growth.** `heavy.capacity.zeroAgentGrowth` defaults to false. Literal `true` replaces the measured
+  curve with `[{"agents":1,"mb":0}]`, even with no history. Only `mode: "real"` decides by it. Shadow compares
+  it and reserve ignores it. The job limit and this setting are independent. Unread agents still owe their
+  start cost. The margin, job debts and pressure brake stay. Update the server reader before opting in, since
+  older servers reject a zero point and fall back to per-agent growth. Remove the new keys before rolling
+  back to a kit that does not know them.
 - **Giving back (mode `real`, #2850).** A running job no longer holds its whole charge for its whole life, only what it
   can still grow at its age (the rule's `owesMb`, packages/shared/src/capacity/README.md), in the capacity check and
   in the queue's own figures alike. Only runs in `measured.jsonl` that exited 0 count. The rule uses the job's step

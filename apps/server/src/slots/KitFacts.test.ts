@@ -125,6 +125,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         const read: Array<unknown> = [];
         for (const growth of [
           `{"mode":"real","byAgents":${points}}`,
+          `{"mode":"real","byAgents":[{"agents":1,"mb":0}]}`,
           `{"mode":"shadow","byAgents":${points}}`,
           `{"mode":"real","byAgents":null}`,
           `{"mode":"real","byAgents":[{"agents":6,"mb":2100},{"agents":11,"mb":2000}]}`,
@@ -145,6 +146,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             { agents: 6, mb: 2100 },
             { agents: 11, mb: 3400 },
           ],
+          [{ agents: 1, mb: 0 }],
           ...Array.from({ length: 5 }, () => undefined),
         ]);
       }),

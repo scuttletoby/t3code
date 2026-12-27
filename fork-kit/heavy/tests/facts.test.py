@@ -2958,9 +2958,9 @@ class AgentCosts(Case):
             f.writelines(json.dumps(r) + '\n' for r in self.growth_log(25, lambda i: 900 if i % 100 == 50 else 0))
         return state
 
-    def ask_mode(self, mode, job=1, mb=1600, after_s=0):
+    def ask_mode(self, mode, job=1, mb=1600, after_s=0, **extra):
         """One waiting job's start check (its heavy names it) in that mode: (exit code, owedMb, agentGrowth)."""
-        self.machine_file({'version': 1, 'heavy': {'capacity': {} if mode is None else {'mode': mode}}})
+        self.machine_file({'version': 1, 'heavy': {'capacity': {} if mode is None else {'mode': mode, **extra}}})
         code, d = self.facts('--kind', 'test', '--mb', str(mb), now=NOW + datetime.timedelta(seconds=after_s),
                              env={hf.FOR_ENV: f'job:{job}-1'})
         return code, d['memory']['owedMb'], d['agentGrowth']
@@ -2991,6 +2991,15 @@ class AgentCosts(Case):
         self.assertEqual(self.ask_mode('real')[:2], (0, 1268))
         self.assertEqual(self.shadow_log('mode', 'event', 'chargeMb', 'availableMb', 'marginMb', 'severeMb'),
                          [('shadow', 'start', 1600, 9128, 1572, 786)], 'one job, one start')
+        os.unlink(kept)
+        os.unlink(log)
+        # With no usable history a deliberate zero must not fall back to per-agent growth. Keep the
+        # running job's 368 MB and the 1572 MB margin. A typo or a return to reserve cannot opt in.
+        code, owed, growth = self.ask_mode('real', job=2, mb=7200, zeroAgentGrowth=True)
+        self.assertEqual((code, owed, growth['mb'], growth['byAgents']), (75, 368, 0, [{'agents': 1, 'mb': 0}]))
+        self.assertEqual(self.ask_mode('real', job=2, mb=7100, zeroAgentGrowth=True)[:2], (0, 368))
+        self.assertEqual(self.ask_mode('real', zeroAgentGrowth='true')[1], 6112)
+        self.assertEqual(self.ask_mode('reserve', zeroAgentGrowth=True)[1], 6112)
 
     def test_mode_real_charges_a_running_job_only_what_it_can_still_grow(self):
         """#2850: a build charged 4992 that uses 1000; its kind has 5 runs that peaked at 2000 MB by 300 s."""

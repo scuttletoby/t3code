@@ -39,7 +39,7 @@ HEAVY_CAPACITY_KIND (the kind, or empty) and HEAVY_CAPACITY_FRONT=1; a check tha
 The kinds file is the project's: its own file, or the "capacity" object of a larger project config. Standard
 library only.
 """
-import datetime, json, math, os, pwd, re, sys, time
+import datetime, hashlib, json, math, os, pwd, re, subprocess, sys, time
 
 _LIB = os.path.dirname(os.path.realpath(__file__))
 sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
@@ -376,6 +376,88 @@ def _cpu_seconds(cg):
     return 0.0
 
 
+def soft_limit(peaks):
+    """Nearest-rank p95 of successful needs, plus room for file cache (#2850)."""
+    return sorted(peaks)[(95 * len(peaks) - 1) // 100] + 150 if len(peaks) >= 5 else None
+
+
+def checkout_id(folder):
+    """A linked worktree has its own git directory. Don't log the path or change keys on every commit."""
+    git = hist._git_dir(folder)
+    if git is None:
+        return None
+    st = os.stat(git)
+    return hashlib.blake2s(os.fsencode(git) + f'/{st.st_dev}/{st.st_ino}'.encode(), digest_size=12).hexdigest()
+
+
+class SoftLimit:
+    """One scope, from the start until a stall or exit. No queue or admission changes."""
+
+    def __init__(self, records, kind, checkout, systemctl=None):
+        # Only rows with this trial's checkout classification have the new need measurement. Old needMb
+        # can include evicted cache. Never substitute the kernel's cache-inclusive peak.
+        good = [r for r in records if r['kind'] == kind and r['end'] == 'exited' and r.get('code') == 0
+                and not r.get('gaveWay') and r.get('needMb') and isinstance(r.get('softLimit'), dict)
+                and r['softLimit'].get('group') in ('untracked', 'first', 'repeat')]
+        group = 'untracked'
+        if checkout is not None:
+            group = 'repeat' if any(r['softLimit'].get('checkout') == checkout for r in good) else 'first'
+        peaks = [r['needMb'] for r in good if r['softLimit'].get('group') == group]
+        self.limit = soft_limit(peaks)
+        self.row = {'mode': 'real' if systemctl else 'shadow', 'group': group, 'runs': len(peaks),
+                    'limitMb': self.limit}
+        if checkout is not None:
+            self.row['checkout'] = checkout
+        self.systemctl = systemctl if self.limit else None
+        self.lifting = False
+        self.failures = 0
+
+    def properties(self):
+        return ['-p', f'MemoryHigh={self.limit * MB}'] if self.systemctl else []
+
+    def result(self, need):
+        over = need - self.limit if need is not None and self.limit is not None else None
+        return dict(self.row, over=over > 0 if over is not None else None,
+                    overMb=max(0, over) if over is not None else None)
+
+    def check(self, cg, scope, elapsed, out):
+        # Both counters start at zero on our new scope. Local high events distinguish our throttle
+        # from a busy machine. Cumulative full stall catches a slow grind as well as a sudden stop.
+        if self.systemctl is None:
+            return
+        if not self.lifting:
+            try:
+                with open(os.path.join(cg, 'memory.events'), encoding='ascii') as f:
+                    high = int(dict(line.split() for line in f)['high'])
+                if not high:
+                    return
+                self.row['highEvents'] = high
+                with open(os.path.join(cg, 'memory.pressure'), encoding='ascii') as f:
+                    full = next(line for line in f if line.startswith('full '))
+                stall = int(full.partition('total=')[2])
+                self.row['stallMs'] = stall // 1000
+                if stall < 50000:
+                    return
+                self.row['liftReason'] = 'stall'
+            except (OSError, KeyError, ValueError, StopIteration, TypeError):
+                if elapsed < 2:    # the scope may still be starting
+                    return
+                self.row['liftReason'] = 'unreadable'
+            self.lifting = True
+        try:
+            subprocess.run([self.systemctl, '--user', 'set-property', '--runtime', scope, 'MemoryHigh=infinity'],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=1, check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            if not self.failures:
+                out(f'{scope}: could not lift MemoryHigh ({e}), retrying')
+            self.failures += 1
+            self.row['liftFailures'] = self.failures
+            return
+        self.systemctl = None
+        self.row['liftedAtS'] = round(elapsed, 2)
+        out(f'{scope}: lifted MemoryHigh after {elapsed:.1f}s ({self.row["liftReason"]})')
+
+
 class Measurer:
     """Looks at a job's scope while it runs and appends one record when it ends. It has the queue's Sampler
     interface (interval, sample, record, record_soon; heavy sets `status` to the command's wait status before it
@@ -395,6 +477,13 @@ class Measurer:
         self.outside = self.most = self.last = 0
         self.highs = []                 # [(seconds, MB)]: the new highs from PEAK_SHARE of the highest one on
         self.cpu_s, self.over = 0.0, False
+        self.soft = None
+
+    def plan_limit(self, systemctl=None):
+        records, _ = read_history(self.folder)
+        self.soft = SoftLimit(records or [], self.kind, checkout_id('.'), systemctl)
+        self.start = self.monotonic()     # reading the history was not part of this run
+        return self.soft.properties()
 
     @property
     def interval(self):
@@ -407,6 +496,8 @@ class Measurer:
             self.inner.sample()
         self.tries += 1
         self._look()
+        if not self.over and self.soft and self.soft.systemctl:
+            self.soft.check(self.box.folder(self.scope), self.scope, self.monotonic() - self.start, self.out)
 
     def ended(self, cpu_s=None, gave_way=False):
         """The command ended or is about to be stopped: a later look sees leftovers, not the job's use at its end.
@@ -505,7 +596,12 @@ class Measurer:
                'seconds': round(self.monotonic() - self.start, 1), 'code': code,
                'usedMb': mb(self.used), 'peakMb': mb(self.peak), 'needMb': mb(self.need)}
         if rec['usedMb'] is None and rec['peakMb'] is None:
-            return                      # the scope was never seen (a very short job): nothing to learn
+            # Even one row without figures counts as corrupt to older kits. Leave unknowns out of history.
+            if self.soft:
+                self.out(f'{self.scope}: no sample for {self.kind}, softLimit={json.dumps(self.soft.result(None))}')
+            return
+        if self.soft:
+            rec['softLimit'] = self.soft.result(rec['needMb'])
         more = dict(self.row, cpuS=round(self.cpu_s, 2) or None, endMb=mb(self.last),
                     peakAtS=self.highs[0][0] if self.highs else None)
         if self.outside:                # labelled containers were seen; no field: none seen, never a proof of none
