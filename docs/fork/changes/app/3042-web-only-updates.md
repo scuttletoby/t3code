@@ -2,4 +2,4 @@
 - Why: A change to the web app alone should not stop running agents for a server restart ([#3042](https://github.com/scuttletoby/t3code/issues/3042)).
 - Setting: none (the link is the switch)
 - Default: off (no link)
-- PR: #PRB
+- PR: [#3067](https://github.com/scuttletoby/t3code/pull/3067), [#3065](https://github.com/scuttletoby/t3code/pull/3065)
