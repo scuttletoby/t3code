@@ -39,7 +39,7 @@ A machine file that cannot be read names no outDir, so that failure alerts at ev
 import errno, json, os, re, subprocess, tempfile, time
 
 from . import compare as comparing, engine, report as reporting
-from .facts import Facts, Unreadable
+from .facts import Facts, Unreadable, run_command
 from .rules import DAY
 
 SYSTEMCTL = '/usr/bin/systemctl'
@@ -67,7 +67,7 @@ NEW_ONLY = comparing.NEW_ONLY           # exit code 3
 KIT, EVENT = 'cleaner', 'daily-failed'  # the alert channel's FORK_KIT_ALERT_KIT and FORK_KIT_ALERT_EVENT
 
 
-def channel_alert(text, run=subprocess.run):
+def channel_alert(text, run=run_command):
     """Send `text` through the machine file's alert channel: (sent, why). Never raises."""
     try:
         import alert as channel                 # fork-kit/common/alert.py, installed beside the kit
@@ -189,7 +189,7 @@ def _ask(run, systemctl, scope, *question):
     return answer
 
 
-def unit_state(unit, run=subprocess.run, systemctl=SYSTEMCTL):
+def unit_state(unit, run=run_command, systemctl=SYSTEMCTL):
     """{scope: (is-enabled, is-active, service it starts, that service's is-active)} for each scope that knows the
     timer; {} when neither does. Raises Unreadable when systemd does not answer."""
     states = {}
@@ -203,7 +203,7 @@ def unit_state(unit, run=subprocess.run, systemctl=SYSTEMCTL):
     return states
 
 
-def old_timers_on(cfg, run=subprocess.run, systemctl=SYSTEMCTL):
+def old_timers_on(cfg, run=run_command, systemctl=SYSTEMCTL):
     """The old timers that are on, or that no scope knows, as 'unit (why)'. Raises Unreadable."""
     on = []
     for unit in cfg.old_timers:
@@ -305,7 +305,7 @@ def write_status(cfg, status):
     write_json(cfg.daily_dir, STATUS_FILE, status)
 
 
-def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
+def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
           free=free_gb, hourly=False, memory=None, budget=None):
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
     "new only". `hourly` (the timer starts it every hour, the low-disk safety net): it runs whole only in run mode
@@ -415,16 +415,8 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
         return 1
     if checkpoints_only:
         say('fork-cleaner daily: checkpoint retention only')
-        code = engine.execute(cfg, facts(cfg), True, say=say, budget=budget, checkpoints_only=True)
-        if code or budget.left:
-            return code or 1
-        # A partial run must not stand in for the whole run in the gardener's status file.
-        try:
-            write_json(cfg.daily_dir, CHECKPOINT_FILE, {'day': today})
-        except OSError as ex:
-            say(f'fork-cleaner daily: could not record checkpoint retention ({ex.strerror})')
-            return 1
-        return 0
+        code = engine.execute(cfg, facts(cfg), True, say=say, budget=budget, checkpoints_only=True, day=today)
+        return code or int(bool(budget.left))
     if mode == 'compare' and cfg.old_timers:
         try:
             on = old_timers_on(cfg, run, systemctl)
@@ -434,7 +426,7 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
     codes, done = [], []
 
     lines = []
-    code = engine.execute(cfg, facts(cfg), mode == 'run', say=lines.append, budget=budget)
+    code = engine.execute(cfg, facts(cfg), mode == 'run', day=today, say=lines.append, budget=budget)
     codes.append(code)
     step = 'run' if mode == 'run' else 'plan'
     path = os.path.join(cfg.daily_dir, f'{step}-{today}.txt')

@@ -27,7 +27,7 @@ import errno, fcntl, hashlib, os, re, secrets, shutil, stat, struct, subprocess,
 
 from . import guard
 from .config import COMPRESS_NEVER_NAMES, matches
-from .facts import Unreadable, Untouched
+from .facts import Unreadable, Untouched, run_command, stop_group
 from .guard import CREDENTIAL_NAMES, LOCK_NAMES, Refusal
 
 RULE = 'compress-cold'
@@ -439,7 +439,7 @@ def estimate(items):
     if not data:
         return
     try:
-        done = subprocess.run([program, *LEVEL, '-c'], input=data, capture_output=True, timeout=120)
+        done = run_command([program, *LEVEL, '-c'], input=data, capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return
     if done.returncode != 0 or not done.stdout:
@@ -516,7 +516,7 @@ class _Step:
         self.what, self.seconds, self.late = what, seconds, False
         self.err = tempfile.TemporaryFile()
         try:
-            self.proc = subprocess.Popen([program, *args], stdin=stdin, stdout=stdout, stderr=self.err, close_fds=True)
+            self.proc = subprocess.Popen([program, *args], stdin=stdin, stdout=stdout, stderr=self.err, start_new_session=True)
         except OSError as ex:
             self.err.close()
             raise Untouched(f'{ZSTD}: {ex.strerror}: the original stays') from None
@@ -526,12 +526,12 @@ class _Step:
 
     def _stop(self):
         self.late = True
-        self.proc.kill()
+        stop_group(self.proc)
 
     def kill(self):
         """Stops it after an error of the caller's own."""
         self.timer.cancel()
-        self.proc.kill()
+        stop_group(self.proc)
         self.proc.wait()
         self.err.close()
 

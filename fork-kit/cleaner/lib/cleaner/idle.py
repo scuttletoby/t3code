@@ -28,7 +28,7 @@ import os, stat, subprocess
 
 from . import guard
 from .config import matches
-from .facts import Unreadable, git
+from .facts import Unreadable, git, run_command
 from .guard import Refusal
 
 RULE = 'idle'
@@ -98,7 +98,7 @@ def birth_time(path, st):
     if born:
         return born
     try:
-        done = subprocess.run([STAT, '-c', '%d %i %.9W', '--', path], capture_output=True, text=True,
+        done = run_command([STAT, '-c', '%d %i %.9W', '--', path], capture_output=True, text=True,
                               env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}, timeout=STAT_SECONDS,
                               stdin=subprocess.DEVNULL)
         dev, ino, born = done.stdout.split()

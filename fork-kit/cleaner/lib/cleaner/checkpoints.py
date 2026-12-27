@@ -14,8 +14,7 @@ indefinitely. This rule reads T3's SQLite databases read-only (`mode=ro`, matchi
 Ownership comes strictly from the database records, never from absence: a ref whose scope or thread is not in any local
 T3 database is always kept (another T3 home may own it). Unreadable or unrecognized databases fail closed (nothing
 deleted, exit 1). Ref deletion uses one atomic `git update-ref --no-deref -z --stdin` CAS transaction (`delete ref
-old-oid`), followed by a plain `git gc`: git's own `gc.pruneExpire` (2 weeks by default) still holds every unreachable
-object, so a deleted branch or dropped stash elsewhere in the repository stays recoverable.
+old-oid`). Leave packing and expiry to the repository's normal maintenance.
 """
 import base64, datetime, glob, hashlib, json, os, re, sqlite3, stat
 
@@ -457,34 +456,6 @@ def repo_answer(cfg, facts, repo):
     return None, tuple(prune), kept_reasons, why
 
 
-def _dir_bytes(folder):
-    total = 0
-    seen = set()
-    stack = [folder]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    key = (st.st_dev, st.st_ino)
-                    if stat.S_ISDIR(st.st_mode):
-                        if key not in seen:
-                            seen.add(key)
-                            stack.append(entry.path)
-                    else:
-                        if st.st_nlink <= 1 or key not in seen:
-                            if st.st_nlink > 1:
-                                seen.add(key)
-                            total += st.st_blocks * 512
-        except OSError:
-            continue
-    return total
-
-
 def plan_checkpoints(cfg, facts, plan, measure):
     from .rules import Item, Kept
 
@@ -517,22 +488,8 @@ def recheck(cfg, facts, item):
 
 
 def delete(item):
-    from .rules import human
-
     refs = getattr(item, 'refs', ())
     if not refs:
         return
-    dirs = _git_dirs(item.path)
-    common_dir = dirs[1] if dirs is not None else None
-    before = _dir_bytes(common_dir) if common_dir else 0
     payload = ''.join(f'delete {ref}\0{oid}\0' for ref, oid in refs)
     git(item.path, 'update-ref', '--no-deref', '-z', '--stdin', stdin=payload)
-    gc_note = ''
-    try:
-        git(item.path, 'gc', '--quiet')
-    except Unreadable as ex:
-        gc_note = f'; gc skipped: {ex}'
-    after = _dir_bytes(common_dir) if common_dir else before
-    freed = max(0, before - after)
-    item.size = freed
-    item.result = f'{item.label} ({human(freed)}, {item.rule}: {item.why}{gc_note})'

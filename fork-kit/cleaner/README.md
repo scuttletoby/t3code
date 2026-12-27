@@ -1132,8 +1132,9 @@ safety net**. A start runs whole only in `run` mode and only while the disk of `
 `lowFreeGB` free (50: twice `t3-capacity`'s disk floor), or to go on after a run of the same UTC day that stopped
 early (below). On a healthy disk in `run` mode, the first successful pass each UTC day runs just the
 `checkpoints` rule when `checkpoints.repos` is configured. This uses the same old-timer check, lock, log, database
-recheck, atomic ref transaction and Git maintenance as a full run. It leaves unfinished deletes from other rules
-and the whole-run status alone. It records the day in `last-checkpoints.json` in the daily output folder. A missing
+recheck and atomic ref transaction as a full run. It leaves unfinished deletes from other rules
+and the whole-run status alone. A complete, successful run (including a full `run` or `daily` in run mode) records the day
+in `last-checkpoints.json` in the daily output folder. A missing
 or unreadable marker, failure or interruption lets the next hourly start try again. Otherwise it exits without work.
 Checkpoint retention has no byte limit. Untracked files that Git does not ignore can remain in live snapshots
 even after they leave the working folder.
@@ -1304,10 +1305,11 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
 - **pack-backups, it runs again:** the newest stay, each packed one is an archive now, and an archive is never
   looked at again; `keep` counts the folders of each prefix only.
 - **checkpoints, it runs again / stops half-way / old or empty state:** pruned refs are gone so a second run is a
-  no-op. Deletion uses one atomic `git update-ref --no-deref -z --stdin` compare-and-swap transaction followed by a
-  plain `git gc`, so git's own `gc.pruneExpire` (2 weeks) still holds every unreachable object: the checkpoints' space
-  comes back at a later gc, and a deleted branch or dropped stash in the repository stays recoverable. Stopping
-  mid-run leaves either the old refs or the pruned refs intact. Missing or empty
+  no-op. Deletion uses one atomic `git update-ref --no-deref -z --stdin` compare-and-swap transaction.
+  The cleaner neither walks the object store for a before/after count nor starts garbage collection. It credits
+  no reclaimed object bytes. Normal Git maintenance can reclaim unreachable objects later, subject to the
+  repository's expiry settings. A stopped pass leaves no packs or gc.pid of its own. The next pass reads refs
+  again and leaves other processes' locks alone. Missing or empty
   T3 databases prune nothing (refs whose scope or thread is not in any local database are always kept); unreadable or
   corrupt databases fail closed (exit 1, nothing deleted). Live threads keep `ordinal/0`, every checkpoint of their
   active provider thread and its parent baseline, every checkpoint with no recorded provider thread, any unrecorded

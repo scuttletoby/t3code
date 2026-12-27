@@ -910,7 +910,8 @@ class Above(Case):
 
         def lstat(at, *args, **kwargs):
             folded = os.path.join(os.path.dirname(at), os.path.basename(at).lower())
-            if os.path.basename(at) == 'KEEP' and folded != at and os.path.lexists(folded):
+            # Only the fixture folds case. A lowercase keep outside it cannot protect its whole parent.
+            if at.startswith(self.dir + os.sep) and os.path.basename(at) == 'KEEP' and os.path.lexists(folded):
                 return real(folded, *args, **kwargs)
             return real(at, *args, **kwargs)
         cold, above, cfg = self.nested('folds', 'cold')
@@ -1011,7 +1012,7 @@ class Above(Case):
         self.mount_whole.clear()
         self.assertKept(self.plan(self.cold_cfg()), self.cold, 'could not read', '/ shows the folder /@ of its filesystem')
         self.mount_whole.add(('0:0', '/@'))
-        path = self.big('old.jsonl')
+        self.big('old.jsonl')
         code, lines = self.run_cleaner(self.cold_cfg())
         self.assertEqual((code, self.files()), (0, ['old.jsonl.zst']), lines)
 

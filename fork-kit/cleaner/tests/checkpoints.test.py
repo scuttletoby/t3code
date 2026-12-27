@@ -4,7 +4,7 @@ databases in a temporary folder. RedCheck breaks each safety guard and shows its
 
   python3 -I -B fork-kit/cleaner/tests/checkpoints.test.py
 """
-import datetime, json, os, sqlite3, sys, unittest
+import datetime, json, os, select, sqlite3, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -143,6 +143,19 @@ class Case(fx.Case):
 
 
 class Checkpoints(Case):
+    def test_command_timeout_stops_git_and_its_child(self):
+        # The child holds a pipe open. EOF proves it exited even if init has not reaped it yet.
+        fifo = self.path('child')
+        os.mkfifo(fifo)
+        script = self.file(self.path('fake-git'), '#!/bin/sh\nsleep 10 > child &\nwait\n')
+        os.chmod(script, 0o755)
+        with open(fifo, 'rb', buffering=0, opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as reader, \
+                mock.patch.object(self.c.facts, 'GIT', script), mock.patch.object(self.c.facts, 'COMMAND_SECONDS', 1):
+            with self.assertRaisesRegex(self.c.facts.Unreadable, 'gave no answer'):
+                self.c.facts.git(self.dir, 'status')
+            self.assertTrue(select.select([reader], [], [], 1)[0], 'git child still running')
+            self.assertEqual(reader.read(), b'')
+
     def test_no_repos_means_nothing_is_looked_at(self):
         self.write_ref(self.v2_ref('scope:unused', 1), days_ago=30)
         read = AssertionError('checkpoint state was read')
@@ -150,6 +163,11 @@ class Checkpoints(Case):
             plan = self.plan(self.cfg())
             self.assertEqual((plan.items, plan.kept), ([], []))
             self.assertEqual(self.run_cleaner(self.cfg())[0], 0)
+
+    def test_full_run_counts_for_hourly_retention(self):
+        cfg = self.cp_cfg()
+        self.assertEqual(self.run_cleaner(cfg)[0], 0)
+        self.assertEqual(self.c.daily.read_status(cfg, self.c.daily.CHECKPOINT_FILE), {'day': _iso(self.now)[:10]})
 
     def test_healthy_disk_retries_checkpoint_retention_then_waits_until_tomorrow(self):
         ref = self.v2_ref('scope', 1)
@@ -222,8 +240,10 @@ class Checkpoints(Case):
         plan = self.plan(cfg)
         item = self.assertDeletes(plan, self.repo, 'checkpoints')
         self.assertEqual(sorted(r for r, _ in item.refs), sorted(gone))
-        code, lines = self.run_cleaner(cfg)
+        with mock.patch.object(self.c.checkpoints, 'git', wraps=self.c.facts.git) as git:
+            code, lines = self.run_cleaner(cfg)
         self.assertEqual(code, 0, lines)
+        self.assertNotIn('gc', [call.args[1] for call in git.call_args_list])
         self.assertEqual(self.list_t3_refs(), sorted(stay))
 
         # Running again is a clean no-op.

@@ -21,6 +21,7 @@ code other than 0, or the plan could not read something: what was printed is sti
 import os, re, subprocess
 
 from . import engine
+from .facts import run_command
 
 TIMEOUT = 1800                  # seconds one old dry run may take
 NEW_ONLY = 3                    # the exit code when the compare is complete and something is new only
@@ -79,7 +80,7 @@ def unread(lines):
     return []
 
 
-def old_paths(source, run=subprocess.run):
+def old_paths(source, run=run_command):
     """(set of paths, problem or None) of one old tool's dry run."""
     try:
         done = run(list(source.command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -97,7 +98,7 @@ def old_paths(source, run=subprocess.run):
     return paths, None
 
 
-def compare(cfg, facts, say=print, run=subprocess.run, plan_lines=None):
+def compare(cfg, facts, say=print, run=run_command, plan_lines=None):
     """Prints the compare; returns the exit code (the module's text): 0, 1 incomplete, 2 the plan refused,
     3 new only. `plan_lines`: a plan's lines already made (daily.py), else it plans now."""
     plan_code = 0
