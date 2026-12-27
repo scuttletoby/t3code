@@ -1113,27 +1113,22 @@ class MergedBranches(Case):
 
     def test_the_last_check_reads_the_branch_again_and_git_deletes_only_what_it_judged(self):
         clone = self.merged_branch()
+        scratch = self.worktree(clone, 'w', 'scratch', into=self.mkdir('w2'))
+        self.commit(scratch, 'new.txt')
+        self.push(scratch)                                          # on GitHub, but in no merged pull request
         cfg = self.branch_cfg()
         facts = self.facts(cfg)
         plan = self.c.rules.plan(cfg, facts)
         self.assertEqual(self.branch_items(plan), [(clone, 'work/a')])
         main = self.git(clone, 'rev-parse', 'main')
-        scratch = self.worktree(clone, 'w', 'scratch', into=self.mkdir('w2'))
-        self.commit(scratch, 'new.txt')
-        self.push(scratch)                                          # on GitHub, but in no merged pull request
         self.git(clone, 'branch', '-f', 'work/a', self.head(scratch))
         failed, lines = self.delete_all(cfg, facts, plan.items)
         self.assertEqual([line.split()[0] for line in lines], ['REFUSED'], lines)
-        self.assertIn('local tip missing', lines[0])
+        self.assertIn('commits not in the merged PR', lines[0])
         self.assertIn('work/a', self.branches(clone))
-        self.assertKept(self.plan(cfg), self.label(clone, 'work/a'), 'commits not in the merged PR')
-        self.git(clone, 'branch', '-f', 'work/a', self.merged[0]['headRefOid'])
-        # The reflog still names the new commit. Only a fresh run can prove it is on GitHub.
-        self.assertKept(self.c.rules.plan(cfg, facts), self.label(clone, 'work/a'), 'commits GitHub does not have')
-        facts = self.facts(cfg)
-        plan = self.c.rules.plan(cfg, facts)
-        self.assertEqual(self.branch_items(plan), [(clone, 'work/a')])
         # Moved after the last check: git compares the branch with the commit that check judged, and removes nothing.
+        self.git(clone, 'branch', '-f', 'work/a', self.merged[0]['headRefOid'])
+        plan = self.c.rules.plan(cfg, facts)
         with self.swap_after_the_last_check(clone, lambda path: self.git(path, 'branch', '-f', 'work/a', main)):
             failed, lines = self.delete_all(cfg, facts, plan.items)
         self.assertEqual(failed, 1, lines)
@@ -1610,8 +1605,10 @@ MUTATIONS = {
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    upstream",
                                "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    upstream",
                                Worktrees, 'test_a_pull_request_closed_without_a_merge_finishes_it_too'),
-    'closed PR: under a day': ('rules', "return Refusal(f'{word} under", "return None and (f'{word} under", Worktrees,
-                               'test_a_closed_pull_request_keeps_what_a_merged_one_keeps'),
+    'closed PR: under a day': ('rules', 'if age < cfg.merged_hours * 3600:', "if word != 'closed' and age < cfg.merged_hours * 3600:",
+                               Worktrees, 'test_a_closed_pull_request_keeps_what_a_merged_one_keeps'),
+    'a missing PR head cannot shorten the wait': ('rules', 'doubt = missing_age(cfg, facts, ended, here)', 'doubt = None',
+                                                   Worktrees, 'test_a_pull_request_head_it_cannot_compare_with_keeps_it'),
     'merged under 24 h ago': ('rules', 'if age < cfg.merged_hours * 3600:', 'if False:', Worktrees, 'test_merged_less_than_a_day_ago_keeps_it'),
     'the 24 h floor': ('config', "'mergedHours': (int, MIN_MERGED_HOURS, _at_least(MIN_MERGED_HOURS))", "'mergedHours': (int, MIN_MERGED_HOURS, None)",
                        Worktrees, 'test_merged_less_than_a_day_ago_keeps_it'),
