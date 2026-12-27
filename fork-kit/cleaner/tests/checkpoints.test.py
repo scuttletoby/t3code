@@ -151,6 +151,41 @@ class Checkpoints(Case):
             self.assertEqual((plan.items, plan.kept), ([], []))
             self.assertEqual(self.run_cleaner(self.cfg())[0], 0)
 
+    def test_healthy_disk_retries_checkpoint_retention_then_waits_until_tomorrow(self):
+        ref = self.v2_ref('scope', 1)
+        self.write_ref(ref)
+        job = self.old_dir('unfinished')
+        other = self.old_dir('eligible')
+        cfg = self.tmp_cfg(checkpoints={'repos': [self.repo]}, daily={'mode': 'run'})
+        journal = [{'kind': 'path', 'path': job, 'rule': 'tmp'}]
+        os.makedirs(os.path.dirname(cfg.journal_file), exist_ok=True)
+        self.c.engine.write_journal(cfg, journal)
+
+        def tick(day=0):
+            return self.c.daily.daily(cfg, lambda line: None, facts=self.facts, hourly=True,
+                                      free=lambda path: 1000, now=lambda: self.now + day * fx.DAY)
+
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        with open(self.db_path, 'w') as f:
+            f.write('broken')
+        self.assertEqual(tick(), 1)
+        self.assertEqual(self.list_t3_refs(), [ref])
+        os.unlink(self.db_path)
+        db = self.create_v2_db()
+        self.add_thread(db, 'old', settled=True)
+        self.add_scope(db, 'scope', 'old')
+        db.close()
+        self.assertEqual(tick(), 0)
+        self.assertEqual(self.list_t3_refs(), [])
+        self.write_ref(ref)
+        self.assertEqual(tick(), 0)
+        self.assertEqual(self.list_t3_refs(), [ref])
+        self.assertEqual(tick(day=1), 0)
+        self.assertEqual(self.list_t3_refs(), [])
+        self.assertTrue(os.path.isdir(job) and os.path.isdir(other))
+        self.assertEqual(self.c.engine.read_journal(cfg), journal)
+        self.assertEqual(self.c.daily.read_status(cfg), {})
+
     def test_prunes_old_settled_archived_deleted_and_keeps_live_and_recent(self):
         db = self.create_v2_db()
         self.add_thread(db, 't-deleted', days_ago=0, deleted=True)
