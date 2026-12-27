@@ -14,10 +14,9 @@ What it does about it:
   release's own fork-kit/adopt/project.py `pin --open-pr` in a fresh shallow clone (the same pin pull request a
   project's scheduled workflow would open), once per release; a bump pull request closed without merging is
   reported, never reopened;
-- `kits --apply` (root, the system timer): installs the latest release of each configured kit with that kit's own
-  bootstrap (which checks the release against the protected release branch), runs its self-check and, when either
-  fails, installs the release it had before again. A failed (kit, release) is not tried again until a newer
-  release.
+- `kits --apply` (root, the system timer): checks the protected release tip once, runs each kit's installer
+  from that release and its self-check, and on failure restores the previous copy from disk. A failed (kit, release)
+  is not tried again until a newer release.
 
 A hold says "stay on this pin until a date": forkCi.hold {"until": "YYYY-MM-DD", "why": ...} in a project index,
 or the machine file's "holds". A hold without an end date is drift (reported as an error), an expired one is
@@ -28,14 +27,14 @@ State: every file is written whole (temporary file, then rename), so a stop half
 version; a missing or unreadable state file is an empty one (everything is read again); one run at a time (a
 lock), and a run again with nothing changed reads only the heads.
 """
-import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
+import base64, contextlib, datetime, fcntl, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
 import urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file.py'))
                 else os.path.join(os.path.dirname(_kit), 'common'))
-import machine_file  # noqa: E402
+import kit_install, machine_file  # noqa: E402
 
 SECTION = 'fork-align'
 MACHINE_PATH = None   # tests only
@@ -128,9 +127,12 @@ def parse(section, where):
         'selfCheck': (list, [], _strings(lambda v: None if re.match(r'^[A-Za-z0-9._/-]+$', v) else
                                          'must be a plain word')),
     }, f'{where}.kits[{i}]') for i, k in enumerate(s['kits'])]
+    if len({k['dir'] for k in s['kits']}) != len(s['kits']):
+        raise MachineFileError(f'{where}.kits: a kit is given twice')
     for k in s['kits']:
-        if any(a in ('--repo', '--sha', '--source') for a in k['args']):
-            raise MachineFileError(f'{where}.kits: {k["dir"]}: --repo, --sha and --source are set by fork-align')
+        for arg in k['args']:
+            if arg in ('--repo', '--archive', '--release-branch') or '--source'.startswith(arg) or '--sha'.startswith(arg):
+                raise MachineFileError(f'{where}.kits: {k["dir"]}: release and source are set by fork-align')
     names = [r['repo'] for r in s['repos']]
     if len(set(names)) != len(names):
         raise MachineFileError(f'{where}.repos: a repository is given twice')
@@ -369,54 +371,43 @@ class Env:
                 self.run([self.git, '--git-dir', mirror, 'update-ref', '-d', ref], timeout=60)
 
 
-class Releases:
-    """The release archives one `kits --apply` run needs, each made once and shared by every kit's bootstrap
-    (--archive), in a folder only root can change (the bootstraps refuse any other). The folder is emptied at the
-    start and end of each run, so a copy from a run that stopped half-way is never used. The git mirror they are
-    made from is kept between runs."""
-
-    def __init__(self, env, repo, folder, mirror):
-        self.env, self.repo, self.folder, self.mirror = env, repo, folder, mirror
-        self.files, self.scripts = {}, {}
-
-    def __enter__(self):                        # entered after the run's lock: one run at a time uses the folder
-        shutil.rmtree(self.folder, ignore_errors=True)
-        os.mkdir(self.folder, 0o700)
-        return self
-
-    def get(self, sha):
-        """The archive of release `sha`, made and read through once: a cut or broken one is Unreadable."""
-        if sha not in self.files:
-            path = os.path.join(self.folder, f'{sha}.tar.gz')
-            self.env.archive(self.repo, sha, path, self.mirror)
-            try:
-                with tarfile.open(path, 'r:gz') as t:
-                    top = {m.name.split('/')[0] for m in t.getmembers()}
-            except (OSError, EOFError, tarfile.TarError) as e:
-                raise Unreadable(f'the archive of release {sha[:12]} is broken: {e}') from None
-            if len(top) != 1:
-                raise Unreadable(f'the archive of release {sha[:12]} does not have one top folder')
-            self.files[sha] = path, top.pop()
-        return self.files[sha][0]
-
-    def script(self, sha, rel):
-        """The file `rel` of release `sha`, from its archive."""
-        if (sha, rel) not in self.scripts:
-            path = self.get(sha)
+@contextlib.contextmanager
+def release_tree(env, repo, parent, sha):
+    """Check the exact protected tip before running any release code. Extract the mirror's archive only once."""
+    folder, mirror = os.path.join(parent, 'releases'), os.path.join(parent, 'mirror.git')
+    try:
+        # The lock lives beside both folders. Check the entire path before using a persistent mirror as root.
+        machine_file.read_protected_text(os.path.join(parent, 'kits.lock'), OWNER_UID)
+        shutil.rmtree(folder, ignore_errors=True)
+        os.mkdir(folder, 0o700)
+    except (OSError, MachineFileError) as e:
+        raise Unreadable(str(e)) from None
+    try:
+        # Unlike a standalone bootstrap, align only accepts the tip. Equality proves ancestry without /compare.
+        r = env.run(['/usr/bin/curl', '-q', '-fsSL', '--proto', '=https', '--tlsv1.2', '--max-redirs', '0',
+                     f'https://api.github.com/repos/{repo}/branches/ci-release'], timeout=120)
+        if r.returncode:
+            raise Unreadable(f'cannot read ci-release: {r.stderr.strip()[-200:]}')
+        try:
+            branch = json.loads(r.stdout)
+            if branch['protected'] is not True or branch['commit']['sha'] != sha or not SHA_RE.fullmatch(sha):
+                raise Unreadable(f'{sha} is not the protected ci-release tip')
+        except (ValueError, KeyError, TypeError):
+            raise Unreadable('invalid ci-release branch response') from None
+        path = os.path.join(folder, f'{sha}.tar.gz')
+        env.archive(repo, sha, path, mirror)
+        try:
+            top = f'{repo.split("/")[1]}-{sha}'
             with tarfile.open(path, 'r:gz') as t:
-                try:
-                    m = t.getmember(f'{self.files[sha][1]}/{rel}')
-                except KeyError:
-                    m = None
-                if m is None or not m.isfile():
-                    raise Unreadable(f'release {sha[:12]} has no file {rel}')
-                self.scripts[sha, rel] = t.extractfile(m).read()
-        return self.scripts[sha, rel]
-
-    def __exit__(self, *exc):
-        shutil.rmtree(self.folder, ignore_errors=True)
-        if self.files:
-            self.env.keep(self.mirror, set(self.files))
+                if {m.name.split('/')[0] for m in t.getmembers()} != {top}:
+                    raise Unreadable(f'the archive of release {sha[:12]} has the wrong top folder')
+                t.extractall(folder, filter='data')
+        except (OSError, EOFError, tarfile.TarError) as e:
+            raise Unreadable(f'the archive of release {sha[:12]} is broken: {e}') from None
+        env.keep(mirror, {sha})
+        yield os.path.join(folder, top)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 # ---- reading ---------------------------------------------------------------------------------------------------
@@ -781,76 +772,117 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
         return {'latest': latest['tag'], 'dryRun': True,
                 'kits': {k['dir']: {'result': (have.get(k['dir']) or {}).get('status', 'missing'),
                                     'sha': (have.get(k['dir']) or {}).get('sha', '')} for k in cfg['kits']}}
-    latest = latest_release(env, cfg['source'])
-    with Lock(os.path.join(os.path.dirname(path), 'kits.lock'), 'kits --apply', latest['sha']) as lock, \
-            Releases(env, cfg['source'], os.path.join(os.path.dirname(path), 'releases'),
-                     os.path.join(os.path.dirname(path), 'mirror.git')) as releases:
+    try:
+        latest = latest_release(env, cfg['source'])
+    except Unreadable as e:
+        raise Unreadable(f'{e}; no kit changed') from None
+    sha, parent = latest['sha'], os.path.dirname(path)
+    with Lock(os.path.join(parent, 'kits.lock'), 'kits --apply', sha) as lock, contextlib.ExitStack() as stack:
         env.step = lock.step
         state = read_state(path)
         kits = state.setdefault('kits', {})
         state.update(at=now.isoformat(), latest=latest['tag'])
-        if latest['sha'] != latest['releaseTip']:
+        if sha != latest['releaseTip']:
             state['note'] = f'{latest["tag"]} is not the ci-release tip: no kit installed'
             write_json(path, state, 0o644)
             return state
         state.pop('note', None)
         installed = {k['kit']: k for k in check_kits(cfg, latest, today, prefix)}
-        order = sorted(cfg['kits'], key=lambda k: k['dir'] == 'gardener')
+        # Only gh-apps may need GitHub for its own pre-switch token test. Do it before any other switch.
+        order = sorted(cfg['kits'], key=lambda k: (k['dir'] != 'gh-apps', k['dir'] == 'gardener'))
+        top = None
         for k in order:
             name, have = k['dir'], installed.get(k['dir'])
             rec = kits.get(name) or {}
-            if have and have['status'] == 'current':
-                kits[name] = {'result': 'current', 'sha': latest['sha']}
-                continue
-            if have and have['status'] == 'held':
-                kits[name] = {'result': 'held', 'sha': have['sha']}
-                continue
-            if rec.get('result') in ('failed', 'rolled-back') and rec.get('sha') == latest['sha']:
+            if rec.get('result') in ('failed', 'rolled-back') and rec.get('sha') == sha:
                 continue                          # not again until a newer release
-            prev = have['sha'] if have else ''
-            releases.get(latest['sha'])          # a failed fetch stops the run and records nothing: next run again
-            ok, err = install_kit(env, cfg, k, latest['sha'], releases)
-            if ok:
-                kits[name] = {'result': 'installed', 'sha': latest['sha'], 'from': prev, 'at': now.isoformat()}
+            pending = rec.get('result') == 'installing'
+            if have and have['status'] == 'held' and pending:
+                continue  # preserve the interrupted install until the hold ends
+            if have and have['status'] in ('current', 'held') and not pending:
+                kits[name] = {'result': have['status'], 'sha': have['sha']}
+                if rec.get('sha') == have['sha'] and rec.get('from'):
+                    kits[name]['from'] = rec['from']
+                continue
+            if top is None:
+                try:
+                    top = stack.enter_context(release_tree(env, cfg['source'], parent, sha))
+                except Unreadable as e:
+                    raise Unreadable(f'{e}; no kit changed') from None
+            prev = rec.get('from', '') if pending else (have or {}).get('sha', '')
+            kits[name] = {'result': 'installing', 'sha': sha, 'from': prev, 'at': now.isoformat()}
+            write_json(path, state, 0o644)       # current may switch before the install record or check finishes
+            try:
+                err = install_kit(env, cfg, k, sha, top, prefix)
+            except Unreadable:
+                if rec:
+                    kits[name] = rec
+                else:
+                    del kits[name]
+                write_json(path, state, 0o644)
+                raise
+            if not err:
+                kits[name]['result'] = 'installed'
             else:
-                back = ''
-                if prev:
-                    back_ok, back_err = install_kit(env, cfg, k, prev, releases)
-                    back = 'rolled back to the previous release' if back_ok else f'roll back failed too: {back_err}'
-                kits[name] = {'result': 'rolled-back' if back.startswith('rolled') else 'failed',
-                              'sha': latest['sha'], 'from': prev, 'at': now.isoformat(),
-                              'error': f'{err}; {back}' if back else err}
-            write_json(path, state, 0o644)       # each kit's result kept even if a later one stops the run
+                back = install_kit(env, cfg, k, prev, top, prefix, rollback=True) if prev else 'no previous version'
+                detail = f'roll back failed: {back}' if back else 'rolled back to the previous release'
+                kits[name].update(result='failed' if back else 'rolled-back', error=f'{err}; {detail}')
+            write_json(path, state, 0o644)
         write_json(path, state, 0o644)
         return state
 
 
-def install_kit(env, cfg, kit, sha, releases):
-    """The kit's own bootstrap at release `sha`, from the run's one archive of it, then its self-check.
-    (ok, error)."""
-    tmp = tempfile.mkdtemp(prefix='fork-align-kit-')
-    try:
-        script = os.path.join(tmp, 'bootstrap.sh')
+def install_kit(env, cfg, kit, sha, top, prefix, rollback=False):
+    """Both the release and the installed copy carry the kit's own installer and its complete --source."""
+    name, args = kit['dir'], kit['args'].copy()
+    if kit['bootstrap'] == 'fork-kit/common/bootstrap.sh':
+        if '--kit' not in args or args.index('--kit') + 1 == len(args):
+            return 'missing --kit'
+        i = args.index('--kit')
+        package = args[i + 1]
+        del args[i:i + 2]
+    else:
+        package = name
+        if (kit['bootstrap'] != f'fork-kit/{name}/bootstrap.sh' or
+                name not in ('heavy', 'model-guard', 'gh-apps', 'desk')):
+            return f'unsupported kit bootstrap: {kit["bootstrap"]}'
+    source = os.path.join(top, 'fork-kit', package)
+    installer = 'sbin/' + ('clock' if name == 'fork-clock' else name) + '-install'
+    root = os.path.join(prefix + cfg['libexec'], name)
+    if rollback:
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+            return 'invalid rollback sha'
+        folder = os.path.join(root, 'versions', sha)
         try:
-            data = releases.script(sha, kit['bootstrap'])
-        except Unreadable as e:
-            return False, str(e)
-        with open(script, 'wb') as f:
-            f.write(data)
-        # a bootstrap from before --archive (a roll back to an older release) downloads the release itself
-        archive = ['--archive', releases.get(sha)] if b'--archive)' in data else []
-        args = ['sh', script, '--repo', cfg['source'], '--sha', sha, *archive, *kit['args']]   # heavy's: them first
-        r = env.run(args, cwd=tmp, timeout=1800)
+            machine_file.read_protected_text(os.path.join(folder, 'MANIFEST.sha256'), OWNER_UID)
+
+            class Versions(kit_install.Installer):
+                LIBEXEC, ETC, ROOT_UID = root, '', OWNER_UID
+
+            if not Versions()._whole_version(folder):
+                return 'incomplete or modified rollback version'
+        except (OSError, MachineFileError, ValueError) as e:
+            return f'cannot verify previous version: {e}'
+        if name != 'gh-apps':
+            source = folder
+    command = ['/usr/bin/python3', '-I', '-B', os.path.join(source, installer)]
+    if rollback and name == 'gh-apps':
+        command += ['rollback', '--sha', sha]  # the previous installer would try to mint an App token
+    else:
+        command += ['install', '--source', top if name == 'desk' else source, '--sha', sha, *args]
+    safe = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}
+    r = env.run(command, cwd=top, timeout=1800, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+    if name == 'gh-apps' and not rollback and r.returncode == 75:
+        raise Unreadable('gh-apps could not verify an App token with GitHub; no kit changed')
+    if r.returncode:
+        return f'installer: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
+    if name != 'desk' and os.path.realpath(os.path.join(root, 'current')) != os.path.join(root, 'versions', sha):
+        return f'current does not point to {sha}'
+    if kit['selfCheck']:
+        r = env.run(kit['selfCheck'], cwd=top, timeout=600, env=safe)
         if r.returncode:
-            return False, f'bootstrap: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
-        if kit['selfCheck']:
-            r = env.run(kit['selfCheck'], cwd=tmp, timeout=600,
-                        env={'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'})
-            if r.returncode:
-                return False, f'self-check: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
-        return True, ''
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+            return f'self-check: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
+    return ''
 
 
 # ---- command line ---------------------------------------------------------------------------------------------

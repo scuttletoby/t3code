@@ -187,12 +187,24 @@ class Install(Base):
                       self.ops.calls)
         self.assertEqual(install.self_check(), [])
 
+    def test_rollback_uses_the_last_whole_record_without_minting_even_after_a_repeat(self):
+        self.install()
+        self.add_key()
+        self.install(sha=SHA_B)
+        self.install(sha=SHA_B)
+        self.ops.calls.clear()
+        self.ops.mint = lambda *_: (1, '', 'HTTP 403')
+        install.rollback(SHA_A, self.ops)
+        self.assertEqual(os.readlink(self.host.path(c.CURRENT)), f'versions/{SHA_A}')
+        self.assertFalse([x for x in self.ops.calls if x[0] == 'run_as'])
+        self.assertEqual(install.self_check(), [])
+
     def test_failed_upgrade_self_test_leaves_the_old_version_live(self):
         self.install()
         self.add_key()
         before = snapshot(self.host.root)
         self.ops.mint = lambda name, flags: (1, '', 'gh-mint: new version broken')
-        with self.assertRaisesRegex(Refused, f'nothing switched, sudoers not changed; the live version stays {SHA_A}'):
+        with self.assertRaisesRegex(install.TokenCheckFailed, f'the live version stays {SHA_A}'):
             self.install(sha=SHA_B)
         self.assertEqual(os.readlink(self.host.path(c.CURRENT)), f'versions/{SHA_A}')
         after = snapshot(self.host.root)

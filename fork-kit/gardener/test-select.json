@@ -29,6 +29,7 @@
         "fork-ci/**",
         "fork-kit/*/sbin/*-install",
         "fork-kit/adopt/**",
+        "fork-kit/gh-apps/**",
         "fork-kit/labels/**",
         "fork-kit/toolfit/**"
       ],

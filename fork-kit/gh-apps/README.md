@@ -186,8 +186,9 @@ Upgrade: run the bootstrap again with the new sha. Keys, apps and config (the gh
 unless a flag names a new value. The new version is copied in next to the old one and self-tested (its files
 against their hashes, and one test token per App from the new `gh-mint`) before `current` switches to it in one
 step; if the self-test fails, the old version stays live (and if the links fail their check right after the
-switch, `current` and `config.json` both go back). The old version folder stays for rollback (run the
-bootstrap with the old sha). `fork-align kits --apply` can do both on a timer (fork-kit/gardener/README.md,
+switch, `current` and `config.json` both go back). The previous version stays on disk. Its install record is saved in
+`/etc/gh-apps/rollback.tsv` before the switch. `gh-apps-install rollback --sha OLD_SHA` checks the saved hashes,
+switches back and runs the local checks without minting a token. `fork-align kits --apply` can do both on a timer (fork-kit/gardener/README.md,
 fork-align): it judges each upgrade and rollback by `gh-apps-admin self-check`, which also checks every key and app
 file by gh-mint's own rules (owner, group, mode), not only what the install record names. Remove: `gh-apps-install uninstall` (from `/usr/local/libexec/gh-apps/current/sbin/`)
 removes the sudoers file first, then everything above, keys included, and the two users. There is no command to

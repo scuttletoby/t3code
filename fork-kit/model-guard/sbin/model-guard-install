@@ -6,11 +6,11 @@
   model-guard-install self-check
 
 install copies bin/model-guard, sbin/model-guard-install, lib/model_guard.py, README.md, model-policy.example.json
-and fork-kit/common/machine_file.py of one release into /usr/local/libexec/model-guard/versions/<sha>/ (with
+and its shared helpers of one release into /usr/local/libexec/model-guard/versions/<sha>/ (with
 MANIFEST.sha256), checks the copy, switches the link `current` to it, links /usr/local/bin/model-guard and
 /usr/local/sbin/model-guard-install to it, writes the hook's own Claude Code managed settings file
 (managed-settings.d/model-guard.json; /etc/claude-code on Linux), records every path in
-/etc/model-guard/installed.tsv and removes older version folders. It never writes the policy file, the machine
+/etc/model-guard/installed.tsv and keeps the previous version for rollback. It never writes the policy file, the machine
 file or any other settings file, and refuses a first install while no valid policy is named (the hook would refuse
 every checked call until one is). Safe to run again, and to stop at any step; a second installer started meanwhile
 is refused (a lock). uninstall removes the kit in the reverse order and keeps the short command
@@ -33,7 +33,8 @@ HOOK = '/usr/local/bin/model-guard'
 INSTALLER = '/usr/local/sbin/model-guard-install'
 LINKS = {HOOK: CURRENT + '/bin/model-guard', INSTALLER: CURRENT + '/sbin/model-guard-install'}
 SOURCE_FILES = ('bin/model-guard', 'sbin/model-guard-install', 'lib/model_guard.py', 'README.md',
-                'model-policy.example.json', 'common/machine_file.py', 'common/guard_override.py')
+                'model-policy.example.json', 'common/machine_file.py', 'common/guard_override.py',
+                'common/kit_install.py')
 EXECUTABLE = {'bin/model-guard', 'sbin/model-guard-install'}
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
 STEPS = ('check', 'folders', 'copy', 'self-test', 'switch', 'links', 'settings', 'record', 'prune')
@@ -322,6 +323,21 @@ def install(a, stop_after=None):
         return _install(a, done)
 
 
+def version_manager():
+    """Read the previous completed install, even if a stopped upgrade has already switched current."""
+    helper = source_file(os.path.dirname(OWN_LIB), 'common/kit_install.py')
+    spec = importlib.util.spec_from_file_location('kit_install', helper)
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+
+    class Versions(engine.Installer):
+        LIBEXEC, ETC = LIBEXEC, ETC
+
+    manager = Versions()
+    manager.PREFIX, manager.ROOT_UID = PREFIX, ROOT_UID
+    return manager
+
+
 def _install(a, done):
     own = load_guard(OWN_LIB)
     check_old_state(own)   # again, now that no other installer runs
@@ -355,10 +371,12 @@ def _install(a, done):
     rows.append((CURRENT, 'link', f'{VERSIONS}/{a.sha}'))
     rows.append((drop_in, 'file', hashlib.sha256(guard.drop_in_text().encode('utf-8')).hexdigest()))
     rows += [(f'{VERSIONS}/{a.sha}/{rel}', 'file', digest) for rel, digest in sorted(read_manifest(dest).items())]
+    versions = version_manager()
     write_file(INSTALLED, '# path\tkind\twant (written by model-guard-install; read by model-guard --self-check)\n'
-               + ''.join('\t'.join(r) + '\n' for r in rows))
+               + versions.rollback_record(a.sha) + ''.join('\t'.join(r) + '\n' for r in rows))
     done('record')
-    prune_versions(a.sha)
+    _, previous = versions._record_versions()
+    prune_versions(a.sha, *previous)
     done('prune')
     say(f'installed release {a.sha}')
     for path, kind, want in rows:
@@ -370,11 +388,11 @@ def _install(a, done):
     return 0
 
 
-def prune_versions(keep):
-    """Remove every version folder but `keep` (the one `current` points at), and copies a stopped run left."""
+def prune_versions(*keep):
+    """Keep the active and rollback versions on install, only the active one during uninstall."""
     versions = p(VERSIONS)
     for name in sorted(os.listdir(versions)):
-        if name == keep:
+        if name in keep:
             continue
         path = os.path.join(versions, name)
         if os.path.islink(path) or not os.path.isdir(path):

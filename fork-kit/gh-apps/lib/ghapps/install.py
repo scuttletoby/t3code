@@ -3,6 +3,7 @@
   gh-apps-install install --source DIR --sha SHA --agent-user USER [--gh-path PATH]   (default: the installed
                                                     config's gh path, else /usr/bin/gh)
                           [--git-credential | --no-git-credential]   (default: as installed, else off)
+  gh-apps-install rollback --sha SHA
   gh-apps-install uninstall
   gh-apps-install self-check
 
@@ -47,6 +48,10 @@ EXECUTABLE = {'bin/gh-as', 'bin/git-credential-gh-apps', 'libexec/gh-as', 'libex
 OLD_CACHE = ('.cache/gh-apps',)
 OLD_TOOLS = ('.local/bin/gh-as', '.local/bin/gh-app-token')
 OLD_KEYS = '.config/gh-apps'
+
+
+class TokenCheckFailed(Refused):
+    """The staged copy could not check an App with GitHub. No version has switched."""
 
 
 def say(msg):
@@ -379,6 +384,34 @@ def record_rows(sha):
     return rows
 
 
+ROLLBACK = c.ETC + '/rollback.tsv'
+
+
+def recorded(path):
+    real = c.p(path)
+    if not stat.S_ISREG(os.lstat(real).st_mode):
+        raise Refused(f'{path} is not a plain file')
+    c.trusted_chain(real, 'install record')
+    with open(real, encoding='utf-8') as f:
+        text = f.read()
+    links = [line.split('\t')[-1] for line in text.splitlines() if line.startswith(c.CURRENT + '\tlink\t')]
+    return text, links
+
+
+def rollback(sha, ops=None):
+    """Only a previously installed tree. The old installer would ask GitHub for a token again."""
+    if os.geteuid() != c.ROOT_UID or not c.SHA_RE.fullmatch(sha):
+        raise Refused('rollback requires root and a full release commit')
+    text, links = recorded(ROLLBACK)
+    folder = f'{c.VERSIONS}/{sha}'
+    manifest = c.trusted_chain(c.p(folder) + '/MANIFEST.sha256', 'rollback manifest')
+    if (links != [f'versions/{sha}'] or tree_problems(c.p(folder)) or
+            f'{folder}\ttree\troot\troot\t755\t{sha256_file(manifest)}' not in text.splitlines()):
+        raise Refused('missing or modified rollback version')
+    switch_link(c.CURRENT, links[0])
+    write_file(ops or Ops(), c.INSTALLED, text)
+
+
 def self_check(skipped=None):
     """Problems found (an empty list is a pass). Works as root and as an agent (an agent cannot see or read the
     sudoers file, so it is checked only by root). skipped: a list that gets the paths this user could not check."""
@@ -566,12 +599,17 @@ def install(source, sha, agent, gh_path=None, ops=None, stop_after=None, git_cre
     for name in apps:
         code, _out, err = ops.run_as(c.KEYS_USER, [new_mint, '--app', name, '--check'])
         if code != 0:
-            raise Refused(f'self-test: app {name} gets no token from the new version, nothing switched, sudoers '
-                          f'not changed{keep}: {c.redact(err).strip()}')
+            raise TokenCheckFailed(f'self-test: app {name} gets no token from the new version, nothing switched, '
+                                   f'sudoers not changed{keep}: {c.redact(err).strip()}')
     if not apps:
         say('no app set up yet: gh-as will refuse until the owner runs gh-apps-admin add-key (owner step)')
     if done('selftest'):
         return
+    # Save the completed record before switching, including when upgrading a pre-rollback release.
+    if os.path.exists(c.p(c.INSTALLED)):
+        text, targets = recorded(c.INSTALLED)
+        if targets != [f'versions/{sha}']:
+            write_file(ops, ROLLBACK, text, mode=0o600)
     # switch: config, then current in one step, then the fixed links
     old_config = None
     with contextlib.suppress(FileNotFoundError):
@@ -696,16 +734,23 @@ def main(argv):
     g.add_argument('--git-credential', dest='git_credential', action='store_true', default=None,
                    help='agents\' git gets App tokens for repositories with an App (README: what it does not stop)')
     g.add_argument('--no-git-credential', dest='git_credential', action='store_false')
+    sub.add_parser('rollback', allow_abbrev=False).add_argument('--sha', required=True)
     sub.add_parser('uninstall')
     sub.add_parser('self-check')
     a = ap.parse_args(argv)
     try:
         if a.cmd == 'install':
             install(os.path.abspath(a.source), a.sha, a.agent_user, a.gh_path, git_credential=a.git_credential)
+        elif a.cmd == 'rollback':
+            rollback(a.sha)
+            return self_check_main()
         elif a.cmd == 'uninstall':
             uninstall()
         else:
             return self_check_main()
+    except TokenCheckFailed as e:
+        say(f'refused: {e}')
+        return 75
     except Refused as e:
         say(f'refused: {e}')
         return 1
