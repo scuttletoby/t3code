@@ -29,15 +29,15 @@ const fromFile = (value: unknown): ReviewRules =>
 const environment = { isProjectScope: false, projectOverrides: false };
 
 describe("old, empty and bad settings files", () => {
-  it("shows recommended for a settings file without the key, and off when explicitly off or undefined", () => {
-    const value = fromFile(undefined);
+  it("shows reviews off unless enabled", () => {
+    const value = fromFile({ preset: "recommended" });
     expect(reviewRulesState(value)).toBe("on");
     expect(reviewRulesSummary(value)).toBe("On: recommended preset");
     expect(reviewRulesDescription(value, environment)).toBe(
-      "Needs GitHub. On: agents can start a review of a pull request by another agent (a review lens), with the models below. No review starts by itself just because this is on. Off: agents cannot start one here and nothing is checked. Default: recommended.",
+      "Needs GitHub. On: agents can start a review of a pull request by another agent (a review lens), with the models below. No review starts by itself just because this is on. Off: agents cannot start one here and nothing is checked. Default: off.",
     );
     expect(effectiveReviewRulesRows(value).length).toBeGreaterThan(0);
-    const off = fromFile({ preset: "off" });
+    const off = fromFile(undefined);
     expect(reviewRulesState(off)).toBe("off");
     expect(reviewRulesSummary(off)).toBe("Off");
     expect(effectiveReviewRulesRows(off)).toEqual([]);
@@ -202,9 +202,8 @@ describe("what a button saves", () => {
     expect(planReviewRulesWrite([fromFile({ preset: "recommended" })], "recommended")).toEqual({
       kind: "same",
     });
-    // A file without the key defaults to recommended, so Recommended has nothing to save, Off writes.
-    expect(planReviewRulesWrite([fromFile(undefined)], "recommended")).toEqual({ kind: "same" });
-    expect(planReviewRulesWrite([fromFile(undefined)], "off")).toEqual({ kind: "write" });
+    expect(planReviewRulesWrite([fromFile(undefined)], "recommended")).toEqual({ kind: "write" });
+    expect(planReviewRulesWrite([fromFile(undefined)], "off")).toEqual({ kind: "same" });
   });
 
   it("writes a project's first override, even when the environment's value is the same", () => {

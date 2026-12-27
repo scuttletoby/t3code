@@ -53,13 +53,8 @@
     "yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy",
     "yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);",
     "isRemovedBuiltInProviderInstance,",
-    "!isRemovedBuiltInProviderInstance(settings, instanceId) && // Fork"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "const prepareDefaults = yield* ForkSettingsWrite.prepareDefaults(settingsPath, managed);",
-      "yield* prepareDefaults((raw) => decodeSettingsFile(raw, managed).failure === undefined);"
-    ]
-  }
+    "!isRemovedBuiltInProviderInstance(settings, instanceId) && // Fork",
+    "const prepareDefaults = yield* ForkSettingsWrite.prepareDefaults(settingsPath, managed);",
+    "yield* prepareDefaults((raw) => decodeSettingsFile(raw, managed).failure === undefined);"
+  ]
 }

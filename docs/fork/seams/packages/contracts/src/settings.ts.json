@@ -17,12 +17,7 @@
     "automaticUpdates: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),",
     "automaticUpdates: Schema.optionalKey(Schema.Boolean),",
     "if (ForkSettings.isRemovedBuiltInProviderInstance(settings, instanceId)) return false; // Fork",
-    "key === \"removedBuiltInProviderInstances\" || // Fork: removing a provider is provider authority"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "Schema.withDecodingDefault(Effect.succeed(\"approval-required\" as const)), // Fork: new installs"
-    ]
-  }
+    "key === \"removedBuiltInProviderInstances\" || // Fork: removing a provider is provider authority",
+    "Schema.withDecodingDefault(Effect.succeed(\"approval-required\" as const)), // Fork: new installs"
+  ]
 }

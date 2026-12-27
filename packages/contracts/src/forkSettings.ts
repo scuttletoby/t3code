@@ -61,6 +61,7 @@ import {
   RemovedBuiltInProviderInstancesFromSettingsFile,
 } from "./forkRemovedProviderInstances.ts";
 import {
+  DEFAULT_REVIEW_RULES,
   ReviewRulesFromSettingsFile,
   ReviewRulesPatch,
   ReviewRulesProjectPatch,
@@ -164,8 +165,8 @@ export const ForkServerSettingsFields = {
   /** Optional executable that runs every server update instead of T3's own launcher handoff (the
    * Update button, a client's request, automatic updates); exit 0 means it took the update over. */
   updateCommand: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  /** Answers "is T3 busy?" read-only on loopback (GET /api/fork/activity); on by default. */
-  activityProbe: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Answers "is T3 busy?" read-only on loopback (GET /api/fork/activity); off by default. */
+  activityProbe: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Usage pacing per provider instance; an instance without an entry has no reserve. */
   usagePacing: UsagePacingFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** The usage pacing gate on agent-delegated tasks; `advise` by default (`off` keeps upstream's behaviour). */
@@ -216,12 +217,14 @@ export const ForkServerSettingsFields = {
   ),
   /** Playtest sessions and their adapter's steps; off by default. A bad value reads as off. */
   playtest: PlaytestSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Handoff instead of compaction for long threads; ordinary threads off, role threads hand off with agent writer on fresh installs. A bad value reads as off. */
+  /** Handoff instead of compaction for long threads; ordinary threads off, role threads hand off without a writing turn on fresh installs. A bad value reads as off. */
   handoff: HandoffSettingsFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_HANDOFF_SETTINGS)),
   ),
-  /** How this machine runs a review lens; recommended preset by default. A bad value reads as off, kept as written. */
-  reviewRules: ReviewRulesFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** How this machine runs a review lens; off until configured. A bad value reads as off, kept as written. */
+  reviewRules: ReviewRulesFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_REVIEW_RULES)),
+  ),
   /** Which models agents may pick; off by default. A bad value reads as enforce, nothing allowed. */
   modelPolicy: ModelPolicyFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** What this machine has and how it places work on linked machines; off. A bad value reads as off, kept as written. */

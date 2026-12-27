@@ -1,11 +1,7 @@
 {
   "why": "For #2955, an install that ran before keeps its earlier settings: the first start after upgrading writes them into the settings file once. This test pastes a file into an install that already started, so it marks that first start as done. Keep these lines while the fork keeps the new-install defaults.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { defaultsMarker } from \"./fork/installDefaults.ts\"; // Fork: new-install defaults",
-      "yield* fileSystem.writeFileString(defaultsMarker(serverConfig.settingsPath), \"new\\n\"); // Fork: started before"
-    ]
-  }
+  "added": [
+    "import { defaultsMarker } from \"./fork/installDefaults.ts\"; // Fork: new-install defaults",
+    "yield* fileSystem.writeFileString(defaultsMarker(serverConfig.settingsPath), \"new\\n\"); // Fork: started before"
+  ]
 }

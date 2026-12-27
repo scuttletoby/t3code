@@ -157,7 +157,7 @@ export type KeeperThread =
 /** What the keeper reads and does; assistantKeeper.ts passes the server's own. */
 export interface AssistantKeeperPorts {
   readonly settings: Effect.Effect<
-    Pick<ServerSettings, "assistant" | "threadRoles" | "mcpThreadProfiles">,
+    Pick<ServerSettings, "assistant" | "threadRoles" | "mcpThreadProfiles" | "defaultRuntimeMode">,
     AssistantKeeperError
   >;
   /** This server's environment id, to tell whether `assistant.home` names it. */
@@ -175,6 +175,7 @@ export interface AssistantKeeperPorts {
     threadId: ThreadId,
     projectId: ProjectId,
     modelSelection: ModelSelection,
+    runtimeMode: ServerSettings["defaultRuntimeMode"],
   ) => Effect.Effect<"made" | "used", AssistantKeeperError>;
   readonly unarchive: (threadId: ThreadId) => Effect.Effect<void, AssistantKeeperError>;
   /** Archives a retired assistant ({@link AssistantKeeperRetire}). */
@@ -292,7 +293,12 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
     // an "Assistant" thread on the narrow profile, which the next run adopts.
     const hadPick = Object.hasOwn(current.mcpThreadProfiles, threadId);
     yield* pick(threadId);
-    const created = yield* ports.create(threadId, yield* ports.scratchProject, modelSelection);
+    const created = yield* ports.create(
+      threadId,
+      yield* ports.scratchProject,
+      modelSelection,
+      current.defaultRuntimeMode,
+    );
     if (created === "used") {
       // Made meanwhile by another process on the same database: that one. Else deleted: the next.
       const again = yield* ports.thread(threadId);

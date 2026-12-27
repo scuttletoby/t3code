@@ -3,12 +3,7 @@
  * start, on settings or provider readiness changes and every few minutes. Runs are serialized.
  * Failures are logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
  */
-import {
-  CommandId,
-  DEFAULT_PROVIDER_INTERACTION_MODE,
-  DEFAULT_RUNTIME_MODE,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, DEFAULT_PROVIDER_INTERACTION_MODE, type ThreadId } from "@t3tools/contracts";
 import { Duration, Effect, Layer, Option, Stream } from "effect";
 import * as Clock from "effect/Clock";
 import * as Schema from "effect/Schema";
@@ -103,7 +98,7 @@ export const layer = Layer.effectDiscard(
         failed("scratch project"),
       ),
       modelSelection: registry.getProviders.pipe(Effect.map(assistantModelSelection)),
-      create: (threadId, projectId, modelSelection) =>
+      create: (threadId, projectId, modelSelection, runtimeMode) =>
         Effect.flatMap(commandId("create", threadId), (id) =>
           threads.dispatch({
             type: "thread.create",
@@ -115,7 +110,7 @@ export const layer = Layer.effectDiscard(
             title: ASSISTANT_THREAD_TITLE,
             titleRenamed: true,
             modelSelection,
-            runtimeMode: DEFAULT_RUNTIME_MODE,
+            runtimeMode,
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             branch: null,
             worktreePath: null,

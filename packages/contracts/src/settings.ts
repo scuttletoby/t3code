@@ -1574,6 +1574,7 @@ export const ServerSettings = Schema.Struct({
   ),
   defaultRuntimeMode: RuntimeMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
+    Schema.withDecodingDefault(Effect.succeed("approval-required" as const)), // Fork: new installs
   ),
 
   projectSettingsOverrides: Schema.Record(

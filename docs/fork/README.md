@@ -6,9 +6,9 @@ This fork is T3 Code with a thin set of changes on top; every change is listed i
 [FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
 its own page in [settings/](settings/README.md)), then how to install the fork today.
 
-The rule: non-personal fork defaults match the working setup so a fresh install behaves like it out of
-the box, while per-machine and personal settings stay unset by default. Every fork setting, its
-default and where it was decided are on its own page in [settings/](settings/README.md).
+New installs ask before agents run commands or edit files. Local activity reporting, GitHub review
+tools and extra model turns for handoff notes start off. Existing installs keep their settings.
+Each [setting](settings/README.md) lists its default and where it was decided.
 
 ## Where settings live
 
@@ -456,20 +456,28 @@ the Mac's Welcome page.
 
 On the Welcome page, choose **Set up** next to one provider and sign in with your own account.
 To look around first, choose **Start without an agent** and set one up later in **Settings → Providers**.
-Open a local folder and check the permission mode before sending a message. New threads default
-to **Full access**. To approve commands and edits first, select
-**Supervised** in [Settings → Threads → New threads → Permissions](../user/permission-modes.md).
-You can start with one computer and no GitHub repository.
+Open a local folder. One computer and a provider account are enough. GitHub is optional.
 
-Check **Settings → Fork**. The Assistant waits for a usable Claude or Codex account and prefers
-Claude if both are ready. Creating its thread doesn't send a prompt. Check its model before
-you send a message. The Assistant keeps its original provider and can use that provider's
-built-in tools.
-On a fresh profile, a long orchestrator conversation can use an extra model turn to write a
-[handoff](settings/server.handoff.md), even while idle. The Assistant skips that writing step.
-Ordinary threads don't hand off by default. [Agent limits](settings/server.agentSlots.md) can delay scheduled work
-or refuse new agents. [Review tools](settings/server.reviewRules.md) expect GitHub and default
-to Claude models. They don't start a review just because you installed the app.
+On a new install, threads start in **Supervised** mode. Change it for future threads in
+**Settings → Threads → New threads → Permissions**. The [permission modes guide](../user/permission-modes.md)
+describes each mode and lists the upstream default. The Assistant
+waits for a usable Claude or Codex account and uses the same server permission setting when
+created. It prefers Claude, keeps its model and sends no prompt on creation. Check the model
+before sending your first message. The provider's built-in tools remain available.
+
+- The [local activity check](settings/server.activityProbe.md) starts off. Enabling it lets local
+  programs read active thread titles and command descriptions without signing in.
+- [Review tools](settings/server.reviewRules.md) start off. After setting up GitHub, choose
+  **Use recommended review rules** in **Settings → Fork** and check the reviewer models.
+- Long role threads keep recent messages and state across a [handoff](settings/server.handoff.md).
+  **Settings → Fork → Advanced → Who writes the handoff note** starts at **No one**.
+  **Agent (paid turn)** spends an extra model turn, even while idle. Select **No one** to stop.
+  The Assistant skips the writing turn. Ordinary threads have handoffs off.
+- [Agent limits](settings/server.agentSlots.md) still apply and can delay scheduled work or refuse
+  new agents. You still choose when to restart the desktop app.
+
+An [upgrade](updates.md#state-runs-again-stops-half-way-old-or-empty-state) keeps earlier defaults
+and explicit choices. Check permissions before sending a message in an existing installation.
 
 ### Updates
 
