@@ -1,11 +1,7 @@
 {
   "why": "Typed messages steer (#3062): an optional field on a message saved on the phone: the person chose Wait until done. Absent on older saves, then not a choice.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "explicitQueue: Schema.optional(Schema.Boolean), // Fork: absent on older saves, then not a choice",
-      "readonly explicitQueue?: boolean; // Fork: the person chose \"Wait until done\""
-    ]
-  }
+  "added": [
+    "explicitQueue: Schema.optional(Schema.Boolean), // Fork: absent on older saves, then not a choice",
+    "readonly explicitQueue?: boolean; // Fork: the person chose \"Wait until done\""
+  ]
 }

@@ -457,7 +457,10 @@ export function useThreadComposerState(input: {
     run: selectedThreadProjection?.projection.runs.find((run) => run.id === activeRunId),
     messages: selectedThreadMessages,
   });
-  const steerAwaitsStop = queueWorkflow?.canPromoteToSteer === true && !compactionBlocksSteer;
+  const steerAwaitsStop =
+    queueWorkflow?.canPromoteToSteer === true &&
+    queueWorkflow.steersWithoutStopping &&
+    !compactionBlocksSteer;
   const selectStopRequested = useMemo(
     () => (structure: ThreadStructure | null) => runStopRequested(structure, activeRunId),
     [activeRunId],
@@ -1009,6 +1012,7 @@ export function useThreadComposerState(input: {
           ? {}
           : { dispatchMode: followUpDispatchMode }),
       ...(freshContext ? { freshContext: true } : {}),
+      ...(followUpAction === "queue" && !setupRunning ? { explicitQueue: true } : {}), // Fork
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });

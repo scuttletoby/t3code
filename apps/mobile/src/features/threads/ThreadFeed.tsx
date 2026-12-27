@@ -1,3 +1,4 @@
+import { steerWasRead } from "@t3tools/client-runtime/state/thread-workflows";
 import { htmlRenderCitation } from "@t3tools/client-runtime/html-render-citation";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { useAtomValue } from "@effect/atom-react";
@@ -2795,6 +2796,7 @@ function renderFeedEntry(
         continuesSteer: entry.userMessageGrouping.continuesSteer,
       }),
       props.m,
+      steerWasRead(message.projectedItem?.item),
     );
     const deliveryBadge = intentBadge ? (
       <View

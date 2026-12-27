@@ -1,8 +1,4 @@
 {
   "why": "Typed messages steer (#3062): the saved choice goes out with the message.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": ["...(queuedMessage.explicitQueue ? { explicitQueue: true } : {}), // Fork"]
-  }
+  "added": ["...(queuedMessage.explicitQueue ? { explicitQueue: true } : {}), // Fork"]
 }

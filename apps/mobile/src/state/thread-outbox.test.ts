@@ -587,6 +587,10 @@ describe("thread outbox", () => {
         creation: { ...creationMessage.creation, branch: "" },
       }),
     ).toBe(false);
+    // Fork: one saved before `explicitQueue` existed is a queue nobody chose, and still decodes.
+    const old = { ...base, dispatchMode: "queue" } satisfies QueuedThreadMessage;
+    const saved = [old, { ...old, explicitQueue: true }].map(encodeQueuedThreadMessage);
+    expect(saved.map(decodeQueuedThreadMessage)).toEqual([old, { ...old, explicitQueue: true }]);
     const plainFolderCreation = {
       ...creationMessage,
       creation: {

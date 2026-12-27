@@ -1,3 +1,4 @@
+import { readBadge } from "./forkTypedSteer";
 import type { resolveUserMessageDelivery } from "@t3tools/client-runtime/user-message";
 import type { OrchestrationV2UserMessageInputIntent } from "@t3tools/contracts/orchestrationV2";
 import { mSource, msg } from "gt-react-native";
@@ -14,6 +15,7 @@ export function resolveUserMessageIntentBadge(
   intent: OrchestrationV2UserMessageInputIntent | undefined,
   delivery: ReturnType<typeof resolveUserMessageDelivery>,
   resolve: MessageResolver = mSource,
+  read = false,
 ): UserMessageIntentBadgePresentation | null {
   if (delivery === null) return null;
   const label = delivery.isSteer
@@ -40,6 +42,7 @@ export function resolveUserMessageIntentBadge(
         ),
       };
     case "delivered":
+      if (read && delivery.isSteer) return readBadge;
       return {
         label,
         accessibilityLabel: resolve(
