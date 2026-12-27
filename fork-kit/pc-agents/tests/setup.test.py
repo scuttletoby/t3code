@@ -83,7 +83,7 @@ class Setup(Case):
         unit = self.read('/etc/systemd/system/t3code-agents.service')
         for line in ('User=agent', 'ExecStartPre=+/usr/bin/nsenter --net=/proc/1/ns/net -- /opt/pc-agents/current/sbin/pc-agents check', 'ProtectSystem=strict',
                      'TemporaryFileSystem=/mnt:ro', 'InaccessiblePaths=-/run/WSL -/tmp/.X11-unix', 'MemoryMax=8G',
-                     'CPUQuota=400%',
+                     'CPUQuota=400%', 'Slice=pcagents.slice',
                      '-/run/tailscale', 'IPAddressAllow=100.101.102.103/32 169.254.211.1/32',
                      'ExecStart=/opt/pc-agents/t3/runtime/versions/1.2.3/t3 serve', 'T3CODE_PORT=3800',
                      'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', 'SystemCallFilter=~io_uring_setup'):
@@ -857,7 +857,8 @@ UNIT = '/etc/systemd/system/t3code-agents.service'
 # #1771 changed it on purpose by NO_DRIVES alone: /mnt is an empty tmpfs, no longer in InaccessiblePaths= (OLD_HIDDEN).
 # #2132 changed it on purpose by fake_distro.OWN_NETNS alone: T3 in the agent's own network namespace (BEFORE_NETNS_SHA without it).
 # The T3CODE_LAN fix changed it on purpose by fake_distro.HOST_BIND alone: T3 bound by name (BEFORE_HOST_BIND_SHA without it).
-DEFAULT_UNIT_SHA = '98e7c0f6626f4a0a409720b29d53f4998eb47efa6e9dee90c27ec31e26d4e393'
+# #2856 changed it on purpose by fake_distro.OWN_SLICE alone (undone together with HOST_BIND).
+DEFAULT_UNIT_SHA = 'b8e2cc18f644f7d2a68b474656a1915ff62f04ca96c90dea65da25722ed601ed'
 BEFORE_HOST_BIND_SHA = '9b9bc0ecf46448a071c844d583067dfbcd61debe13a4f962b49015095bf3744e'
 BEFORE_NETNS_SHA = '939a76f64472a4d4985c6ada223d047b2afdf1e5aa171fd340eb6b2fd3be1fd1'
 OLD_UNIT_SHA = '11263b1dddb775e704fec1371ee56b99965581a35cfee361c3e02f8e8e98142a'

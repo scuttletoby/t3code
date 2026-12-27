@@ -554,6 +554,39 @@ public static class PcInUse
         slowed.IntersectWith(alive);
     }
 
+    // ---- starting a reader's command -----------------------------------------------------------------------------------
+    static Process Start(string program, string arguments, bool output)
+    {
+        ProcessStartInfo start = new ProcessStartInfo(program, arguments);
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.RedirectStandardInput = !output;
+        start.RedirectStandardOutput = output;
+        if (output) start.StandardOutputEncoding = Encoding.Unicode;       // wsl.exe's own lines
+        return Process.Start(start);
+    }
+
+    // Why no command may start in this distro now, or null. wsl.exe would start a distro that is off: one the owner shut
+    // down stays off. The words go to the log, so they name no distro.
+    public static string NotRunning(string distro)
+    {
+        Environment.SetEnvironmentVariable("WSL_UTF8", null);       // set to 1, wsl.exe writes UTF-8, and no name would match
+        using (Process list = Start("wsl.exe", "--list --running --quiet", true))
+        {
+            System.Threading.Tasks.Task<string> text = list.StandardOutput.ReadToEndAsync();
+            if (!list.WaitForExit(5000)) { list.Kill(); return "wsl.exe did not list the distros in 5 s"; }
+            if (!text.Wait(1000)) return "the list of distros did not end";
+            int running = 0;
+            foreach (string line in text.Result.Split('\n'))
+            {
+                if (string.Equals(line.Trim(), distro, StringComparison.OrdinalIgnoreCase)) return null;
+                if (line.Trim() != "") running++;
+            }
+            return list.ExitCode != 0 ? "listing the distros ended with code " + list.ExitCode
+                : "the distro is not one of the " + running + " that run for this Windows user";
+        }
+    }
+
     // ---- one connection to one reader ---------------------------------------------------------------------------------
     class Sender
     {
@@ -563,64 +596,51 @@ public static class PcInUse
         Process process;
         ulong next = 0, wait = 0, began = 0;
         bool? up = null;
+        string because = null;
         public Sender(string[] to, string name, Journal journal) { this.to = to; this.name = name; this.journal = journal; }
 
-        void Holds(bool now)
+        void Holds(bool now, string why)
         {
-            if (up == now) return;
-            journal.Say(name + (now ? ": up" : up == null ? ": not up yet" : ": lost"));
+            if (up == now && because == why) return;
+            journal.Say(name + (now ? ": up" : (up == true ? ": lost, " : ": not up yet, ") + why));
             up = now;
+            because = why;
         }
 
-        static Process Start(string program, string arguments, bool output)
-        {
-            ProcessStartInfo start = new ProcessStartInfo(program, arguments);
-            start.UseShellExecute = false;
-            start.CreateNoWindow = true;
-            start.RedirectStandardInput = !output;
-            start.RedirectStandardOutput = output;
-            if (output) start.StandardOutputEncoding = Encoding.Unicode;       // wsl.exe's own lines
-            return Process.Start(start);
-        }
-
-        // wsl.exe would start a distro that is off: one the owner shut down stays off.
-        static bool Running(string distro)
-        {
-            using (Process list = Start("wsl.exe", "--list --running --quiet", true))
-            {
-                System.Threading.Tasks.Task<string> text = list.StandardOutput.ReadToEndAsync();
-                if (!list.WaitForExit(5000)) { list.Kill(); return false; }
-                if (!text.Wait(1000)) return false;
-                foreach (string line in text.Result.Split('\n'))
-                    if (string.Equals(line.Trim(), distro, StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
-            }
-        }
+        static string Ended(Process process) { return "its command ended with code " + process.ExitCode; }
 
         public void Send(string line)
         {
             try
             {
-                if (process != null && process.HasExited) { process.Dispose(); process = null; Holds(false); }
+                if (process != null && process.HasExited) { Holds(false, Ended(process)); process.Dispose(); process = null; }
                 if (process == null)
                 {
                     if (GetTickCount64() < next) return;
                     wait = Math.Min(wait == 0 ? 15000 : wait * 2, 120000);
                     next = GetTickCount64() + wait;
-                    if (to[2] != null && !Running(to[2])) { Holds(false); return; }
+                    string off = to[2] == null ? null : NotRunning(to[2]);
+                    if (off != null) { Holds(false, off); return; }
                     process = Start(to[0], to[1], false);
                     process.StandardInput.NewLine = "\n";
                     process.StandardInput.AutoFlush = true;
                     began = GetTickCount64();
                 }
                 process.StandardInput.WriteLine(line);
-                if (GetTickCount64() - began > 30000) Holds(true);             // past ssh's ConnectTimeout
+                if (GetTickCount64() - began > 30000) Holds(true, null);             // past ssh's ConnectTimeout
                 if (GetTickCount64() > next + 60000) wait = 0;                 // it holds: the next break starts from 15 s
             }
-            catch (Exception)      // the reader's end is gone: it says unknown by itself, and a later look connects again
+            catch (Exception e)    // the reader's end is gone: it says unknown by itself, and a later look connects again
             {
-                if (process != null) { process.Dispose(); process = null; }
-                Holds(false);
+                System.ComponentModel.Win32Exception native = e as System.ComponentModel.Win32Exception;
+                string why = native == null ? e.GetType().Name : "its command did not start, Windows error " + native.NativeErrorCode;
+                if (process != null)
+                {
+                    if (process.WaitForExit(1000)) why = Ended(process);
+                    process.Dispose();
+                    process = null;
+                }
+                Holds(false, why);
             }
         }
     }

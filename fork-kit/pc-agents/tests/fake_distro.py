@@ -2,7 +2,7 @@
 current user as root, fake useradd, usermod, apt-get, dpkg-query, dpkg, systemctl, systemd-run, nft and curl
 (fake_curl.py) (each logs to /log in the fake root; systemctl keeps which units are enabled, and the ExecStart and
 policy a started one runs with, its main PID and its start time (CLOCK_MONOTONIC, as systemd's) in /log/units, and a
-running unit's processes in its control group, /sys/fs/cgroup/system.slice/UNIT/cgroup.procs: its main PID, and
+running unit's processes in its control group, /sys/fs/cgroup/pcagents.slice/UNIT/cgroup.procs: its main PID, and
 those a test adds); the real openssl. No root, no systemd, no network, no real /etc. Fresh as `wsl --install` leaves one, from the fleet's wsl2 walls fixture;
 or, for a Case with platform = 'linux', a plain Linux box (the fleet's linux walls fixture) where the owner already
 has a login user and the system resolver's stub."""
@@ -81,7 +81,7 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          # file's inode (a hard link), none when there is no namespace
                          '[ "$1" = t3code-agents.service ] && { mkdir -p "$R/proc/$$/ns"; '
                          'ln -f "$R/run/netns/pc-agents" "$R/proc/$$/ns/net" 2>/dev/null; }\n'
-                         'echo $$ >"$S/$1.pid"; g="$R/sys/fs/cgroup/system.slice/$1"; rm -rf "$g"; mkdir -p "$g"; '
+                         'echo $$ >"$S/$1.pid"; g="$R/sys/fs/cgroup/pcagents.slice/$1"; rm -rf "$g"; mkdir -p "$g"; '
                          'echo $$ >"$g/cgroup.procs"; python3 -I -S -c "import time; print(time.monotonic_ns() // 1000)" '
                          '>"$S/$1.start"; }\n'
                          'case "$1" in\n'
@@ -89,10 +89,10 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '  for u; do if [ $v = enable ]; then : >"$S/$u.enabled"; [ -n "$now" ] && '
                          '{ [ -e "$S/$u.active" ] || run "$u" || exit 1; }\n'
                          '  else rm -f "$S/$u.enabled"; [ -z "$now" ] || { rm -f "$S/$u.active"; '
-                         'rm -rf "$R/sys/fs/cgroup/system.slice/$u"; }; fi; done;;\n'
+                         'rm -rf "$R/sys/fs/cgroup/pcagents.slice/$u"; }; fi; done;;\n'
                          'restart) shift; for u; do run "$u" || exit 1; done;;\n'
                          'reset-failed) shift; for u; do rm -f "$S/$u.limit"; done;;\n'
-                         'stop) shift; for u; do rm -f "$S/$u.active"; rm -rf "$R/sys/fs/cgroup/system.slice/$u"; done;;\n'
+                         'stop) shift; for u; do rm -f "$S/$u.active"; rm -rf "$R/sys/fs/cgroup/pcagents.slice/$u"; done;;\n'
                          'is-active) [ -e "$S/$2.active" ] && echo active || { echo inactive; exit 3; };;\n'
                          'show) u=$4; f=; [ -e "$R/etc/systemd/system/$u" ] && f=/etc/systemd/system/$u\n'
                          '  [ -e "$R/log/t3-dies" ] && [ -e "$S/$u.active" ] && { [ -e "$S/$u.seen" ] && '
@@ -105,7 +105,7 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '  [ -e "$S/reload" ] && echo NeedDaemonReload=yes || echo NeedDaemonReload=no\n'
                          '  if [ -e "$S/$u.active" ]; then echo ActiveState=active; one "$S/$u.pid"; '
                          'echo "MainPID=$val"\n'
-                         '  echo "ControlGroup=/system.slice/$u"\n'
+                         '  echo "ControlGroup=/pcagents.slice/$u"\n'
                          '  else echo ActiveState=inactive; echo MainPID=0; echo ControlGroup=; fi; echo NRestarts=0\n'
                          '  one "$S/$u.invocation"; echo "InvocationID=$val"\n'
                          '  [ -e "$S/$u.status" ] && { one "$S/$u.code"; echo "ExecMainCode=$val"; one "$S/$u.status"; '
@@ -222,6 +222,7 @@ OWN_NETNS = (  # (#2132's line, the line before it)
 
 # T3's unit lines the T3CODE_LAN fix changed (T3 bound by name in its namespace: T3CODE_LAN's private-network check
 # closed every connection on the link-local veth), as (now, before), for CONFIG and LINUX_CONFIG
+OWN_SLICE = (('Slice=pcagents.slice\n', ''),)      # (#2856)
 HOST_BIND = (
     ("# every address of the agent's namespace (its loopback and the veth), by name: T3CODE_LAN's private-network check "
      "would\n# close every connection, as it refuses a link-local end (AGENT_IP) and sees only HOST_IP; the firewall "
@@ -239,7 +240,7 @@ def undo(unit, lines):
 
 def before_host_bind(unit):
     """T3's unit as the kit wrote it before the T3CODE_LAN fix: for the tests that pin the unit's sha."""
-    return undo(unit, HOST_BIND)
+    return undo(undo(unit, OWN_SLICE), HOST_BIND)
 
 
 def before_netns(unit):
