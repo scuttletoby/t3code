@@ -12,7 +12,8 @@ to it and links /usr/local/bin/update-policy and /usr/local/sbin/update-policy-i
 takes over restarts, in this order, so there is never a time with neither restart policy: it writes the system
 units update-policy.{service,timer} (the restart policy, every 5 minutes), update-policy-baseline.{service,timer}
 (the daily baseline check), update-policy-exposure.{service,timer} (the daily exposure check) and
-update-policy-boot.service (the look after a boot) and update-policy-logins.service (failed ssh logins, as they
+update-policy-boot.service (the look after a boot), update-policy-tmp-aside.service and update-policy-tmp-trash.service (a
+boot never waits for /tmp to be emptied) and update-policy-logins.service (failed ssh logins, as they
 happen; restarted on each install so it runs the release in use) and update-policy-hold.service (the CI runners'
 hold before a pending restart, started by the tick only) to /etc/systemd/system/,
 enables and starts them, and only then writes /etc/needrestart/conf.d/zz-update-policy.conf (needrestart never
@@ -36,7 +37,8 @@ except ImportError as e:     # a copy without common/kit_install.py (changed or 
 UNIT_DIR = '/etc/systemd/system'
 UNITS = ('update-policy.service', 'update-policy.timer', 'update-policy-baseline.service',
          'update-policy-baseline.timer', 'update-policy-boot.service', 'update-policy-exposure.service',
-         'update-policy-exposure.timer', 'update-policy-logins.service', 'update-policy-hold.service')
+         'update-policy-exposure.timer', 'update-policy-logins.service', 'update-policy-hold.service',
+         'update-policy-tmp-aside.service', 'update-policy-tmp-trash.service')
 APT_FILE = '/etc/apt/apt.conf.d/zz-update-policy'
 # needrestart reads conf.d/*.conf in name order; written even where needrestart is not installed (yet), so a later
 # install of it starts with the guard on
@@ -49,7 +51,8 @@ HEADERS = ('# update-policy kit: written by update-policy-install.',
 STARTED = ('update-policy.timer', 'update-policy-baseline.timer', 'update-policy-exposure.timer')
 LOGINS = 'update-policy-logins.service'           # runs all the time: its code is in use while it runs
 HOLD = 'update-policy-hold.service'               # started by the tick; stopping it starts the held runners again
-ENABLED = STARTED + ('update-policy-boot.service', LOGINS)
+BOOT = ('update-policy-boot.service', LOGINS, 'update-policy-tmp-aside.service', 'update-policy-tmp-trash.service')
+ENABLED = STARTED + BOOT
 APT_LINE = re.compile(r'^Unattended-Upgrade::Automatic-Reboot "(.*)";$')
 APT_FALSE = ('', '0', 'no', 'false', 'without', 'off', 'disable')
 
@@ -69,7 +72,7 @@ class UpdatePolicyInstaller(kit_install.Installer):
     EXECUTABLE = frozenset({'bin/update-policy', 'sbin/update-policy-install'})
     PACKAGE = 'updatepolicy'
     MODULES = ('__init__', 'aptconf', 'baseline', 'cli', 'debver', 'exposure', 'feeds', 'hold', 'idle', 'logins', 'oval',
-               'settings', 'tick', 'window')
+               'settings', 'tick', 'tmpaside', 'window')
     HELP = ('bin/update-policy', 'update-policy tick')
     HAS_CONFIG = True
     KIT_STEPS = ('policy-files',)
@@ -151,15 +154,15 @@ class UpdatePolicyInstaller(kit_install.Installer):
                                    'or run with --no-timer to leave it alone')
         for path, rel in self.unit_files():
             self.write_from(path, os.path.join(dest, rel))
-        for args in (('daemon-reload',), ('enable', '--now') + STARTED, ('enable', 'update-policy-boot.service', LOGINS),
+        for args in (('daemon-reload',), ('enable', '--now') + STARTED, ('enable',) + BOOT,
                      ('restart', LOGINS)):
             err = self.systemctl(*args)
             if err:
                 raise self.Refused(f'systemctl {" ".join(args)} failed ({err}): the units are written but not on, '
                                    f'and {APT_FILE} is not written, so unattended-upgrades\' own restarts still '
                                    'apply; fix it and run again')
-        self.say(f'enabled and started {", ".join(STARTED)}; enabled update-policy-boot.service; started {LOGINS} '
-                 'on this release')
+        self.say(f'enabled and started {", ".join(STARTED)}; enabled {", ".join(u for u in BOOT if u != LOGINS)}; '
+                 f'started {LOGINS} on this release')
         for path, rel in self.policy_files():
             self.write_from(path, os.path.join(dest, rel))
         value = self.apt_reboot()

@@ -5,7 +5,8 @@
     "fork-kit/update-policy/tests/idle.test.py",
     "fork-kit/update-policy/tests/needrestart.test.py",
     "fork-kit/update-policy/tests/install.test.py",
-    "fork-kit/update-policy/tests/tick.test.py"
+    "fork-kit/update-policy/tests/tick.test.py",
+    "fork-kit/update-policy/tests/tmpaside.test.py"
   ],
   "inputs": [
     {
