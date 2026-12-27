@@ -155,6 +155,7 @@ import { readStateLists } from "../orchestratorState.ts";
 import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import * as ThreadQueueGate from "../threadQueueGate.ts";
+import { newerMessages } from "./handoffNewer.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
 import { readHandoffRuns } from "./handoffRuns.ts";
 import { makeThreadMcpProfiles } from "../claudeMcpProfile.ts";
@@ -1371,8 +1372,10 @@ export const make = Effect.gen(function* () {
     // A due handoff that holds the queue reads it the same way: what queued since waits behind it.
     const records =
       queued === undefined && queueGate?.isHeld(threadId) !== true ? all : withoutQueued(all);
-    const newerMessages =
-      queued === undefined ? undefined : all.runs.length - records.runs.length - 1;
+    // Alone in the queue it says that newer ones may follow; sent after its turn, only what waits.
+    const waiting = newerMessages(all, queued);
+    const newer =
+      queued === undefined && (records === all || waiting.length === 0) ? undefined : waiting;
     const limitHit = yield* lastRunLimitHit(threadId, records.runs);
     const limitHitRunId = limitHit?.runId;
     const account = yield* accountPlan(
@@ -1389,7 +1392,7 @@ export const make = Effect.gen(function* () {
       queued,
       hasQueuedRun: all.runs.some((candidate) => candidate.status === "queued"),
       queuedUserSend: hasQueuedInteractiveUserSend(all.runs, all.messages),
-      newerMessages,
+      newerMessages: newer,
       limitHitRunId,
       autoResume: current.autoResumeLimitedThreads,
     };
@@ -1920,7 +1923,7 @@ export const make = Effect.gen(function* () {
         ...read,
         // As the write turn's end finds the thread.
         records: recordsAtRunEnd(started, write.id),
-        newerMessages: read.records.runs.length - started.runs.length,
+        newerMessages: newerMessages(read.records, undefined),
       },
       "size",
       undefined,
@@ -2811,7 +2814,10 @@ export const make = Effect.gen(function* () {
                   commandId: CommandId.make(writeIds.commandId),
                   messageId: MessageId.make(writeIds.messageId),
                   threadId,
-                  text: handoffWriteText(read.settings.instructions),
+                  text: handoffWriteText(
+                    read.settings.instructions,
+                    sessionStartRun(read.records.runs)?.status === "completed",
+                  ),
                   attachments: [],
                   createdBy: "agent",
                   creationSource: "server",

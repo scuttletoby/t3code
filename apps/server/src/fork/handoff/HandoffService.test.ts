@@ -94,7 +94,6 @@ import {
   HANDOFF_LIMIT_WAIT_RULES,
   HANDOFF_NOTES_IN_THREAD,
   HANDOFF_RULES,
-  handoffNewerRules,
 } from "./handoffMessage.ts";
 import { STATE_LISTS_READ_LIMIT } from "../orchestratorState.ts";
 import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
@@ -3805,6 +3804,14 @@ describe("HandoffService, agent source", () => {
               completedAt: null,
             }),
           ],
+          messages: [
+            ...state.data.messages,
+            {
+              ...state.data.messages[0]!,
+              id: MessageId.make("message-late"),
+              text: "Also check Y.",
+            },
+          ],
         };
         // The write run's end, reported before the read shows it: the wait goes on, and the event
         // starts no loop of its own (the waiting one has the thread).
@@ -3837,7 +3844,12 @@ describe("HandoffService, agent source", () => {
         }
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
-        expect(messages(sent)[0]?.text.endsWith(handoffNewerRules(1))).toBe(true);
+        // The new session gets the late message now, and acts on it in this turn.
+        const text = messages(sent)[0]?.text ?? "";
+        expect(text).toContain('- from the person: "Also check Y."');
+        const request = text.slice(text.indexOf("The next queued message, from the person"));
+        expect(request).toContain("\nAlso check Y.\n");
+        expect(request).toContain("Act on the message now, in this turn");
         // The write turn, the queued handoff and its notes; the late message is left as it is.
         expect(sent.length).toBe(3);
       }),
@@ -4221,7 +4233,7 @@ describe("HandoffService, agent source", () => {
       yield* turnEnds(emit);
       const text = messages(sent)[0]?.text ?? "";
       expect(text).toContain(
-        "Watched PRs: none.\nSlot filler:\nqueued w1: waits: CI on #7\nbroken: failed (exit code 3).\n",
+        "Queued messages: none.\nSlot filler:\nqueued w1: waits: CI on #7\nbroken: failed (exit code 3).\n",
       );
     }),
   );
