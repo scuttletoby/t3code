@@ -121,5 +121,13 @@
     "}).pipe(",
     "});",
     "});"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { closeRequestsForUpdate, runGoesOnAfterUpdate } from \"../fork/updateBarrierRequests.ts\";",
+      "goesOn: yield* runGoesOnAfterUpdate(heldForUpdate, projection, projections, outbox),",
+      "yield* closeRequestsForUpdate(threadId, { admission, projections, eventSink, ids });"
+    ]
+  }
 }
