@@ -16,13 +16,8 @@
     "if (forkCard) return <ForkAssistantLook.BesideFace row={renderFeedEntry(...forkCard)} />; // Fork (assistant look)",
     "const forkHeight = ForkAssistantLook.cardRowHeight(entry, forkAssistantLook, contentWidth); // Fork (assistant look)",
     "if (forkHeight !== undefined) return forkHeight; // Fork (assistant look)",
-    "ForkAssistantLook.useClearSizesOnLookChange(forkAssistantLook, hasHtmlRenders, listRef); // Fork (assistant look)"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { steerWasRead } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
-      "steerWasRead(message.projectedItem?.item), // Fork (typed steer)"
-    ]
-  }
+    "ForkAssistantLook.useClearSizesOnLookChange(forkAssistantLook, hasHtmlRenders, listRef); // Fork (assistant look)",
+    "import { steerWasRead } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
+    "steerWasRead(message.projectedItem?.item), // Fork (typed steer)"
+  ]
 }

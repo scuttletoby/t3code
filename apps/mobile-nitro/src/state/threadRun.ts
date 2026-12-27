@@ -15,6 +15,7 @@ import {
   threadRuntimeHasInterruptibleRun,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { runStopRequested } from "@t3tools/client-runtime/state/thread-workflows";
+import { typedWaitsForTurnEnd } from "@t3tools/client-runtime/state/thread-workflows"; // Fork
 import {
   type ChatAttachment,
   type ComposerContextRecord,
@@ -127,6 +128,7 @@ function canSteerRun(
   workflow: { readonly canPromoteToSteer: boolean } | null | undefined,
   activeRunId: RunId | null,
 ) {
+  if (typedWaitsForTurnEnd(workflow)) return false; // Fork (typed steer)
   return workflow?.canPromoteToSteer === true && !runStopRequested(projection, activeRunId);
 }
 

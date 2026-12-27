@@ -2,6 +2,7 @@ import type { OrchestrationV2UserMessageInputIntent } from "@t3tools/contracts";
 import { mSource, msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
+import { readBadge } from "./forkTypedSteer"; // Fork (typed steer)
 
 export interface UserMessageIntentBadgePresentation {
   readonly label: string;
@@ -12,6 +13,7 @@ export function resolveUserMessageIntentBadge(
   intent: OrchestrationV2UserMessageInputIntent | undefined,
   unread = false,
   resolve: MessageResolver = mSource,
+  read = false, // Fork (typed steer)
 ): UserMessageIntentBadgePresentation | null {
   if (unread && (intent === "steer" || intent === "promoted_queued_to_steer")) {
     return {
@@ -21,6 +23,7 @@ export function resolveUserMessageIntentBadge(
       ),
     };
   }
+  if (read && intent !== undefined && intent !== "turn_start") return readBadge; // Fork
   switch (intent) {
     case "steer":
       return {
