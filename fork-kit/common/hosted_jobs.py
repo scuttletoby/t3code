@@ -11,7 +11,8 @@ uses runners again).
 count(get, repo, now, cache_path, page) -> (jobs started in the last 10 minutes, in the last hour). `get(path)` is
 the caller's GET of a REST path (`repos/OWNER/NAME/...`, no leading slash) that returns the parsed JSON answer and
 raises on any failure; `page` is the page size its answers allow; `cache_path` None: no cache (a dry run);
-save=False: the cache is read, never written (a status). Calls: the runs created in the last hour (one page of `page`
+save=False: the cache is read, never written (a status). Callers with a thread-safe GET can pass a bounded pool's
+ordered map as map_jobs to overlap independent job lists. Calls: the runs created in the last hour (one page of `page`
 runs each), then each run's jobs (`filter=all`), except for a run the cache already holds as finished at
 the same attempt and a run GitHub skipped. A count younger than COUNT_TTL_S is answered from the cache with no call.
 
@@ -170,7 +171,7 @@ def last_complete(cache_path, repo, now, max_age):
             max(totals['hour'], sum(t >= now - datetime.timedelta(hours=1) for t in starts)), at)
 
 
-def count(get, repo, now, cache_path, page=100, ttl=None, save=True):
+def count(get, repo, now, cache_path, page=100, ttl=None, save=True, *, map_jobs=map):
     ttl = COUNT_TTL_S if ttl is None else ttl
     st = _load(cache_path, repo, now)
     at = _time(st.get('at'))
@@ -204,22 +205,30 @@ def count(get, repo, now, cache_path, page=100, ttl=None, save=True):
                 todo.append((rid, e['attempt'], None))
             elif any(_time(s) >= hour_ago for s in e['starts']):
                 runs[rid] = e
-    for rid, attempt, done in todo:
+
+    def read_run(row):
+        rid, attempt, done = row
         try:
             jobs = _pages(get, f'repos/{repo}/actions/runs/{rid}/jobs?filter=all', 'jobs', page, MAX_JOB_PAGES,
                           f'jobs of run {rid} of {repo}')
             starts = hosted_starts(jobs)
         except CountError as e:
-            failed = failed or e
-            if rid in old:   # keep tracking a long run even after it falls out of the list during an outage
-                runs[rid] = dict(old[rid], done=False)
-            continue
+            return rid, e
         finished = all(isinstance(j, dict) and j.get('status') == 'completed' for j in jobs)
         if done is None:    # not in the list: finished when every job is (GitHub lists them all with filter=all)
             done = bool(jobs) and finished
             attempt = max([attempt] + [j['run_attempt'] for j in jobs
                                        if isinstance(j, dict) and type(j.get('run_attempt')) is int])
-        runs[rid] = {'attempt': attempt, 'done': bool(done and finished), 'starts': starts}
+        return rid, {'attempt': attempt, 'done': bool(done and finished), 'starts': starts}
+
+    # Keep the first error in list order and publish just one cache, after every read has settled.
+    for rid, result in map_jobs(read_run, todo):
+        if isinstance(result, CountError):
+            failed = failed or result
+            if rid in old:   # keep tracking a long run even after it falls out of the list during an outage
+                runs[rid] = dict(old[rid], done=False)
+        else:
+            runs[rid] = result
     starts = [_time(s) for e in runs.values() for s in e['starts']]
     # a start ahead of the clock counts in both windows: a wrong clock must not open the cap
     ten, hour = sum(t >= ten_ago for t in starts), sum(t >= hour_ago for t in starts)
