@@ -21,7 +21,7 @@ LABEL = 'fork-kit.checkout-cleanup'
 # not %LOCALAPPDATA%: Windows gives the Microsoft Store Python a private copy of AppData that no other program sees
 HOME_DIR = ('.local', 'share', 'fork-kit', 'checkout-cleanup')
 FILES = [('bin/checkout-cleanup', os.path.join(KIT, 'bin', 'checkout-cleanup'))] + [
-    (f'common/{name}', os.path.join(COMMON, name)) for name in ('alert.py', 'git_objects.py', 'machine_file.py')]
+    (f'common/{name}', os.path.join(COMMON, name)) for name in ('alert.py', 'checkout_files.py', 'git_objects.py', 'machine_file.py')]
 
 
 class Refused(Exception):

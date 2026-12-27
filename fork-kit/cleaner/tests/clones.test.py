@@ -72,6 +72,8 @@ class Case(fx.Case):
 class Clones(Case):
     def test_an_idle_clone_with_nothing_only_here_goes_once(self):
         clone = self.loose()
+        self.installed_packages(clone)
+        self.idle(clone)
         cfg = self.clones_cfg()
         item = self.assertDeletes(self.plan(cfg), clone, 'clones')
         self.assertEqual(item.kind, 'clone')
@@ -164,7 +166,11 @@ class Clones(Case):
         self.file(os.path.join(clone, 'node_modules', 'x', 'index.js'))        # build output everywhere
         self.idle(clone)
         self.assertDeletes(self.planned(), clone)
-        self.file(os.path.join(clone, 'local', 'out.txt'))
+        self.file(os.path.join(clone, '.vite-hooks', '_', '.gitignore'), '*')
+        self.file(os.path.join(clone, '.vite-hooks', '_', 'pre-commit'))
+        self.idle(clone)
+        self.assertDeletes(self.planned(), clone)
+        self.file(os.path.join(clone, 'local', 'token.js'))
         self.idle(clone)
         self.assertKept(self.planned(), clone, 'ignored files', 'local')
         self.assertDeletes(self.plan(self.clones_cfg(regenerable=['local'])), clone)
@@ -342,13 +348,49 @@ class Clones(Case):
         self.idle(borrower)
         self.assertDeletes(self.planned(), source)
 
-    def test_github_down_keeps_a_finished_clone_until_the_long_wait(self):
-        clone = self.loose(hours=3)
+    def test_deleted_merged_branch_needs_live_commit_proof_again_before_delete(self):
+        clone = self.loose()
+        oid = self.head(clone)
+        self.pr(clone, 7)
+        self.git(self.origin(), 'branch', '-D', 'fix-work')
+        self.assertEqual(self.git(clone, 'rev-parse', 'origin/fix-work'), oid)
+        self.assertKept(self.planned(), clone, 'commits GitHub does not have', oid[:10])
+        self.merged.clear()  # the old head is no longer in the list
+        for response in ({'fail': True}, {'raw': ''}, {'raw': json.dumps({'sha': '0' * 40})}):
+            with self.subTest(response=response):
+                self.github_commits(**response)
+                self.assertKept(self.planned(), clone, 'could not read')
+        self.github_commits(oid)
+        cfg = self.clones_cfg()
+        item = self.assertDeletes(self.plan(cfg), clone)
+        self.assertEqual(self.calls(self.commit_state)[-1],
+                         ['api', '--hostname', 'github.com', f'repos/{fx.REPO}/git/commits/{oid}'])
+        self.github_commits(fail=True)
+        self.delete_all(cfg, self.facts(cfg), [item])
+        self.assertTrue(os.path.isdir(clone))
+        self.github_commits(oid)
+        self.assertEqual(self.run_cleaner(cfg)[0], 0)
+        self.assertFalse(os.path.exists(clone))
+        self.assertEqual(self.run_cleaner(cfg)[0], 0)
+
+    def test_one_confirmed_tip_does_not_cover_a_local_reflog_commit(self):
+        clone = self.loose()
+        lost = self.commit(clone, 'private.txt')
+        self.git(clone, 'reset', '--hard', 'HEAD~1')
+        self.when(48)
+        oid = self.commit(clone, 'published.txt')
+        self.idle(clone)
+        self.github_commits(oid)
+        self.assertKept(self.planned(), clone, 'commits GitHub does not have', lost[:10])
+        self.assertEqual([call[-1].split('/')[-1] for call in self.calls(self.commit_state)], [oid, lost])
+
+    def test_github_down_keeps_even_an_old_clone(self):
+        clone = self.loose()
         self.pr(clone, 7)
 
         def down(repo):
             raise self.c.facts.Unreadable('GitHub (gh pr list: could not connect)')
-        self.assertKept(self.planned(prs=down), clone, 'used under 24 h ago')
+        self.assertKept(self.planned(prs=down), clone, 'could not read', 'GitHub')
 
     def test_a_change_after_the_last_check_stops_the_delete_half_way_and_git_stays(self):
         """Working files go first and .git last: a delete stopped half way leaves the history, and every later
@@ -420,7 +462,7 @@ MUTATIONS = {
                                       "if False:\n            return Refusal('worktrees hang off it', f'{len("
                                       "others)}: {some([os.path.basename(o) for o in others])}'), '', None", Clones,
                                       'test_what_is_no_clone_is_kept_and_named'),
-    'clones: commits GitHub does not have': ('rules', "alone = lonely(path, ['--all', '--reflog'], has)", "alone = ''",
+    'clones: commits GitHub does not have': ('rules', "alone = unconfirmed(path, has, github)", "alone = ''",
                                              Clones, 'test_whatever_is_only_here_keeps_it'),
     'clones: the guard has the last word': ('rules', "look = guard.examine(cfg, facts, path, 'clone')\n    if look.refusal is not None:\n        return look.refusal, '', look",
                                             "look = guard.examine(cfg, facts, path, 'clone')", Clones, 'test_a_process_inside_keeps_it'),

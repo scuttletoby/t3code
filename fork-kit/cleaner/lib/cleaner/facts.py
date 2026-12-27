@@ -26,6 +26,7 @@ DELETED = ' (deleted)'
 PATH_IN_TEXT = re.compile(r'''/[^\s"';,=|&<>()]*''')
 OID = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
 LOCK_INODE = re.compile(r'^[0-9a-f]+:[0-9a-f]+:(\d+)$')
+GITHUB_URL = re.compile(r'^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$', re.ASCII)
 GIT_ENV_KEPT = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_EXEC_PATH')
 
 
@@ -834,6 +835,7 @@ def _git(cwd, args, bare, stdin):
     GIT_NO_LAZY_FETCH); a missing object stays missing, and whoever asked keeps."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in GIT_ENV_KEPT}
     env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', LC_ALL='C')
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
     offline = args[0] != 'ls-remote'
     if offline:
         env['GIT_NO_LAZY_FETCH'] = '1'
@@ -1171,6 +1173,8 @@ def remote_refs(cwd, remote, *only, bare=False):
         if not OID.match(oid) or not tab or not ref:
             raise Unreadable(f'ls-remote: a line it cannot use: {line[:80]!r}')
         refs[ref] = oid
+    if not refs:
+        raise Unreadable('ls-remote: no refs')
     return refs
 
 
@@ -1264,6 +1268,34 @@ def lonely(cwd, positive, negative, bare=False):
     there is none. Everything goes through standard input, so the lists may be long."""
     lines = [*positive, '--not', *negative]
     return git(cwd, 'rev-list', '--max-count=1', '--stdin', stdin='\n'.join(lines) + '\n', bare=bare).strip()
+
+
+def github_commit(repo, oid):
+    """A pull request may have moved or fallen off the list. Ask for the exact object, even after branch deletion."""
+    if not OID.fullmatch(oid) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        raise Unreadable('GitHub: invalid repository or commit')
+    done = _run([GH, 'api', '--hostname', 'github.com', f'repos/{repo}/git/commits/{oid}'], 'GitHub (gh)')
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError:
+        raise Unreadable(f'GitHub: no commit answer for {oid[:10]}') from None
+    if isinstance(answer, dict):
+        if done.returncode and answer.get('status') in ('404', '422'):
+            return False
+        if not done.returncode and answer.get('sha') == oid:
+            return True
+    raise Unreadable(f'GitHub: could not confirm {oid[:10]}')
+
+
+def unconfirmed(cwd, has, github, bare=False):
+    """Exclude each confirmed tip and its ancestors, then check for independent local work in any ref or log."""
+    while True:
+        alone = lonely(cwd, ['--all', '--reflog'], has, bare)
+        if not alone or not github or not github_commit(github, alone):
+            return alone
+        if alone in has:
+            raise Unreadable('rev-list: returned an excluded commit')
+        has.append(alone)
 
 
 class Untouched(Unreadable):

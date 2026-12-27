@@ -159,6 +159,7 @@ for _n in CARETAKER_LIB:
     CODE[f'fork-kit/caretaker/lib/caretaker/{_n}.py'] = (f'caretaker/lib/caretaker/{_n}.py', 0o644)
 # checkout-cleanup's own file; it finds its shared modules in the release's lib/
 CODE['fork-kit/checkout-cleanup/bin/checkout-cleanup'] = ('checkout-cleanup/bin/checkout-cleanup', 0o755)
+CODE['fork-kit/common/checkout_files.py'] = ('lib/checkout_files.py', 0o644)
 CODE['fork-kit/common/git_objects.py'] = ('lib/git_objects.py', 0o644)
 CODE['fork-kit/common/alert.py'] = ('lib/alert.py', 0o644)
 CODE['fork-kit/common/pc_in_use.py'] = ('lib/pc_in_use.py', 0o644)

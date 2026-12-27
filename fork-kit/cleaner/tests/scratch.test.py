@@ -151,7 +151,10 @@ class Rule(Case):
         self.assertEqual((code, [line for line in lines if line.startswith(('deleted ', 'kept first '))]), (0, []))
 
     def test_a_session_with_nothing_worth_keeping_is_deleted_without_a_copy(self):
-        path = self.session(files={'scratchpad/clone/package.json': '{}', 'scratchpad/a.png': 'png'})
+        path = self.session(files={'scratchpad/a.png': 'png'})
+        clone = self.clone('clone', into=os.path.join(path, 'scratchpad'))
+        self.installed_packages(clone)
+        self.age(path, 10)
         cfg = self.scfg()
         self.assertIn('nothing to keep first', self.assertDeletes(self.plan(cfg), path).why)
         self.assertEqual(self.run_cleaner(cfg)[0], 0)
@@ -623,6 +626,30 @@ class Refusals(Case):
     def test_a_credential_name_keeps_it(self):
         path = self.session(files={'scratchpad/notes.md': REPORT, 'scratchpad/app/.env': 'A=1'})
         self.assertKept(self.plan(self.scfg()), path, 'credential name')
+
+    def test_only_unchanged_files_in_a_confirmed_commit_pass_the_name_check(self):
+        path = self.session(files={})
+        clone = self.clone('w1', into=path)
+        self.file(os.path.join(clone, 'secret-scan', 'action.yml'))
+        self.file(os.path.join(clone, 'git-credential-helper'))
+        oid = self.commit(clone, '.env.example', 'sample')
+        self.push(clone)
+        cfg = self.scfg()
+        self.age(path, 10)
+        self.assertKept(self.plan(cfg), path, 'credential name')
+        self.github_commits(oid)
+        self.assertDeletes(self.plan(cfg), path)
+        for name in ('.env', 'new-secret', 'secret-scan/debug.log'):
+            with self.subTest(name=name):
+                extra = self.file(os.path.join(clone, name))
+                self.age(path, 10)
+                self.assertKept(self.plan(cfg), path, 'credential name')
+                os.unlink(extra)
+        self.git(clone, 'update-index', '--assume-unchanged', '.env.example')
+        self.file(os.path.join(clone, '.env.example'), 'private')
+        self.assertEqual(self.git(clone, 'status', '--porcelain'), '')
+        self.age(path, 10)
+        self.assertKept(self.plan(cfg), path, 'credential name')
 
     def test_git_work_that_exists_only_here_is_kept_and_listed(self):
         path = self.session(files={'scratchpad/notes.md': REPORT})
