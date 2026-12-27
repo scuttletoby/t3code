@@ -6,7 +6,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import type * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";

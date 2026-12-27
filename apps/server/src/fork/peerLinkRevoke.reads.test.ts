@@ -31,11 +31,16 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Tool, Toolkit } from "effect/ai";
-import { Etag, FetchHttpClient, HttpClient, HttpEffect, HttpRouter } from "effect/http";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
+import * as Etag from "effect/http/Etag";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpEffect from "effect/http/HttpEffect";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../auth/http.ts";
@@ -155,7 +160,10 @@ const serveBox = Effect.gen(function* () {
         Effect.succeed({ snapshotSequence: 7, projection: idleThreadProjection(shell) } as never),
       streamStoredEventsFrom: () => Stream.fromQueue(live),
     }),
-    Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
+    Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+      eventLogId: "test",
+      holdsCursor: () => true,
+    }),
     Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Effect.succeed(box.environmentId),
       getDescriptor: Effect.succeed(box),

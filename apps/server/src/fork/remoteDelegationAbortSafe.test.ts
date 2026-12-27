@@ -23,7 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Logger from "effect/Logger";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";

@@ -11,10 +11,13 @@ import {
   ForkServerSettingsFields,
   ServerSettings,
 } from "@t3tools/contracts/settings";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -345,5 +348,8 @@ it.effect("loads the fork policy baseline, which names every manageable fork set
       [],
       "Add newly manageable fork settings to apps/server/src/policy/fixtures/fork-current.json so future releases stay backwards-compatible.",
     );
-  }).pipe(Effect.provide(NodeServices.layer)),
+    // The layers upstream's own baseline test loads with (a policy may name a remote source).
+  }).pipe(
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+  ),
 );

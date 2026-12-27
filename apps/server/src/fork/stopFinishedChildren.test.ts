@@ -21,7 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";

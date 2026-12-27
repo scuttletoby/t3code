@@ -16,7 +16,8 @@ import * as Scheduler from "effect/Scheduler";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -178,14 +179,17 @@ it.layer(layerTest)("fork: worktree index refreshes", (it) => {
   it.effect("stops a new worktree's background index refresh before removing the worktree", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const cwd = yield* makeRepo;
       const held = yield* makeHeldRefreshDriver(cwd, "held");
       yield* held.create;
       // It waits out the checkout's second, then refreshes a copy beside the index.
       yield* TestClock.adjust("1 second");
       yield* Deferred.await(held.copyRefreshRunning);
-      assert.isTrue(yield* fs.exists(path.join(held.gitDir, "index.t3-refresh")));
+      // The held refresh keeps writing beside the index: its lock file or its copy.
+      const copies = (yield* fs.readDirectory(held.gitDir)).filter((name) =>
+        name.startsWith("index.t3-refresh"),
+      );
+      assert.isNotEmpty(copies);
 
       yield* held.removeAndCheck;
     }),

@@ -23,7 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -121,7 +121,8 @@ const harness = (
   const base = Layer.mergeAll(
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed(options.providers ?? []),
-      refreshWorkspaceSnapshot: () => Effect.succeed([]),
+      // Like the real registry: the folder's scan holds the same providers.
+      refreshWorkspaceSnapshot: () => Effect.succeed(options.providers ?? []),
     }),
     options.settingsService === undefined
       ? ServerSettings.layerTest({

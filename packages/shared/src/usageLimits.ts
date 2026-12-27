@@ -1363,3 +1363,6 @@ export function collectProviderUsageLimits(
   }
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }
+
+// Fork: the fleet usage views read it (upstream's export was removed as unused).
+export { providersWithLimits };

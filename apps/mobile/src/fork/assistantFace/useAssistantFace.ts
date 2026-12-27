@@ -6,11 +6,18 @@ import {
   type AssistantFaceMood,
   unseenReplies,
 } from "@t3tools/client-runtime/state/thread-roles";
+import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  type EnvironmentThreadState,
+} from "@t3tools/client-runtime/state/threads";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { useQuietThreadShell } from "../../state/entities";
-import { useEnvironmentThread } from "../../state/threads";
+import { environmentThreads } from "../../state/threads";
 import { forkShownAssistantAtom } from "../calmSidebar/threadRolesAtom";
 import { assistantThreadMood } from "./assistantThreadMood";
 
@@ -20,6 +27,26 @@ export interface ShownAssistant {
   /** How many answers are new, or how many questions wait; 0: neither. */
   readonly news: number;
   readonly label: string;
+}
+
+const EMPTY_THREAD_STATE_ATOM = Atom.make(AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE)).pipe(
+  Atom.withLabel("fork-assistant-face-thread:empty"),
+);
+
+/** One thread's loaded state while both ids are given (upstream removed its copy, unused there). */
+function useEnvironmentThread(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null,
+): EnvironmentThreadState {
+  const result = useAtomValue(
+    environmentId !== null && threadId !== null
+      ? environmentThreads.stateAtom(environmentId, threadId)
+      : EMPTY_THREAD_STATE_ATOM,
+  );
+  return AsyncResult.getOrElse(
+    result,
+    () => EMPTY_ENVIRONMENT_THREAD_STATE,
+  ) as EnvironmentThreadState;
 }
 
 export function useAssistantFace(): ShownAssistant | null {

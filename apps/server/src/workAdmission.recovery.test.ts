@@ -18,6 +18,7 @@ import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import {
   makeWorkAdmissionGate,
@@ -206,6 +207,7 @@ describe("work held for an automatic update", () => {
       );
       const layer = ProviderRuntimeRecovery.layer.pipe(
         Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(SqlitePersistence.layerMemory),
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({

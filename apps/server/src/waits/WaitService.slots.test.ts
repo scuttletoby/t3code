@@ -20,7 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as OrchestratorV2 from "../orchestration-v2/Orchestrator.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";

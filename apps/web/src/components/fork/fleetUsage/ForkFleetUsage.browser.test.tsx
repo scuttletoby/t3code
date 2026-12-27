@@ -6,7 +6,7 @@ import { type ServerProvider } from "@t3tools/contracts/server";
 import { type ForkFleetUsageAnswer } from "@t3tools/contracts/settings";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import "~/index.css";

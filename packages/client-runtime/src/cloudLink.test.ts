@@ -200,42 +200,6 @@ describe("readCloudLinkState", () => {
       }
     }),
   );
-
-  // Fork: a held server (`serve --hold-work`) refuses unlink, so no relay delete may follow.
-  it.effect("sends no relay delete when the server refuses to unlink", () =>
-    Effect.gen(function* () {
-      const fetchMock = vi.fn((_input: RequestInfo | URL) =>
-        Promise.resolve(
-          Response.json(
-            {
-              _tag: "EnvironmentHttpForbiddenError",
-              message: "This held server's policy does not allow T3 Connect.",
-            },
-            { status: 403 },
-          ),
-        ),
-      );
-      vi.stubGlobal("fetch", fetchMock);
-      vi.stubGlobal("window", {
-        location: { origin: "t3code://app" },
-        desktopBridge: {
-          getLocalEnvironmentBearerToken: vi.fn().mockResolvedValue("desktop-bearer-token"),
-        } as unknown as DesktopBridge,
-      });
-
-      const error = yield* withServices(
-        unlinkEnvironmentFromCloud({
-          target: { environmentId: EnvironmentId.make(TARGET.environmentId) },
-          clerkToken: "clerk-token",
-        }),
-      ).pipe(Effect.flip);
-
-      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
-        "http://127.0.0.1:3000/api/connect/unlink",
-      ]);
-      expect(error).toMatchObject({ _tag: "CloudEnvironmentLinkError" });
-    }),
-  );
 });
 
 describe("unlinkEnvironmentFromCloud", () => {
@@ -268,6 +232,27 @@ describe("unlinkEnvironmentFromCloud", () => {
       requested.length = 0;
       yield* Effect.flip(unlink({}));
       expect(requested).toEqual([TARGET.httpBaseUrl]);
+    }),
+  );
+
+  // Fork: a held server (`serve --hold-work`) refuses unlink, so no relay delete may follow.
+  it.effect("sends no relay delete when the server refuses to unlink", () =>
+    Effect.gen(function* () {
+      const requested: string[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        requested.push(new Request(input, init).url);
+        return Response.json(
+          {
+            _tag: "EnvironmentHttpForbiddenError",
+            message: "This held server's policy does not allow T3 Connect.",
+          },
+          { status: 403 },
+        );
+      });
+
+      const error = yield* Effect.flip(unlink({}));
+      expect(requested).toEqual([`${TARGET.httpBaseUrl}/api/connect/unlink`]);
+      expect(error).toMatchObject({ _tag: "CloudEnvironmentLinkError" });
     }),
   );
 });

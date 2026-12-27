@@ -18,7 +18,7 @@ import { MCP_CARRIED_ASSISTANT_WORK, MCP_PROFILE_ASSISTANT } from "@t3tools/cont
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Tool from "effect/ai/Tool";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";

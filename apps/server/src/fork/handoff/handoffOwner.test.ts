@@ -31,6 +31,7 @@ import * as BackgroundCompactionService from "../../orchestration-v2/BackgroundC
 import * as IdleCompactionService from "../../orchestration-v2/IdleCompactionService.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import {
   adapterRegistry,
@@ -152,6 +153,10 @@ const compaction = (state: State, completions = 1) =>
     const stores = Layer.mergeAll(
       Layer.mock(ScheduledTaskService.ScheduledTaskService)({
         findSettled: () => Effect.succeed(null),
+      }),
+      // Upstream asks a live session whether it owes a background wake: none is live here.
+      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        get: () => Effect.succeedNone,
       }),
       Layer.mock(ProjectionStore.ProjectionStoreV2)({
         getThread: () => Effect.sync(() => state.data.thread),
@@ -435,12 +440,12 @@ describe("server.ts wiring", () => {
         const block = server.slice(start, pipe);
         expect(block).toMatch(/^\s*layerIdleCompactionWorker,$/m);
         // First in the pipe: below it, upstream's orchestrator reaches only the workers above. Its
-        // first step, past comments and a `flow(` that groups steps (a pipe takes at most 20).
+        // first step, past comments and a `Function.flow(` that groups steps (a pipe takes at most 20).
         const steps = server
           .slice(server.indexOf("\n", pipe) + 1)
           .split("\n")
           .map((line) => line.trim())
-          .filter((line) => line !== "" && !line.startsWith("//") && line !== "flow(");
+          .filter((line) => line !== "" && !line.startsWith("//") && line !== "Function.flow(");
         expect(steps[0]).toContain("Layer.provide(ForkLayers.handoffThreadsSkipIdleCompaction)");
         expect(server.split("ForkLayers.handoffThreadsSkipIdleCompaction")).toHaveLength(2);
       }).pipe(Effect.provide(NodeServices.layer)),

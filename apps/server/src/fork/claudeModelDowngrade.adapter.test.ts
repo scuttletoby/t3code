@@ -184,6 +184,7 @@ const runTurns = (
               callMcpTool: () => Effect.die("unused"),
               listPermissionRules: Effect.die("unused"),
               stopTask: () => Effect.void,
+              hasListeningServer: Effect.succeed(false),
               interrupt: options.interrupt ?? Effect.never,
               // A closed process ends its stream, as the CLI's exit does.
               close: Effect.suspend(() => {

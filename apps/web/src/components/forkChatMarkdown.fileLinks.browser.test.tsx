@@ -5,7 +5,7 @@ import { AuthOrchestrationOperateScope, type AuthEnvironmentScope } from "@t3too
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type EditorId } from "@t3tools/contracts/editor";
 import { type ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { expect, it, vi } from "vite-plus/test";
 
 import { act, fakeTimers, render } from "../../test/render";

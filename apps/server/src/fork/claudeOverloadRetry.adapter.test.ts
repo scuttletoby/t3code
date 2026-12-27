@@ -225,6 +225,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
             callMcpTool: () => Effect.die("unused"),
             listPermissionRules: Effect.die("unused"),
             stopTask: () => Effect.void,
+            hasListeningServer: Effect.succeed(false),
             interrupt: Effect.void,
             // A closed process ends its stream, as the CLI's exit does.
             close: Queue.shutdown(frames),
@@ -791,7 +792,8 @@ describe("Claude overload (529) on the orchestrator", () => {
                 Effect.provide(
                   Layer.merge(
                     ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
-                    ProjectionStore.layer.pipe(Layer.provide(databaseLayer)),
+                    // The same database: recovery also reads it directly.
+                    ProjectionStore.layer.pipe(Layer.provideMerge(databaseLayer)),
                   ),
                 ),
               );

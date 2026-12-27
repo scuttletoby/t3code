@@ -28,7 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Ref from "effect/Ref";
 import type * as Result from "effect/Result";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -42,6 +42,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 
@@ -331,14 +333,25 @@ const delegate = (input: {
           );
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-usage-gate-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+      SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
       NodeCrypto.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         hasReceipt: () => Effect.succeed(input.retryOfAccepted === true),
+        hasAcceptedReceipt: () => Effect.succeed(input.retryOfAccepted === true),
         getThreadRecords: (threadId) =>
           Effect.succeed(
             threadId === parentThreadId
               ? parentProjection(dispatched.length > 0 ? [task] : [], input.parentOptions)
-              : childProjection(dispatched.at(-1)?.modelSelection),
+              : childProjection(
+                  dispatched.at(-1)?.modelSelection ??
+                    // An accepted creation's thread is saved on the account it was created on.
+                    (input.retryOfAccepted === true
+                      ? { instanceId: MAIN, model: MODEL }
+                      : undefined),
+                ),
           ),
         getThreadShell: () =>
           Effect.succeed({

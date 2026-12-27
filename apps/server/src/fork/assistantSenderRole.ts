@@ -8,7 +8,9 @@ import { type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { threadRoleProblem, type ThreadRoleSubject } from "@t3tools/contracts/rpc";
 import { type ServerSettings, setAssistantThreadId } from "@t3tools/contracts/settings";
-import { Effect, Layer, Stream } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ServerSettingsService } from "../serverSettings.ts";

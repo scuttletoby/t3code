@@ -8,7 +8,7 @@ import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 import { type ContextMenuSource } from "@t3tools/contracts/ipc";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
   useEffect,
   useRef,

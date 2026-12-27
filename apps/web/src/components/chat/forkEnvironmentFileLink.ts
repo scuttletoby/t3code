@@ -18,7 +18,7 @@ import {
   parseEnvironmentFileLinkPath,
 } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Schema from "effect/Schema";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
 
@@ -212,8 +212,8 @@ export function environmentFileLinkProps(
       }
     },
     openInEditorMenuLabel: DOWNLOAD_LABEL,
-    onOpenInPanel: (linkPath: string, line: number | undefined) =>
-      chat?.openInPanel(linkPath, line, false),
+    // The chip reads no metadata (environmentId is null), so the link is never a folder here.
+    onOpenInPanel: (linkPath: string) => chat?.openInPanel(linkPath, fileLinkMeta.line, false),
     onOpenFullSize:
       chat && panelPath ? () => chat.openInPanel(panelPath, fileLinkMeta.line, true) : undefined,
     onDownload: undefined,

@@ -3,7 +3,7 @@
  */
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import type { Tool } from "effect/ai";
+import type * as Tool from "effect/ai/Tool";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

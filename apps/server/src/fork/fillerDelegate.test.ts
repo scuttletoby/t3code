@@ -38,11 +38,17 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
-import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
@@ -1699,6 +1705,8 @@ describe("a slot filler start on the real orchestrator", () => {
   type Projections = ProjectionStore.ProjectionStoreV2["Service"];
   const layerRealWith = (wrapProjectionStore?: (store: Projections) => Projections) =>
     Layer.mergeAll(
+      // The one database of this build (layers are shared by reference): recovery reads it too.
+      SqlitePersistence.layerMemory,
       CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
       ProjectionStore.layer.pipe(
         Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),

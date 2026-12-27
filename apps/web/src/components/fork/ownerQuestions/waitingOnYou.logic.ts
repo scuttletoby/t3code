@@ -8,7 +8,7 @@ import {
   type OwnerDecisionComment,
   type OwnerQuestionRead,
 } from "@t3tools/contracts/settings";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 /**
  * What the rule reads of one question from its detail read. `null` while the first read runs. A

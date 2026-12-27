@@ -20,7 +20,7 @@ import {
   readInFull,
   waitingOnYou,
 } from "@t3tools/contracts/settings";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { CircleCheckIcon } from "lucide-react";
 import type { ReactNode } from "react";
 

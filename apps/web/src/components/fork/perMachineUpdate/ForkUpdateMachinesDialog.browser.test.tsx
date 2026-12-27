@@ -4,7 +4,8 @@ import { type DesktopBridge, type DesktopUpdateState } from "@t3tools/contracts/
 import { type ServerConfig } from "@t3tools/contracts/server";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { createRef } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

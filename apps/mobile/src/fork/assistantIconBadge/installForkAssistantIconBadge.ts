@@ -4,7 +4,7 @@
  * only while this device's Assistant chat view switch is on (assistantLookDeviceStore) and
  * notifications may show a badge. Rules: assistantIconBadge.logic.ts. Docs: docs/fork/README.md.
  */
-import type { AtomRegistry } from "effect/reactivity";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Notifications from "expo-notifications";
 import Storage from "expo-sqlite/kv-store";
 import { AppState, Platform } from "react-native";

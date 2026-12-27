@@ -30,7 +30,9 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
@@ -45,6 +47,8 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import type * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
 const parentThreadId = ThreadId.make("thread:remote-status-parent");
@@ -181,6 +185,10 @@ const harness = (
     );
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-task-status-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+      SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
       NodeCrypto.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadRecords: () =>

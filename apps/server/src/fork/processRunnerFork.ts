@@ -4,7 +4,7 @@
  */
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import type { ChildProcessHandle } from "effect/process/ChildProcessSpawner";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import {
   decodeUtf8,
   type CollectedUint8StreamText,
@@ -75,7 +75,7 @@ export function isClosedStdin(error: unknown): boolean {
  * now also passes exit 0; this one keeps an empty stdin passing when the exit code cannot be read.
  */
 export const closedStdinOf =
-  (child: Pick<ChildProcessHandle, "exitCode">, stdin: string) =>
+  (child: Pick<ChildProcessSpawner.ChildProcessHandle, "exitCode">, stdin: string) =>
   <E>(cause: E): Effect.Effect<void, E> =>
     stdin === ""
       ? Effect.void

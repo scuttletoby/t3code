@@ -23,6 +23,7 @@ import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderContinuationService from "../orchestration-v2/ProviderContinuationService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -144,6 +145,8 @@ const server = (
         IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
         ProviderContinuationRequests.layer,
         threads,
+        // Upstream's restart check before a delegated result: nothing restarts here.
+        Layer.mock(EffectOutbox.EffectOutboxV2)({ awaitRestartContinuations: () => Effect.void }),
         ...(gate === null ? [] : [gateOf(world)]),
       ),
     ),
@@ -374,10 +377,13 @@ describe("provider continuations take an agent slot", () => {
     Effect.gen(function* () {
       const world = newWorld(0);
       const inner =
-        yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
+        yield* Queue.unbounded<ProviderContinuationRequests.TrackedProviderContinuationRequest>();
       const gated = yield* ContinuationSlot.gateContinuations(
         {
-          offer: (value) => Queue.offer(inner, value).pipe(Effect.asVoid),
+          offer: (request) =>
+            Queue.offer(inner, { request, release: () => {}, settle: () => {} }).pipe(
+              Effect.asVoid,
+            ),
           take: Queue.take(inner),
         },
         Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
@@ -394,7 +400,7 @@ describe("provider continuations take an agent slot", () => {
       yield* gated.offer(delegated);
       const taken: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
       yield* gated.take.pipe(
-        Effect.tap((value) => Effect.sync(() => taken.push(value))),
+        Effect.tap((tracked) => Effect.sync(() => taken.push(tracked.request))),
         Effect.forkScoped,
       );
       yield* TestClock.adjust("1 minute");

@@ -8,7 +8,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import type * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";

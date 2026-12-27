@@ -23,7 +23,7 @@ import { draftModelSelectionApplies, threadHasStarted } from "../../../lib/chatT
 import {
   resolveThreadDetailRef,
   useProject,
-  useQuietThreadProjection,
+  useThreadOutline,
   useQuietThreadShell,
 } from "../../../state/entities";
 import { useEnvironmentProviders } from "../../../state/environments";
@@ -57,8 +57,9 @@ function useNextTurnSelections(threadRef: ScopedThreadRef): {
   const nowMinute = useNowMinute();
   const draftThread = useComposerDraftStore((store) => store.getDraftSessionByRef(threadRef));
   const serverThread = useQuietThreadShell(threadRef);
+  // The outline, as upstream's ChatView reads it: a tool's progress does not render the screen.
   const serverProjection =
-    useQuietThreadProjection(
+    useThreadOutline(
       resolveThreadDetailRef(threadRef, {
         shellExists: serverThread !== null,
         waitForShell: draftThread !== null,

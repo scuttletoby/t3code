@@ -3,7 +3,8 @@
  * file keeps as few fork lines as it can (.github/fork-seams.json). Each export says where it goes;
  * moving it keeps the same layers, built in the same places, as when they were inline there.
  */
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
 import * as ServerAutoUpdate from "../cloud/autoUpdate.ts";
 import type * as CloudLink from "../cloud/CloudLink.ts";

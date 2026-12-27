@@ -7,7 +7,7 @@ import { page } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { dispatchCommandPalette, useCommandPaletteStore } from "../../commandPaletteStore";
-import { CommandPalette } from "../CommandPalette";
+import { CommandPalette } from "../CommandPaletteHost";
 
 it("keeps focus in the root search after a quick step back from a file search with no project", async () => {
   // Fake frames from the first render on: Base UI runs every frame through one shared queue,

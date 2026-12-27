@@ -7,6 +7,8 @@
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 
 import { type Caller, isLiveCallerShell } from "../mcp/threadAccess.ts";
 import { endedRun, FillerStart } from "./fillerParentRun.ts";
@@ -64,9 +66,16 @@ export const afterQueuedRun =
       const longWaitMs = Duration.toMillis(LONG_WAIT);
       let waitedMs = 0;
       let loggedAtMs = 0;
+      // Upstream's wake requests say when a tracked turn's run changes: look again then too.
+      const wakes = yield* Effect.serviceOption(
+        ProviderContinuationRequests.ProviderContinuationRequests,
+      );
       while (true) {
         const pause = waitedMs < longWaitMs ? READ_AGAIN : READ_AGAIN_LATER;
-        yield* Effect.sleep(pause);
+        const changed = Option.getOrUndefined(wakes)?.settled?.(queued.id);
+        yield* changed === undefined
+          ? Effect.sleep(pause)
+          : changed.pipe(Effect.timeoutOption(pause));
         waitedMs += Duration.toMillis(pause);
         if (waitedMs - loggedAtMs >= longWaitMs) {
           loggedAtMs = waitedMs;

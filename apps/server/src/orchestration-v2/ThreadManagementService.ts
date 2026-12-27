@@ -2046,7 +2046,7 @@ const make = Effect.gen(function* () {
       }
       const latest = latestRun(records);
       if (latest === undefined) return true;
-      const forkSettle = { threadId: input.threadId, expectedLatestRunId: latest.id }; // Fork
+      const forkSettle = { ...input, expectedLatestRunId: latest.id }; // Fork: judged as that command
       yield* ModelPolicyBackstop.settleCheck(forkSettle, orchestrator, receipts, serverSettings);
       return yield* orchestrator
         .closeThreadIfUnchanged({

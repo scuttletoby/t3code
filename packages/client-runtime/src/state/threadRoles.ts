@@ -17,7 +17,7 @@ import {
   threadRoleTitle,
 } from "@t3tools/contracts/rpc";
 import { type ServerSettingsPatch, type ThreadRoles } from "@t3tools/contracts/settings";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 

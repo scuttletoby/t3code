@@ -11,7 +11,7 @@ import {
 import { type ResolvedThreadRoles, threadRole } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { assistantThreadMood } from "../assistantFace/assistantThreadMood";
 

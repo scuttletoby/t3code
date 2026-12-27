@@ -100,7 +100,15 @@ export function watchSection(
   const { next, changes, exhausted } = report;
   const context = { baseBranch: detail.baseBranch, headSha: next.headSha };
   const facts: Record<string, string> = {};
-  for (const change of changes) facts[change.kind] = watchWording([change], context).changes;
+  // A newer notice replaces the queued one, so approvals name every check still held on this head.
+  const held = detail.checks.filter((check) => check.status === "action-required");
+  for (const change of changes) {
+    const shown =
+      change.kind === "checks-awaiting-approval" && held.length > 0
+        ? { ...change, checks: held }
+        : change;
+    facts[change.kind] = watchWording([shown], context).changes;
+  }
   if (next.failedChecks.length && !facts["checks-finished"]) {
     const failed = detail.checks.filter(
       (check) => check.status === "failure" || check.status === "cancelled",
@@ -173,7 +181,8 @@ export function queued(notification: Notification | undefined, text: string) {
   const source = notification?.source;
   if (!notification || source?.kind !== "monitor") return {};
   if (source.queuedWaits?.length && !source.pullRequest) return render([], source.queuedWaits);
-  if (!source.pullRequest) return {};
+  // Upstream combines queued approval-only notices of one head itself (extendQueuedApproval).
+  if (!source.pullRequest || source.approvalBatch) return {};
   const { outcome, summary } = notification;
   const requests = stamps(source);
   if (requests.length > 1 && requests.some((stamp) => !stamp.section)) return {};

@@ -9,7 +9,9 @@ import * as Effect from "effect/Effect";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpRouter from "effect/http/HttpRouter";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";

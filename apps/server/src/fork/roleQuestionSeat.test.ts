@@ -243,6 +243,7 @@ describe("RoleQuestionSeat in the Claude adapter", () => {
                 reconnectMcpServer: () => Effect.die("unused"),
                 listPermissionRules: Effect.die("unused"),
                 stopTask: () => Effect.void,
+                hasListeningServer: Effect.succeed(false),
                 interrupt: Effect.void,
                 close: Effect.void,
               };

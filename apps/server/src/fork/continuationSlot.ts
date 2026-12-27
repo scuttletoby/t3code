@@ -20,9 +20,13 @@ import { admitSend, leaveLine, reasonHere } from "./agentSlotRoutes.ts";
 import { fillerCommands } from "./fillerDelegate.ts";
 
 type Request = ProviderContinuationRequests.ProviderContinuationRequest;
+type Tracked = ProviderContinuationRequests.TrackedProviderContinuationRequest;
+/** Upstream's queue as its service gives it (a reference, so no `["Service"]`). */
 interface Requests {
   readonly offer: (request: Request) => Effect.Effect<void>;
-  readonly take: Effect.Effect<Request>;
+  readonly take: Effect.Effect<Tracked>;
+  readonly track?: (threadId: ThreadId) => () => void;
+  readonly settled?: (threadId: ThreadId) => Effect.Effect<void> | undefined;
 }
 
 /** As a wait's wake-up. */
@@ -123,23 +127,29 @@ export const gateContinuations = <E>(
 
   const untilSlot = waitForSlot(gate, threadOf);
   return Effect.gen(function* () {
-    const ready = yield* Queue.unbounded<Request>();
-    // Upstream's queue is only read here, and never waits on an ask.
-    const handOut = (request: Request): Effect.Effect<void> =>
-      request.delegatedCompletion !== undefined
-        ? Effect.asVoid(Queue.offer(ready, request))
+    const ready = yield* Queue.unbounded<Tracked>();
+    // Upstream's queue is only read here, and never waits on an ask. A waiting request stays
+    // tracked (upstream's release and settle are called by whoever dispatches it).
+    const handOut = (tracked: Tracked): Effect.Effect<void> =>
+      tracked.request.delegatedCompletion !== undefined
+        ? Effect.asVoid(Queue.offer(ready, tracked))
         : Effect.asVoid(
             Effect.forkIn(
-              untilSlot(request, { key: `continuation:${places++}` }).pipe(
+              untilSlot(tracked.request, { key: `continuation:${places++}` }).pipe(
                 Effect.flatMap((end) =>
-                  Queue.offer(ready, end === undefined ? request : holdingSlot(request, end)),
+                  Queue.offer(
+                    ready,
+                    end === undefined
+                      ? tracked
+                      : { ...tracked, request: holdingSlot(tracked.request, end) },
+                  ),
                 ),
               ),
               scope,
             ),
           );
     yield* requests.take.pipe(Effect.flatMap(handOut), Effect.forever, Effect.forkIn(scope));
-    return { offer: requests.offer, take: Queue.take(ready) };
+    return { ...requests, take: Queue.take(ready) };
   });
 };
 

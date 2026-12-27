@@ -11,7 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 /**
  * A boolean per scoped thread key, so the feed re-renders only when the answer changes, not on

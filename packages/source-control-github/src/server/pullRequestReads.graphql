@@ -313,8 +313,13 @@ query PullRequestOverview(
         }
         rules(first: 100) {
           ...PullRequestMergeRules
+          ...PullRequestRequiredChecks
         }
         ...PullRequestLinearHistory
+        # Fork (#2764): required checks, as PullRequestCore reads them.
+        refUpdateRule {
+          requiredStatusCheckContexts
+        }
       }
     }
   }
@@ -454,6 +459,18 @@ query PullRequestCheckContexts(
         login
       }
       isCrossRepository
+      # Fork (#2764): the checks the base requires, so one not started yet shows as pending.
+      baseRef @include(if: $required) {
+        rules(first: 100) {
+          ...PullRequestRequiredChecks
+          pageInfo {
+            hasNextPage
+          }
+        }
+        refUpdateRule {
+          requiredStatusCheckContexts
+        }
+      }
       commits(last: 1) {
         nodes {
           commit {

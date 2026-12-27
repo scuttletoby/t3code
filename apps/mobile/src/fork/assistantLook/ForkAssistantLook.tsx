@@ -8,7 +8,7 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import {
   type ReactNode,
   type RefObject,

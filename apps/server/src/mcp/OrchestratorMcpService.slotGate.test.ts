@@ -26,7 +26,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as OrchestratorV2 from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -44,6 +44,8 @@ import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 
@@ -216,9 +218,14 @@ const serverLayer = (
   });
   const dependencies = Layer.mergeAll(
     NodeServices.layer,
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-slot-gate-" }).pipe(
+      Layer.provide(NodeServices.layer),
+    ),
+    SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
     NodeCrypto.layer,
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       hasReceipt: (commandId) => Effect.succeed(world.accepted.has(commandId)),
+      hasAcceptedReceipt: (commandId) => Effect.succeed(world.accepted.has(commandId)),
       getThreadShell: (threadId) =>
         Effect.succeed({
           id: threadId,

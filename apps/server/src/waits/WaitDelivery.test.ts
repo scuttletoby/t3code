@@ -16,7 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import { type SlotWorld, slotGateOver, slotWorld } from "../fork/slotWorld.testkit.ts";
@@ -264,7 +264,8 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
     assert.deepEqual(yield* (yield* WaitDelivery.make()).deliver(wait), { type: "delivered" });
     const lines = (yield* queued())[0]!.text.split("\n");
     assert.lengthOf(lines, 2);
-    assert.include(lines[0]!, ended.text);
+    // One line each: the notice's paragraphs are joined.
+    assert.include(lines[0]!, ended.text.replace(/\s+/gu, " "));
     assert.include(lines[0]!, comment.body);
     assert.notMatch(lines[0]!, /Conflicts|Checks failed|passed/);
     assert.equal(lines[1], wait.text);

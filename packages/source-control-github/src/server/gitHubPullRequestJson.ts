@@ -1509,7 +1509,10 @@ export function toPullRequestChecksRead(
     headBranch: pr.headRefName,
     headRepositoryOwner: trimmed(pr.headRepositoryOwner?.login),
     isCrossRepository: pr.isCrossRepository,
-    checks: pullRequestChecksFromContexts(page.contexts).checks,
+    checks: pullRequestChecksFromContexts(
+      page.contexts,
+      pr.state === "OPEN" ? toRequiredChecks(pr.baseRef) : NO_REQUIRED_CHECKS, // Fork: required checks
+    ).checks,
     workflowRuns: toHeadWorkflowRuns(result),
   };
 }

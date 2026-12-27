@@ -5,13 +5,14 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { RunId } from "@t3tools/contracts/baseSchemas";
 import { useMessages } from "gt-react";
 import { RotateCcwIcon } from "lucide-react";
 import { useState } from "react";
 
 import { newMessageId } from "~/lib/utils";
-import { useQuietThreadProjection } from "~/state/entities";
+import { useThreadStructureValue } from "~/state/entities";
 import { threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
 import type { ComposerThreadTarget } from "../../../composerDraftStore";
@@ -22,19 +23,30 @@ import { stackedThreadToast, toastManager } from "../../ui/toast";
 
 const EXCERPT_LENGTH = 60;
 
+// Held while equal, so a tool's start and finish do not render the screen that shows the banner.
+const selectQueuedStartRetry = (structure: ThreadStructure | null) => {
+  const failed = structure === null ? null : queuedStartFailure(structure);
+  return failed === null || structure === null
+    ? null
+    : {
+        ...failed,
+        runtimeMode: structure.thread.runtimeMode,
+        interactionMode: structure.thread.interactionMode,
+      };
+};
+
 /** The banner for the composer thread's queued message that could not start, or `null`. */
 export function useForkQueuedStartRetry(
   target: ComposerThreadTarget,
 ): ComposerBannerStackItem | null {
   const m = useMessages();
   const ref = typeof target === "string" ? null : target;
-  const projection = useQuietThreadProjection(ref)?.projection;
+  const failed = useThreadStructureValue(ref, selectQueuedStartRetry);
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const [sentFor, setSentFor] = useState<RunId | null>(null);
   const [dismissedFor, setDismissedFor] = useState<RunId | null>(null);
-  const failed = projection == null ? null : queuedStartFailure(projection);
-  if (ref === null || projection == null || failed === null) return null;
-  const { run, message, reason } = failed;
+  if (ref === null || failed === null) return null;
+  const { run, message, reason, runtimeMode, interactionMode } = failed;
   if (dismissedFor === run.id) return null;
 
   // A new message, as a person's send: the failed run stays failed, and the held queue follows it.
@@ -51,8 +63,8 @@ export function useForkQueuedStartRetry(
           attachments: message.attachments,
           ...(message.context ? { context: message.context } : {}),
         },
-        runtimeMode: projection.thread.runtimeMode,
-        interactionMode: projection.thread.interactionMode,
+        runtimeMode,
+        interactionMode,
         dispatchMode: "queue",
       },
     });

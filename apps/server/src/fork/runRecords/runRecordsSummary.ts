@@ -5,7 +5,7 @@
  * of runtime imports, like `runRecord.ts`, so `summaryCli.ts` runs it under plain `node`. Only
  * recorded runs count: runs that ended before recording began have no record and are absent.
  */
-import { priceUsage, type RateTable } from "../../usage/usagePricing.ts";
+import { priceUsageWithCacheSavings, type RateTable } from "../../usage/usagePricing.ts";
 import type { RunRecord } from "./runRecord.ts";
 
 export const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -78,7 +78,7 @@ export function pricedModel(record: RunRecord): string {
 /** List price of one run's tokens, or null when the model has no rate. */
 function listCostUsd(record: RunRecord, rates: RateTable): number | null {
   const { usage } = record;
-  const priced = priceUsage(rates, {
+  const priced = priceUsageWithCacheSavings(rates, {
     model: pricedModel(record),
     totals: {
       uncachedInputTokens: Math.max(

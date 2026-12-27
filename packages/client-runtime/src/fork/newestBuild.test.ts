@@ -9,7 +9,7 @@ import {
 import { ServerSelfUpdateError } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { AtomRegistry } from "effect/reactivity";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { vi } from "vite-plus/test";
 
 import { doStep, Host } from "../../testkit/story/Actors.ts";

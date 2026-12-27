@@ -9,7 +9,7 @@ import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-e
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { MirrorEntry } from "@t3tools/contracts/settings";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { createElement, useEffect, useState } from "react";
 
 import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entities";

@@ -6,7 +6,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import { LensArmRecordError, type PostedOverride } from "./lensArmOverrides.ts";
 import {

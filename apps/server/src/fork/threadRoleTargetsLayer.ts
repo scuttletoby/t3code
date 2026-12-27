@@ -6,7 +6,8 @@
  */
 import { type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { isListedThreadLineage, linkOriginIsFenced } from "@t3tools/contracts/orchestrationV2";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { ThreadRoleTargets } from "./threadRoleTargets.ts";

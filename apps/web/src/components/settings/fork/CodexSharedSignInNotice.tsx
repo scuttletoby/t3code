@@ -8,7 +8,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { useEnvironmentSettings } from "../../../hooks/useSettings";
 import { providersIgnoringCheckedAtAtom } from "../../../state/server";
-import { readCodexSetupMode } from "../CodexSetupSection.logic";
+import { readCodexSetupMode } from "@t3tools/client-runtime/provider-instance-settings";
 import {
   type CodexSignInHome,
   codexDraftSignInHome,

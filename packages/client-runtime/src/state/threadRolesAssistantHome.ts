@@ -1,6 +1,6 @@
 /** Fork (assistant): `assistantHomeView` (assistantHome.ts) as an atom over an app's own atoms. */
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { type AssistantHomeView, assistantHomeView } from "./assistantHome.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";

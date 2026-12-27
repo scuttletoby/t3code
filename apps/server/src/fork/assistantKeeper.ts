@@ -8,7 +8,11 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
 } from "@t3tools/contracts/providerPolicy";
-import { Duration, Effect, Layer, Option, Stream } from "effect";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as Clock from "effect/Clock";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -121,9 +125,9 @@ export const layer = Layer.effectDiscard(
           }),
         ).pipe(
           Effect.as("made" as const),
-          Effect.catchTag("OrchestratorThreadAlreadyExistsError", () =>
-            Effect.succeed("used" as const),
-          ),
+          Effect.catchTags({
+            OrchestratorThreadAlreadyExistsError: () => Effect.succeed("used" as const),
+          }),
           failed("create thread"),
         ),
       unarchive: (threadId) =>
