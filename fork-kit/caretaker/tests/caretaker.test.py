@@ -3,7 +3,8 @@
 it meets old or empty state or a partial answer). A fake GitHub (World) answers the same queries the kit sends.
 
   python3 -I -B fork-kit/caretaker/tests/caretaker.test.py"""
-import json, os, re, subprocess, sys, tempfile, time, unittest, urllib.parse
+import io, json, os, re, subprocess, sys, tempfile, time, unittest, urllib.parse
+from contextlib import redirect_stderr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
@@ -778,23 +779,54 @@ class Cycle(unittest.TestCase):
 
     def test_prune_writes_only_when_both_modes_say_write_and_its_details_stay_local(self):
         calls, real = [], prune.run_pass
+        self.w = World()
+        pin = {'name': 'deploy', 'command': ['sh', '-c', 'echo private >&2; echo offline >&2; exit 7']}
+        self.cfg.update(boards=[], prune={'pins': [pin], 'worktrees': [
+            {'name': 'trees', 'command': ['echo', 'worktree repo']}]}, repos=[
+                rcfg(name=n, repo=f'o/{n}', prune={'branches': False, 'tags': [{'match': '*', 'keep': 1}]})
+                for n in ('alpha', 'beta')])
+        prune.check_config(self.cfg, self.cfg['repos'])
+
+        def fetch(path, etag):
+            if path.count('/') == 2:
+                return 200, None, {'full_name': path[6:], 'default_branch': 'main'}
+            return 200, None, []
 
         def fake(cfg, gh, work, now, write, save=True, **k):
             calls.append((write, save))
-            return {'r': {'errors': ['worktrees /home/someone/x: gone'], 'planned': [], 'deleted': [], 'skipped': []}}
+            return real(cfg, gh, work, now, write, save=save, fetch=fetch)
+
+        def cycle(i, mode='write', pmode='write', dry=False):
+            self.cfg['mode'], self.cfg['prune']['mode'] = mode, pmode
+            with redirect_stderr(io.StringIO()) as err:
+                cli.cycle(self.cfg, self.w, Nobody(), NOW + i * 3600, dry_run=dry, run=self.run_filler)
+            return err.getvalue().splitlines()
+
         prune.run_pass = fake
         try:
-            for i, (mode, pmode, dry) in enumerate((('shadow', 'write', False), ('write', 'shadow', False),
-                                                    ('write', 'write', True), ('write', 'write', False))):
-                self.cfg.update(mode=mode, prune={'mode': pmode})
-                cli.cycle(self.cfg, self.w, Nobody(), NOW + i * 3600, dry_run=dry, run=self.run_filler)
+            first = cycle(0, mode='shadow')
+            self.assertEqual(len(first), 1)
+            self.assertIn('alpha, beta', first[0])
+            self.assertIn('pinned files deploy: exit 7: private offline', first[0])
+            self.assertEqual(cycle(1, pmode='shadow'), [])
+            pin['command'][-1] = 'echo private-busy >&2; exit 7'
+            cycle(2, dry=True)
+            changed = cycle(3)
+            self.assertEqual(len(changed), 1)
+            self.assertIn('exit 7: private-busy', changed[0])
+            self.assertEqual(calls, [(False, True), (False, True), (False, False), (True, True)])
+            with open(os.path.join(self.tmp, 'report-alpha.md')) as f:
+                text = f.read()
+            self.assertIn('prune: 1 problem', text)
+            self.assertNotIn('private', text)
+            self.assertNotIn('exit 7', text)
+            pin['command'] = ['echo', 'ok']
+            cleared = cycle(4)
+            self.assertEqual(len(cleared), 1)
+            self.assertIn('cleared', cleared[0])
+            self.assertEqual(cycle(5), [])
         finally:
             prune.run_pass = real
-        self.assertEqual(calls, [(False, True), (False, True), (False, False), (True, True)])
-        with open(os.path.join(self.tmp, 'report-r.md')) as f:
-            text = f.read()
-        self.assertIn('prune: 1 problem', text)
-        self.assertNotIn('/home/someone', text, 'the report may be public: a count, no local paths')
 
     def test_old_state_file_and_corrupt_journal_are_read(self):
         with open(os.path.join(self.tmp, 'state.json'), 'w') as f:

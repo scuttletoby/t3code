@@ -353,8 +353,9 @@ at the end of a pass, so the next pass compares with the last full plan and dele
 own fresh read agree on (same ref, same sha); every delete is logged before it is sent; the archive is first built
 in a `.part` folder and renamed. _Old or empty state_: a missing or broken `prune-state.json`
 starts from scratch (pass 1 only plans); a plan from another sha, another repository (a changed `repo`), the first
-state format, or older than three passes never counts. The public report shows only a count of prune problems; the
-details stay in the local `prune-plan.json`.
+state format, or older than three passes never counts. The public report shows only a count of prune problems.
+For details, check the latest local `prune-plan.json` or the caretaker service journal. The journal records new
+and changed errors and when they clear, grouping repositories that share the same error.
 
 ## Config (`~/.config/caretaker/config.json`, private)
 

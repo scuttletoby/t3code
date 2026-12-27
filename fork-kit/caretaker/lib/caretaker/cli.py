@@ -272,6 +272,32 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
     return out, failing, running
 
 
+def _log_prune_errors(state, got):
+    previous = state.get('pruneErrors')
+    if not isinstance(previous, dict):
+        previous = {}
+    grouped, current = {}, {}
+    for name, result in got.items():
+        for error in result['errors']:
+            reason = ' '.join(error.split())
+            # A stale report stays the same while the previous pass's timestamp advances.
+            reason = re.sub(r'came before the previous pass \([\dT:Z-]+\)', 'came before the previous pass', reason)
+            grouped.setdefault(reason, set()).add(name)
+    for reason, names in grouped.items():
+        repos = ', '.join(sorted(names))
+        if len(repos) > 160:
+            repos = repos[:157] + '...'
+        key = applymod.digest(reason)
+        current[key] = f'{repos}: {reason.partition(":")[0]}'[:480]
+        if key not in previous:
+            print(f'caretaker: prune {repos}: {reason}'[:512], file=sys.stderr)
+    # A changed reason for the same source replaces the old one without announcing a recovery.
+    gone = {v for k, v in previous.items() if k not in current and isinstance(v, str)}
+    for source in sorted(gone - set(current.values())):
+        print(f'caretaker: prune cleared {source}', file=sys.stderr)
+    state['pruneErrors'] = current
+
+
 def cycle(cfg, gh, work, now, dry_run=False, run=None):
     """One cycle over every repository, board and file. Returns the run summary (also written to status.json)."""
     sd = cfg['stateDir']
@@ -502,6 +528,8 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
             print(f'caretaker: prune stopped: {type(e).__name__}: {e}', file=sys.stderr)
             got = {r['name']: {'errors': ['stopped'], 'planned': [], 'deleted': [],
                                'skipped': []} for r in cfg['repos'] if r.get('prune')}
+        else:
+            _log_prune_errors(state, got)
         for n, v in got.items():     # the report may be public: a count only (the details name local folders)
             if v['errors']:
                 errors[n].append(f'prune: {len(v["errors"])} problem(s), see prune-plan.json on the caretaker host')
