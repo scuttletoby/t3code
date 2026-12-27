@@ -104,11 +104,16 @@ without printing it).
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
   (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
+- `delivery` (optional) tells a writer who publishes the work. Leave it out or use `"push"` for the usual prompt.
+  Use `"delivery": "bundle"` when the parent will review the diff, push and open the PR. The writer gets the
+  [bundle instructions](#bundle-delivery) on every machine, including the parent's own. The filler skips workflow
+  push checks even for workflow paths in the brief, prompt or PR. An explicit `"needs": ["workflowPush"]` conflicts
+  with bundle delivery and is refused, as is any other delivery value.
 - `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine can push
   `.github/workflows/` changes (`canPushWorkflows`, see [Workflow push](#workflow-push-canpushworkflows)). A machine
   without it is skipped ("cannot push workflow files"); when no machine has it, the item waits, never placed where its
-  push must fail. An item needs it without saying so when its brief (or `prompt`) names `.github/workflows`, or a PR
-  of its `pr`/`prs` changes a file there (gh cannot list them: it needs it too); lenses never do. A brief that only
+  push must fail. Except for bundles and lenses, the filler infers this need if the brief or `prompt` names
+  `.github/workflows`, or a PR in `pr`/`prs` changes a file there or gh cannot list its files. A brief that only
   says "do not touch .github/workflows/" also waits for such a machine: drop the path from the brief if that matters.
   The fix-red and autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one
   whose PR's files gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine
@@ -181,8 +186,8 @@ without printing it).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
-  your whole brief." (`taskTemplate` changes it), then asks for a final result of at most five short lines (what, PR
-  and SHA, state, anything the parent must do), with the details in the pull request or a comment.
+  your whole brief." (`taskTemplate` changes it). Except for bundle delivery, it asks for at most five short lines
+  (what, PR and SHA, state, anything the parent must do), with details in the pull request or a comment.
 
 A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId`,
 `parentThreadId` and `startedAt`. When a queue file shares an id already in `started/`, the filler checks every
@@ -426,7 +431,9 @@ issues somebody works on: an open pull request names it in its title or after a 
 "Issues", or a queue, held, backlog or running item names it. The task is the item's own brief (the project's writer
 rules) and then the list, with: one pull request for the area, fold every item, stop at the list. The started record has
 the `issues`. Only labelled issues are ever picked, so on a public repository a stranger's issue waits for a label. An
-area whose globs cover `.github/workflows/` gives the run `needs: ["workflowPush"]`.
+area whose globs cover `.github/workflows/` gives the run `needs: ["workflowPush"]` for push delivery.
+A bundle picker prepares one bundle for the parent. Its issues stay taken while it runs and for the first 24 hours
+from its recorded start. A missing PR never counts against that pick.
 
 ```json
 {
@@ -594,10 +601,42 @@ nobody measured counts as "cannot".
 - **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
   sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
 
+## Bundle delivery
+
+A bundle writer commits locally and sends the parent a cumulative Git bundle after the first commit, after each
+larger step and in the final report. The same instructions apply locally so a change of machine keeps delivery
+the same. This is a prompt instruction. It does not revoke permissions. Upgrade every filler reading the queue
+before using it. An older `add` rejects the field, but an older timer ignores it and can still ask for a push.
+
+The report gives the base and head SHAs, the bundle SHA-256 and up to 100,000 base64 characters
+([`t3_thread_send`](../../packages/contracts/src/orchestratorMcp.ts) allows 120,000 characters in total).
+For a larger bundle it gives the T3 attachment name instead of base64. Use the latest complete copy alone.
+
+In a checkout containing the reported base, save just the base64 as `work.b64` and decode it with the first
+command below. For an attachment, save the file as `work.bundle` and skip that command. Replace the three
+placeholders with the reported values. Use an unused branch name for the restored commits.
+
+```sh
+set -e
+python3 -m base64 -d < work.b64 > work.bundle
+base=REPORTED_BASE_SHA
+head=REPORTED_HEAD_SHA
+digest=REPORTED_BUNDLE_SHA256
+printf '%s  work.bundle\n' "$digest" | shasum -a 256 -c -
+git bundle verify work.bundle
+git fetch ./work.bundle HEAD
+test "$(git rev-parse FETCH_HEAD)" = "$head"
+git merge-base --is-ancestor "$base" "$head"
+git branch review-bundle "$head"
+git diff "$base" review-bundle
+```
+
+The parent can now review and publish that branch. `slot-filler restore` is only for refused pushes.
+
 ## Refused pushes (recovery branches)
 
 Nobody can reach a linked machine's disk (no ssh to it by design), so a writer's work that is only there is lost when
-its push is refused. A writer's task text for a machine with an inlined brief ends with a "Push safety" part:
+its push is refused. With push delivery, an inline writer's task ends with a "Push safety" part:
 
 - push the branch early and often (after the first commit and after each fix), not only at the end;
 - when a push is refused, run the shell lines it gives (`RECOVERY_SH` in `bin/slot-filler`) in the checkout. They
@@ -607,12 +646,12 @@ its push is refused. A writer's task text for a machine with an inlined brief en
 - if that push is refused too, send the bundle to the parent thread as a T3 attachment;
 - the final report says where the work is.
 
-While a writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
+While a push writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
 `recovery/*` branches (`gh api repos/<repo>/git/matching-refs/…`, one call). For one that
-belongs to an item in `started/`, it marks the machine's record `refusedAt` and tells the item's parent once per
-branch tip (the same route as the filler's other messages: one T3 did not take is sent again on the next run). This machine is then measured again before its next
-workflow item. A linked machine takes no workflow item for 6 hours while its facts name the same token
-(`refusedToken`). Branches of no started item (another writer's, a person's) are left alone.
+belongs to an item in `started/` without bundle delivery, it marks the machine's record `refusedAt` and tells
+the item's parent once per branch tip. A message T3 did not accept is sent again on the next run.
+This machine is then measured again before its next workflow item. A linked machine takes no workflow item
+for 6 hours while its facts name the same token (`refusedToken`). Branches without a started item are left alone.
 
 To put the work back, on a machine that can push it, in a checkout of the repo:
 
@@ -664,6 +703,8 @@ kept in `stateDir/offline.json`. An offline machine counts no free slots: it is 
 and every machine is then asked as before.
 
 ## Run cap
+
+Bundle writers neither wait for nor reserve hosted jobs. This cap applies to writers that push.
 
 A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it uses too much hosted compute
 (#1858: the fork was blocked at about 400 hosted jobs an hour). So a ready writer item starts only while the item's
@@ -906,6 +947,9 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   less than 2 minutes ago), `"unknown"` (no record, an old or a broken one), or both. `in use` never does. It is read again right before each start. A start
   there without a clear answer is only looked up meanwhile, and asked again once the computer is free. Running agents
   go on. `status` prints the state and why.
+- `hosts.<host>.roomFloorMb` (optional): the MB `make-room` frees there ([Make room](#make-room)).
+  `hosts.<host>.memoryOf` (optional): the machine of that host whose T3 reads the whole computer's memory, for a PC with
+  WSL the one on the Windows side. Without it that is the one with the most memory, and all of them must answer.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
@@ -1534,6 +1578,51 @@ failed)`, from the kept lines: the numbers to set the 3 s read limit and to judg
 
 A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
 more), so an item written during a run does not wait for the timer.
+
+## Make room
+
+For a computer its people need now (a game, a video call), from any shell on the filler's machine:
+
+```sh
+slot-filler make-room HOST [--floor-mb 8192]   # HOST: a "host" of the config; default: hosts.HOST.roomFloorMb
+slot-filler give-back HOST
+```
+
+`make-room`, in this order:
+
+1. Drains every T3 on that host ([the machine drain](../../docs/fork/README.md#machine-drain-route-apiforkmachine-drain)),
+   so nothing new starts there from anyone: not this filler, not a `delegate_task` or `t3_thread_launch` of an agent there
+   or on a linked machine (refused `slots_full`), not a scheduled run. Messages to threads there wait, its people's own
+   too; the app's **Undrain** opens that machine at once.
+2. Gives the host `--floor-mb` as its floor and reads its free memory. If that is too little and the host has more than
+   one machine, it waits up to 150 s for the WSL distro to hand its file cache back to Windows
+   ([pc-agents](../pc-agents/README.md#the-file-cache-goes-back-to-windows-while-make-room-holds-the-pc)): that stops nobody.
+3. Still too little: stops the running children of its parents there, newest first, up to 30 s apart, until enough is
+   free. A stopped job keeps its thread, branch and uncommitted files. Its slot stays taken in the filler's counts, so
+   nothing starts a second job for its work, and its parent is told once.
+4. Prints what it stopped, what still runs there and how much is free. Exit 1 when a machine could not be drained or
+   there is still too little.
+
+Left running, and named: a thread that is no child of one of the filler's parents, a job whose turn is only starting, one
+that waits for an answer (a question, an approval, a secret), and one whose provider has no session to resume. With
+memory it cannot read it stops nothing.
+
+`give-back` ends those drains (never one someone else set), puts the config's floor back and sends each stopped job a
+message to go on in its own thread; T3 records that as a new task of the same parent, and the item's `started/` record
+moves to it. Commands and servers a job had running are gone, and the message says so.
+
+With [`inUse`](../pc-in-use/README.md) set for the host, `give-back` starts nothing while its people use it. As long as
+the PC is `in use` its T3s stay drained, because the end of a drain starts at once what waited there. The drains end when
+it is `settling`, `unknown` or `free`; a stopped job goes on when the filler may start such a job there (`free`, or a
+state in `alsoStartWhen`; a light one with `lightAgents`). Every run looks again, so nobody has to repeat the command.
+
+**The state question.** `<stateDir>/room.json` names each held host and its stopped jobs, and is written before each stop.
+Run either command again at any time: a job is stopped, told and continued once. After a kill half-way the same command
+finishes the work, and `give-back` undoes a half-done `make-room`. What cannot be undone yet (a sleeping machine, no free
+slot, a job T3 still ends) stays in the file, shows in `status`, and each run tries it again. No file means nothing is
+held; one that cannot be read stops the runs, since a stopped job would otherwise start twice. A T3 without the route
+(older) is named as not held; there only this filler starts nothing. Both commands wait for a run under way, and no run
+starts while they work.
 
 ## Install
 
