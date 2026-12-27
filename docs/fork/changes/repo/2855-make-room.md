@@ -2,4 +2,4 @@
 - Why: the PC's people had to ask an orchestrator to pause and stop things by hand, on each T3 of the PC.
 - Setting: none
 - Default: nothing happens until someone runs it; how much to free is `hosts.<host>.roomFloorMb` in the slot filler's config or `--floor-mb`
-- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)
+- PR: [#2868](https://github.com/scuttletoby/t3code/pull/2868)
