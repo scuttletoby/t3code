@@ -25,7 +25,7 @@ of `heavy facts`) must judge the same way: the kit's `fork-kit/common/free_contr
 
 ```
 margin   = max(margin.minMb, totalPercent of total)    x noSwapOrNoCapsPercent without swap or per-piece caps
-debt     = max(0, cost(kind) - demand)                  of each live piece
+debt     = max(0, cost(kind) - demand)                  of each live piece; a job with owesMb: at most owesMb
 owed     = sum over jobs: debt
          + sum over agents: min(debt, max(0, usual(kind) - demand))
          + the K largest rests (debt - what that agent owed above) of the agents
@@ -62,6 +62,11 @@ null: just started) still owes its whole debt, so starts in a row never share on
 points: the kit passes them in its mode `real` (`heavy.capacity.mode`, fork-kit/heavy/README.md), the server takes
 them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
 first-job allowance do not change.
+
+**What a running job can still grow (`owesMb`, #2850).** A job's reader may say how much the job can still grow
+at its age (the host kit: from the measured runs of its step or kind, in its mode `real`, fork-kit/heavy/README.md
+"Giving back"). The job then owes at most that, never more than its debt. Absent, negative, above the machine's
+total or not a number: its whole debt, as before. Agents do not read it.
 
 A piece is admitted, in this order:
 
@@ -156,7 +161,7 @@ numbers. A rule without it has no brake.
 | ------------------------------------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                      | unreadable: nothing admitted                   |
 | `pieceCaps`                          | each piece runs under its own memory cap                                                     | `false`: wider margin                          |
-| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?, runSeconds?}]`, `demandMb` `null`: not measured  | unreadable                                     |
+| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?, runSeconds?, owesMb?}]`, `demandMb` `null`: not measured | unreadable                              |
 | `capPsi`                             | the PSI of the worst cgroup at its own memory limit `{someAvg10Pct, fullAvg10Pct}`           | absent, `null` or broken: nothing taken off    |
 | `reservations`                       | `[{mb, useMb, owedMb?}]`, `owedMb`: what live pieces working in it still owe, not held twice | absent or `null`: none; not a list: unreadable |
 | `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                          | `"unreadable"`: elevated + wider margin        |
