@@ -1885,6 +1885,19 @@ class State(Case):
         later = t2 + datetime.timedelta(seconds=6 + hf.CARRY_SECONDS + 1)
         self.assertEqual(self.facts('--mb', '64', now=later)[1]['level'], 'ok', 'a reading older than 5 min is not carried')
 
+    def test_swap_in_needs_two_fresh_readings_from_the_same_boot(self):
+        self.m.write('/proc/sys/kernel/random/boot_id', 'one\n')
+        self.m.write('/proc/vmstat', 'pswpin 0\npswpout 0\npgscan_direct 0\n')
+        self.m.write('/proc/pressure/memory', psi(3, 2.32))
+        self.assertEqual(self.facts()[1]['level'], 'elevated')
+        self.m.write('/proc/vmstat', 'pswpin 80721\npswpout 8187\npgscan_direct 776\n')
+        self.facts(now=NOW + datetime.timedelta(seconds=25))
+        self.assertIsNotNone(read_json(self.m.cache)['pressure']['job']['calmSinceMs'])
+        self.m.write('/proc/vmstat', 'pswpin 161442\npswpout 16374\npgscan_direct 1552\n')
+        self.m.write('/proc/sys/kernel/random/boot_id', 'two\n')
+        self.facts(now=NOW + datetime.timedelta(seconds=50))
+        self.assertIsNone(read_json(self.m.cache)['pressure']['job']['calmSinceMs'])
+
     def test_the_last_swap_reading_carries_to_the_next_call(self):
         # #839: swap that fills between two `heavy facts` calls is seen only through the swap free carried in the
         # cache (the trend); without it each call would see no trend and stay "ok". The trend counts only where the

@@ -183,7 +183,35 @@ def _without_cap(psi, cap):
     return {k: max(0, psi[k] - cap[k]) for k in ('someAvg10Pct', 'fullAvg10Pct')}
 
 
-def raw_level(prule, r, margin, previous_swap_free=None):
+def _activity(value):
+    if (isinstance(value, dict) and isinstance(value.get('boot'), str) and value['boot']
+            and all(is_num(v) and float(v).is_integer() and 0 <= v <= MAX_SAFE
+                    for v in (value.get(k) for k in ('inPages', 'outPages', 'directPages', 'fullUs')))):
+        return value
+    return None
+
+
+def _cold_swap_full(prule, r, margin, previous, now_ms):
+    """Only discount the tail of full avg10 when the interval itself was quiet. Machine some, box PSI and
+    severe still use their original readings. A reset, gap or partial read is no evidence of recovery."""
+    current, old = r['swapActivity'], _activity((previous or {}).get('swapActivity'))
+    limits = prule.get('coldSwap')
+    if (not limits or not current or not old or current['boot'] != old['boot']
+            or not is_num(now_ms) or not is_num(old.get('atMs')) or not isinstance(r['swap'], dict)
+            or not isinstance(r['psi'], dict) or r['psi']['someAvg10Pct'] >= prule['calm']['psiSomeAvg10Pct']
+            or r['availableMb'] * 100 < margin * prule['calm']['availableAtLeastMarginPercent']):
+        return None
+    ms = now_ms - old['atMs']
+    if (limits['minSeconds'] * 1000 <= ms <= limits['maxSeconds'] * 1000
+            and (current['inPages'] - old['inPages']) * 1000 >= ms * limits['minInPagesPerSecond']
+            and 0 <= (current['outPages'] - old['outPages']) * 1000 <= ms * limits['maxOutPagesPerSecond']
+            and 0 <= (current['directPages'] - old['directPages']) * 1000 <= ms * limits['maxDirectPagesPerSecond']
+            and 0 <= current['fullUs'] - old['fullUs'] < ms * 10 * prule['calm']['psiFullAvg10Pct']):
+        return (current['fullUs'] - old['fullUs']) / (ms * 10)    # microseconds per millisecond as percent
+    return None
+
+
+def raw_level(prule, r, margin, previous_swap_free=None, cold_full=None):
     """(level, calm, trend known, unread). Swap counts by its trend, not its level: nearly full and filling is
     elevated, filling is never calm; with no previous swap read the trend is unknown (see next_pressure). unread: the
     level is "elevated" because a part could not be read (it then goes up at once, see next_pressure). The machine's
@@ -193,7 +221,10 @@ def raw_level(prule, r, margin, previous_swap_free=None):
     exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %)."""
     el, sev, calm = prule['elevated'], prule['severe'], prule['calm']
     reads = [p for p in (r['psi'], r['boxPsi']) if isinstance(p, dict)]
-    soft = [p for p in (_without_cap(r['psi'], r.get('capPsi')), r['boxPsi']) if isinstance(p, dict)]
+    machine = _without_cap(r['psi'], r.get('capPsi'))
+    if cold_full is not None:
+        machine = dict(machine, fullAvg10Pct=min(machine['fullAvg10Pct'], cold_full))
+    soft = [p for p in (machine, r['boxPsi']) if isinstance(p, dict)]
     avail100 = r['availableMb'] * 100
     if (any(p['fullAvg10Pct'] >= sev['psiFullAvg10Pct'] for p in reads)
             or avail100 < margin * sev['availableBelowMarginPercent'] or r['osLevel'] == 'severe'):
@@ -314,7 +345,7 @@ def _read_facts(rule, facts):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
             'pieces': pieces, 'reservedMb': reserved, 'unusedReservedMb': unused,
-            'swap': swap, 'psi': read_psi(facts.get('psi')),
+            'swap': swap, 'psi': read_psi(facts.get('psi')), 'swapActivity': _activity(facts.get('swapActivity')),
             'boxPsi': read_psi(facts.get('boxPsi')), 'capPsi': _cap_psi(facts.get('capPsi')), 'osLevel': os_level}
 
 
@@ -366,7 +397,10 @@ def _unreadable_level(previous):
 def _pressure_of(rule, r, margin, previous, now_ms):
     """capacityRule.ts pressureOf: the next pressure state, with this read's swap free for the next read's trend."""
     prev_swap = previous.get('swapFreeMb') if isinstance(previous, dict) else None
-    p = next_pressure(rule['pressure'], raw_level(rule['pressure'], r, margin, prev_swap), previous, now_ms)
+    cold = _cold_swap_full(rule['pressure'], r, margin, previous, now_ms)
+    p = next_pressure(rule['pressure'], raw_level(rule['pressure'], r, margin, prev_swap, cold), previous, now_ms)
+    if r['swapActivity'] and is_num(now_ms):
+        p['swapActivity'] = dict(r['swapActivity'], atMs=now_ms)
     return dict(p, swapFreeMb=r['swap']['freeMb'] if isinstance(r['swap'], dict) else None)
 
 

@@ -12,6 +12,8 @@ import {
   type PressureRule,
   type PressureState,
   rawLevel,
+  readActivity,
+  type SwapActivity,
   readPsi,
 } from "./capacityPressure.ts";
 import ruleJson from "./capacity/capacity-rule.json" with { type: "json" };
@@ -172,6 +174,7 @@ export interface CapacityReservation {
  * is none, `"unreadable"` when there is one that could not be read (level at least "elevated").
  */
 export interface CapacityFacts {
+  readonly swapActivity?: SwapActivity | null;
   readonly totalMb?: number | null;
   readonly availableMb?: number | null;
   readonly cpuCores?: number | null;
@@ -292,6 +295,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     unusedReservedMb,
     swap,
     psi: readPsi(facts.psi),
+    swapActivity: readActivity(facts.swapActivity),
     boxPsi: readPsi(facts.boxPsi),
     capPsi: capPsiOf(facts.capPsi),
     osLevel,
@@ -377,12 +381,15 @@ function pressureOf(
   marginMb: number,
   input: { readonly previous?: PressureState | null; readonly nowMs?: number },
 ): { readonly pressure: PressureState; readonly signals: ReadonlyArray<string> } {
-  const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb);
+  const raw = rawLevel(rule.pressure, readings, marginMb, input.previous, input.nowMs);
   const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs);
   // The swap free of this read, for the next one's trend (`swapFillingMb`).
   const swap = readings.swap;
   const pressure = {
     ...next,
+    ...(readings.swapActivity && isFiniteNumber(input.nowMs)
+      ? { swapActivity: { ...readings.swapActivity, atMs: input.nowMs } }
+      : {}),
     swapFreeMb: typeof swap === "object" && swap !== null ? swap.freeMb : null,
   };
   return { pressure, signals: levelSignals(rule, raw.signals, pressure, input.nowMs) };

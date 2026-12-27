@@ -104,6 +104,19 @@ is no PSI). Swap counts by its trend, not its level: it is filling when its free
 does not count: when a swapped-out process ends, the kernel refills its slots with other cold pages, and free swap
 falls at 13 MB/s with PSI under 1 % (12-22); PSI sees real swap traffic as stalls.
 
+**Swap-in on Linux (#2850).** A short stall can keep machine full avg10 high after tasks have resumed.
+For the elevated and calm tests only, use the lower of full avg10 and the actual full stall percentage
+between two readings when that interval is itself calm and dominated by incoming pages. `coldSwap` bounds
+the sample age, minimum swap-in, maximum swap-out and maximum direct scans in kernel pages per second.
+The machine must also meet the calm limits for some avg10 and available memory. Box PSI and the severe
+line always see their original readings. The confirmation and recovery times stay the same.
+
+`swapActivity` carries the boot ID, `pswpin`, `pswpout`, `pgscan_direct` and the machine full PSI
+total in microseconds. The pressure state adds the sample time. No baseline, a gap, a different boot,
+a counter going backwards or a missing field gives no discount. The ordinary PSI rule still works
+without those counters. Each kit version uses its own cache, so an older reader never inherits a
+discounted level from the new version.
+
 **A cgroup at its own limit (#2188).** `capPsi` is the memory PSI of the worst cgroup that sits at its own
 `memory.high` or `memory.max` (the kit reads it; T3's reader does not yet). Such a cgroup stalls only itself, but
 its stalls show in the machine's PSI. For the `elevated` and `calm` tests the machine PSI counts less that cgroup's

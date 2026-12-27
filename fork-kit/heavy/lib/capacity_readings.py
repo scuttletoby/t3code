@@ -195,6 +195,16 @@ def _node_number(read):
 NO_DEMAND = {'reading': 'demand', 'instead': 'no per-piece memory without cgroups: every piece owes its full cost'}
 
 
+def _swap_activity(host, psi_text):
+    """Same-boot page counters and the actual time stalled, beside the moving average."""
+    vm = _text_of(host, '/proc/vmstat') or ''
+    boot = (_text_of(host, '/proc/sys/kernel/random/boot_id') or '').strip()
+    full = re.search(r'^full .* total=([0-9]+)$', psi_text, re.M | A)
+    counts = {'inPages': _stat_bytes(vm, 'pswpin'), 'outPages': _stat_bytes(vm, 'pswpout'),
+              'directPages': _stat_bytes(vm, 'pgscan_direct'), 'fullUs': _whole(full.group(1) if full else None)}
+    return dict(counts, boot=boot) if boot and None not in counts.values() else None
+
+
 def _read_linux(host):
     meminfo = _text_of(host, '/proc/meminfo') or ''
     total_bytes, avail_bytes = _meminfo_bytes(meminfo, 'MemTotal'), _meminfo_bytes(meminfo, 'MemAvailable')
@@ -213,7 +223,9 @@ def _read_linux(host):
         swap = 'unreadable'
     else:
         swap = None if swap_total == 0 else {'totalMb': swap_total, 'freeMb': swap_free}
-    psi = _psi_of(_read_text(host, '/proc/pressure/memory'))
+    psi_read = _read_text(host, '/proc/pressure/memory')
+    psi = _psi_of(psi_read)
+    activity = _swap_activity(host, psi_read['text']) if isinstance(psi, dict) and isinstance(swap, dict) else None
     cpus, host_cpus = _container_cpus(host, cgroup), _node_number(host.cpu_count)
     cores = None if cpus == 'unreadable' or host_cpus is None else (host_cpus if cpus is None else
                                                                      min(host_cpus, cpus))
@@ -225,7 +237,8 @@ def _read_linux(host):
         gaps.append(NO_DEMAND)
     return {'totalMb': total_mb,
             'availableMb': None if avail_mb is not None and total_mb is not None and avail_mb > total_mb else avail_mb,
-            'cpuCores': cores, 'swap': swap, 'psi': psi, 'osLevel': None, 'cgroup': cgroup, 'gaps': gaps}
+            'cpuCores': cores, 'swap': swap, 'psi': psi, 'osLevel': None, 'cgroup': cgroup, 'gaps': gaps,
+            'swapActivity': activity}
 
 
 def _darwin_available_bytes(output):

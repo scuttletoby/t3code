@@ -49,6 +49,13 @@
       "psiFullAvg10Pct": 1,
       "availableAtLeastMarginPercent": 150
     },
+    "coldSwap": {
+      "minSeconds": 2,
+      "maxSeconds": 25,
+      "minInPagesPerSecond": 2048,
+      "maxOutPagesPerSecond": 384,
+      "maxDirectPagesPerSecond": 32
+    },
     "swapFillingMb": 64,
     "elevatedConfirmSeconds": 25,
     "elevatedClearSeconds": 60,

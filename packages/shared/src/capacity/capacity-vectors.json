@@ -3,6 +3,22 @@
   "growthRoom": { "keptGrowths": 2, "agentsPerKeptGrowth": 3 },
   "//": "Cases every capacity evaluator must answer the same way. Expected values are worked by hand from the rule (each why says how), never copied from an evaluator. Format: README.md beside this file.",
   "factSets": {
+    "swap-in": {
+      "totalMb": 31931,
+      "availableMb": 18202,
+      "cpuCores": 16,
+      "pieceCaps": true,
+      "swap": { "totalMb": 8191, "freeMb": 2688 },
+      "psi": { "someAvg10Pct": 3, "fullAvg10Pct": 2.32 },
+      "swapActivity": {
+        "boot": "one",
+        "inPages": 100000,
+        "outPages": 100000,
+        "directPages": 100000,
+        "fullUs": 1000000
+      },
+      "pieces": [{ "kind": "job-build", "demandMb": 2048 }]
+    },
     "owing-agents-12gb": {
       "//": "#1762, the second reading: 5 writers that learned 1408 MB (passed as learned) and 2 light agents, no job running.",
       "totalMb": 11900,
@@ -181,6 +197,305 @@
     }
   },
   "vectors": [
+    {
+      "name": "quiet swap-in finishes the calm minute",
+      "why": "25 s, 80721 pages in, 8187 out, 776 scanned directly, 0.31% full. Only full avg10 still crosses the line.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 75000,
+          "inPages": 19279,
+          "outPages": 91813,
+          "directPages": 99224,
+          "fullUs": 922500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "ok", "admit": true, "calmSinceMs": null }
+    },
+    {
+      "name": "first complete swap interval",
+      "why": "2 s at the three inclusive page rate limits with only 0.31% full.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 98000,
+          "inPages": 95904,
+          "outPages": 99232,
+          "directPages": 99936,
+          "fullUs": 993800
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "ok", "admit": true, "calmSinceMs": null }
+    },
+    {
+      "name": "swap interval too short",
+      "why": "One second could fit between two bursts.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 99000,
+          "inPages": 97952,
+          "outPages": 99616,
+          "directPages": 99968,
+          "fullUs": 996900
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "old swap reading",
+      "why": "A 26 second gap cannot establish recovery.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 74000,
+          "inPages": 46752,
+          "outPages": 90016,
+          "directPages": 99168,
+          "fullUs": 919400
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "too little swap-in",
+      "why": "2047 pages/s back in cannot explain the tail.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89765,
+          "outPages": 98080,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "swap-out still active",
+      "why": "385 pages/s out keeps the original PSI.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98075,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "direct reclaim still active",
+      "why": "33 pages/s scanned directly keeps the original PSI.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 99835,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "swap storm with high available memory",
+      "why": "At 4 KiB per page, 30 MiB/s each way with 18 GB available still holds the queue (#2188).",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 61600,
+          "outPages": 61600,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "ongoing full stall",
+      "why": "Even one-way swap-in cannot erase a measured 1% full stall.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 99840,
+          "fullUs": 950000
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "no swap baseline",
+      "why": "A state from before the update gives no discount.",
+      "facts": "swap-in",
+      "previous": { "level": "elevated", "calmSinceMs": 40000 },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "new boot",
+      "why": "Counters from another boot never count, even when they rose.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "two",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "counter reset",
+      "why": "A falling direct scan count is unknown.",
+      "facts": "swap-in",
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 100001,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "partial vmstat",
+      "why": "Missing swap-out is not zero.",
+      "facts": "swap-in",
+      "patch": {
+        "swapActivity": {
+          "boot": "one",
+          "inPages": 100000,
+          "directPages": 100000,
+          "fullUs": 1000000
+        }
+      },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "swap-in with a stalled box",
+      "why": "The box still sees 2% full.",
+      "facts": "swap-in",
+      "patch": { "boxPsi": { "someAvg10Pct": 3, "fullAvg10Pct": 2 } },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "elevated", "admit": false, "calmSinceMs": null }
+    },
+    {
+      "name": "swap-in with severe machine PSI",
+      "why": "Full avg10 at 10% remains severe.",
+      "facts": "swap-in",
+      "patch": { "psi": { "someAvg10Pct": 12, "fullAvg10Pct": 10 } },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 40000,
+        "swapActivity": {
+          "boot": "one",
+          "atMs": 95000,
+          "inPages": 89760,
+          "outPages": 98080,
+          "directPages": 99840,
+          "fullUs": 984500
+        }
+      },
+      "nowMs": 100000,
+      "ask": { "kind": "job-test" },
+      "expect": { "level": "severe", "admit": false, "calmSinceMs": null }
+    },
     {
       "name": "A job past its measured growth owes only what it can still grow (owesMb)",
       "why": "#2850: a build charged 4992 that uses 1000, at an age its kind's runs no longer grow at, owes the 300 its reader measured, not 3992. Free 4753; with the 3992 it was 1061 and the 3000 MB test waited.",

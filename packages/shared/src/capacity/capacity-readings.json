@@ -75,6 +75,40 @@
   },
   "cases": [
     {
+      "name": "swap and direct reclaim counters",
+      "why": "The stall total comes from the same full PSI line as avg10.",
+      "host": "linux-v2",
+      "patch": {
+        "files": {
+          "/proc/sys/kernel/random/boot_id": "one\n",
+          "/proc/vmstat": "pswpin 7\npswpout 2\npgscan_direct_throttle 8\npgscan_direct 3\n"
+        }
+      },
+      "read": "machine",
+      "expect": {
+        "swapActivity": {
+          "boot": "one",
+          "inPages": 7,
+          "outPages": 2,
+          "directPages": 3,
+          "fullUs": 24082566464
+        }
+      }
+    },
+    {
+      "name": "incomplete swap counters",
+      "why": "The throttle count cannot stand in for direct scans.",
+      "host": "linux-v2",
+      "patch": {
+        "files": {
+          "/proc/sys/kernel/random/boot_id": "one\n",
+          "/proc/vmstat": "pswpin 7\npswpout 2\npgscan_direct_throttle 8\n"
+        }
+      },
+      "read": "machine",
+      "expect": { "swapActivity": null }
+    },
+    {
       "name": "cgroup v2 machine",
       "why": "MemTotal 12413728 kB / 1024 = 12122.8 -> 12122; MemAvailable 7052108 -> 6886; swap 4194296 -> 4095, free 2919632 -> 2851; PSI some 0.19, full 0.00; Node's cores; not a container (own cgroup is not /)",
       "host": "linux-v2",

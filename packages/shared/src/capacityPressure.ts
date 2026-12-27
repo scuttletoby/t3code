@@ -12,8 +12,18 @@ export interface CapacityPsi {
   readonly fullAvg10Pct: number;
 }
 
+/** Linux page counters and cumulative machine full stall time, all from one boot. */
+export interface SwapActivity {
+  readonly boot: string;
+  readonly inPages: number;
+  readonly outPages: number;
+  readonly directPages: number;
+  readonly fullUs: number;
+}
+
 /** The pressure level the caller keeps between reads (hysteresis), one per box it asks for. */
 export interface PressureState {
+  readonly swapActivity?: SwapActivity & { readonly atMs: number };
   readonly level: CapacityLevel;
   /** When the readings last became quiet enough to step down; `null` when they are not. */
   readonly calmSinceMs: number | null;
@@ -30,6 +40,13 @@ export interface PressureState {
 }
 
 export interface PressureRule {
+  readonly coldSwap: {
+    readonly minSeconds: number;
+    readonly maxSeconds: number;
+    readonly minInPagesPerSecond: number;
+    readonly maxOutPagesPerSecond: number;
+    readonly maxDirectPagesPerSecond: number;
+  };
   readonly elevated: {
     readonly psiSomeAvg10Pct: number;
     readonly psiFullAvg10Pct: number;
@@ -61,6 +78,7 @@ export interface PressureRule {
 
 /** What the level reads: already checked (`"unreadable"` where a reading was broken). */
 export interface PressureReadings {
+  readonly swapActivity: SwapActivity | null;
   readonly availableMb: number;
   readonly swap: { readonly totalMb: number; readonly freeMb: number } | null | "unreadable";
   /** The machine's PSI. */
@@ -82,6 +100,62 @@ export function readPsi(value: unknown): CapacityPsi | null | "unreadable" {
   const { someAvg10Pct, fullAvg10Pct } = value as Record<string, unknown>;
   const valid = (pct: unknown): pct is number => isFiniteNumber(pct) && pct >= 0 && pct <= 100;
   return valid(someAvg10Pct) && valid(fullAvg10Pct) ? { someAvg10Pct, fullAvg10Pct } : "unreadable";
+}
+
+export function readActivity(value: SwapActivity | null | undefined): SwapActivity | null {
+  if (!value || typeof value.boot !== "string" || !value.boot) return null;
+  return [value.inPages, value.outPages, value.directPages, value.fullUs].every(
+    (n) => Number.isSafeInteger(n) && n >= 0,
+  )
+    ? value
+    : null;
+}
+
+/** A quiet interval dominated by swap-in can explain a lingering full avg10. Never discount
+ * machine some, the box, or the severe reading. A reset, gap or partial read gives no relief. */
+function coldSwapFull(
+  rule: PressureRule,
+  readings: PressureReadings,
+  marginMb: number,
+  previous: PressureState | null | undefined,
+  nowMs: number | undefined,
+): number | null {
+  const { swapActivity: current, swap, psi } = readings;
+  const old = previous?.swapActivity;
+  const limits = rule.coldSwap;
+  if (
+    !limits ||
+    !current ||
+    !old ||
+    !readActivity(old) ||
+    current.boot !== old.boot ||
+    !isFiniteNumber(nowMs) ||
+    !isFiniteNumber(old.atMs) ||
+    !swap ||
+    swap === "unreadable" ||
+    !psi ||
+    psi === "unreadable" ||
+    psi.someAvg10Pct >= rule.calm.psiSomeAvg10Pct ||
+    readings.availableMb * 100 < marginMb * rule.calm.availableAtLeastMarginPercent
+  )
+    return null;
+  const ms = nowMs - old.atMs;
+  const out = current.outPages - old.outPages;
+  const direct = current.directPages - old.directPages;
+  const full = current.fullUs - old.fullUs;
+  if (
+    ms >= limits.minSeconds * 1000 &&
+    ms <= limits.maxSeconds * 1000 &&
+    (current.inPages - old.inPages) * 1000 >= ms * limits.minInPagesPerSecond &&
+    out >= 0 &&
+    out * 1000 <= ms * limits.maxOutPagesPerSecond &&
+    direct >= 0 &&
+    direct * 1000 <= ms * limits.maxDirectPagesPerSecond &&
+    full >= 0 &&
+    full < ms * 10 * rule.calm.psiFullAvg10Pct
+  )
+    return full / (ms * 10); // microseconds per millisecond as percent
+  return null;
 }
 
 /** The machine's PSI less the stall of a cgroup at its own limit (never below 0). */
@@ -106,7 +180,8 @@ export function rawLevel(
   rule: PressureRule,
   readings: PressureReadings,
   marginMb: number,
-  previousSwapFreeMb?: number | null,
+  previous?: PressureState | null,
+  nowMs?: number,
 ): {
   readonly level: CapacityLevel;
   readonly calm: boolean;
@@ -116,7 +191,14 @@ export function rawLevel(
 } {
   const { elevated, severe, calm } = rule;
   const { swap, osLevel } = readings;
-  const softReads = [withoutCap(readings.psi, readings.capPsi), readings.boxPsi].filter(
+  const previousSwapFreeMb = previous?.swapFreeMb;
+  const machine = withoutCap(readings.psi, readings.capPsi);
+  const coldFull = coldSwapFull(rule, readings, marginMb, previous, nowMs);
+  const softMachine =
+    typeof machine === "object" && machine !== null && coldFull !== null
+      ? { ...machine, fullAvg10Pct: Math.min(machine.fullAvg10Pct, coldFull) }
+      : machine;
+  const softReads = [softMachine, readings.boxPsi].filter(
     (psi): psi is CapacityPsi => typeof psi === "object" && psi !== null,
   );
   const psiUnreadable = readings.psi === "unreadable" || readings.boxPsi === "unreadable";
@@ -124,7 +206,7 @@ export function rawLevel(
   const available = (percent: number) =>
     `available ${Math.floor(readings.availableMb)} MB < ${percent}% of margin ${marginMb} MB`;
   const severeSignals = [
-    ...psiSignals(readings, "full", severe.psiFullAvg10Pct, false),
+    ...psiSignals(readings, "full", severe.psiFullAvg10Pct, readings.psi),
     ...(available100 < marginMb * severe.availableBelowMarginPercent
       ? [available(severe.availableBelowMarginPercent)]
       : []),
@@ -156,8 +238,8 @@ export function rawLevel(
   }
   const elevatedSignals = [
     ...(osLevel === "elevated" ? ["os level elevated"] : []),
-    ...psiSignals(readings, "some", elevated.psiSomeAvg10Pct, true),
-    ...psiSignals(readings, "full", elevated.psiFullAvg10Pct, true),
+    ...psiSignals(readings, "some", elevated.psiSomeAvg10Pct, softMachine),
+    ...psiSignals(readings, "full", elevated.psiFullAvg10Pct, softMachine),
     ...(available100 < marginMb * elevated.availableBelowMarginPercent
       ? [available(elevated.availableBelowMarginPercent)]
       : []),
@@ -186,17 +268,15 @@ export function rawLevel(
 }
 
 /**
- * The machine's and the box's PSI `line` at or over `limit`, as log text (`soft`: the machine's
- * less a cgroup at its own limit, as the elevated line reads it; the severe line reads it whole).
+ * The machine's and the box's PSI `line` at or over `limit`, as log text (the severe line always reads the whole machine PSI).
  */
 function psiSignals(
   readings: PressureReadings,
   line: "some" | "full",
   limit: number,
-  soft: boolean,
+  machine: PressureReadings["psi"],
 ): ReadonlyArray<string> {
   const key = line === "some" ? "someAvg10Pct" : "fullAvg10Pct";
-  const machine = soft ? withoutCap(readings.psi, readings.capPsi) : readings.psi;
   return (
     [
       ["machine", machine],

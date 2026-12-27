@@ -8,7 +8,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 
-import type { CapacityLevel, CapacityPsi } from "./capacityPressure.ts";
+import type { CapacityLevel, CapacityPsi, SwapActivity } from "./capacityPressure.ts";
 import type { CapacityFacts, CapacityPiece, CapacityReservation } from "./capacityRule.ts";
 
 /**
@@ -50,6 +50,7 @@ export interface CapacityGap {
 
 /** One read of the machine. Total and available come from the same read (a consistent pair). */
 export interface MachineReadings {
+  readonly swapActivity?: SwapActivity | null;
   readonly totalMb: number | null;
   readonly availableMb: number | null;
   readonly cpuCores: number | null;
@@ -273,11 +274,29 @@ const NO_DEMAND: CapacityGap = {
   instead: "no per-piece memory without cgroups: every piece owes its full cost",
 };
 
+function swapActivity(
+  vm: string | null,
+  bootId: string | null,
+  psi: CapacityFileRead,
+): SwapActivity | null {
+  const boot = bootId?.trim();
+  if (!boot || !vm || !("text" in psi)) return null;
+  const inPages = statBytes(vm, "pswpin");
+  const outPages = statBytes(vm, "pswpout");
+  const directPages = statBytes(vm, "pgscan_direct");
+  const fullUs = whole(/^full .* total=(\d+)$/m.exec(psi.text)?.[1]);
+  return inPages === null || outPages === null || directPages === null || fullUs === null
+    ? null
+    : { boot, inPages, outPages, directPages, fullUs };
+}
+
 async function readLinux(host: CapacityHost): Promise<MachineReadings> {
-  const [meminfoText, cgroup, psiRead] = await Promise.all([
+  const [meminfoText, cgroup, psiRead, vm, boot] = await Promise.all([
     textOf(host, "/proc/meminfo"),
     cgroupVersion(host),
     readText(host, "/proc/pressure/memory"),
+    textOf(host, "/proc/vmstat"),
+    textOf(host, "/proc/sys/kernel/random/boot_id"),
   ]);
   const meminfo = meminfoText ?? "";
   let totalBytes = meminfoBytes(meminfo, "MemTotal");
@@ -331,6 +350,10 @@ async function readLinux(host: CapacityHost): Promise<MachineReadings> {
     cpuCores,
     swap,
     psi,
+    swapActivity:
+      psi && psi !== "unreadable" && swap && swap !== "unreadable"
+        ? swapActivity(vm, boot, psiRead)
+        : null,
     osLevel: null,
     cgroup,
     gaps,
@@ -652,7 +675,16 @@ export function capacityFactsOf(
   },
 ): CapacityFacts {
   const { totalMb, availableMb, cpuCores, swap, psi, osLevel } = machine;
-  return { totalMb, availableMb, cpuCores, swap, psi, osLevel, ...known };
+  return {
+    totalMb,
+    availableMb,
+    cpuCores,
+    swap,
+    psi,
+    osLevel,
+    ...(machine.swapActivity ? { swapActivity: machine.swapActivity } : {}),
+    ...known,
+  };
 }
 
 /**
