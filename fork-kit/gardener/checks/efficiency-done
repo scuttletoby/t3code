@@ -38,6 +38,7 @@ QUERY = '''query($q: String!, $after: String) {
     issueCount
     pageInfo { hasNextPage endCursor }
     nodes { ... on Issue { number title stateReason body
+      labels(first: 100) { nodes { name } }
       comments(last: 100) { nodes { body } }
       timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { closer {
         __typename ... on PullRequest { number merged body mergeCommit { oid } } ... on Commit { oid } } } } } } }
@@ -78,6 +79,12 @@ def search(ctx, q):
         if not page.get('hasNextPage') or not page.get('endCursor') or len(out) >= SEARCH_CAP:
             return out, max(0, s['issueCount'] - len(out))
         after = page['endCursor']
+
+
+def owner_question(issue):
+    labels = (issue.get('labels') or {}).get('nodes') or []
+    return (any(label['name'] == 'status:needs-owner-decision' for label in labels)
+            or re.fullmatch(r'approve\s+#\d+\b.*\?', issue['title'].strip(), re.I))
 
 
 def git(root, *args):
@@ -151,6 +158,7 @@ def main():
     label_q = ','.join(f'"{x}"' for x in labels)
     issues, gone = search(ctx, f'repo:{repo} is:issue is:closed label:{label_q} closed:>={since.isoformat()}')
 
+    issues = [i for i in issues if not owner_question(i)]
     ref = next((r for r in ('origin/HEAD', 'origin/main')
                 if root and git(root, 'rev-parse', '--verify', '-q', r)[0] == 0), None)
     releases = running_releases(etc, os.environ.get('GARDENER_TEST_PREFIX', ''))

@@ -309,7 +309,9 @@ All report only, and none needs root. Options as in each script's header.
   `usage-pace.unreadable` (warn) and nothing of it is read. It reads that one file: no request, nothing kept between
   runs. Never fixes.
 - **efficiency-done**: efficiency work (issues with one of `labels`, required) closed in the last `days` (30) is done
-  only when it is merged, runs on this machine and is enforced. Each one closed as completed needs: the event that
+  only when it is merged, runs on this machine and is enforced. Owner questions are excluded from the checks and
+  counts if labelled `status:needs-owner-decision` or titled “Approve #123 …?” for a numbered pull request.
+  Each one closed as completed needs: the event that
   closed it a merged pull request's or a commit's (else `efficiency-done.not-merged`, error); a line `Enforced by:
   <path>` in the issue, a comment or the closing pull request's description, naming a file on the project's
   origin/HEAD (else `efficiency-done.not-enforced`, error); and every kit the merge changed (`fork-kit/<kit>/`,
@@ -362,6 +364,14 @@ All report only, and none needs root. Options as in each script's header.
   - a `tools` entry;
   - a plain copy of a file committed at HEAD in one of the `sources` folders (folders in git checkouts, default
     none; matched by content, git's own object id, so a renamed copy counts and an edited one does not).
+
+  Set `installList` in the check options to a path relative to the project root, absolute or under `~/`. By default
+  it reads `installed.tsv` at the project root if present. An empty list adds no sources. Each whitespace-separated
+  row names a host, installed path and source (for example `example /usr/local/bin/queue file:tools/job.py`).
+  `installHost` defaults to the short hostname. For that host, `file:` and `link:` entries are compared with the
+  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. Generated files
+  and trees declare a source only. Comments, `ignore` and `none:` rows add no sources. An unreadable or malformed
+  list or a missing explicitly configured list raises an `install-list` warning.
 
   A file named like a file committed at the top of a `sources` folder (its path there is the name) but with other
   content is `drift` (warn): a copy that drifted. A file of that name deeper in the folder is another file. A
