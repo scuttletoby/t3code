@@ -1,0 +1,8 @@
+{
+  "why": "#3023 (messages check): the existing dispatch-mode test also expects explicitQueue on an explicit Queue send (commands.ts entry).",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": ["...(mode === \"queue\" ? { explicitQueue: true } : {}),"]
+  }
+}
