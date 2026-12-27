@@ -1,7 +1,7 @@
 /**
  * Fork (assistant): runs the keeper's steps (assistantKeep.ts) on the server's own services at
- * start, after each settings change and every few minutes, one run at a time; a failed run is
- * logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
+ * start, on settings or provider readiness changes and every few minutes. Runs are serialized.
+ * Failures are logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
  */
 import {
   CommandId,
@@ -65,6 +65,13 @@ export const layer = Layer.effectDiscard(
     const environmentId = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
     // Taken before the first run, so no change between the two goes unseen.
     const changes = yield* settings.subscribeChanges;
+    // A provider can finish setup without a settings change. Ignore routine catalog and usage
+    // refreshes while at least one usable account remains available.
+    const providerReady = (yield* registry.subscribeChanges).pipe(
+      Stream.map((providers) => assistantModelSelection(providers) !== null),
+      Stream.changes,
+      Stream.filter((ready) => ready),
+    );
     const lock = yield* Semaphore.make(1);
 
     const run = ensureAssistant({
@@ -152,7 +159,7 @@ export const layer = Layer.effectDiscard(
     );
 
     yield* Stream.make(undefined).pipe(
-      Stream.concat(changes),
+      Stream.concat(Stream.merge(changes, providerReady)),
       Stream.merge(Stream.tick(RECHECK)),
       Stream.runForEach(() => run),
       Effect.forkScoped,
