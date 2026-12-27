@@ -176,19 +176,32 @@ pinned files not read. A branch put back by hand at the commit it was deleted at
 A **tag** is only looked at when it matches a `prune.tags` family (the first one it matches). It is kept while a
 GitHub Release uses it (unless the family says `"releases": "delete"`, see below), it is in `keepTags`, it is one
 of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the newest N per folder, e.g. per
-module in `<module>/vX.Y.Z` or per `backup/<branch>/`), or a pinned file names it, by name or by sha (the tag's own
-sha or, for an annotated tag, its commit's: a workflow's `uses: ...@<sha>`, a `pin.json` `"sha"`, a kit's
-`versions/<sha>/` folder), or by a sha256 that a file of its GitHub Release has or its annotated tag message names
-(a release tag's `jar: <file> sha256=<hex>` lines; that covers a tag whose Release is missing or partial). With a
-`command` source that prints the sha256 of every file that runs somewhere, a tag whose build runs is kept. A tag
-whose date or commit could not be read is kept, and so is a tag in a `"releases": "delete"` family whose Release
+module in `<module>/vX.Y.Z` or per `backup/<branch>/`), or one of the following sources names it.
+
+- a pinned file, including the files at an open PR's head described below
+- a queued slot-filler item or a started item whose task is still live, or that has no `taskId` (title, prompt or
+  brief)
+- a live T3 agent's title
+
+All three match the tag name, its full sha or its commit's full sha (e.g. a workflow's `uses: ...@<sha>`, a
+`pin.json` `"sha"`, a kit's `versions/<sha>/` folder). They also match a sha256 that a file of its GitHub Release
+has or its annotated tag message names (a release tag's `jar: <file> sha256=<hex>` lines cover a tag whose Release
+is missing or partial). A tag put back by hand at the same sha stays. If the caretaker cannot read the open PRs,
+queue, active briefs or live titles completely (a configured parent T3 refuses counts too), it deletes no tags that
+pass and its error says what was not read. Kept tags show which source named them.
+
+A `command` source can keep a running build by printing its file's sha256. A tag whose date or commit could not
+be read is kept, and so is a tag in a `"releases": "delete"` family whose Release
 has a file without a sha256 from GitHub. For families whose names carry a timestamp or a version, `"order":
 "name"` needs no date reads.
 
 `prune.pins` lists where pinned files are read:
 
 - `{"repo": "OWNER/REPO", "paths": [".github"]}`: the files under those paths in that repository's default branch
-  (or `ref`), e.g. workflows that pin `ci/vNN`;
+  (or `ref`), e.g. workflows that pin `ci/vNN`. For tags, it also reads those paths at the head commit of each
+  open PR that changes a file under them, including PRs from forks. It caches the changed paths by base and head
+  sha and the selected files by head sha. A PR whose comparison reaches GitHub's 300-file limit counts as
+  changing them.
 - `{"name": "this machine", "globs": ["~/.config/*/pin.json*"], "names": ["/usr/local/libexec/*/versions/*"]}`:
   on the caretaker's machine, the text of each file a `globs` glob matches and the path of each entry a `names`
   glob matches (an installed kit's `versions/<sha>/` folder keeps that release). Only whole files count toward the
@@ -241,12 +254,12 @@ How a delete happens:
    as `skipped ... a later pass`.
 4. Each ready ref is first copied into a local bare archive (`<archiveDir>/<owner>__<name>.git`, ref
    `refs/caretaker/<heads|tags>/<sha>`, fetched from `gitUrl`, default `https://github.com/{repo}.git`); a ref
-   that did not arrive is not deleted and counts like a refused delete (step 5). The worktrees and the pinned
-   files are read again after the archive (it can take minutes): a branch checked out or a tag pinned meanwhile
-   stays, and a pin source not read then keeps every tag it covers.
+   that did not arrive is not deleted and counts like a refused delete (step 5). After archiving, the caretaker
+   checks worktrees again for branches. For tags it reads pinned files, open PRs, slot-filler work and live titles
+   again. A new use keeps the tag and an unreadable source keeps every tag it covers.
 5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
    (here or in the parent or `prRepos`) and no Actions run that is not completed. When the slot filler is
-   configured, the caretaker holds its lock through each branch delete. A busy lock, an unresolved launch or
+   configured, the caretaker holds its lock through each branch or tag delete. A busy lock, an unresolved launch or
    a change in the started directory since the work read defers the delete to a later pass.
    A delete GitHub refuses (or an
    archive miss) three times at one commit is held until the ref moves or its entry leaves `prune-held.json`. For a tag: no Release in the list read again (a `/` in the
