@@ -822,6 +822,11 @@ const make = Effect.gen(function* () {
   let kitTier: { readonly atMs: number; readonly tier: string } | null = null;
   /** The last cost the kit gave each kind, and when: one kind's cut answer keeps its earlier cost. */
   let kitCostsGiven: Readonly<Record<string, { readonly atMs: number; readonly mb: number }>> = {};
+  /** What the kit measured all agents to grow together, and when; null: its last answer had none. */
+  let kitGrowth: {
+    readonly atMs: number;
+    readonly points: NonNullable<KitFacts.KitReading["agentGrowth"]>;
+  } | null = null;
   /** When a read last counted as an answer (asked again after `KIT_COSTS_FRESH`); null: ask at once. */
   let kitReadAtMs: number | null = null;
   /** Whether the last read named no tier. */
@@ -847,9 +852,15 @@ const make = Effect.gen(function* () {
     kitTier !== null && (!kitMissed || kitHolds(kitTier.atMs, nowMs))
       ? kitTier.tier
       : UNREAD_KIT.tier;
+  /** It, for the gate's own rule, as long as a learned cost holds; none: today's rule. */
+  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth"> =>
+    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? { agentGrowth: kitGrowth.points } : {};
   const keepKitReading = (reading: KitFacts.KitReading, nowMs: number) => {
     kitMissed = reading.tier === UNREAD_KIT.tier;
     if (!kitMissed) kitTier = { atMs: nowMs, tier: reading.tier };
+    // Any answer without it ends it (the mode was set back); a failed read leaves it.
+    if (reading.agentGrowth !== undefined) kitGrowth = { atMs: nowMs, points: reading.agentGrowth };
+    else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
     kitCostsGiven = {
       // `none` is an answer: the kit is gone, and its costs with it.
       ...(reading.tier === "none" ? {} : kitCostsGiven),
@@ -1054,6 +1065,7 @@ const make = Effect.gen(function* () {
           nowMs,
           peaks,
           ...(kitCosts === undefined ? {} : { kitCosts }),
+          ...kitGrowthHeld(nowMs),
         });
         const counted = running.length + starting.length;
         if (record) {
@@ -1452,6 +1464,7 @@ const make = Effect.gen(function* () {
               nowMs,
               peaks: agentPeaks,
               ...(kitCosts === undefined ? {} : { kitCosts }),
+              ...kitGrowthHeld(nowMs),
             });
             if (today === "allow") starting.push(kind);
             return decision;

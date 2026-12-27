@@ -2732,7 +2732,7 @@ class AgentCosts(Case):
             self.facts('--kind', WRITER, '--fresh', now=at)
         shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
         self.facts('--kind', WRITER, '--fresh', now=NOW + datetime.timedelta(seconds=120))
-        self.assertEqual(self.file()['runs'][WRITER], [{'mb': 320, 'atMs': (NOW_S + 120) * 1000, 'peakS': 30}])
+        self.assertEqual(self.file()['runs'][WRITER], [{'mb': 320, 'atMs': (NOW_S + 120) * 1000, 'peakS': 30, 'ranS': 120}])
         old = self.unit(2)
         self.m.agent(None, 200, unit=old)
         data = self.file()
@@ -2743,7 +2743,7 @@ class AgentCosts(Case):
         self.facts('--kind', WRITER, '--fresh', now=LATER)
         shutil.rmtree(self.m.root + f'{AGENTS}/{old}')
         d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
-        self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
+        self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000, 'ranS': 30})
         self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
 
     def test_the_first_job_records_both_answers_and_later_facts_sample_the_queue(self):
@@ -2785,6 +2785,147 @@ class AgentCosts(Case):
         self.assertEqual(len(checks), 8)
         self.assertEqual([(c['admit'], c['otherAdmit']) for c in checks[-2:]], [(True, False), (False, True)])
 
+    @staticmethod
+    def growth_log(hours, step=lambda i: 0, line=None, end_s=NOW_S):
+        """Recorder lines every 60 s up to end_s: two agents that use 400 MB, and step(i) more in line i."""
+        n = hours * 60
+        return [dict({'atS': end_s - (n - i) * 60, 'agents': 2, 'tagged': 1, 'untagged': 1, 'growMb': [],
+                      'otherGrowMb': [], 'agentsMb': 400, 'usedMb': 400 + step(i)}, **(line or {})) for i in range(n + 1)]
+
+    def test_what_all_agents_grow_together_is_measured_from_a_day_of_the_recorders_lines(self):
+        # Every 100 minutes they use 900 MB more for a minute: 10 % of the 10-minute windows see it. Once in the day
+        # they use 5000 more: under 1 % of the windows, so the p99 leaves it out.
+        def step(i):
+            return 5000 if i == 1400 else 900 if i % 100 == 50 else 0
+
+        def counts(rows, *of):                  # of: (from line, agents); a count's own size of growth: 100 x agents
+            for start, n in of:
+                for i, row in enumerate(rows):
+                    if i >= start:
+                        row.update(agents=n, usedMb=400 + (100 * n if i % 100 == 50 else 0))
+            return rows
+        day = self.growth_log(25, step)
+        old = [{k: v for k, v in row.items() if k != 'usedMb'} for row in day]
+        # A kit before usedMb: an agent 3500 above its usual use counts up to the largest charge (3072 - 384).
+        for i, row in enumerate(old):
+            if step(i) == 900:
+                row.update(growMb=[3500], agentsMb=400 + 3500)
+        cases = (
+            ('a day', day, [(2, 900)]),
+            ('half a day', self.growth_log(12, step), None),
+            ('nothing', [], None),
+            ('two halves with a night between them',
+             self.growth_log(13, step, end_s=NOW_S - 86400) + self.growth_log(13, step), [(2, 900)]),
+            ('older than a week', self.growth_log(25, step, end_s=NOW_S - 8 * 86400), None),
+            ('a recorder that sees no agents (#2841)', self.growth_log(25, step, {'tagged': 0, 'untagged': 0}), None),
+            ('agents that never grew', self.growth_log(25), None),
+            ('lines too far apart', day[::3], None),
+            ('lines of an older kit', old, [(2, 2688)]),
+            ('broken values', [dict(row, usedMb='x') for row in day], None),
+            ('each number of agents by itself; one hour of 9 is too little',
+             counts(self.growth_log(25), (0, 4), (700, 7), (1440, 9)), [(4, 400), (7, 700)]),
+            ('more agents that grew less keep the amount of fewer',
+             counts(self.growth_log(25), (0, 7), (700, 4), (1000, 3)), [(3, 300), (4, 400), (7, 700)]),
+            ('and the highest count with enough readings carries it',
+             [dict(r, agents=8, usedMb=400) if i > 700 else r for i, r in enumerate(day)], [(8, 900)]),
+        )
+        for name, rows, want in cases:
+            with self.subTest(name):
+                got = hf.growth_amounts(RULE, rows, NOW_S)[0]
+                self.assertEqual(got and [(p['agents'], p['mb']) for p in got], want)
+
+    def shadow_machine(self):
+        """The reading of test_growth_blocks: today's rule owes 6112 (free 1444), with 900 MB for both agents 368 + 900
+        (free 6288); a day of the recorder's lines that gives the 900."""
+        for i in range(2):
+            self.m.agent(None, 200, unit=self.unit(i))
+        self.m.job('test', 768, demand_mb=400)
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 9128))
+        state = os.path.dirname(self.state())
+        os.makedirs(state, exist_ok=True)
+        with open(self.state(), 'w') as f:
+            json.dump({'v': 3, 'runs': {WRITER: timed([3000] * 2)}, 'live': {}}, f)
+        with open(os.path.join(state, 'agent-growth.jsonl'), 'w') as f:
+            f.write('{"atS": 1, "usedMb":\n')                # half-written, by a recorder that was stopped
+            f.writelines(json.dumps(r) + '\n' for r in self.growth_log(25, lambda i: 900 if i % 100 == 50 else 0))
+        return state
+
+    def ask_mode(self, mode, job=1, mb=1600, after_s=0):
+        """One waiting job's start check (its heavy names it) in that mode: (exit code, owedMb, agentGrowth)."""
+        self.machine_file({'version': 1, 'heavy': {'capacity': {} if mode is None else {'mode': mode}}})
+        code, d = self.facts('--kind', 'test', '--mb', str(mb), now=NOW + datetime.timedelta(seconds=after_s),
+                             env={hf.FOR_ENV: f'job:{job}-1'})
+        return code, d['memory']['owedMb'], d['agentGrowth']
+
+    def shadow_log(self, *keys):
+        with open(os.path.join(os.path.dirname(self.state()), hf.SHADOW_FILE)) as f:
+            return [tuple(json.loads(line)[k] for k in keys) for line in f]
+
+    def test_the_capacity_mode_picks_the_answer(self):
+        state = self.shadow_machine()
+        log, kept = os.path.join(state, 'agent-growth.jsonl'), os.path.join(state, hf.AGENT_AMOUNT_FILE)
+        os.rename(log, log + '.away')
+        none = {'mb': None, 'byAgents': None}
+        self.assertEqual(self.ask_mode('real'), (75, 6112, dict(none, mode='real')), 'no log yet: today\'s rule')
+        os.unlink(kept)
+        os.rename(log + '.away', log)
+        both = {'mb': 900, 'byAgents': [{'agents': 2, 'mb': 900}], 'heldMb': 0, 'reserveAdmit': False,
+                'reserveOwedMb': 6112, 'realAdmit': True, 'realOwedMb': 1268}
+        for mode, want in ((None, (75, 6112, dict(none, mode='reserve'))),
+                           ('shadow', (75, 6112, dict(both, mode='shadow'))),
+                           ('real', (0, 1268, dict(both, mode='real'))),
+                           ('Real', (75, 6112, dict(none, mode='reserve'))),
+                           ('reserve', (75, 6112, dict(none, mode='reserve')))):
+            with self.subTest(mode):
+                self.assertEqual(self.ask_mode(mode), want)
+        with open(kept, 'w') as f:
+            f.write('{"v": 1, "atS":')                        # a broken kept amount is worked out again
+        self.assertEqual(self.ask_mode('real')[:2], (0, 1268))
+        self.assertEqual(self.shadow_log('mode', 'event', 'chargeMb', 'availableMb', 'marginMb', 'severeMb'),
+                         [('shadow', 'start', 1600, 9128, 1572, 786)], 'one job, one start')
+
+    def test_shadow_counts_the_starts_it_would_have_made_against_the_free_memory(self):
+        """Free 6288 by the new rule: three jobs of 1600 fit, the fourth does not until one of them is over."""
+        state = self.shadow_machine()
+        with open(os.path.join(state, 'measured.jsonl'), 'w') as f:        # its kind usually runs 300 s
+            f.writelines(json.dumps({'kind': 'test', 'seconds': s}) + '\n' for s in (20, 300, 9000))
+
+        def ask(job, **kw):
+            code, _owed, growth = self.ask_mode('shadow', job, **kw)
+            return code, growth['realAdmit'], growth['heldMb']
+        self.assertEqual([ask(j) for j in (1, 2, 3, 4)],
+                         [(75, True, 0), (75, True, 1600), (75, True, 3200), (75, False, 4800)])
+        self.assertEqual(ask(1, after_s=10), (75, True, 3200), 'it asks again: still one start')
+        self.assertEqual(ask(4, after_s=299), (75, False, 4800))
+        starts = os.path.join(state, hf.SHADOW_STARTS_FILE)
+        self.assertEqual(ask(4, after_s=301), (75, True, 0), 'the first three are over')
+        self.assertEqual(ask(1, after_s=302), (75, True, 1600))
+        self.assertEqual(ask(5, after_s=303), (75, True, 1600), 'a job whose time was over did not start again')
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 13800))         # today's rule lets job 4 in too
+        self.assertEqual(ask(4, after_s=304)[0], 0)
+        self.assertEqual(ask(6, after_s=305)[2], 1600, 'job 4 is in the readings now, only job 5 is held')
+        self.assertEqual(self.shadow_log('id', 'event', 'untilS'), [
+            ('job:1-1', 'start', NOW_S + 300), ('job:2-1', 'start', NOW_S + 300), ('job:3-1', 'start', NOW_S + 300),
+            ('job:4-1', None, NOW_S), ('job:4-1', 'start', NOW_S + 601), ('job:5-1', 'start', NOW_S + 603),
+            ('job:4-1', 'started', NOW_S + 304)])
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 9128))
+        for name, text in (('missing', None), ('half-written', '{"v": 1, "jobs": {"job:5-1": {'),
+                           ('another version', '{"v": 2}'),
+                           ('one broken entry', '{"v": 1, "jobs": {"job:5-1": {"mb": -1}}}'),
+                           ('from the future', json.dumps({'v': 1, 'jobs': {'job:5-1': {
+                               'kind': 'job-test', 'mb': 1600, 'atS': LATER_S + 9**9, 'untilS': LATER_S + 9**9,
+                               'state': 'held'}}}))):
+            with self.subTest(name):
+                os.unlink(starts)
+                if text is not None:
+                    with open(starts, 'w') as f:
+                        f.write(text)
+                self.assertEqual(ask(7, after_s=400), (75, True, 0))
+        with open(starts + '.lock') as f:                                   # another check holds the list
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertNotIn('realAdmit', self.ask_mode('shadow', 8, after_s=401)[2])
+        self.assertEqual(self.ask_mode('real', 9, after_s=402)[2]['heldMb'], 0, 'mode real holds nothing of it')
+
     def test_agents_above_their_usual_use_at_once_are_recorded_every_15_seconds(self):
         # #1816 item 6: agentsPerKeptGrowth needs how many agents are above their usual use at the same time, which
         # the runs' peaks cannot show. A reading writes one line every 15 s at most: the live agents, the tagged ones,
@@ -2810,6 +2951,8 @@ class AgentCosts(Case):
         for x in lines:
             self.assertEqual((x['level'], x['waiting']), ('ok', 0))
             self.assertEqual(x['agentsMb'], 3 * usual + 440)
+            # #2850: each counted up to its charge, the start cost here: usual + 500 is above it
+            self.assertEqual(x['usedMb'], self.cost(WRITER) + 3 * usual + 140)
             self.assertIsInstance(x['availableMb'], int)
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):

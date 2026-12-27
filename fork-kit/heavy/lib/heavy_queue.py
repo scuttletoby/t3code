@@ -2,7 +2,7 @@
 
   heavy [--first | --restartable] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
-  heavy waits [--days N] [--json] [--growth | --tiny] daily waits or trial report
+  heavy waits [--days N] [--json] [--growth | --tiny | --shadow] daily waits or trial report
 
 A job with --kind reserves memory before its scope starts: --mb (the project's start value; without it the kind's
 start cost in the capacity rule, test.unit: job-test's, else 3072 MB), or more once a run of the kind was seen to
@@ -2326,6 +2326,64 @@ def growth_report(state_dir, days, now):
             'starts': starts, 'comparedStarts': compared, 'trialOnlyStarts': only if compared else None}
 
 
+SHADOW_AFTER_SECONDS = 15 * 60
+
+
+def shadow_report(state_dir, days, now):
+    """#2850: what one amount for all agents (mode real) answers beside today's rule, from capacity-shadow.jsonl. Jobs
+    count, not asks: `refused` by today's rule, and how many of them the new one would have started, each beside the
+    ones it had started before (heavy_facts.Shadow). `each`: those starts, with the lowest available memory of the 15
+    minutes after (agent-growth.jsonl), and that less the charges of all starts then held (nothing in mode real:
+    those jobs ran). None: no reading in that time, or it is not over yet."""
+    import bisect
+    start, end = (int(now) // 86400 - days + 1) * 86400, int(now)
+    rows, samples = [], []
+    for suffix in ('.1', ''):
+        for row in _records(state_dir, 'agent-growth.jsonl' + suffix):
+            if type(row.get('atS')) is int and type(row.get('availableMb')) is int:
+                samples.append((row['atS'], row['availableMb']))
+        for row in _records(state_dir, 'capacity-shadow.jsonl' + suffix):
+            if (all(isinstance(row.get(k), str) for k in ('kind', 'id'))
+                    and all(type(row.get(k)) is bool for k in ('reserveAdmit', 'realAdmit'))
+                    and all(type(row.get(k)) is int for k in ('atS', 'untilS', 'chargeMb', 'marginMb', 'severeMb'))
+                    and row['atS'] <= end):
+                rows.append(row)
+    samples.sort()
+    holds = []                                          # [from, until, MB, id] of each shadow start
+    for row in rows:
+        if row.get('event') == 'start':
+            holds.append([row['atS'], row['untilS'], row['chargeMb'], row['id']])
+        elif row.get('event') == 'started':
+            for h in holds:
+                if h[3] == row['id']:
+                    h[1] = min(h[1], row['atS'])
+    rows = [row for row in rows if row['atS'] >= start]
+    each = []
+    for row in rows:
+        if row.get('event') != 'start':
+            continue
+        until = row['atS'] + SHADOW_AFTER_SECONDS
+        after = samples[bisect.bisect_left(samples, (row['atS'], -1)):bisect.bisect_left(samples, (until + 1, -1))]
+        after = after if until <= end else []
+        near = [h for h in holds if h[0] <= until and h[1] > row['atS']]
+        left = min((mb - sum(h[2] for h in near if h[0] <= at < h[1]) for at, mb in after), default=None)
+        each.append({'at': _iso(row['atS']), 'kind': row['kind'], 'chargeMb': row['chargeMb'],
+                     'lowestMb': min((mb for _, mb in after), default=None), 'lessHeldMb': left,
+                     'underMargin': None if left is None else left < row['marginMb'],
+                     'underSevere': None if left is None else left < row['severeMb']})
+    known = [e for e in each if e['lowestMb'] is not None]
+    refused = len({row['id'] for row in rows if not row['reserveAdmit']})
+    return {'from': _iso(start), 'to': _iso(end), 'amountMb': rows[-1].get('mb') if rows else None, 'refused': refused,
+            'wouldStart': len(each), 'wouldStartPercent': round(100 * len(each) / refused, 1) if refused else None,
+            'onlyRealRefuses': sum(row['reserveAdmit'] and not row['realAdmit'] for row in rows),
+            'reallyStartedLater': sum(row.get('event') == 'started' for row in rows),
+            'mostHeldMb': max((sum(h[2] for h in holds if h[0] <= at < h[1]) for at, _, _, _ in holds), default=0),
+            'lowestMb': min((e['lowestMb'] for e in known), default=None),
+            'lowestLessHeldMb': min((e['lessHeldMb'] for e in known), default=None),
+            'underMargin': sum(e['underMargin'] for e in known), 'underSevere': sum(e['underSevere'] for e in known),
+            'notKnown': len(each) - len(known), 'each': each}
+
+
 def tiny_report(state_dir, days, now):
     """Match the actual run to the proposed start. Count each held ticket once. A missing end, a
     dropped event or an unverified price is unknown. An overlap is a possible delay, never proof."""
@@ -2377,26 +2435,28 @@ def tiny_report(state_dir, days, now):
 
 
 def waits_main(state_dir, argv, now=None):
-    days, as_json, growth, tiny, args = 7, False, False, False, list(argv)
+    days, as_json, trial, args = 7, False, None, list(argv)
+    trials = {'--growth': growth_report, '--tiny': tiny_report, '--shadow': shadow_report}
     while args:
         a = args.pop(0)
         if a == '--json':
             as_json = True
-        elif a == '--growth' and not tiny:
-            growth = True
-        elif a == '--tiny' and not growth:
-            tiny = True
+        elif a in trials and trial in (None, a):
+            trial = a
         elif a == '--days' and args and args[0].isdigit() and 1 <= int(args[0]) <= 366:
             days = int(args.pop(0))
         else:
-            print('usage: heavy waits [--days N] [--json] [--growth | --tiny]', file=sys.stderr)
+            print('usage: heavy waits [--days N] [--json] [--growth | --tiny | --shadow]', file=sys.stderr)
             return 2
     now = time.time() if now is None else now
-    if growth or tiny:
-        report = (tiny_report if tiny else growth_report)(state_dir, days, now)
+    if trial:
+        report = trials[trial](state_dir, days, now)
         if as_json:
             print(json.dumps(report))
         else:
+            for e in report.pop('each', ()):
+                print(e['at'], e['kind'], f'{e["chargeMb"]}MB', 'lowest after', *(
+                    ['unknown'] if e['lowestMb'] is None else [f'{e["lowestMb"]}MB', f'less held {e["lessHeldMb"]}MB']))
             for key, value in report.items():
                 print(key, value if value is not None else 'unknown')
         return 0

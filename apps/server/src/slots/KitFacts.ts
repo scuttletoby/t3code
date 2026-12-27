@@ -8,7 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { SlotKitObservation } from "@t3tools/contracts/waitFor";
-import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
+import { type AgentGrowthPoint, CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -90,6 +90,11 @@ const acceptsPending = (facts: Readonly<Record<string, unknown>>): boolean =>
 export interface KitReading {
   readonly costs: Readonly<Record<string, number>>;
   readonly tier: string;
+  /**
+   * What the kit measured all agents to grow together (`agentGrowth.byAgents`), only while it decides
+   * by it (`heavy.capacity.mode` `real`); absent: an older kit, another mode, or none measured yet.
+   */
+  readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
 }
 
 const NO_KIT: KitReading = { costs: {}, tier: "none" };
@@ -345,7 +350,23 @@ interface KindFacts {
   readonly tier?: string;
   /** Whether the answer says it accepts `--pending` (absent: no answer object). */
   readonly accepts?: boolean;
+  readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
 }
+
+/** The kit's measured points when each is whole and both numbers rise; else null (today's rule). */
+const growthPoints = (value: unknown): ReadonlyArray<AgentGrowthPoint> | null => {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const points: Array<AgentGrowthPoint> = [];
+  for (const entry of value as Array<unknown>) {
+    const { agents, mb } = (entry ?? {}) as Record<string, unknown>;
+    const last = points.at(-1) ?? { agents: 0, mb: 0 };
+    const rises = (next: unknown, from: number): next is number =>
+      Number.isSafeInteger(next) && (next as number) > from;
+    if (!rises(agents, last.agents) || !rises(mb, last.mb)) return null;
+    points.push({ agents, mb });
+  }
+  return points;
+};
 
 const factsOf = (stdout: string): KindFacts => {
   let parsed: unknown;
@@ -358,6 +379,8 @@ const factsOf = (stdout: string): KindFacts => {
     typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : {};
+  const said = objectAt(answer, "agentGrowth");
+  const growth = said?.mode === "real" ? growthPoints(said.byAgents) : null;
   const memory = answer.memory;
   const mb =
     typeof memory === "object" && memory !== null && !Array.isArray(memory)
@@ -369,6 +392,7 @@ const factsOf = (stdout: string): KindFacts => {
       ? { tier: answer.tier }
       : {}),
     ...(typeof answer.v === "number" ? { accepts: acceptsPending(answer) } : {}),
+    ...(growth === null ? {} : { agentGrowth: growth }),
   };
 };
 
@@ -410,11 +434,16 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
   // What this kit accepts, from the answers that are answers (none: as it was).
   const said = answers.flatMap(([, { accepts }]) => (accepts === undefined ? [] : [accepts]));
   if (said.length > 0) form.pending = said.every(Boolean);
+  // Every kind's answer names the same measurement; one without it (the setting just changed): none.
+  const growth = answers.every(([, facts]) => facts.tier === undefined || facts.agentGrowth)
+    ? answers.find(([, facts]) => facts.agentGrowth)?.[1].agentGrowth
+    : undefined;
   return {
     costs: Object.fromEntries(
       answers.flatMap(([kind, { cost }]) => (cost === undefined ? [] : [[kind, cost] as const])),
     ),
     tier: answers.find(([, { tier }]) => tier !== undefined)?.[1].tier ?? "unknown",
+    ...(growth === undefined ? {} : { agentGrowth: growth }),
   } satisfies KitReading;
 });
 

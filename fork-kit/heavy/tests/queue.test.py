@@ -1617,6 +1617,42 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((report['observedS'], report['elevatedS'], report['severeS']), (62, 16, 16))
         self.assertEqual((report['peakWaiting'], report['earlyoomKills']), (2, 1))
 
+    def test_the_shadow_report_counts_jobs_and_the_memory_left_beside_all_starts_it_holds(self):
+        hq, now = self.hq(), DAY + 7200
+        empty = hq.shadow_report(self.host.state, 1, now)                       # no log yet
+        self.assertEqual((empty['refused'], empty['wouldStartPercent'], empty['mostHeldMb']), (0, None, 0))
+        os.makedirs(self.host.state, exist_ok=True)
+
+        def line(at, job, event, until=0, reserve=False, real=True, mode='shadow'):
+            return {'atS': at, 'mode': mode, 'mb': 2700, 'id': job, 'event': event, 'kind': 'test', 'chargeMb': 1000,
+                    'reserveAdmit': reserve, 'realAdmit': real, 'untilS': until, 'marginMb': 3000, 'severeMb': 1500}
+        rows = [line(DAY - 60, 'z', 'start', DAY + 100),                        # yesterday's, still held at first
+                line(DAY, 'a', 'start', DAY + 600), line(DAY, 'c', None, real=False),
+                line(DAY + 30, 'b', 'start', DAY + 5000), line(DAY + 200, 'b', 'started', reserve=True),
+                line(DAY + 640, 'c', None, real=False), line(DAY + 700, 'd', None, reserve=True, real=False),
+                line(DAY + 3600, 'e', 'start', DAY + 3600, mode='real'), line(now - 60, 'f', 'start', now + 60)]
+        with open(os.path.join(self.host.state, 'capacity-shadow.jsonl'), 'w') as f:
+            f.writelines(json.dumps(r) + '\n' for r in rows)
+            f.write('{"atS":')
+        with open(os.path.join(self.host.state, 'agent-growth.jsonl'), 'w') as f:
+            for at, mb in ((DAY - 15, 10), (DAY + 50, 5000), (DAY + 150, 4400), (DAY + 300, 4000), (DAY + 800, 3500),
+                           (DAY + 3700, 2900)):
+                f.write(json.dumps({'atS': at, 'availableMb': mb}) + '\n')
+        report = hq.shadow_report(self.host.state, 1, now)
+        # a, b: 5000 less z, a and b; 4400 less a and b; 4000 less a (b runs for real); 3500 (all over)
+        self.assertEqual([(e['lowestMb'], e['lessHeldMb'], e['underMargin'], e['underSevere'])
+                          for e in report.pop('each')],
+                         [(3500, 2000, True, False)] * 2 + [(2900, 2900, True, False), (None, None, None, None)])
+        self.assertEqual({k: v for k, v in report.items() if k not in ('from', 'to')}, {
+            'amountMb': 2700, 'refused': 5, 'wouldStart': 4, 'wouldStartPercent': 80.0, 'onlyRealRefuses': 1,
+            'reallyStartedLater': 1, 'mostHeldMb': 3000, 'lowestMb': 2900, 'lowestLessHeldMb': 2000,
+            'underMargin': 3, 'underSevere': 0, 'notKnown': 1})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(hq.waits_main(self.host.state, ['--shadow', '--days', '1'], now=now), 0)
+        self.assertIn('test 1000MB lowest after 3500MB less held 2000MB', out.getvalue())
+        self.assertIn('wouldStart 4', out.getvalue())
+
     def test_no_wait_log_yet(self):
         self.assertEqual(self.hq().waits(self.host.state, 7, DAY), [])
 
