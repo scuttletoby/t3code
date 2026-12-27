@@ -15,6 +15,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
+import * as ForkUpdateTrack from "../updates/forkUpdateTrack.ts"; // Fork: its own releases
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
@@ -213,6 +214,7 @@ export const listen: Effect.Effect<
         return;
       }
       case "releases":
+        if (yield* ForkUpdateTrack.openReleases(electronShell)) return; // Fork: its own releases
         yield* electronShell.openExternal(RELEASES_URL);
         return;
       case "copy": {

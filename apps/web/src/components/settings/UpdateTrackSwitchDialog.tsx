@@ -37,6 +37,7 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { ForkOneTrackDialog, forkHasOneTrack } from "../fork/updateTrack/ForkOneTrackDialog"; // Fork
 
 /** Moves this app and every connected machine to `channel`. */
 export function UpdateTrackSwitchDialog({
@@ -50,6 +51,7 @@ export function UpdateTrackSwitchDialog({
   const m = useMessages();
   // npm dist-tags match the desktop channel names.
   const release = useAtomValue(npmReleaseAtom(channel));
+  if (forkHasOneTrack && channel === "nightly") return <ForkOneTrackDialog onClose={onClose} />; // Fork
   if (AsyncResult.isSuccess(release) && release.value !== null) {
     return <SwitchPlan release={{ channel, ...release.value }} onClose={onClose} />;
   }

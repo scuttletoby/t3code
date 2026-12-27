@@ -1,4 +1,5 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { pointAtForkDownload } from "./forkReleases"; // Fork: its own download
 
 const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
 const DOWNLOAD_URL = "https://t3.codes/download";
@@ -394,6 +395,7 @@ export function showBootError(error: unknown) {
     ]),
   ]);
 
+  pointAtForkDownload(more); // Fork: its own download, not stock T3 Code's
   bootShell.replaceChildren(
     element("div", { id: "boot-error" }, [
       message,
