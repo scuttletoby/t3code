@@ -1,0 +1,5 @@
+- Change: when a session ends with the agent's own background command, monitor or subagent still open, its thread and the thread that waits for it each get one message that names what was lost. After a crash or a T3 restart the thread is woken; after a settle, a stop or another close it gets a notice and no turn. The thread that delegated the task is woken either way, also on a linked machine.
+- Why: a lost background run left no trace, so an agent waited for a result that would never come.
+- Setting: none (a thread is woken after a crash or restart only with `continueThreadsAfterServerUpdate` on, else it gets the notice)
+- Default: always
+- PR: [#2824](https://github.com/scuttletoby/t3code/issues/2824)
