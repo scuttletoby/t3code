@@ -88,9 +88,10 @@ import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 9                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 10                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 #                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
+#                                                 10: verified empty job slice and idle recovery timer (#2850)
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -100,7 +101,7 @@ USER_RE = re.compile(r'^user-([0-9]{1,10})\.slice\Z')
 HOLD_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 CG_PART_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\Z')
 CACHE_FILE_RE = re.compile(r'^heavy-facts(-v[0-9]{1,4}-[0-9a-f]{16})?\.json\Z')   # an older kit's: heavy-facts.json
-CACHE_KEYS = {'v', 'key', 'atMs', 'tier', 'facts', 'boxPsi', 'jobCapAtMs', 'reservations', 'learned', 'carry', 'notes', 'load1',
+CACHE_KEYS = {'v', 'key', 'atMs', 'tier', 'facts', 'boxPsi', 'jobCapAtMs', 'idleJobBox', 'reservations', 'learned', 'carry', 'notes', 'load1',
               'cpu', 'queue', 'pressure'}
 USERS = '/sys/fs/cgroup/user.slice'
 MOUNTS_LIMIT = 1 << 22                          # the mount table read for automounts (#996: longer is a note)
@@ -2518,6 +2519,7 @@ def read_machine(rule, where, carry, now):
     cap, in_job = cap_psi(host, m, cg(heavy_box)) if full else (None, False)
     at_ms = int(now.timestamp() * 1000)
     readings = {'v': CACHE_VERSION, 'key': where['key'], 'atMs': at_ms, 'jobCapAtMs': at_ms if in_job else None,
+                'idleJobBox': full and mine and not running and empty_cgroup(heavy_box),
                 'tier': tier,
                 'facts': {'totalMb': m['totalMb'], 'availableMb': m['availableMb'], 'cpuCores': m['cpuCores'],
                           'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
@@ -2676,6 +2678,7 @@ def own_piece(readings, group, job):
 def group_facts(readings, group):
     """The pressure state and each admission must see the same slice and attribution."""
     return dict(readings['facts'], boxPsi=readings['boxPsi'][group],
+                idleJobBox=group == 'job' and readings.get('idleJobBox') is True,
                 boxCapAtMs=readings.get('jobCapAtMs') if group == 'job' else None)
 
 

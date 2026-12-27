@@ -2312,6 +2312,139 @@
       }
     },
     {
+      "name": "#2850: an empty job slice recovers to the floor",
+      "why": "After 25 s empty with quiet raw PSI and ample available memory, one job can start. The general recovery timer has 65 s left.",
+      "facts": "host-12gb-idle",
+      "patch": { "idleJobBox": true },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000, "idleSinceMs": 1030000 },
+      "nowMs": 1055000,
+      "expect": { "level": "elevated", "admit": true, "reason": "floor", "calmSinceMs": null }
+    },
+    {
+      "name": "#2850: idle recovery waits for a full confirmation interval",
+      "why": "24.999 seconds is still the same PSI sample. The first job must wait.",
+      "facts": "host-12gb-idle",
+      "patch": { "idleJobBox": true },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000, "idleSinceMs": 1030000 },
+      "nowMs": 1054999,
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: one quiet read cannot clear severe",
+      "why": "The older non-severe timer includes time with jobs running. It cannot count as time idle.",
+      "facts": "host-12gb-idle",
+      "patch": { "idleJobBox": true },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000 },
+      "nowMs": 1055000,
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: a cap discount cannot clear severe early",
+      "why": "Even when a capped cgroup explains the entire stall, the raw machine reading still has to be quiet.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "idleJobBox": true,
+        "psi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 },
+        "capPsi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 }
+      },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000, "idleSinceMs": 1030000 },
+      "nowMs": 1055000,
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: a quiet job slice can restart one job above its floor",
+      "why": "A job that fits the normal budget and cores need not wait the full minute of elevated recovery.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "#2850: a quiet recovery still checks the CPU limit",
+      "why": "Two test jobs take 340 of 450 centicores. A third would need 510.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "cpuCores": 5,
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [
+          { "kind": "job-test", "demandMb": 768 },
+          { "kind": "job-test", "demandMb": 768 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "cores" }
+    },
+    {
+      "name": "#2850: recovery cannot borrow from a reservation",
+      "why": "The extra job must fit after the reservation.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }],
+        "reservations": [{ "mb": 8000, "useMb": 0 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "#2850: elevated recovery needs quiet raw machine PSI",
+      "why": "A discounted stall cannot open another place.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }],
+        "psi": { "someAvg10Pct": 5, "fullAvg10Pct": 3 },
+        "capPsi": { "someAvg10Pct": 5, "fullAvg10Pct": 3 }
+      },
+      "ask": { "kind": "job-test", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
+    },
+    {
+      "name": "#2850: mild machine stalls on a quiet slice allow a job that fits",
+      "why": "Full exceeds 2%, but all machine stalls together remain below 5%. Two running jobs leave ample budget and cores.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "psi": { "someAvg10Pct": 2.72, "fullAvg10Pct": 2.51 },
+        "boxPsi": { "someAvg10Pct": 0.17, "fullAvg10Pct": 0.17 },
+        "pieces": [
+          { "kind": "job-test", "demandMb": 768 },
+          { "kind": "job-test", "demandMb": 768 }
+        ]
+      },
+      "ask": { "kind": "job-build", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": null },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "#2850: low machine pressure cannot hide a busy slice",
+      "why": "The slice is at the full calm threshold. The budget alone cannot open a place.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 1.5, "fullAvg10Pct": 1 },
+        "pieces": [{ "kind": "job-test", "demandMb": 768 }]
+      },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "elevated", "calmSinceMs": null },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
+    },
+    {
       "name": "severe steps down after 120 s",
       "why": "No severe reading since 1000000 ms, now 1120000: 120 s, so one step down to elevated (not to ok).",
       "facts": "measured-host-now",
