@@ -19,11 +19,10 @@ import type { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import {
-  changeLines,
   combinePullRequestWatchWakes,
+  pullRequestWatchMessage,
   type PullRequestWatchReport,
   type PullRequestWatchWake,
-  WATCHING_CLOSING,
 } from "../orchestration-v2/pullRequestWatch.ts";
 import { threadPullRequestKeysEqual } from "../sourceControl/threadPullRequests.ts";
 
@@ -78,6 +77,20 @@ export function noticesLast(ordered: Run[], messages: readonly Message[]) {
 
 const oneLine = (text: string) => text.replace(/\s+/gu, " ").trim();
 
+// Read from upstream's finished message, which uses no more of the report than this: a migration
+// imports pullRequestWatch.ts, so the fork may not export its parts there.
+function watchWording(
+  changes: PullRequestWatchReport["changes"],
+  context: { readonly baseBranch: string; readonly headSha: string | null },
+) {
+  const report = { changes, exhausted: false } as PullRequestWatchReport;
+  const lines = pullRequestWatchMessage({ number: 0, url: "", ...context, report }).text.split(
+    "\n",
+  );
+  return { changes: oneLine(lines.slice(1, -2).join(" ")), closing: lines.at(-1)! };
+}
+const WATCHING_CLOSING = watchWording([], { baseBranch: "", headSha: null }).closing;
+
 // A watch reports deltas. A conflict can arrive while a failed check still needs fixing.
 export function watchSection(
   link: Pick<ThreadPullRequestLink, "number" | "url">,
@@ -85,20 +98,14 @@ export function watchSection(
   report: PullRequestWatchReport,
 ) {
   const { next, changes, exhausted } = report;
-  const context = {
-    baseBranch: detail.baseBranch,
-    commit: next.headSha ? ` on ${next.headSha.slice(0, 7)}` : "",
-  };
+  const context = { baseBranch: detail.baseBranch, headSha: next.headSha };
   const facts: Record<string, string> = {};
-  for (const change of changes)
-    facts[change.kind] = oneLine(changeLines(change, context).join(" "));
+  for (const change of changes) facts[change.kind] = watchWording([change], context).changes;
   if (next.failedChecks.length && !facts["checks-finished"]) {
     const failed = detail.checks.filter(
       (check) => check.status === "failure" || check.status === "cancelled",
     );
-    facts["checks-failed"] = oneLine(
-      changeLines({ kind: "checks-failed", failed }, context).join(" "),
-    );
+    facts["checks-failed"] = watchWording([{ kind: "checks-failed", failed }], context).changes;
   }
   if (next.conflicting) facts.conflicting = `Conflicts with ${detail.baseBranch}.`;
   if (next.rebaseRequired) facts["needs-rebase"] = `Rebase onto ${detail.baseBranch} required.`;

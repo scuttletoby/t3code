@@ -4,14 +4,9 @@
     "import { watchSection } from \"../fork/busyNotices.ts\";",
     "readonly sections?: ReadonlyArray<ReturnType<typeof watchSection>>;",
     "...wake.sections?.[0],",
-    "sections: [watchSection(target.link, detail, report)],"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { passingReports } from \"../fork/reportOnly.ts\"; // Fork: marked bot reports wake nobody",
-      "const evaluatePassingReports = passingReports(evaluatePullRequestWatch);",
-      "const evaluatePullRequestWatch = evaluatePassingReports; // Fork: upstream's call stays as is"
-    ]
-  }
+    "sections: [watchSection(target.link, detail, report)],",
+    "import { passingReports } from \"../fork/reportOnly.ts\"; // Fork: marked bot reports wake nobody",
+    "const evaluatePassingReports = passingReports(evaluatePullRequestWatch);",
+    "const evaluatePullRequestWatch = evaluatePassingReports; // Fork: upstream's call stays as is"
+  ]
 }

@@ -185,7 +185,9 @@ const queuedThread = Effect.fn(function* (name: string) {
       type: "message.dispatch",
       ...(write || (name === SERVER_START_CUT && type === "start_immediately")
         ? { createdBy: "agent", creationSource: "server" }
-        : { createdBy: "user", creationSource: "web" }),
+        : name === NOTICE_QUEUED && type === "queue_after_active"
+          ? { createdBy: "agent", creationSource: "server", notification: NOTICE }
+          : { createdBy: "user", creationSource: "web" }),
       commandId: CommandId.make(`${threadId}:${type}`),
       threadId,
       messageId: MessageId.make(
@@ -207,6 +209,16 @@ const queuedThread = Effect.fn(function* (name: string) {
     queued: runs.find((run) => run.userMessageId === `${threadId}:queue_after_active`)!,
   };
 });
+
+const NOTICE_QUEUED = "y grouped notice";
+const NOTICE = {
+  source: {
+    kind: "monitor" as const,
+    queuedWaits: ["[wait a] first: ended.", "[wait b] second: failed."],
+  },
+  summary: "Wait ended",
+  outcome: "completed" as const,
+};
 
 type Saved = { readonly first: OrchestrationV2Run; readonly queued: OrchestrationV2Run };
 
@@ -230,6 +242,9 @@ const savedAtStop: Record<
 > = {
   "a person's message still starting": ({ first }, now) => [completedRun(first, now)],
   [SERVER_START_CUT]: ({ first }, now) => [completedRun(first, now)],
+  [NOTICE_QUEUED]: ({ first }, now) => [
+    { ...first, status: "completed", startedAt: now, completedAt: now },
+  ],
   "its provider failed": ({ first }, now) => [{ ...first, status: "failed", completedAt: now }],
   "held by something else": ({ first, queued }, now) => [
     { ...queued, queueHeld: true },
@@ -365,11 +380,19 @@ describe("QueuedRunsAtReady", () => {
           if (name === "z idle")
             expect(runs.find((run) => run.userMessageId === "older-agent")?.status).toBe("queued");
           const run = runs.find((candidate) => candidate.id === queued.id)!;
+          if (name === NOTICE_QUEUED) {
+            const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+            const notices = messages.filter((message) => message.notification !== undefined);
+            expect(notices.map((message) => message.text)).toEqual([
+              NOTICE.source.queuedWaits.join("\n"),
+            ]);
+            expect(run.status).toBe("starting");
+          }
           if (run.status === "queued" && run.queueHeld === true) held.push(name);
         }
         expect(held.toSorted()).toEqual(
           Object.keys(savedAtStop)
-            .filter((name) => name !== "z idle")
+            .filter((name) => name !== "z idle" && name !== NOTICE_QUEUED)
             .toSorted(),
         );
       }).pipe(Effect.scoped, Effect.provide(layerRuntime)),

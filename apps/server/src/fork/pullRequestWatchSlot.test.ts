@@ -49,7 +49,6 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import { evaluatePullRequestWatch } from "../orchestration-v2/pullRequestWatch.ts";
 import * as PullRequestWatchReactor from "../orchestration-v2/PullRequestWatchReactor.ts";
 import { layerNoTaskFolders } from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
@@ -567,7 +566,7 @@ const noActivity = () =>
 it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it) => {
   it.effect("a marked bot report advances the watch without waking anyone", () =>
     Effect.gen(function* () {
-      const { projectId, watch } = yield* watchedThread("reports", 33);
+      const { projectId, summaries, watch } = yield* watchedThread("reports", 33);
       const initial = (yield* watch)!;
       const detail = pullRequestDetail({ projectId, number: 33, passed: false });
       const report = {
@@ -580,20 +579,36 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
         path: null,
         reviewState: null,
       };
-      const read = evaluatePullRequestWatch(
-        initial,
-        detail,
-        [report],
-        Date.parse(report.createdAt),
-      );
-      assert.deepEqual(read.changes, []);
-      assert.deepEqual(read.next.remarkIds, ["report"]);
       const action = { ...report, id: "action", body: "Please approve the job." };
-      assert.deepEqual(
-        evaluatePullRequestWatch(read.next, detail, [report, action], Date.parse(report.createdAt))
-          .changes,
-        [{ kind: "remarks", remarks: [action] }],
+      let comments = [report];
+      const reactor = yield* PullRequestWatchReactor.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              pollsChecks: () => false,
+              withSharedProjectReads: (effect) => effect,
+              watchFingerprint: () => Effect.succeed(null),
+              detail: () => Effect.succeed(detail),
+              activity: () => Effect.map(noActivity(), (activity) => ({ ...activity, comments })),
+            }),
+            layerOver.pipe(Layer.provide(makeSlots().layer)),
+          ),
+        ),
       );
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sweep = TestClock.adjust("2 minutes").pipe(
+        Effect.andThen(reactor.sweep),
+        Effect.andThen(worker.drain()),
+      );
+      yield* sweep;
+      assert.deepEqual(yield* summaries, []);
+      assert.deepEqual((yield* watch)?.remarkIds, ["report"]);
+      comments = [report, action];
+      yield* sweep;
+      assert.deepEqual(yield* summaries, ["#33: new comments"]);
+      assert.deepEqual((yield* watch)?.remarkIds, ["report", "action"]);
     }),
   );
 
