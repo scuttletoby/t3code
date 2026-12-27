@@ -34,7 +34,7 @@ program `env` finds on the `PATH`, and runners such as `make` or `npm` are refus
 against mistakes, not attacks: [handoff.md](../handoff.md) lists what it does not catch. A command
 already stored is not checked again. The command gets a short list of the server's environment.
 
-In the app: **Settings → Fork**, section Handoff instead of compaction: the mode, the role threads' mode, each thread's own mode (added by thread
+In the app: **Settings → Fork**, section Fresh session instead of compaction: the mode, the role threads' mode, each thread's own mode (added by thread
 id, shown with its title where this client knows the thread), and under Advanced the sizes, who
 writes the handoff (with its command) and the instructions. `modelSelection` has no row yet; a save
 there keeps it as stored.

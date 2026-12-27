@@ -17,6 +17,7 @@ import { useSearchableSetting } from "../settingsSearch";
 import { useScopedSettings, useUpdateScopedSettings } from "../useScopedSettings";
 import { targetsDiffer } from "../waitsAndSlotsSettings.logic";
 import { ForkRow, useSelectedProviders } from "./ForkRow";
+import { accountsInUse } from "./forkAccountsInUse.logic";
 import {
   addHiddenUsageWindowPattern,
   discoverUsageWindows,
@@ -71,7 +72,7 @@ function HiddenUsageWindowsRow() {
       description={
         mixed
           ? MIXED
-          : "Hide specific rate-limit windows on the Usage · Limits page by toggling reported windows or entering a window label, id, or shared bucket prefix (such as Claude & GPT (shared))."
+          : "Hide limits you do not need on the Usage · Limits page: untick one your provider reports, or type its name or the start of it."
       }
       resetAction={
         !mixed && hidden.length > 0 ? (
@@ -134,7 +135,7 @@ function HiddenUsageWindowsRow() {
                     handleAdd();
                   }
                 }}
-                placeholder="Hide by label, id, or prefix (e.g. Claude & GPT (shared))"
+                placeholder="Name of a limit, such as Claude & GPT (shared)"
                 aria-label="Hide usage window pattern"
                 size="compact"
               />
@@ -184,7 +185,11 @@ function UsagePlanLabelsRow() {
   const mixed = targetsDiffer(targets, (settings) => settings.usagePlanLabels);
   const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
 
-  const rows = usagePlanLabelRows(providers, overrides);
+  const { rows, note } = accountsInUse(
+    usagePlanLabelRows(providers, overrides),
+    providers,
+    (row) => row.override !== "",
+  );
   const hasAnyOverride = Object.keys(overrides).length > 0;
 
   const commit = (instanceId: ProviderInstanceId, value: string) => {
@@ -210,7 +215,7 @@ function UsagePlanLabelsRow() {
       description={
         mixed
           ? MIXED
-          : "Optional plan label overrides (such as Pro or Max 20x) shown in Usage · Limits reset popovers when a provider does not report a plan tier."
+          : "The name of your plan (such as Pro or Max 20x), shown on Usage · Limits when the provider does not report it. Optional."
       }
       resetAction={
         !mixed && hasAnyOverride ? (
@@ -222,7 +227,9 @@ function UsagePlanLabelsRow() {
       }
     >
       {mixed ? null : rows.length === 0 ? (
-        <p className="pb-2 text-xs text-muted-foreground">No provider instances configured.</p>
+        <p className="pb-2 text-xs text-muted-foreground">
+          {note ?? "No provider instances configured."}
+        </p>
       ) : (
         <div className="flex flex-col gap-2 pb-2" data-testid="usage-plan-labels-list">
           {rows.map((row) => {

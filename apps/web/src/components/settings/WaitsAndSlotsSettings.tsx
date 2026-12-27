@@ -60,6 +60,7 @@ import {
   withWaitCheck,
   withoutWaitCheck,
 } from "./waitsAndSlotsSettings.logic";
+import { accountsInUse } from "./fork/forkAccountsInUse.logic";
 import { defaultIs } from "./fork/forkDefaultText.logic";
 
 type UpdateSettings = ReturnType<typeof useUpdateScopedSettings>;
@@ -703,7 +704,11 @@ export function AgentSlotsAdvancedRows() {
   );
   const accountsMixed = targetsDiffer(targets, (settings) => settings.agentSlots.maxPerAccount);
   const patch = (value: AgentSlotsSettingsPatch) => ({ agentSlots: value });
-  const accounts = agentSlotAccountRows(providers, slots.maxPerAccount);
+  const { rows: accounts } = accountsInUse(
+    agentSlotAccountRows(providers, slots.maxPerAccount),
+    providers,
+    (account) => account.limit > 0,
+  );
   return (
     <>
       {AGENT_SLOTS_NUMBER_FIELDS.map((field) => (

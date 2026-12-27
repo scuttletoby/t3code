@@ -7,17 +7,21 @@
 import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_PLACEMENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
   type PlacementMode,
   type PlacementSettings as PlacementValue,
   type PlacementSettingsPatch,
   type PlacementWeight,
 } from "@t3tools/contracts/settings";
 
+import * as Equal from "effect/Equal";
+import { useState } from "react";
+
 import { useLinkedEnvironments } from "../../../state/peerLinks";
 import { Button } from "../../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { useSettingsScope } from "../SettingsScopeContext";
-import { SettingResetButton, SettingsSection } from "../settingsLayout";
+import { SettingResetButton, SettingsSection, useSettingsSearchTargetId } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 import {
   useClearScopedSettings,
@@ -48,10 +52,47 @@ import {
 const TITLE = "Where delegated work runs";
 const { mode, labels, factsCommand, never, weights } = DEFAULT_PLACEMENT_SETTINGS;
 const DEFAULT_PLACEMENT_FIELDS = { mode, labels, factsCommand, never, weights };
-const GUIDE = "Guide: docs/fork/placement.md.";
+const GUIDE_URL = "https://github.com/scuttletoby/t3code/blob/main/docs/fork/placement.md";
 const ADVANCED_IDS = ["placement-never", "placement-weights"];
+const DETAIL_IDS = [
+  ...ADVANCED_IDS,
+  "placement-labels",
+  "placement-facts-command",
+  "placement-needs",
+];
 
 export function PlacementSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
+  const searchableSetting = useSearchableSetting();
+  const searchTargetId = useSettingsSearchTargetId();
+  const { targets } = useSettingsScope();
+  const target = targets.length === 1 ? targets[0]! : null;
+  const linked = useLinkedEnvironments((target?.environmentId ?? null) as EnvironmentId | null);
+  const [asked, setAsked] = useState(false);
+  // A computer that others link to is not told so here, hence the button.
+  const nothingToPlace =
+    !isProjectScope &&
+    target !== null &&
+    linked.size === 0 &&
+    unreadablePlacementText(target.settings.placement) === null &&
+    isDefaultPlacement(target.settings.placement) &&
+    Equal.equals(target.settings.placementNeeds, DEFAULT_SERVER_SETTINGS.placementNeeds);
+  if (nothingToPlace && !asked && !DETAIL_IDS.includes(searchTargetId ?? "")) {
+    return (
+      <SettingsSection id="placement-section" title={TITLE}>
+        <ForkRow
+          serverScoped
+          {...searchableSetting("placement")}
+          lockPaths={["placement"]}
+          description="For two or more computers: rules that pick which one runs a sub-agent's work. This computer has no other one linked, so its work runs here. Link one in Settings → Environments."
+          control={
+            <Button size="sm" variant="outline" onClick={() => setAsked(true)}>
+              Show anyway
+            </Button>
+          }
+        />
+      </SettingsSection>
+    );
+  }
   return (
     <SettingsSection id="placement-section" title={TITLE}>
       {isProjectScope ? null : <MachineRowsForScope />}
@@ -112,10 +153,18 @@ function MachineRows() {
         {...searchableSetting("placement")}
         description={
           <OptionLines
-            lead="Whether rules pick the machine a delegated task runs on, from each linked machine's facts (free memory and cores, agent slots, labels, its facts command's answer)."
+            lead="Whether rules pick which of your linked computers runs a sub-agent's work, from each one's free memory and cores, agent slots, labels and its command's answer."
             options={PLACEMENT_MODE_OPTIONS}
             selected={shown.mode}
-            tail={`This machine's own rows below are what other machines read about it. ${defaultIs("placement")} ${GUIDE}`}
+            tail={
+              <>
+                The labels and the command below are what other computers read about this one.{" "}
+                {defaultIs("placement")}{" "}
+                <a href={GUIDE_URL} target="_blank" rel="noreferrer" className="underline">
+                  Guide
+                </a>
+              </>
+            }
           />
         }
         resetAction={
@@ -159,11 +208,11 @@ function MachineRows() {
       <ForkRow
         {...searchableSetting("placement-labels")}
         lockPaths={["placement"]}
-        description="What this machine has, as single words (gpu, ci-runner, owner-logins), separated by commas or spaces. Stored lower-cased. A project's needs are matched against these and the facts command's labels."
+        description="What this computer has, as single words (such as gpu or windows), separated by commas or spaces. A project that needs a label only runs on a computer that has it."
         control={
           <CommitTextField
             ariaLabel="Placement labels"
-            placeholder="gpu, ci-runner"
+            placeholder="gpu, windows"
             value={placementLabelsText(shown.labels)}
             onCommit={(text, revert) => {
               const result = parsePlacementLabels(text);
@@ -177,7 +226,7 @@ function MachineRows() {
       <ForkRow
         {...searchableSetting("placement-facts-command")}
         lockPaths={["placement"]}
-        description="The full path of one program on this machine, run with no arguments and no shell (on Windows, an .exe). Exit 0: free for work, each line it prints one more label. Any other exit, or no answer within 5 seconds: not available, with the reason. One answer serves 15 seconds. Examples for Linux, macOS and Windows: fork-kit/placement-facts. Empty: only the slots decide."
+        description="The full path of one program on this machine, run with no arguments and no shell (on Windows, an .exe). Exit 0: free for work, each line it prints one more label. Any other exit, or no answer within 5 seconds: not available, with the reason. One answer serves 15 seconds. The guide links examples for Linux, macOS and Windows. Empty: only the slots decide."
         control={
           <CommitTextField
             ariaLabel="Facts command"

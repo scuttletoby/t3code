@@ -242,13 +242,13 @@ export function reviewRulesDescription(
     : "";
   switch (reviewRulesState(value)) {
     case "on":
-      return `${where}On: agents can start the review lenses a pull request still needs (lens_start), with the values below. Off: agents get no way to start them here and nothing is checked. ${defaultIs("reviewRules")}`;
+      return `${where}Needs GitHub. On: agents can start a review of a pull request by another agent (a review lens), with the models below. No review starts by itself just because this is on. Off: agents cannot start one here and nothing is checked. ${defaultIs("reviewRules")}`;
     case "unreadable":
       return `${where}The stored value is not valid, so review rules are off. It is kept as written until it is fixed in the settings file or replaced here.`;
     case "off":
       return handSetFields(value).length > 0
         ? `${where}Off. The fields written out by hand do nothing while the preset is off.`
-        : `${where}Off: agents get no way to start review lenses here and nothing is checked. On: they can start the lenses a pull request still needs (lens_start), with the Recommended values. ${defaultIs("reviewRules")}`;
+        : `${where}Needs GitHub. Off: agents cannot start a review of a pull request by another agent (a review lens) here and nothing is checked. On: they can, with the Recommended models. No review starts by itself just because this is on. ${defaultIs("reviewRules")}`;
   }
 }
 

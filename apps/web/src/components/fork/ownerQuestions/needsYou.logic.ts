@@ -135,7 +135,11 @@ export function needsYouCountText(
     return `${onMachines.join(" and ")} ${signIns + steps === 1 ? "waits" : "wait"} on your machines.`;
   }
   const questionText =
-    questions === 1 ? "1 open owner question" : `${questions} open owner questions`;
+    questions === 0
+      ? "No open questions"
+      : questions === 1
+        ? "1 open question"
+        : `${questions} open questions`;
   if (onMachines.length === 0) return `${questionText} across your projects.`;
   return `${questionText} across your projects, and ${onMachines.join(" and ")} on your machines.`;
 }
@@ -148,5 +152,5 @@ export function needsYouCountText(
 export function waitingEmptyTitle(otherWaits: number, steps: NeedsYouStepsView): string {
   return otherWaits === 0 && steps.nothingWaits
     ? "Nothing is waiting on you"
-    : "No owner question is waiting";
+    : "No question is waiting";
 }

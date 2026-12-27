@@ -10,7 +10,11 @@ import { MonitorSmartphoneIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
-import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironments,
+  usePrimaryEnvironmentId,
+} from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { markNeedsYouStepDone, readNeedsYouSteps } from "./needsYouStepsApi";
@@ -39,6 +43,8 @@ export function useNeedsYouSteps(): {
 } {
   const primaryId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
+  // A read before the connection is up fails, and would show as a problem until the next one.
+  const connected = useConnectedEnvironmentIds().includes(primaryId as EnvironmentId);
   const machine =
     environments.find((environment) => environment.environmentId === primaryId)?.label ??
     "this app's machine";
@@ -62,9 +68,9 @@ export function useNeedsYouSteps(): {
   };
   const readNow = useEffectEvent(read);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's open steps when the page opens and every 30 s while it is open
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's open steps once it is connected and every 30 s while the page is open
   useEffect(() => {
-    if (primaryId === null) return;
+    if (primaryId === null || !connected) return;
     const controller = new AbortController();
     reads.current = controller;
     readNow();
@@ -74,7 +80,7 @@ export function useNeedsYouSteps(): {
       reads.current = null;
       window.clearInterval(timer);
     };
-  }, [primaryId]);
+  }, [primaryId, connected]);
 
   const stopPressing = (id: string) =>
     setPressing((current) => {
@@ -106,7 +112,12 @@ export function useNeedsYouSteps(): {
 
   return {
     environmentId: primaryId,
-    view: needsYouStepsView(state.load, machine, new Set(state.doneHere.keys())),
+    view: needsYouStepsView(
+      // Rows read before the connection dropped may be stale; before the first read, nothing is known.
+      connected || state.load.type === "loading" ? state.load : { type: "loaded", answer: null },
+      machine,
+      new Set(state.doneHere.keys()),
+    ),
     done,
     refresh: read,
     pressing,

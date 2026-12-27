@@ -24,13 +24,13 @@ describe("forkFeatureStatuses", () => {
       "Watch sub-agents' pull requests (settings file only): Off",
       "Report a sub-agent's usage limit once (settings file only): Off",
       "Agent waits: On",
-      "Armed pull request sweep: Off",
+      "Watch pull requests with auto-merge: Off",
       "Models agents may use: Off",
-      "Handoff instead of compaction: Off",
+      "Fresh session instead of compaction: Off",
       "Review rules: On",
       "Playtest sessions: Off",
       "Automatic updates: Off",
-      "Busy check (settings file only): On",
+      "Tell local programs what is running (settings file only): On",
     ]);
   });
 
@@ -60,13 +60,13 @@ describe("forkFeatureStatuses", () => {
       "Watch sub-agents' pull requests (settings file only): On",
       "Report a sub-agent's usage limit once (settings file only): On",
       "Agent waits: On",
-      "Armed pull request sweep: On: dry (lists, wakes no thread)",
+      "Watch pull requests with auto-merge: On: dry (lists, wakes no thread)",
       "Models agents may use: On: enforce",
-      "Handoff instead of compaction: On for 1 thread",
+      "Fresh session instead of compaction: On for 1 thread",
       "Review rules: On",
       "Playtest sessions: Off",
       "Automatic updates: On",
-      "Busy check (settings file only): On",
+      "Tell local programs what is running (settings file only): On",
     ]);
   });
 
@@ -80,7 +80,7 @@ describe("forkFeatureStatuses", () => {
     });
     expect(forkFeatureStatuses([{ projectId: null, settings }])).toContainEqual({
       key: "handoff",
-      label: "Handoff instead of compaction",
+      label: "Fresh session instead of compaction",
       on: true,
       detail: "On for 1 project, 1 thread",
     });
@@ -92,7 +92,7 @@ describe("forkFeatureStatuses", () => {
         projectId: "project-3",
         settings: { ...project, projectSettingsOverrides: settings.projectSettingsOverrides },
       }),
-    ).toContain("Handoff instead of compaction: Off");
+    ).toContain("Fresh session instead of compaction: Off");
   });
 
   it("shows Mixed when the selected servers read differently", () => {
@@ -106,7 +106,9 @@ describe("forkFeatureStatuses", () => {
     expect(lines(server({ reviewRules: { preset: "newer-preset" } }))).toContain(
       "Review rules: Off",
     );
-    expect(lines(server({ handoff: { mode: 7 } }))).toContain("Handoff instead of compaction: Off");
+    expect(lines(server({ handoff: { mode: 7 } }))).toContain(
+      "Fresh session instead of compaction: Off",
+    );
     expect(lines(server({ modelPolicy: { mode: "enforce", typo: 1 } }))).toContain(
       "Models agents may use: On: enforce (unreadable)",
     );

@@ -34,6 +34,7 @@ function AssistantHomeRow() {
   const searchableSetting = useSearchableSetting();
   const { environments } = useSettingsScope();
   const view = useAtomValue(forkAssistantHomeAtom);
+  const onlyHere = environments.length === 1 && view.home === null && !view.conflict;
   const labelOf = (environmentId: string) => {
     const environment = environments.find((entry) => entry.environmentId === environmentId);
     if (environment === undefined) return "Another device";
@@ -58,32 +59,38 @@ function AssistantHomeRow() {
       {...searchableSetting("assistant-home")}
       settingKeys={["assistant"]}
       lockPaths={["assistant"]}
-      description={`There is one assistant for all your devices. It lives on its home: its turns, scheduled tasks and sub-agents run there, and the other devices open the same thread and keep a copy, so you can still read it while the home is off. Automatic: the always-on server, once T3 knows which one it is; until then each device keeps its own. A device that is not the home hides its own assistant (archived, never deleted); made the home again, it comes back.${view.conflict ? " Your servers name different homes: pick one here." : ""}`}
+      description={
+        onlyHere
+          ? "The computer the Assistant runs on. This is your only one, so it runs here. With more computers, you choose one for all of them."
+          : `There is one assistant for all your devices. It lives on its home: its turns, scheduled tasks and sub-agents run there, and the other devices open the same thread and keep a copy, so you can still read it while the home is off. Automatic: the always-on server, once T3 knows which one it is; until then each device keeps its own. A device that is not the home hides its own assistant (archived, never deleted); made the home again, it comes back.${view.conflict ? " Your servers name different homes: pick one here." : ""}`
+      }
       control={
-        <Select
-          value={value}
-          onValueChange={(next) => {
-            if (next !== null && next !== value) save(next);
-          }}
-        >
-          <SelectTrigger size="sm" className="w-full sm:w-48" aria-label="Assistant home">
-            <SelectValue>{value === AUTOMATIC ? "Automatic" : labelOf(value)}</SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            <SelectItem hideIndicator value={AUTOMATIC}>
-              Automatic
-            </SelectItem>
-            {environments.map((environment) => (
-              <SelectItem
-                hideIndicator
-                key={environment.environmentId}
-                value={environment.environmentId}
-              >
-                {labelOf(environment.environmentId)}
+        onlyHere ? null : (
+          <Select
+            value={value}
+            onValueChange={(next) => {
+              if (next !== null && next !== value) save(next);
+            }}
+          >
+            <SelectTrigger size="sm" className="w-full sm:w-48" aria-label="Assistant home">
+              <SelectValue>{value === AUTOMATIC ? "Automatic" : labelOf(value)}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              <SelectItem hideIndicator value={AUTOMATIC}>
+                Automatic
               </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
+              {environments.map((environment) => (
+                <SelectItem
+                  hideIndicator
+                  key={environment.environmentId}
+                  value={environment.environmentId}
+                >
+                  {labelOf(environment.environmentId)}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        )
       }
     />
   );
@@ -130,7 +137,7 @@ function AssistantServerRows() {
         {...searchableSetting("assistant")}
         settingKeys={["assistant"]}
         lockPaths={["assistant"]}
-        description={`T3 keeps one Assistant thread across projects. It starts with Full access on an available Claude or Codex account. Its profile lets it read threads, start work and send messages across projects. Outside MCP servers are off. The provider’s built-in tools, including file and shell tools, follow the thread’s permissions. Turn this off to hide the shortcut and allow archiving, renaming or deleting the thread. ${defaultIs("assistant")}`}
+        description={`One thread you can ask about all your projects: it can read your threads, start work and send messages in them. It uses your Claude or Codex account when it answers; making the thread costs nothing. It starts with Full access, so it can change files and run commands without asking; you can change that in its thread. Your own MCP servers are off for it. Off: its shortcut is hidden, and you can archive, rename or delete the thread. ${defaultIs("assistant")}`}
         control={
           <Switch
             checked={enabled}
