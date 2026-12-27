@@ -30,6 +30,7 @@ import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
 import * as PrSteps from "./armedSweep/prStepsRoute.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
+import * as CheckoutCleanup from "./checkoutCleanup.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as ForkCodexHome from "./codexInstanceHome.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
@@ -121,6 +122,7 @@ export const layerRuntimeServices = Layer.mergeAll(
   AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
+  CheckoutCleanup.layer,
   // overseer-threads.json there: the role threads and their Codex sessions, for overseer-guard on
   // Codex and Antigravity (overseerProviders.ts, issue 1510 S4).
   OverseerProviders.layer,

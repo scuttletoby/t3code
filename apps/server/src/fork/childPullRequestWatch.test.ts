@@ -3,6 +3,7 @@
  * child and PR, through upstream's own watch service. The parent's own list wins; a person's link,
  * a stack link, a stale link, a provider's own subagent and a top-level thread start nothing.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -11,16 +12,24 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { type ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import type * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerConfig from "../config.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as HeadLedger from "./budgets/headLedger.ts";
 import { detectLoop } from "./budgets/loopDetector.ts";
+import * as CheckoutCleanup from "./checkoutCleanup.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import { delegatedTask, PARENT } from "./delegatedResults/delegatedResults.testkit.ts";
 
@@ -344,5 +353,117 @@ describe("ChildPullRequestWatch.react", () => {
         }).pipe(Effect.provide(world.layer(events)));
         expect(world.calls).toEqual([]);
       }).pipe(Effect.scoped),
+  );
+});
+
+it.effect("batches checkout events off the lifecycle stream and bounds a stuck command", () => {
+  const calls: Array<ChildProcess.StandardCommand> = [];
+  const warnings: Array<string> = [];
+  const logger = Logger.make(({ logLevel, message }) => {
+    if (logLevel === "Warn") warnings.push(JSON.stringify(message));
+  });
+  return Effect.gen(function* () {
+    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    let subscriptions = 0;
+    const start = (env: NodeJS.ProcessEnv) =>
+      Layer.build(
+        CheckoutCleanup.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Path.layer,
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () =>
+                  Effect.succeed({
+                    delegatedFrom: { threadId: CHILD },
+                  } as OrchestrationV2ThreadShell),
+                streamReactorEvents: (channel) => {
+                  expect(channel).toBe("lifecycle");
+                  subscriptions++;
+                  return Stream.fromQueue(events);
+                },
+              }),
+              Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+                exitCode: (command) =>
+                  Effect.gen(function* () {
+                    if (command._tag !== "StandardCommand")
+                      return yield* Effect.die("unexpected pipe");
+                    calls.push(command);
+                    if (calls.length === 1) return yield* Effect.never;
+                    return ChildProcessSpawner.ExitCode(1);
+                  }),
+              }),
+            ),
+          ),
+        ),
+      ).pipe(Effect.provideService(HostProcess.Environment, env));
+
+    yield* start({});
+    expect(subscriptions).toBe(0);
+    yield* start({ T3_CHECKOUT_CLEANUP_COMMAND: '["/bin/fixture","--dry-run"]' });
+    const send = (type: OrchestrationV2DomainEvent["type"], payload: object) =>
+      Queue.offer(events, { type, threadId: PARENT, payload } as OrchestrationV2DomainEvent);
+    const pr = (state: "merged" | "closed" | "open") =>
+      link(7, {
+        snapshot: {
+          state,
+          headBranch: "topic/$x",
+          baseBranch: "main",
+          title: "Test",
+          syncedAt: T0,
+          updatedAt: T0,
+          isDraft: false,
+        },
+      });
+    yield* send("thread.pull-request-link-updated", pr("open"));
+    yield* send("thread.settled", { worktreePath: "/trees/with spaces" });
+    yield* send("thread.archived", { worktreePath: "/trees/with spaces" });
+    yield* send("subagent.updated", delegatedTask());
+    yield* TestClock.adjust("1 second");
+    expect(calls).toMatchObject([
+      {
+        command: "/bin/fixture",
+        args: [
+          "--dry-run",
+          "event",
+          `--thread=${PARENT}`,
+          "--path=/trees/with spaces",
+          `--thread=${CHILD}`,
+        ],
+        options: { shell: false, cwd: stateDir },
+      },
+    ]);
+
+    yield* send("thread.pull-request-link-updated", pr("merged"));
+    yield* send("subagent.updated", delegatedTask());
+    yield* TestClock.adjust("1 minute");
+    expect(calls).toHaveLength(1);
+    yield* TestClock.adjust("241 seconds");
+    expect(calls.map((call) => call.args).slice(1)).toEqual([
+      ["--dry-run", "event", "--branch=topic/$x"],
+    ]);
+    yield* send("thread.pull-request-synced", childThread([pr("merged")]));
+    yield* TestClock.adjust("1 second");
+    expect(calls).toHaveLength(2);
+    yield* send("thread.pull-request-synced", childThread([pr("open")]));
+    yield* send("thread.pull-request-synced", childThread([pr("closed")]));
+    yield* TestClock.adjust("1 second");
+    expect(calls).toHaveLength(3);
+    yield* send("run.updated", { id: "remote-run", status: "completed" });
+    yield* send("run.updated", { id: "remote-run", status: "completed" });
+    yield* TestClock.adjust("1 second");
+    expect(calls[3]?.args).toEqual(["--dry-run", "event", `--thread=${PARENT}`]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("checkout-cleanup");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.merge(
+        ServerConfig.layerTest(process.cwd(), { prefix: "checkout-events-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        Logger.layer([logger], { mergeWithExisting: false }),
+      ),
+    ),
   );
 });
