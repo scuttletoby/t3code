@@ -170,12 +170,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           yield* writeFileText('{"enableAgentBrowserAccess": false}');
           const service = yield* ServerSettingsModule.ServerSettingsService;
           yield* service.getSettings;
+          // As the first start left it (an install that ran before gets its earlier settings).
+          const before = yield* readFileText;
           const patch = patchSetting(path, millis);
           const failure = yield* Effect.flip(service.updateSettings(patch));
           assert.instanceOf(failure, ServerSettingsError);
           assert.instanceOf(failure.cause, ForkSettingsWriteError);
           assert.include((failure.cause as ForkSettingsWriteError).problem, pathName(path));
-          assert.strictEqual(yield* readFileText, '{"enableAgentBrowserAccess": false}');
+          assert.strictEqual(yield* readFileText, before);
         }).pipe(Effect.provide(layerServerSettings())),
     );
 
