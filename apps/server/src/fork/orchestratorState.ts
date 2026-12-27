@@ -83,9 +83,9 @@ export const readStateLists = Effect.fn("orchestratorState.readLists")(function*
       Effect.timeoutOrElse({ duration: STATE_LISTS_READ_LIMIT, orElse: unread }),
       Effect.orElseSucceed(() => "unread" as const),
     );
-  const waits: StateWaits = Option.isNone(input.waits)
-    ? "unread"
-    : yield* boundedRead(
+  const readWaits: Effect.Effect<StateWaits> = Option.isNone(input.waits)
+    ? unread()
+    : boundedRead(
         input.waits.value
           .list({ threadId: input.threadId, projectId: input.projectId, scope: "thread" })
           .pipe(
@@ -98,14 +98,17 @@ export const readStateLists = Effect.fn("orchestratorState.readLists")(function*
             ),
           ),
       );
-  const scheduledTasks: StateScheduledTasks = Option.isNone(input.scheduled)
-    ? "unread"
-    : yield* boundedRead(
+  const readScheduled: Effect.Effect<StateScheduledTasks> = Option.isNone(input.scheduled)
+    ? unread()
+    : boundedRead(
         input.scheduled.value
           .list()
           .pipe(Effect.map((result) => threadScheduledTasks(result.tasks, input.threadId))),
       );
-  return { waits, scheduledTasks };
+  return yield* Effect.all(
+    { waits: readWaits, scheduledTasks: readScheduled },
+    { concurrency: "unbounded" },
+  );
 });
 
 /** When it runs next; a one-time task's own time is said once. */
@@ -128,6 +131,17 @@ const whenRuns = (schedule: ScheduledTask["schedule"]) => {
 };
 
 type PullRequests = OrchestrationV2ThreadShell["pullRequests"];
+
+/** The pull request as its host last showed it: its state, checks and review. */
+const prState = ({ snapshot }: NonNullable<PullRequests>[number]) =>
+  snapshot == null
+    ? ""
+    : ` (${[
+        snapshot.isDraft && snapshot.state === "open" ? "open, draft" : snapshot.state,
+        ...(snapshot.checksState == null ? [] : [`checks ${snapshot.checksState}`]),
+        ...(snapshot.reviewDecision == null ? [] : [`review ${snapshot.reviewDecision}`]),
+        `read ${snapshot.syncedAt}`,
+      ].join(", ")})`;
 
 /** One line per list: open child tasks, open waits, scheduled tasks, watched PRs. */
 export function stateLines(input: {
@@ -179,7 +193,7 @@ export function stateLines(input: {
           "Watched PRs (their wakes arrive here):",
           ...prs.map(
             (pr) =>
-              `- #${pr.number} ${pr.url}: checks ${pr.watch?.failedChecks.length ? `failed (${pr.watch.failedChecks.join(", ")})` : pr.watch?.passed ? "passed" : "pending"}`,
+              `- #${pr.number} ${pr.url}${prState(pr)}: checks ${pr.watch?.failedChecks.length ? `failed (${pr.watch.failedChecks.join(", ")})` : pr.watch?.passed ? "passed" : "pending"}`,
           ),
         ].join("\n"),
   ];
@@ -187,11 +201,13 @@ export function stateLines(input: {
 
 /** The pull requests linked to the thread that it does not watch: no wake comes for them. */
 export function unwatchedPullRequestsLine(pullRequests: PullRequests): string {
-  const unwatched = (pullRequests ?? []).filter((pr) => pr.watch === undefined);
+  const unwatched = (pullRequests ?? []).filter(
+    (pr) => pr.watch === undefined && pr.source !== "stack-dismissed",
+  );
   return unwatched.length === 0
     ? "Linked PRs not watched: none."
     : [
         "Linked PRs not watched (no wake comes here for them):",
-        ...unwatched.map((pr) => `- #${pr.number} ${pr.url}`),
+        ...unwatched.map((pr) => `- #${pr.number} ${pr.url}${prState(pr)}`),
       ].join("\n");
 }

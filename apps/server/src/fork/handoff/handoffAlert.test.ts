@@ -64,7 +64,7 @@ import {
   threadId,
 } from "./handoff.testkit.ts";
 import { HANDOFF_LOUD_SUFFIX, HANDOFF_RETRY_SUFFIX } from "./handoffFacts.ts";
-import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
+import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 
 const PublishPayload = Schema.Struct({ state: Schema.NullOr(RelayAgentActivityState) });
 const decodePublishPayload = Schema.decodeUnknownSync(Schema.fromJsonString(PublishPayload));
@@ -568,15 +568,25 @@ describe("handoff alerts through upstream's relay", () => {
     "relay-visible work that comes and goes inside the settle: the handoff run alerts",
     () =>
       Effect.gen(function* () {
-        const { phases, wait, endRun, change, runIds } = yield* world({ usedTokens: 160_000 });
+        const { phases, wait, endRun, runIds, kid, relay, sends } = yield* world({
+          usedTokens: 160_000,
+        });
+        kid.open = false; // a T3 child runs; it is no handoff blocker and asks nothing yet
         yield* wait(MINUTE_MS);
         yield* endRun(runId1, "completed");
         yield* wait(2_000);
-        // e.g. a T3 child's approval shown on the parent; T3 children are no handoff blocker
-        yield* change(busy, null);
-        yield* wait(5_000);
-        yield* change((data) => ({ ...data, runtimeRequests: [] }), null);
+        kid.open = true; // its approval shows on the parent, in the relay's view only
+        yield* relay.publishThread(childId);
+        expect(runIds()).toEqual([runId1]);
+        // The next check sees it: the handoff alerts now, so the rest of the settle is not waited.
+        yield* wait(HANDOFF_SETTLE_CHECK_MS);
+        expect(runIds()).toEqual([runId1, handoffRunId]);
+        expect(yield* Queue.take(sends)).toBe(`${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`);
+        yield* wait(4_000);
+        kid.open = false;
+        yield* relay.publishThread(childId);
         yield* wait(3_000);
+        // Still that one handoff.
         expect(runIds()).toEqual([runId1, handoffRunId]);
         yield* wait(MINUTE_MS);
         yield* endRun(handoffRunId, "completed");
@@ -710,14 +720,21 @@ describe("handoff alerts through upstream's relay", () => {
     }),
   );
 
-  it.effect("busy work inside the settle starts it over once the work ends", () =>
+  // The store has the request before its event reaches the service, so a relay check can find it first.
+  it.effect.each([
+    { found: "by its event", early: false },
+    { found: "by a relay check before its event", early: true },
+  ])("busy work inside the settle, found $found, starts it over once the work ends", ({ early }) =>
     Effect.gen(function* () {
       const { phases, wait, endRun, change, runIds, sends } = yield* world({ usedTokens: 160_000 });
       yield* wait(MINUTE_MS);
       yield* endRun(runId1, "completed");
       yield* wait(4_000);
-      yield* change(busy, "thread"); // the thread's own request: a blocker, the service waits
-      yield* wait(4_000);
+      yield* change(busy, early ? null : "thread"); // the thread's own request: a blocker, it waits
+      yield* wait(2_000);
+      if (early) yield* change((data) => data, "thread");
+      yield* change((data) => data, "run"); // the turn's checkpoint repeats its end meanwhile
+      yield* wait(2_000);
       yield* change((data) => ({ ...data, runtimeRequests: [] }), "thread");
       // A settle kept from before the work would send at 10 s, inside the relay's new hold.
       yield* wait(HANDOFF_SETTLE_MS - 1_000);
