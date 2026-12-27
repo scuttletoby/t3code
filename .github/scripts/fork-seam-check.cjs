@@ -5,6 +5,8 @@
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { check: checkFollowConfig } = require("./fork-follow-config.cjs");
 
 const CONFIG = ".github/fork-seams.json";
@@ -1027,9 +1029,9 @@ function findOwnHiddenFiles(upstreamFiles, ownForkFiles, baseForkFiles, atHead) 
     );
 }
 
-// Where a pull request's run keeps upstream's default branch while it finds the merge-base. A
-// fetch overwrites it, a failed one refuses (an earlier run's head is never judged by), and it is
-// deleted after each run: a run by hand leaves nothing behind, and no ref holds upstream's commits.
+// Where a pull request's run keeps upstream's default branch while it finds the merge-base: in a
+// throwaway repository (see upstreamBase), never in the checkout. A failed fetch refuses, and an
+// earlier run's head is never judged by: each run starts a new repository.
 const UPSTREAM_REF = "refs/fork-seam-check/upstream";
 // The upstream fetch: each attempt, and both together, well below fork-checks' 5-minute job (its
 // checkout and tests take about a minute): a hung upstream is a named refusal, not a timeout.
@@ -1096,10 +1098,36 @@ function upstreamFileAt(rev) {
   return problem === undefined ? { url: raw.url } : { problem };
 }
 
+// The checkout's own settings a fetch reads (url rewrites, http, credentials, protocols, and a
+// remote of the fetch's name). The throwaway repository reads the user's and system's itself.
+const FETCH_CONFIG = /^(?:(?:url|http|credential|protocol)\.|remote\.fork-seam-upstream\.)/i;
+
 /**
- * Fetches upstream's default branch from `url` (commits only, negotiated from `tips`) and returns
- * { rev: its merge-base with `main` }, whose files the clone has, or { problem } (shallow clone,
- * unreachable, slow, no common history, or a branch holding `main`). Options are for tests.
+ * The checkout's own FETCH_CONFIG settings (its config and the caller's -c) as GIT_CONFIG_*
+ * variables, for a repository that does not read them.
+ */
+function fetchConfigEnv(run) {
+  const env = {};
+  let count = 0;
+  // -z: "scope", then "key\nvalue" (a key alone for a bare boolean), each ending in NUL.
+  const fields = run(["config", "--list", "--show-scope", "-z"]).split("\0");
+  for (let at = 0; at + 1 < fields.length; at += 2) {
+    const [scope, record] = [fields[at], fields[at + 1]];
+    const cut = record.indexOf("\n");
+    const key = cut === -1 ? record : record.slice(0, cut);
+    if (!["local", "worktree", "command"].includes(scope) || !FETCH_CONFIG.test(key)) continue;
+    env[`GIT_CONFIG_KEY_${count}`] = key;
+    env[`GIT_CONFIG_VALUE_${count}`] = cut === -1 ? "true" : record.slice(cut + 1);
+    count++;
+  }
+  return { ...env, GIT_CONFIG_COUNT: String(count) };
+}
+
+/**
+ * Fetches upstream's default branch from `url` (commits only, negotiated from `tips`) into a throwaway
+ * store on the checkout's objects, never the checkout (tree-less commits there make it partial), and
+ * returns { rev: its merge-base with `main` } or { problem } (shallow clone, unreachable, slow, no
+ * common history, or a branch holding `main`). Options are for tests.
  */
 function upstreamBase(
   url,
@@ -1107,38 +1135,58 @@ function upstreamBase(
   tips,
   { cwd, attemptMs = FETCH_ATTEMPT_MS, totalMs = FETCH_TOTAL_MS, now = Date.now } = {},
 ) {
-  const run = (args, timeout) =>
-    execFileSync("git", args, {
+  const runIn = (gitDir, args, timeout, env = { ...process.env, GIT_TERMINAL_PROMPT: "0" }) =>
+    execFileSync("git", gitDir === undefined ? args : ["--git-dir", gitDir, ...args], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env,
     });
+  const run = (args, timeout) => runIn(undefined, args, timeout);
   // A shallow clone has no merge-base to find: say so, not "shares no commit".
   if (run(["rev-parse", "--is-shallow-repository"]).trim() === "true") {
     return {
       problem: `this clone is shallow, so the commit main shares with upstream is not in it (fetch its whole history: git fetch --unshallow)`,
     };
   }
-  // A remote for this one command only (-c), so none is left in the config: its partialclonefilter
-  // makes it a promisor, fetched commits only. A --filter flag would write it into the config.
-  const remote = "fork-seam-upstream";
-  const fetch = [
-    "-c",
-    `remote.${remote}.url=${url}`,
-    "-c",
-    `remote.${remote}.partialclonefilter=tree:0`,
-    "fetch",
-    "--quiet",
-    "--no-tags",
-    "--no-write-fetch-head",
-    "--no-recurse-submodules",
-    ...tips.map((tip) => `--negotiation-tip=${tip}`),
-    remote,
-    `+HEAD:${UPSTREAM_REF}`,
-  ];
+  // Old state: a run from before the store, stopped half-way, left UPSTREAM_REF in the checkout,
+  // on a commit whose trees it lacks. Deleted only when there (a delete locks packed-refs).
+  if (run(["for-each-ref", "--format=%(refname)", UPSTREAM_REF]).trim() !== "") {
+    run(["update-ref", "-d", UPSTREAM_REF]);
+  }
+  const mainRev = run(["rev-parse", "--verify", `${main}^{commit}`]).trim();
+  const tipRevs = tips.map((tip) => run(["rev-parse", "--verify", `${tip}^{commit}`]).trim());
+  const objects = run(["rev-parse", "--path-format=absolute", "--git-path", "objects"]).trim();
+  const format = run(["rev-parse", "--show-object-format"]).trim();
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "fork-seam-upstream-"));
+  const store = path.join(scratch, "git");
+  // The checkout's own variables (a hook's GIT_DIR, GIT_OBJECT_DIRECTORY, -c ...) never reach it.
+  const plain = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  for (const name of run(["rev-parse", "--local-env-vars"]).split("\n")) delete plain[name];
+  const inStore = (args, timeout, env = plain) => runIn(store, args, timeout, env);
   try {
+    inStore(["init", "-q", "--bare", `--object-format=${format}`]);
+    fs.writeFileSync(path.join(store, "objects", "info", "alternates"), `${objects}\n`);
+    // A remote for this one command only (-c): its partialclonefilter makes it a promisor, fetched
+    // commits only, and it never reaches a config (a --filter flag would write one into the store).
+    const remote = "fork-seam-upstream";
+    const fetch = [
+      "-c",
+      `remote.${remote}.url=${url}`,
+      "-c",
+      `remote.${remote}.partialclonefilter=tree:0`,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-write-fetch-head",
+      "--no-recurse-submodules",
+      "--no-auto-maintenance",
+      ...tipRevs.map((tip) => `--negotiation-tip=${tip}`),
+      remote,
+      `+HEAD:${UPSTREAM_REF}`,
+    ];
+    const fetchEnv = { ...plain, ...fetchConfigEnv(run) };
     const started = now();
     let error;
     // One retry, within the total: a dropped connection is not a reason to refuse.
@@ -1146,7 +1194,7 @@ function upstreamBase(
       const left = totalMs - (now() - started);
       if (left <= 0) break;
       try {
-        run(fetch, Math.min(attemptMs, left));
+        inStore(fetch, Math.min(attemptMs, left), fetchEnv);
         error = undefined;
         break;
       } catch (caught) {
@@ -1164,10 +1212,10 @@ function upstreamBase(
         : said || error.message;
       return { problem: `could not fetch the default branch of ${url}: ${why}` };
     }
-    const tip = run(["rev-parse", UPSTREAM_REF]).trim();
+    const tip = inStore(["rev-parse", UPSTREAM_REF]).trim();
     let rev;
     try {
-      rev = run(["merge-base", main, UPSTREAM_REF]).trim();
+      rev = inStore(["merge-base", mainRev, UPSTREAM_REF]).trim();
     } catch {
       return {
         problem: `upstream's default branch (${url}, ${tip.slice(0, 12)}) shares no commit with ${main}`,
@@ -1175,14 +1223,14 @@ function upstreamBase(
     }
     // Upstream holding main whole: the URL names this fork (or a copy), and every fork line would
     // count as upstream's. Not caught: such a URL while fork-follow rewrites main mid-run.
-    if (rev === run(["rev-parse", `${main}^{commit}`]).trim()) {
+    if (rev === mainRev) {
       return {
         problem: `upstream's default branch (${url}, ${tip.slice(0, 12)}) holds ${main.slice(0, 12)} itself, so the URL names this fork, not its upstream`,
       };
     }
     return { rev };
   } finally {
-    run(["update-ref", "-d", UPSTREAM_REF]);
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 
