@@ -22,7 +22,7 @@ kind for its name or else unknownKinds.job; demand from the job's scope) and T3'
 an `app-t3code*` slice, a `t3code-*.scope` elsewhere with a note; a scope has no kind label, so it counts as
 unknownKinds.other: a writer), plus the
 other users' heavy jobs and agent scopes read from their user managers' cgroups (unknownKinds.job and writers).
-Full tier: cgroup v2 and this user's systemd user manager. Machine tier: cgroup v2 and user.slice, but no user
+Full tier: cgroup v2 and a user manager or delegated service. Machine tier: cgroup v2 and user.slice, but no user
 manager of this user's (a CI runner's user: no lingering, no login session): it has no agent or heavy job scopes of
 its own, every user's are counted as above, and so are every person's reservations (other_reserve_dirs: their
 ~/.config/t3-capacity/reserve.d; one that cannot be read, or not within HOME_SECONDS, #998, makes it basic), so it
@@ -241,10 +241,9 @@ def cg(path):
     return path[len(rd.CGROUP):]
 
 
-def slice_path(name):
-    """systemd's folder of a slice: a-b.slice is a.slice/a-b.slice."""
-    parts = name[:-len('.slice')].split('-')
-    return '/'.join('-'.join(parts[:i + 1]) + '.slice' for i in range(len(parts)))
+def manager_path(uid):
+    service = delegation.current(ROOT)
+    return rd.CGROUP + service if service else f'{USERS}/user-{uid}.slice/user@{uid}.service'
 
 
 def agent_scopes(manager, errors=None):
@@ -1391,7 +1390,7 @@ def own_caps(uid):
     (the smaller of memory.max and memory.high; None: it cannot be read), 'roomMb' (the limit less its use not
     counting clean cache that can go, as the shared reader counts the root; None: its use cannot be read), 'why'}.
     A cgroup without the files (no memory controller there) has no cap."""
-    manager = f'{USERS}/user-{uid}.slice/user@{uid}.service'
+    manager = manager_path(uid)
     if os.path.isdir(ROOT + manager):
         own = manager[len(rd.CGROUP):]
     else:
@@ -1555,11 +1554,18 @@ def apply_caps(m, caps):
 
 def cgroup_tier(cgroup, uid):
     """The tier the machine's cgroups allow, from their structure alone (one source for read_machine and ready):
-    'full' with cgroup v2 and this user's own manager; 'machine' with cgroup v2 and user.slice but no manager of its
-    own (#844: a CI runner's user: nothing of its own to count, everyone else's as usual); else 'basic'. cgroup is
+    'full' with cgroup v2 and a manager or delegated service; 'machine' with cgroup v2 and user.slice but no
+    manager of its own (#844: a CI runner's user: nothing of its own to count, everyone else's as usual); else 'basic'. cgroup is
     capacity_readings' version ('v2', 'v1', 'unreadable' or None)."""
     if cgroup != 'v2':
         return 'basic'
+    service = delegation.current(ROOT)
+    if service:
+        try:
+            delegation.ceiling(ROOT + rd.CGROUP + service)
+        except OSError:
+            return 'basic'
+        return 'full'
     if os.path.isdir(ROOT + f'{USERS}/user-{uid}.slice/user@{uid}.service'):
         return 'full'
     return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'
@@ -1705,7 +1711,7 @@ def own_agent_project(uid=None):
     line = next((x[3:].strip() for x in (text or '').splitlines() if x.startswith('0::')), None)
     if line is None or rd.cgroup_path(line) != line or not AGENT_SCOPE_RE.match(os.path.basename(line)):
         return None
-    if not line.startswith(f'{USERS}/user-{uid}.slice/user@{uid}.service/'[len(rd.CGROUP):]):
+    if not line.startswith(cg(manager_path(uid)) + '/'):
         return None
     return agent_project(rd.CGROUP + line)
 
@@ -2307,7 +2313,7 @@ def read_machine(rule, where, carry, now):
     uid = os.getuid()
     host = rd.RealHost(ROOT)
     m = rd.read_machine(host)
-    manager = f'{USERS}/user-{uid}.slice/user@{uid}.service'
+    manager = manager_path(uid)
     tier = machine_tier(host, m, uid)
     mine = tier == 'full'                           # this user's own agents and heavy jobs can be read
     full = tier in ('full', 'machine')              # cgroups: every user's pieces can be read
@@ -2637,7 +2643,7 @@ def own_job(slice_name, uid=None):
     line = next((x[3:].strip() for x in (text or '').splitlines() if x.startswith('0::')), None)    # as heavy's
     if line is None or rd.cgroup_path(line) != line:
         return None
-    box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'[len(rd.CGROUP):]
+    box = f'{manager_path(uid)}/{slice_path(slice_name)}'[len(rd.CGROUP):]
     scope = heavy_scope_of(line, box)
     return scope if scope is not None and SCOPE_RE.match(scope) else None
 
@@ -3745,7 +3751,7 @@ def ready(hq, slice_name=None):
     if why:
         return f'${BOX_ENV} {named[:200]}: {why}: heavy facts is never free here'
     if tier == 'full' and slice_name:
-        box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'
+        box = f'{manager_path(uid)}/{slice_path(slice_name)}'
         try:
             os.listdir(ROOT + box)
         except FileNotFoundError:
@@ -3767,6 +3773,8 @@ def load(name, rel):
     return kit_load.load(name, rel, __file__)
 
 
+delegation = load('heavy_delegation', 'lib/heavy_delegation.py')
+slice_path = delegation.slice_path
 cr = load('capacity_rule', 'lib/capacity_rule.py')
 rd = load('capacity_readings', 'lib/capacity_readings.py')
 hist = load('heavy_history', 'lib/heavy_history.py')     # the growth logs' pieces, kept by age (#2850)

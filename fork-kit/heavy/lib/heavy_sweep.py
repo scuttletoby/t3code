@@ -418,6 +418,7 @@ def parse_created(text):
 class Sweep:
     # Fixed places; tests point them at fakes.
     proc = '/proc'
+    service = None              # a delegated service: only jobs in its slice are ours
     systemctl = None            # found in /usr/bin or /bin
     docker = None               # found in /usr/bin, /bin, /usr/local/bin; '' = not installed
     machine_path = None         # machine_file.default_path()
@@ -585,6 +586,8 @@ class Sweep:
 
     def units(self, names):
         """{unit: {MainPID, ControlPID, Description, ActiveState}} from the user manager."""
+        if self.service:
+            return {}
         names = sorted({n for n in names if n})
         if not names:
             return {}
@@ -604,6 +607,13 @@ class Sweep:
         return out
 
     def heavy_scope_units(self):
+        if self.service:
+            try:
+                return [n for n in os.listdir(self.service.folder) if is_heavy_scope(n)]
+            except FileNotFoundError:
+                return []
+            except OSError as e:
+                raise Refused(f'cannot list delegated jobs: {e}')
         try:
             r = self.run_tool([self.systemctl_path(), '--user', 'list-units', '--all', '--plain', '--no-legend',
                                '--full', 'heavy-*.scope'])
@@ -857,6 +867,10 @@ class Sweep:
         listed_at = self._now()
         listed = self.heavy_scope_units()
         procs = self.sample()
+        if self.service:
+            # T3, its agents and the guards share a subgroup. None is a job or a stray process to stop.
+            procs = {pid: p for pid, p in procs.items()
+                     if is_heavy_scope(p.unit) and p.cgroup == self.service.group + '/' + p.unit}
         manager = next((p.pid for p in procs.values() if p.comm == 'systemd'
                         and p.cgroup.endswith(f'/user@{self.uid}.service/init.scope')), None)
         orphan_parents = {1} | ({manager} if manager else set())
@@ -1035,10 +1049,14 @@ class Sweep:
                 self.log(f'stopping {head}')
                 for p in ps:
                     self.log(f'  in it: {p.text()}')
-                ok, err = self.stop_unit(item['unit'])
+                # In a delegated unit the pidfd stop below is the primary stop. Never signal a newly occupied
+                # group the scan found empty: rmdir alone is safe even if a command has just joined it.
+                err = '' if self.service else self.stop_unit(item['unit'])[1]
                 left = [p for p in ps if self.alive(p)]
                 if left:
                     _, _, left = self.stop_procs(left)
+                if self.service:
+                    self.service.remove(item['unit'])
                 if left:
                     counts['problems'] += 1
                     lines.append(f'NOT stopped {head}: {len(left)} still running ({err})')
