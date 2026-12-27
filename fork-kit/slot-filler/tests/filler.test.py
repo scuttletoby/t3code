@@ -158,11 +158,13 @@ class FakeApi:
         """The machine-room route: `held` is environmentId -> who drained it, `rooms_down` the ones that do not answer."""
         self.room_asks.append(body)
         action = body['action']
-        if action in ('stop', 'continue'):
+        if action in ('stop', 'continue', 'first-turn'):
             child = next(c for c in self.live if c['taskId'] == body['taskId'])
             env = child['environmentId']
             if env in self.rooms_down:
                 raise sf.ApiError('POST /api/fork/delegate/room: timed out')
+            if action == 'first-turn':
+                return {'state': child.get('firstTurn', 'started')}
             if action == 'stop':
                 if not child['live']:
                     return {'state': 'not_running'}
@@ -2334,6 +2336,99 @@ class WaitsFor(Base):
         self.assertIsNone(sf.add_problem(f, ok, False))
         _, why = f.check_item(spec('w2', waitsFor='#1976 merged'), 'w2')
         self.assertIn('free text', why)
+
+
+class FailedStarts(Base):
+    def setUp(self):
+        super().setUp()
+        self.cfg['idleAlarm'] = {'enabled': False}
+
+    def fail(self, state='unstarted'):
+        self.w.api.live[-1].update(status='failed', live=False, firstTurn=state)
+
+    def test_an_unopened_provider_moves_the_job_to_another_machine_once(self):
+        self.item('job')
+        self.run_filler()
+        self.fail()
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual([c['environmentId'] for c in self.w.api.live], [None, 'env-north'])
+        self.assertEqual(self.started_ids(), ['job', 'job.r2'])
+        self.assertEqual(sum('failed before its first turn' in line for line in self.log_lines()), 1)
+
+    def test_a_failure_after_the_turn_began_is_final(self):
+        path = self.item('job')
+        self.run_filler()
+        self.fail('started')
+        self.run_filler()
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(len(self.w.api.starts), 1)
+
+    def test_an_older_start_without_the_original_queue_item_is_left_alone(self):
+        self.write('queue/started/job.json', json.dumps({'id': 'job', 'taskId': 'old', 'machine': 'local'}))
+        self.w.api.live.append(dict(taskId='old', status='failed', live=False, environmentId=None))
+        self.run_filler()
+        self.assertEqual(self.w.api.room_asks, [])
+        self.assertEqual(self.w.api.starts, [])
+
+    def test_a_crash_either_side_of_publishing_the_retry_keeps_one_copy(self):
+        path = self.item('job', machines=['local'])
+        self.run_filler()
+        self.fail()
+        link = os.link
+        for after in (False, True):
+            def stop(src, dst):
+                self.assertEqual(dst, path)
+                if after:
+                    link(src, dst)
+                raise Crash()
+            with patch.object(os, 'link', stop), self.assertRaises(Crash):
+                self.run_filler()
+        self.run_filler()
+        self.assertEqual(sf.Filler(self.cfg, self.w).queue_files(), [path])
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.BACKOFF_MAX_S)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job', 'job.r2'])
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_manual_return_wins_and_can_use_the_next_account(self):
+        self.item('job', machines=['local'])
+        self.run_filler()
+        self.fail()
+        self.meter('claude-other', 40)
+        self.item('job', machines=['local'], account=['claudeAgent', 'claude-other'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual([b['task']['target']['providerInstanceId'] for b in self.w.api.starts],
+                         ['claudeAgent', 'claude-other'])
+
+    def test_a_failed_task_on_an_unreachable_machine_waits_for_confirmation(self):
+        path = self.item('job', machines=['north', 'local'])
+        self.run_filler()
+        self.fail()
+        self.w.api.rooms_down.add('env-north')
+        self.run_filler()
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.w.api.rooms_down.clear()
+        self.run_filler()
+        self.assertEqual([c['environmentId'] for c in self.w.api.live], ['env-north', None])
+
+    def test_all_pairs_wait_then_retry_and_one_message_covers_the_streak(self):
+        path = self.item('job')
+        self.run_filler()
+        for minute in (0, 15):
+            self.w.now = lambda m=minute: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+            for _ in range(2):
+                self.fail()
+                self.run_filler()
+            self.assertTrue(os.path.exists(path))
+        self.assertEqual(len(self.w.api.starts), 4)
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('Three starts', self.w.api.notified[0][2])
 
 
 class StopsHalfWay(Base):
