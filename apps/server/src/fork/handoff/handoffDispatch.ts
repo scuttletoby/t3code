@@ -47,6 +47,7 @@ import {
   threadAvailable,
   withoutQueued,
 } from "./handoffFacts.ts";
+import { HOLDING_STATUSES, readHandoffRuns } from "./handoffRuns.ts";
 
 export type HandoffDispatchCommand = Extract<
   OrchestrationV2Command,
@@ -78,7 +79,7 @@ export function handoffRecordMessageIds(
   return [...messageIdSet];
 }
 
-/** What the check reads: every run, and only the pending work and the active session. */
+/** What the check reads: the runs that count, and only the pending work and the active session. */
 export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(function* (
   threadId: ThreadId,
 ) {
@@ -87,14 +88,7 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
   const active = thread.activeProviderThreadId === null ? [] : [thread.activeProviderThreadId];
   const records = yield* projections.getThreadRecords(
     threadId,
-    [
-      "runs",
-      "providerThreads",
-      "providerTurns",
-      "runtimeRequests",
-      "turnItems",
-      "contextTransfers",
-    ],
+    ["providerThreads", "providerTurns", "runtimeRequests", "turnItems", "contextTransfers"],
     {
       turnItemStatuses: ["pending", "running", "waiting"],
       providerThreadIds: active,
@@ -104,8 +98,10 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
       contextTransferStatuses: ["pending"],
     },
   );
+  // Read last: a run queued or started meanwhile counts.
+  const runs = yield* readHandoffRuns(threadId);
   // The fresh session's first turns (its handoff run's): their size is the session's start size.
-  const startRun = sessionStartRun(records.runs);
+  const startRun = sessionStartRun(runs);
   const startAttempt =
     thread.activeProviderThreadId !== null &&
     startRun?.providerThreadId === thread.activeProviderThreadId
@@ -118,13 +114,14 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
           providerTurnAttemptIds: [startAttempt],
           providerTurnThreadIds: active,
         })).providerTurns;
-  const messageIds = handoffRecordMessageIds(records.runs);
+  const messageIds = handoffRecordMessageIds(runs);
   const { messages } =
     messageIds.length === 0
       ? { messages: [] }
       : yield* projections.getThreadRecords(threadId, ["messages"], { messageIds });
   return {
     ...records,
+    runs,
     providerTurns: [...records.providerTurns, ...startTurns],
     thread,
     messages,
@@ -159,8 +156,7 @@ export const handoffTakenBack = Effect.fn("HandoffDispatch.takenBack")(function*
     parseHandoffMessageId(threadId, messageId)?.runId ??
     parseHandoffWriteMessageId(threadId, messageId);
   if (source === null) return false;
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+  const runs = yield* readHandoffRuns(threadId);
   const started = withoutQueued({ runs }).runs;
   const sourceRun = started.find((run) => run.id === source);
   if (sourceRun !== undefined) {
@@ -289,15 +285,6 @@ export const noticeHandoffNotSent = Effect.fn("HandoffDispatch.noticeNotSent")(
 /** "Handoff" or "Handoff write turn", for the notice. */
 const whatGoes = (threadId: ThreadId, messageId: string) =>
   parseHandoffMessageId(threadId, messageId) === null ? "Handoff write turn" : "Handoff";
-
-/** Runs that hold the thread: queued or under way. */
-const HOLDING_STATUSES: ReadonlyArray<OrchestrationV2Run["status"]> = [
-  "queued",
-  "preparing",
-  "starting",
-  "running",
-  "waiting",
-];
 
 /** A handoff's place in the gate's line, while it waits for a slot. */
 export const handoffPlace = (commandId: string): SlotGate.SlotPlace => ({
@@ -473,6 +460,9 @@ const fillQueued = Effect.fn("HandoffDispatch.fillQueued")(function* <E = never,
       },
       sourceStoppedAfterMs,
     );
+    // Its notes are in: the queue may start it.
+    const gate = yield* Effect.serviceOption(ThreadQueueGate.ThreadQueueGate);
+    if (edited && Option.isSome(gate)) yield* gate.value.unpark(threadId);
     const resumes = latest?.status !== "completed" || queued.queueHeld === true;
     return edited &&
       (!resumes || (yield* resumeQueue(threadId, queued.userMessageId, sourceStoppedAfterMs)))
@@ -490,8 +480,7 @@ const fillQueued = Effect.fn("HandoffDispatch.fillQueued")(function* <E = never,
   const refusal = work === "kept" ? OLD_SESSION_AT_WORK : yield* fill;
   if (refusal === null) return "sent" as const;
   if (refusal === "takenBack") return yield* dropTakenBack(own);
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+  const runs = yield* readHandoffRuns(threadId);
   const now = runs.find((run) => run.id === queued.id);
   if (now?.status === "queued") return refusal;
   if (now === undefined || (now.status === "cancelled" && now.startedAt === null)) {
@@ -622,7 +611,7 @@ export const dropBehindWrite = Effect.fn("HandoffDispatch.dropBehindWrite")(func
   if (!waiting.runs.some((run) => parseHandoffMessageId(threadId, run.userMessageId) !== null)) {
     return;
   }
-  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+  const runs = yield* readHandoffRuns(threadId);
   const queued = handoffBehindWrite(threadId, runs, sourceRunId);
   if (queued === undefined) return;
   yield* orchestrator

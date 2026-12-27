@@ -94,13 +94,13 @@ import {
   HANDOFF_LIMIT_WAIT_RULES,
   HANDOFF_NOTES_IN_THREAD,
   HANDOFF_RULES,
-  handoffNewerRules,
 } from "./handoffMessage.ts";
 import { STATE_LISTS_READ_LIMIT } from "../orchestratorState.ts";
 import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import * as RecoveryCancels from "./recoveryCancels.ts";
 import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
+import { HANDOFF_RECENT_RUNS } from "./handoffRuns.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
 import {
   HANDOFF_AGENT_WAIT_MS,
@@ -289,8 +289,11 @@ const harness = (state: {
     const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
     const sent: Array<OrchestrationV2ServerCommand> = [];
     const commandRuns: Array<HandoffCommand.HandoffCommandInput> = [];
-    /** `text`: the reads that build a handoff's text (its transcript part); `thread`: `getThread`. */
-    const reads = { count: 0, text: 0, thread: 0 };
+    /**
+     * `text`: the reads that build a handoff's text (its transcript part); `thread`: `getThread`;
+     * `wholeRuns`: the reads of every run of the thread.
+     */
+    const reads = { count: 0, text: 0, thread: 0, wholeRuns: 0 };
     const moves = state.moves ?? new Map<string, AccountMove>();
     const pauseWaits = state.pauseWaits ?? new Map<string, CleanPauseHold>();
     const ended = new Map<string, number>();
@@ -529,6 +532,28 @@ const harness = (state: {
             }
             if ((fields as ReadonlyArray<string>).includes("attempts")) reads.text++;
             const runIds = options?.turnItemRunIds as ReadonlyArray<string> | undefined;
+            if (options?.latestRunLimit !== undefined || options?.delegatedDeliveriesOnly) {
+              const newest = state.data.runs
+                .toSorted((left, right) => right.ordinal - left.ordinal)
+                .slice(0, options.latestRunLimit ?? 0);
+              return Effect.succeed({
+                ...state.data,
+                runs: state.data.runs.filter(
+                  (one) =>
+                    newest.includes(one) ||
+                    options.runStatuses?.includes(one.status) === true ||
+                    (options.delegatedDeliveriesOnly === true &&
+                      one.delegatedCompletion?.delivery != null),
+                ),
+              });
+            }
+            if (
+              (fields as ReadonlyArray<string>).includes("runs") &&
+              options?.runIds === undefined &&
+              options?.runStatuses === undefined
+            ) {
+              reads.wholeRuns++;
+            }
             return Effect.succeed(
               runIds === undefined
                 ? state.data
@@ -958,11 +983,14 @@ describe("HandoffService", () => {
         data: projection({ usedTokens: 160_000 }),
         settings: { ...on, modelSelection: chosen },
       };
-      const { sent, emit } = yield* harness(state);
+      const { sent, emit, events } = yield* harness(state);
       yield* emit(runUpdated(run()), "readThread", 1);
       // Not inside the relay's hold of the person's "finished" alert: only after the settle.
       expect(HANDOFF_SETTLE_MS).toBeGreaterThan(RELAY_COMPLETION_HOLD_MS);
       yield* TestClock.adjust(HANDOFF_SETTLE_MS - 1);
+      // The turn's checkpoint repeats its end: the settle goes on, it does not start over.
+      yield* Queue.offer(events, lateRun1());
+      yield* TestClock.adjust(0);
       expect(sent).toEqual([]);
       yield* TestClock.adjust(1);
       yield* emit(null, "handOffWhenDue", 1);
@@ -996,9 +1024,8 @@ describe("HandoffService", () => {
       Effect.gen(function* () {
         const state = { data: projection({ usedTokens: 160_000 }), settings: on, view };
         const { sent, emit } = yield* harness(state);
-        yield* emit(runUpdated(run()), "readThread", 1);
-        yield* settle;
-        yield* emit(null, "handOffWhenDue", 1);
+        // It alerts anyway, so it does not settle: no time passes.
+        yield* emit(runUpdated(run()), "handOffWhenDue", 1);
         const [message, ...rest] = messages(sent);
         expect(rest).toEqual([]);
         // Unsure whether the person's finish was shown: alert. The command id still dedupes.
@@ -1007,6 +1034,28 @@ describe("HandoffService", () => {
           messageId: `${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`,
         });
       }),
+  );
+
+  it.effect("a thread of hundreds of runs is read whole once, and its handoffs still count", () =>
+    Effect.gen(function* () {
+      const last = 4 * HANDOFF_RECENT_RUNS;
+      const runs = Array.from({ length: last }, (_, index) =>
+        run({
+          id: RunId.make(index + 1 === last ? runId : `run-old-${index + 1}`),
+          ordinal: index + 1,
+          userMessageId: MessageId.make(
+            index === 4 ? `handoff:${threadId}:run-old-4` : `message-old-${index + 1}`,
+          ),
+        }),
+      );
+      const state = { data: { ...projection({ usedTokens: 160_000 }), runs }, settings: on };
+      const { sent, emit, reads } = yield* harness(state);
+      yield* emit(runUpdated(runs.at(-1)!), "readThread", 1);
+      yield* settle;
+      yield* emit(null, "handOffWhenDue", 1);
+      expect(messages(sent)[0]?.text).toContain("[T3 handoff 2]");
+      expect(reads.wholeRuns).toBe(1);
+    }),
   );
 
   it.effect("without a model setting uses the thread's model and warns there is no effort", () =>
@@ -2495,7 +2544,7 @@ describe("HandoffService", () => {
             expect(messages(sent)).toHaveLength(1);
             // A second event for the same failed run (a late update): the same per-run ids, which
             // upstream's command log takes once.
-            yield* emit(failedRun(), "readThread", 4);
+            yield* emit(failedRun(), "readThread", 3);
             yield* settle;
             yield* emit(null, "handOffWhenDue", 2);
             const sentIds = messages(sent).map((message) => message.commandId);
@@ -2593,7 +2642,11 @@ describe("HandoffService", () => {
     }),
   );
 
-  it.effect("waits while the thread is busy and sends a settle after the work ends", () =>
+  // After a restart nothing of the first wait is left: the turn's end, reported again, decides anew.
+  it.effect.each([
+    { when: "", restart: undefined },
+    { when: ", also after a restart", restart: { touchedAgoMs: MINUTE_MS } },
+  ])("waits while the thread is busy and sends a settle after the work ends$when", ({ restart }) =>
     Effect.gen(function* () {
       const quiet = projection({ usedTokens: 160_000 });
       const busy = {
@@ -2602,17 +2655,21 @@ describe("HandoffService", () => {
           { id: RuntimeRequestId.make("request-1"), status: "pending" },
         ] as unknown as OrchestrationV2ThreadProjection["runtimeRequests"],
       };
-      const state = { data: busy, settings: on };
-      const { sent, emit } = yield* harness(state);
-      yield* emit(runUpdated(run()), "readThread", 1);
+      const state = { data: busy, settings: on, ...(restart === undefined ? {} : { restart }) };
+      const { sent, emit, ended, events } = yield* harness(state);
+      const reads = () => ended.get("HandoffService.readThread") ?? 0;
+      if (restart !== undefined) yield* emit(null, "rearm", 1);
+      yield* emit(runUpdated(run()), "readThread", reads() + 1);
       expect(sent).toEqual([]);
       // Something else changed, still busy: it reads again and keeps waiting.
-      yield* emit(threadChanged(state.data), "readThread", 2);
+      yield* emit(threadChanged(state.data), "readThread", reads() + 1);
+      yield* emit(lateRun1(), "readThread", reads() + 1);
       expect(sent).toEqual([]);
       yield* TestClock.adjust(MINUTE_MS);
       state.data = quiet;
       // The relay's "finished" alert for the turn starts its hold only now: the settle starts here.
-      yield* emit(threadChanged(state.data), "readThread", 3);
+      yield* emit(threadChanged(state.data), "readThread", reads() + 1);
+      yield* Queue.offer(events, lateRun1());
       yield* TestClock.adjust(HANDOFF_SETTLE_MS - 1);
       expect(sent).toEqual([]);
       yield* TestClock.adjust(1);
@@ -3111,10 +3168,11 @@ describe("HandoffService", () => {
       yield* emit(runUpdated(run()), "readThread", 1);
       yield* settle;
       yield* Deferred.await(inSend);
-      // A late update for the source run replaces the thread's fiber while it is inside the send.
+      // A late update of an older run replaces the thread's fiber while it is inside the send.
       // The second one is handled only after the first replaced (interrupted) the sending fiber.
-      yield* emit(lateRun1(), "readThread", 3);
-      yield* emit(lateRun1(), "readThread", 4);
+      const older = runUpdated(run({ id: RunId.make("run-0"), ordinal: 0 }));
+      yield* emit(older, "readThread", 3);
+      yield* emit(older, "readThread", 4);
       yield* Deferred.succeed(gate, undefined);
       yield* emit(null, "HandoffDispatch.dispatch", 1);
       expect(sent.filter((command) => command.type === "queued-run.cancel")).toMatchObject([
@@ -3763,11 +3821,17 @@ describe("HandoffService, agent source", () => {
           settings: on,
           write: { status: "running" },
         };
+        const queueGate = yield* ThreadQueueGate.make;
+        state.queueGate = queueGate;
         const { sent, emit, events } = yield* harness(state);
+        const mayStart = () =>
+          queueGate.passes(threadId, { userMessageId: handoffMessageId }, state.data.runs);
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
         yield* emit(null, "HandoffDispatch.dispatch", 1);
         yield* TestClock.adjust(MINUTE_MS);
+        // Upstream would start it a moment after the write turn's end, before its notes are in.
+        expect(mayStart()).toBe(false);
         // The handoff waits behind the write turn; a message that comes now runs after it.
         expect(sent.map((one) => one.type)).toEqual(["message.dispatch", "message.dispatch"]);
         expect(queuedEarly(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
@@ -3788,6 +3852,14 @@ describe("HandoffService, agent source", () => {
               startedAt: null,
               completedAt: null,
             }),
+          ],
+          messages: [
+            ...state.data.messages,
+            {
+              ...state.data.messages[0]!,
+              id: MessageId.make("message-late"),
+              text: "Also check Y.",
+            },
           ],
         };
         // The write run's end, reported before the read shows it: the wait goes on, and the event
@@ -3812,6 +3884,8 @@ describe("HandoffService, agent source", () => {
           ),
         };
         yield* emit(runUpdated(done), "finishWrite", 1);
+        yield* TestClock.adjust(1);
+        expect(mayStart()).toBe(true);
         if (then === "was started by upstream") {
           // Nothing sent twice, and the person's message follows.
           expect(sent.slice(2).map((one) => one.type)).toEqual(["queue.resume"]);
@@ -3819,7 +3893,12 @@ describe("HandoffService, agent source", () => {
         }
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
-        expect(messages(sent)[0]?.text.endsWith(handoffNewerRules(1))).toBe(true);
+        // The new session gets the late message now, and acts on it in this turn.
+        const text = messages(sent)[0]?.text ?? "";
+        expect(text).toContain('- from the person: "Also check Y."');
+        const request = text.slice(text.indexOf("The next queued message, from the person"));
+        expect(request).toContain("\nAlso check Y.\n");
+        expect(request).toContain("Act on the message now, in this turn");
         // The write turn, the queued handoff and its notes; the late message is left as it is.
         expect(sent.length).toBe(3);
       }),
@@ -4061,13 +4140,12 @@ describe("HandoffService, agent source", () => {
         yield* settle;
         yield* emit(null, "HandoffDispatch.dispatch", 1);
         expect(writes(sent).length).toBe(1);
-        // A child's settlement re-reports run-1: its loop replaces the waiting one.
+        // A child's settlement re-reports run-1: the loop that hands it off carries on.
         yield* Queue.offer(events, lateRun1());
         yield* TestClock.adjust(MINUTE_MS);
         expect(writes(sent).length).toBe(1);
         yield* endWrite(state, events);
-        // The first finishWrite ended when its loop was replaced; the second sends.
-        yield* emit(null, "finishWrite", 2);
+        yield* emit(null, "finishWrite", 1);
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
         expect(writes(sent).length).toBe(1);
@@ -4093,7 +4171,7 @@ describe("HandoffService, agent source", () => {
         expect(messages(sent)).toEqual([]);
         gate.slots.free = 1;
         yield* TestClock.adjust(HandoffService.HANDOFF_SLOT_RETRY);
-        yield* emit(null, "finishWrite", 2);
+        yield* emit(null, "finishWrite", 1);
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
         expect(writes(sent).length).toBe(1);
@@ -4208,7 +4286,7 @@ describe("HandoffService, agent source", () => {
       yield* turnEnds(emit);
       const text = messages(sent)[0]?.text ?? "";
       expect(text).toContain(
-        "Watched PRs: none.\nSlot filler:\nqueued w1: waits: CI on #7\nbroken: failed (exit code 3).\n",
+        "Queued messages: none.\nSlot filler:\nqueued w1: waits: CI on #7\nbroken: failed (exit code 3).\n",
       );
     }),
   );
@@ -6032,10 +6110,10 @@ describe("HandoffService: a due handoff runs first and alone", () => {
         completedAt: null,
       });
       state.data = { ...state.data, runs: [...state.data.runs, queuedChild] };
-      yield* Queue.offer(events, runUpdated(queuedChild));
       expect(sent).toEqual([]);
-      yield* pass(HANDOFF_SETTLE_MS);
-      // Sent (as one that alerts: the relay shows the queued result as more to come).
+      yield* Queue.offer(events, runUpdated(queuedChild));
+      yield* turns;
+      // Sent at once (as one that alerts: the relay shows the queued result as more to come).
       expect(messages(sent).map((message) => message.messageId)).toEqual([
         `${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`,
       ]);

@@ -11,15 +11,28 @@ import { HANDOFF_COMMAND_MAX_BYTES, type HandoffCommandResult } from "./handoffC
 /** The reply's first line. Anything else means the agent did not write a handoff. */
 export const HANDOFF_AGENT_MARKER = "[T3 handoff notes]";
 
+/** What T3 asks the notes to stay under. Longer ones still count, up to the command source's cap. */
+const HANDOFF_NOTES_ASKED_KB = 6;
+
 /** Used when the setting's `instructions` is empty. */
 export const HANDOFF_AGENT_INSTRUCTIONS =
-  "T3 is about to move this thread to a fresh session that has none of this conversation. Write the handoff that session needs: the goal, what is done, what is open and what comes next, decisions and their reasons, and the ids of tasks, pull requests and files it must know. Facts, not a story. Use no tools unless you must.";
+  "T3 is about to move this thread to a fresh session that has none of this conversation. Write what only you know: the goal, the decisions and their reasons, the promises you made to people or agents and have not kept yet, and the next step. Facts, not a story.";
 
-export function handoffWriteText(instructions: string): string {
+/** After either instructions: what the notes need not say, as T3 reads it itself (`stateLines`). */
+const HANDOFF_T3_ADDS =
+  "T3 adds these facts itself, read at the handoff: open child tasks with their thread ids, open waits, scheduled tasks, linked pull requests with their state and checks, queued messages, and the latest messages of this conversation. Do not list or look up any of them; name one only where a decision, a promise or the next step needs it. Use no tools unless you must.";
+
+const HANDOFF_UPDATE_NOTES =
+  "This session began from the previous handoff's notes. Write the updated notes, complete by themselves: keep what still holds, change what changed, drop what is done.";
+
+/** `updates`: the session began from a handoff, whose notes these replace. */
+export function handoffWriteText(instructions: string, updates = false): string {
   return [
     instructions.trim() === "" ? HANDOFF_AGENT_INSTRUCTIONS : instructions.trim(),
+    HANDOFF_T3_ADDS,
+    ...(updates ? [HANDOFF_UPDATE_NOTES] : []),
     `Start your reply with this line, alone: ${HANDOFF_AGENT_MARKER}`,
-    `Keep the reply under ${HANDOFF_COMMAND_MAX_BYTES / 1024} KB. Reply with the handoff only.`,
+    `Keep the reply under ${HANDOFF_NOTES_ASKED_KB} KB. Reply once, with the handoff only.`,
   ].join("\n\n");
 }
 
@@ -106,12 +119,20 @@ export function handoffAgentReply(
     .toSorted((left, right) => left.ordinal - right.ordinal)
     .map((item) => item.text.trim())
     .filter((text) => text !== "");
-  // The last reply that starts with the marker: a short "Done." after the notes does not hide them.
+  const overCap = (text: string) =>
+    new TextEncoder().encode(text).length > HANDOFF_COMMAND_MAX_BYTES;
+  // The replies that start with the marker: a short "Done." after the notes does not hide them. A
+  // hook can make the session reply again, with only an addition to its first notes: all count,
+  // but for what is too long together.
+  const marked = replies.filter((text) => text.split("\n")[0]?.trim() === HANDOFF_AGENT_MARKER);
+  const together = [
+    HANDOFF_AGENT_MARKER,
+    ...new Set(marked.map((text) => text.split("\n").slice(1).join("\n").trim())),
+  ].join("\n\n");
   const reply =
-    replies.findLast((text) => text.split("\n")[0]?.trim() === HANDOFF_AGENT_MARKER) ??
-    replies.at(-1);
+    marked.length > 1 && !overCap(together) ? together : (marked.at(-1) ?? replies.at(-1));
   if (reply === undefined) return { ok: false, reason: "it wrote no reply" };
-  if (new TextEncoder().encode(reply).length > HANDOFF_COMMAND_MAX_BYTES) {
+  if (overCap(reply)) {
     return { ok: false, reason: `its reply is over ${HANDOFF_COMMAND_MAX_BYTES / 1024} KB` };
   }
   const [first, ...rest] = reply.split("\n");

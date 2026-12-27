@@ -29,11 +29,20 @@ const items = (...replies: ReadonlyArray<string>) => [
 const failed = (reason: string) => ({ ok: false, reason });
 
 describe("handoffWriteText", () => {
-  it("is the instructions, else the built-in text, then the marker line and the cap", () => {
-    expect(handoffWriteText(" List the open PRs. ")).toBe(
-      `List the open PRs.\n\nStart your reply with this line, alone: ${M}\n\nKeep the reply under 32 KB. Reply with the handoff only.`,
-    );
+  it("is the instructions, else the built-in text, then what T3 adds, the marker line and the size", () => {
+    const [own, adds, ...rest] = handoffWriteText(" List the open PRs. ").split("\n\n");
+    expect(own).toBe("List the open PRs.");
+    // The facts part 1 of the handoff message always has (`stateLines`).
+    for (const fact of ["child tasks", "waits", "scheduled tasks", "pull requests", "queued"]) {
+      expect(adds).toContain(fact);
+    }
+    expect(rest).toEqual([
+      `Start your reply with this line, alone: ${M}`,
+      "Keep the reply under 6 KB. Reply once, with the handoff only.",
+    ]);
     expect(handoffWriteText("").startsWith(`${HANDOFF_AGENT_INSTRUCTIONS}\n\n`)).toBe(true);
+    // A session that began from a handoff updates that one's notes.
+    expect(handoffWriteText("", true)).toContain("previous handoff's notes");
   });
 });
 
@@ -62,14 +71,20 @@ describe("handoffAgentReply", () => {
     expect(reply(`${M}\n  `)).toEqual(failed("its reply has only the marker line"));
   });
 
-  it("is the last reply that starts with the marker: a short word after the notes does not hide them", () => {
+  it("is every reply that starts with the marker: neither a short word nor an addition after the notes hides them", () => {
     expect(handoffAgentReply(ended(), items(`${M}\nGoal: X.`, "Done."))).toEqual({
       ok: true,
       text: "Goal: X.",
     });
     expect(
-      handoffAgentReply(ended(), items(`${M}\nOld.`, "Thinking.", `${M}\nNew.`, "Done.")),
-    ).toEqual({ ok: true, text: "New." });
+      handoffAgentReply(ended(), items(`${M}\nGoal: X.`, "Thinking.", `${M}\nAlso Y.`, "Done.")),
+    ).toEqual({ ok: true, text: "Goal: X.\n\nAlso Y." });
+    // Too long together: the last one alone.
+    const long = "x".repeat(HANDOFF_COMMAND_MAX_BYTES - 100);
+    expect(handoffAgentReply(ended(), items(`${M}\n${long}`, `${M}\nShort ${long}`))).toEqual({
+      ok: true,
+      text: `Short ${long}`,
+    });
   });
 
   it("a write turn a person stopped, or one joined by a message, means no handoff", () => {

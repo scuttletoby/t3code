@@ -44,8 +44,9 @@ import {
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import type { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { threadScheduledTasks } from "../orchestratorState.ts";
+import { HANDOFF_RULES, handoffMessageText, handoffNewerRules } from "./handoffMessage.ts";
+import { newerMessages } from "./handoffNewer.ts";
 import * as OwnHandoffRead from "./ownHandoffRead.ts";
-import { HANDOFF_RULES, handoffMessageText } from "./handoffMessage.ts";
 
 const base = projection({ usedTokens: 160_000 });
 type Records = OrchestrationV2ThreadProjection;
@@ -553,7 +554,16 @@ describe("handoffMessageText", () => {
               url: "https://example.test/pull/8",
               watch: { failedChecks: [], passed: true },
             },
-            { number: 9, url: "https://example.test/pull/9" },
+            {
+              number: 9,
+              url: "https://example.test/pull/9",
+              snapshot: {
+                state: "open",
+                isDraft: true,
+                checksState: "failing",
+                syncedAt: "2026-11-15T11:00:00.000Z",
+              },
+            },
           ],
         } as unknown as Records["thread"],
       },
@@ -571,8 +581,38 @@ describe("handoffMessageText", () => {
     expect(message).not.toContain("Native helper");
     expect(message).toContain("- #7 https://example.test/pull/7: checks failed (lint)");
     expect(message).toContain("- #8 https://example.test/pull/8: checks passed");
-    expect(message).not.toContain("#9");
+    expect(message).toContain(
+      "Linked PRs not watched (no wake comes here for them):\n- #9 https://example.test/pull/9 (open, draft, checks failing, read 2026-11-15T11:00:00.000Z)",
+    );
     expect(message).toContain("No handoff source is set,");
+  });
+
+  // Part of it is not in the text, or it is a command to the session: it comes by itself first.
+  it.each([
+    ["an attachment", { attachments: [{}] }, {}],
+    ["a slash command", { text: "/compact" }, {}],
+    ["a held queue", {}, { queueHeld: true }],
+    ["over 8,000 characters", { text: "x".repeat(8_001) }, {}],
+  ])("a next queued message with %s waits for its own turn", (_case, message, run) => {
+    const id = MessageId.make("message-next");
+    const waiting = newerMessages(
+      {
+        runs: [{ ...base.runs[0]!, status: "queued", userMessageId: id, ...run }],
+        messages: [{ ...base.messages[0]!, id, ...message } as Records["messages"][number]],
+      },
+      undefined,
+    );
+    expect(waiting).toMatchObject([{ from: "the person", complete: false }]);
+    expect(
+      handoffMessageText({
+        records: base,
+        sourceRunId: runId,
+        number: 1,
+        nowIso: "2026-11-15T12:00:00.000Z",
+        modelSelection: base.thread.modelSelection,
+        newerMessages: waiting,
+      }).endsWith(handoffNewerRules(1)),
+    ).toBe(true);
   });
 
   it("says none when there are no children or watched PRs", () => {

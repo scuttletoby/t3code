@@ -374,18 +374,21 @@ agent cannot start more.
 The service decides from what it read, but something else can land before the handoff does. So it
 checks twice more around the send:
 
-- **Settle.** Once the thread is quiet and the handoff is due, the service waits 10 s and reads
-  the thread again. The relay holds a "finished" alert for 5 s in case the run goes on, and longer
+- **Settle.** Once the thread is quiet and the handoff is due, the service waits up to 10 s and
+  reads the thread again. The relay holds a "finished" alert for 5 s in case the run goes on, and longer
   while it shows more work: a running T3 child, an awaited PR watch, a monitor's wake, or a child's
   request. A handoff run that starts while the relay holds would drop the person's alert for their
   own turn. So during the settle the service reads the thread as upstream's relay shows it
   (`projectThreadAwarenessV2` on the thread's awareness shell, with a live child's request on it):
   at the start, every second, and on every request or run event. Only when every check showed
   "finished" is the handoff sent quietly; otherwise, or when a read fails, it is sent as one that
-  alerts (see "No second relay alert"). Children never hold the handoff back. The 10 s is a fixed
-  sleep, so a change of the wall clock does not cut it short. If the thread stops being quiet
-  meanwhile, the settle starts over once it is quiet again; a late update that takes over a newer
-  run settles afresh too.
+  alerts (see "No second relay alert"). The settle only earns that quiet, so it ends at the first
+  check that does not show "finished": a thread with running children or queued messages hands off at
+  once. Only the idle window's handoff, which nothing waits for, always takes the full time. Children
+  never hold the handoff back. The 10 s is a fixed sleep, so a change of the wall clock does not cut
+  it short. If the thread stops being quiet meanwhile, the settle starts over once it is quiet again;
+  so does a late update that takes over a newer run. A repeated update of the run being handed off
+  (its checkpoint, a child settling) does not: the loop that has it goes on.
   At the idle window, a reply from the person inside those 10 s wins: it runs in the old session,
   on its full context, and that turn's end decides again. A size, account or limit handoff does
   not lose its place (next point).
@@ -442,10 +445,18 @@ runs. Such a message does not cancel the handoff; it runs after it, in the new s
   write turn timed out or failed, or the server restarted), the service resumes it.
 - **Started before the edit.** Upstream can start the queued run first. Its first text stands on its
   own: it tells the new session to read the notes in the thread's last reply, and what applies when
-  there are none. The service then counts the thread as handed off, keeps the account move and, if the
+  there are none. The queue gate parks the queued handoff until its notes are in
+  (`ThreadQueueGate.park`), so this is left for a restart, and for a send that has to wait for minutes
+  (background work, a refusal). The service then counts the thread as handed off, keeps the account move and, if the
   messages behind it are held, resumes the queue.
 - **Old notes, newer message.** The text tells the new session that newer messages may follow. When
-  some already wait, it says to start none of the open items in that turn and to act on them first.
+  some already wait, part 1 lists them and the next one is in the text in full: the new session acts on
+  it in that same turn. The message itself stays queued and still comes as its own turn, so a handoff
+  that fails, is stopped or is sent again loses nothing; the text says not to do its work twice. This
+  works alike for a person's message, a child result and a wake, and upstream does not let the last two
+  be steered into a turn. A next message the text cannot stand in for (attachments or context, a slash
+  command, over 8,000 characters, a held queue) comes by itself first: the new session then starts none
+  of the open items in the handoff's turn.
   The first text cannot know that yet: it tells the new session to list the queued messages
   (`t3_queue`) before any open item.
 - **Background work** that began in the write turn is not waited for any more: the service ends it and
@@ -514,11 +525,13 @@ The new session's first message has these parts:
 
 1. **T3's state**, read when it is sent: the handoff's number, the thread, the run it was made from,
    the model and effort of the new session, the open child tasks (and which wait for an approval or
-   an answer), and the watched pull requests with their checks. An agent reads the same lists at any
+   an answer), its waits and scheduled tasks, the linked pull requests, watched or not, with their
+   state and checks, and the queued messages. An agent reads the same lists, but for the queue, at any
    time with the T3 tool `state_now` (no arguments, its own thread; in the `waits` group and the
-   narrow `read` group), which also lists the linked pull requests the thread does not watch.
+   narrow `read` group).
    Both end with the output of each [`orchestratorState`](settings/server.orchestratorState.md)
-   source under its name (none set: nothing).
+   source under its name (none set: nothing). The sources may take 10 s, so a handoff queued behind its
+   write turn reads them while the old session writes, and the message says when they were read.
 2. **The old session's own handoff**, from the setting's `source`:
    - **`none`** (the default, and a handoff setting saved before the sources existed): no part 2
      but a line that no source is set. Nothing else runs.
@@ -581,14 +594,17 @@ The new session's first message has these parts:
      edit, blocks no other save; it then fails at the handoff as "its program could not start".
 
    - **`agent`:** once the settle is over, T3 sends the old session one normal turn, the write
-     turn: the setting's `instructions` (empty: a built-in text), then "start your reply with this
-     line, alone: `[T3 handoff notes]`" and the 32 KB cap. It runs on the old session as it is (no
+     turn: the setting's `instructions` (empty: a built-in text that asks for the goal, decisions with
+     their reasons, open promises and the next step), then the facts T3 adds itself (part 1), so the
+     notes leave them out, then "start your reply with this line, alone: `[T3 handoff notes]`" and a
+     size of 6 KB. In a session that began from a handoff it asks for that one's notes, updated: the new
+     notes stand alone. The 6 KB is only asked for; a reply up to 32 KB counts. It runs on the old session as it is (no
      model change, no fresh context), so its cache is still warm, with the same check before it as
      the handoff (a thread that moved on drops it) and an agent slot when the server has a gate.
      Its ids are fixed per source run (`server:handoff-write:<thread>:<run>`), so a second trigger
      does not send a second one. The reply, after the marker line, is the handoff, fenced as the
-     old session's notes (the last reply that starts with the marker, when the session wrote more
-     than one). **The fence:** part 2 goes, as written, between a begin and an end line that carry
+     old session's notes (every reply that starts with the marker, joined, as a stop hook can make the
+     session add to its notes in a second one; the last alone when they are over 32 KB together). **The fence:** part 2 goes, as written, between a begin and an end line that carry
      a token of 128 random bits drawn for this message (`----- end handoff from the old session
      <token> -----`), after a line saying the notes end only at the end line with that token. The
      notes were written before the token was drawn, so no line of theirs (a copy of the end line,
@@ -613,9 +629,8 @@ The new session's first message has these parts:
        thread growing behind write turn after write turn, nor spend more of a spent account. At
        the idle trigger and at a person's press a write turn runs again.
      - **Not lost.** The write turn's handoff is sent by whichever loop finds it as the thread's
-       latest run: a late update of the source run (a child settling, say), or a restart while
-       it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the
-       same ids. A write turn that did not stop even after T3's stop sends its handoff when it ends.
+       latest run: a late update of an older run, or a restart while it runs, starts a new loop, and
+       that loop carries the write turn on to its handoff, with the same ids. A write turn that did not stop even after T3's stop sends its handoff when it ends.
        A restart after the write turn ended but before its handoff went out (it waited for a slot or
        for background work, or was refused) is found at the start: a thread whose last run is still
        that write turn goes on to its handoff if the write turn ended within 24 hours. An older one, up
@@ -740,8 +755,8 @@ model](#the-new-sessions-model)). The message says when no effort is set.
 - Fork code: `apps/server/src/fork/handoff/` (`HandoffService.ts`, `handoffDispatch.ts`,
   `handoffFacts.ts`, `handoffMessage.ts`, `handoffCommand.ts`, `handoffAgent.ts`, `handoffDecision.ts`,
   `handoffAccount.ts` (the account order, read with `usage/accountOrder.ts`),
-  `handoffQuiet.ts`,
-  `handoffShell.ts`, `handoffRelayView.ts`, `handoffRoutes.ts`). Settings and the routes' shapes:
+  `handoffQuiet.ts`, `handoffRuns.ts` (which runs of a long thread a handoff reads),
+  `handoffNewer.ts` (the queued messages), `handoffShell.ts`, `handoffRelayView.ts`, `handoffRoutes.ts`). Settings and the routes' shapes:
   `packages/contracts/src/handoff.ts`. The app's parts: `apps/web/src/components/fork/handoff/`
   (the menu item and the chip), each joined to upstream's files by seam lines. The agent tool
   `handoff_now` is in the fork's own toolkit (`apps/server/src/mcp/toolkits/waits/handoffNow.ts`,
