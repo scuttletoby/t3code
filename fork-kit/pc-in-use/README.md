@@ -37,6 +37,11 @@ the receiver or either machine. No reconnect, gap or `unknown` reading shortens 
 the PC was last in use. A game opened and closed while nothing was connected is not seen. The receiver saves its
 `--stale` and `--settle` times in the record.
 
+A stalled connection can deliver old reports all at once. The receiver compares the time between arrivals with
+the Windows uptime between reports. A line more than 10 seconds behind counts as `unknown`. Each minute of
+regular reports teaches the receiver how fast its boot clock runs compared with the PC's. A stall or a burst
+does not teach it a new rate. Neither wall clock enters this comparison.
+
 **Old and new together.** The words and codes 0, 3 and 4 mean what they did.
 
 - **A reader that knows only those three** and runs the new command gets exit 5 and `settling` where it got 3 and
