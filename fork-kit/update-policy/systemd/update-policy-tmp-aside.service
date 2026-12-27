@@ -1,0 +1,18 @@
+# update-policy kit: written by update-policy-install. Do not edit: run the installer again.
+[Unit]
+Description=update-policy: move the old /tmp aside in one step, so the boot never waits for its delete (fork-kit/update-policy)
+ConditionPathExists=/usr/local/libexec/update-policy/current/bin/update-policy
+DefaultDependencies=no
+RequiresMountsFor=/tmp /var/lib/update-policy
+After=local-fs.target
+Before=systemd-tmpfiles-setup.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/update-policy/current/bin/update-policy tmp-aside
+TimeoutStartSec=2min
+UMask=0022
+
+[Install]
+WantedBy=sysinit.target

@@ -15,13 +15,16 @@
   update-policy test-alert  sends one test alert and says which channel took it; exit 0 sent, 1 none or it failed
   update-policy logins      follows sshd's journal and alerts a spike of failed logins as it happens
                             (update-policy-logins.service runs it, as root)
+  update-policy tmp-aside   early in a boot: moves the old /tmp aside in one step, so the boot never waits for its
+                            delete (update-policy-tmp-aside.service; refused once systemd-tmpfiles-setup ran)
+  update-policy tmp-trash   after the boot: deletes what tmp-aside moved, at idle priority (update-policy-tmp-trash)
 
 The facts of the machine (role, quiet hour, time zone, alert command, ...) are in the "update-policy" section of
 /etc/fork-kit/machine.json. Run it as root: it reads every user's cgroups, containers and sockets.
 """
 import argparse, datetime, json, os, sys
 
-from updatepolicy import baseline, exposure, hold, idle, logins, settings, tick, window
+from updatepolicy import baseline, exposure, hold, idle, logins, settings, tick, tmpaside, window
 
 LEVELS = {'err': 3, 'warning': 4, 'notice': 5, 'info': 6}
 EXIT_IDLE, EXIT_BUSY = 0, 75
@@ -116,9 +119,15 @@ def main(argv, host=None, read_settings=None):
     e2.add_argument('--cache', default=exposure.CACHE)
     sub.add_parser('test-alert')
     sub.add_parser('logins')
+    sub.add_parser('tmp-aside')
+    sub.add_parser('tmp-trash')
     d = sub.add_parser('docker-ps')
     d.add_argument('socket')
     a = ap.parse_args(argv)
+    if a.cmd == 'tmp-aside':        # early in a boot: before the machine file or any host fact is needed
+        return tmpaside.aside(log=lambda text: log('info', text))
+    if a.cmd == 'tmp-trash':
+        return tmpaside.trash(log=lambda text: log('info', text))
     host, m = make(host)
     read_settings = read_settings or settings.read
     if a.cmd == 'docker-ps':        # run as the socket's user by idle (never as root on a user's socket)

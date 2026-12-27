@@ -20,7 +20,8 @@ UNITS = tuple(f'{UNIT_DIR}/{n}' for n in ('update-policy.service', 'update-polic
                                           'update-policy-baseline.service', 'update-policy-baseline.timer',
                                           'update-policy-boot.service', 'update-policy-exposure.service',
                                           'update-policy-exposure.timer', 'update-policy-logins.service',
-                                          'update-policy-hold.service'))
+                                          'update-policy-hold.service', 'update-policy-tmp-aside.service',
+                                          'update-policy-tmp-trash.service'))
 APT = '/etc/apt/apt.conf.d/zz-update-policy'
 NEEDRESTART = '/etc/needrestart/conf.d/zz-update-policy.conf'
 FILES = UNITS + (NEEDRESTART, APT)
@@ -84,6 +85,15 @@ class Install(fx.FakeHost):
                       'update-policy exposure-alert', exposure)               # the alert as root
         self.assertIn('Persistent=true\n', self.read(UNITS[6]))
         self.assertIn('WantedBy=multi-user.target\n', self.read(UNITS[4]))
+        aside = self.read(UNITS[9])                                       # early in the boot, before tmpfiles
+        self.assertIn('update-policy tmp-aside\n', aside)
+        self.assertIn('\nBefore=systemd-tmpfiles-setup.service ', aside)
+        self.assertIn('\nDefaultDependencies=no\n', aside)
+        self.assertIn('\nWantedBy=sysinit.target\n', aside)
+        trash = self.read(UNITS[10])                                      # after it, never holding the boot
+        self.assertIn('update-policy tmp-trash\n', trash)
+        self.assertIn('\nType=exec\n', trash)
+        self.assertIn('\nIOSchedulingClass=idle\n', trash)
         logins = self.read(UNITS[7])
         self.assertIn('update-policy logins\n', logins)
         self.assertIn('\nRestart=always\n', logins)
@@ -138,7 +148,8 @@ class Install(fx.FakeHost):
         self.assertEqual(self.calls, [(('daemon-reload',), False),
                                       (('enable', '--now', 'update-policy.timer', 'update-policy-baseline.timer',
                                         'update-policy-exposure.timer'), False),
-                                      (('enable', 'update-policy-boot.service', 'update-policy-logins.service'),
+                                      (('enable', 'update-policy-boot.service', 'update-policy-logins.service',
+                                        'update-policy-tmp-aside.service', 'update-policy-tmp-trash.service'),
                                        False),
                                       (('restart', 'update-policy-logins.service'), False)])
         self.calls.clear()
@@ -146,7 +157,8 @@ class Install(fx.FakeHost):
         self.assertEqual(code, 0)
         self.assertEqual(self.calls, [(('disable', '--now', 'update-policy.timer', 'update-policy-baseline.timer',
                                         'update-policy-exposure.timer', 'update-policy-boot.service',
-                                        'update-policy-logins.service'), False),
+                                        'update-policy-logins.service', 'update-policy-tmp-aside.service',
+                                        'update-policy-tmp-trash.service'), False),
                                       (('stop', 'update-policy-hold.service'), False),   # after the timer
                                       (('daemon-reload',), False)])
         self.assertEqual(self.there(), [False] * len(FILES))

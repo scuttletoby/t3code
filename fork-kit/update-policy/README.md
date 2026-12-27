@@ -24,17 +24,19 @@ later, for `zoneinfo`); nothing to install but the kit.
 
 ## Commands
 
-| Command                    | What                                                                                    |
-| -------------------------- | --------------------------------------------------------------------------------------- |
-| `update-policy tick`       | one tick of the restart policy; `update-policy.timer` runs it every 5 minutes, as root  |
-| `update-policy idle`       | looks only: `idle`, or one `busy:` line per reason; exit 0 idle, 75 busy (`--json` too) |
-| `update-policy baseline`   | the daily check: prints only drift and alerts with it; exit 0 none, 1 drift             |
-| `update-policy booted`     | after a boot (`update-policy-boot.service`): says once that the kit's restart came back |
-| `update-policy hold`       | what `update-policy-hold.service` runs ([the hold](#the-hold)); `release` ends it       |
-| `update-policy status`     | the role, the window, a pending restart and what the last ticks saw                     |
-| `update-policy exposure`   | the daily exposure check (below): prints only what needs action; exit 0 none, 1 any     |
-| `update-policy test-alert` | one test alert (`test`) through the alert channel; says which one took it; exit 0 sent  |
-| `update-policy logins`     | follows sshd's journal and alerts a spike of failed logins (`update-policy-logins`)     |
+| Command                    | What                                                                                            |
+| -------------------------- | ----------------------------------------------------------------------------------------------- |
+| `update-policy tick`       | one tick of the restart policy; `update-policy.timer` runs it every 5 minutes, as root          |
+| `update-policy idle`       | looks only: `idle`, or one `busy:` line per reason; exit 0 idle, 75 busy (`--json` too)         |
+| `update-policy baseline`   | the daily check: prints only drift and alerts with it; exit 0 none, 1 drift                     |
+| `update-policy booted`     | after a boot (`update-policy-boot.service`): says once that the kit's restart came back         |
+| `update-policy hold`       | what `update-policy-hold.service` runs ([the hold](#the-hold)); `release` ends it               |
+| `update-policy status`     | the role, the window, a pending restart and what the last ticks saw                             |
+| `update-policy exposure`   | the daily exposure check (below): prints only what needs action; exit 0 none, 1 any             |
+| `update-policy test-alert` | one test alert (`test`) through the alert channel; says which one took it; exit 0 sent          |
+| `update-policy logins`     | follows sshd's journal and alerts a spike of failed logins (`update-policy-logins`)             |
+| `update-policy tmp-aside`  | early in a boot only: the old `/tmp` goes aside in one step ([below](#the-temp-folder-at-boot)) |
+| `update-policy tmp-trash`  | after the boot: deletes what `tmp-aside` moved, at idle priority                                |
 
 Run them as root: they read every user's cgroups, containers and sockets. Everything they say goes to stdout,
 which is the journal under the units (`journalctl -u update-policy`).
@@ -451,6 +453,30 @@ runs as root, so the alert command can read a root-only file. It needs no secret
   first format is taken over: its per-CVE EPSS file is removed and its waiting days are kept;
 - a feed format change: see "A feed that changed": the old copy stays and the line names the feed.
 
+## The temp folder at boot
+
+Ubuntu empties `/tmp` at every boot (`D /tmp` in `/usr/lib/tmpfiles.d/tmp.conf`): `systemd-tmpfiles-setup.service`
+deletes it file by file, and the boot waits for it, with no network, no ssh and no CI runner until it is done. A
+`/tmp` of two million entries on a hard disk took an hour. So a restart this kit makes would take the machine away
+for as long as its `/tmp` is big.
+
+`update-policy-tmp-aside.service` runs early in the boot, after the local filesystems and before
+`systemd-tmpfiles-setup.service`. It renames the old `/tmp` in one step to
+`/var/lib/update-policy/tmp-trash/<time>-<boot id>` (same filesystem) and makes a new `/tmp` with the old one's
+mode and owner; tmpfiles then finds it empty. `update-policy-tmp-trash.service` deletes the trash after the boot
+(`Type=exec`, so the boot never waits for it), at idle CPU and disk priority, without following a link a user left
+in it. `/tmp` is still empty after each boot, as before.
+
+`tmp-aside` takes `/tmp` only while nothing of this boot can use it: it refuses (exit 2) once
+`systemd-tmpfiles-setup` ran in this boot, so running it by hand on a live machine does nothing. It leaves `/tmp` in
+place, and tmpfiles empties it as before, when `/tmp` is a mount point (a tmpfs) or holds one, is a link, is empty,
+or the rename fails (the trash folder on another filesystem): it never makes a boot slower. Proof without a
+restart: `systemctl show -p Before update-policy-tmp-aside.service` names `systemd-tmpfiles-setup.service`, and
+`update-policy tmp-aside` on the running machine says `refused`.
+
+Keeping `/tmp` small in the first place is the job of whatever writes to it and of
+[fork-cleaner](../cleaner/README.md) (`tmp` and `agent-scratch`); this only keeps a big one from holding the boot.
+
 ## Install
 
 As root, from a commit on the fork's protected `ci-release` branch (the shared
@@ -467,10 +493,11 @@ update-policy status && update-policy idle; update-policy test-alert; update-pol
 
 1. it writes the system units `update-policy.service` and `.timer` (every 5 minutes),
    `update-policy-baseline.service` and `.timer` (daily), `update-policy-exposure.service` and `.timer` (daily),
-   `update-policy-boot.service` (once after each boot), `update-policy-logins.service` (all the time) and
-   `update-policy-hold.service` (started by the tick only)
+   `update-policy-boot.service` (once after each boot), `update-policy-logins.service` (all the time),
+   `update-policy-hold.service` (started by the tick only) and `update-policy-tmp-aside.service` and
+   `update-policy-tmp-trash.service` ([the temp folder at boot](#the-temp-folder-at-boot))
    to `/etc/systemd/system/`, runs `systemctl daemon-reload`, enables and starts the three timers, enables the boot
-   unit and the follower and restarts the follower, so it runs the release just installed. If that fails, it stops
+   units and the follower and restarts the follower, so it runs the release just installed. If that fails, it stops
    there: unattended-upgrades' own restarts still apply;
 2. only then it writes `/etc/needrestart/conf.d/zz-update-policy.conf` ([needrestart](#needrestart)) and
    `/etc/apt/apt.conf.d/zz-update-policy`: `Unattended-Upgrade::Automatic-Reboot "false";`.
@@ -551,6 +578,9 @@ the one before back when that fails):
 - **Clock and time zone:** the window is computed in `timeZone` on every tick, so a daylight saving change or a
   machine clock in UTC moves nothing. A start time the clock skips moves later by the gap; one it passes twice is
   the first.
+- **Boot, stops half-way:** a boot that stops after `tmp-aside` renamed `/tmp` but before it made the new one gets
+  `/tmp` from tmpfiles (`D /tmp`); the trash keeps what was moved, and the next `tmp-trash` deletes it. A
+  `tmp-trash` stopped half-way (shutdown) goes on after the next boot.
 
 ## Tests
 

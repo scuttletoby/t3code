@@ -1,0 +1,18 @@
+# update-policy kit: written by update-policy-install. Do not edit: run the installer again.
+[Unit]
+Description=update-policy: delete the old /tmp that tmp-aside moved at boot, at idle priority (fork-kit/update-policy)
+ConditionPathExists=/usr/local/libexec/update-policy/current/bin/update-policy
+ConditionDirectoryNotEmpty=/var/lib/update-policy/tmp-trash
+After=multi-user.target
+
+[Service]
+# exec, not oneshot: the boot counts as finished while the delete still runs
+Type=exec
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/update-policy/current/bin/update-policy tmp-trash
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
