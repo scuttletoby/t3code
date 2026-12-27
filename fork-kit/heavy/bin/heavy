@@ -1772,7 +1772,11 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             break
         if deadline is not None and time.monotonic() >= deadline:
             break
-        if may_restart and got is None and queue.requested(ticket):
+        why = None
+        if may_restart and got is None:
+            # #2850: also when the machine's memory is tight and this is the newest restartable job (mode real)
+            why = '--first' if queue.requested(ticket) else 'tight memory' if queue.gives_way(ticket) else None
+        if why:
             # Only the owner acts, after checking for a natural exit. A real stop always cancels a restart.
             queue.ending(ticket)
             try:
@@ -1781,7 +1785,7 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
                 continue
             got, restarting = signal.SIGTERM, True
             deadline = time.monotonic() + grace
-            say(f'{unit} giving way to --first (grace {grace:g}s)')
+            say(f'{unit} giving way to {why} (grace {grace:g}s)')
         wanted = watch + forward + [signal.SIGCHLD]
         if sampler is not None:         # a queued job: look at its memory every few seconds for its peak
             wait = sampler.interval if deadline is None else min(sampler.interval, deadline - time.monotonic())
