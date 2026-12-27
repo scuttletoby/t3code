@@ -213,26 +213,29 @@ use `lockedfree off` to restore the default.
 
 ## Runs again, stops half-way, meets old or empty state
 
-- **Runs again:** a second reporter in the same session ends at once, and one without a desktop (ssh, a service) too. A new connection takes the record over; an older
-  one that still hangs can neither write nor mark it ended. `setup.ps1` builds first and swaps after, so a failed
-  build changes nothing. It stops every running copy, also
-  one started by hand or by the old shortcut, and fails unless exactly one runs at its end, the task's. A copy started by
+- **Runs again:** a second reporter in the same session ends at once, and one without a desktop (ssh, a service) too.
+  A new connection takes the record over; an older one that still hangs can neither write nor mark it ended.
+  `setup.ps1` builds first and swaps after, so a failed build changes nothing. It stops every running copy, also one
+  started by hand or by the old shortcut, and fails unless exactly one runs at its end, the task's. A copy started by
   hand later ends at once; one that was there first keeps the place until it ends, then the task's comes.
-- **Stops half-way:** a setup that ends before it registers the task has changed nothing. After that the task starts what
-  is installed within a minute, the old version or the new one; if it ended just between the two, run setup again. When
-  the old shortcut and the task are both there, the second to start ends at once. A record is replaced whole. A reporter that is killed, or loses the network, leaves a record that is
-  `unknown` after 60 s. A `pc-agents give-way` that is killed: the 2-minute walls check sets the cap from the record's
-  age. Programs the reporter slowed before a crash get their priority back once the next one has seen 2 free minutes.
+- **Stops half-way:** a setup that ends before it registers the task has changed nothing. After that the task starts
+  what is installed within a minute, the old version or the new one; if it ended just between the two, run setup
+  again. When the old shortcut and the task are both there, the second to start ends at once. A record is replaced
+  whole. A reporter that is killed, or loses the network, leaves a record that is `unknown` after 60 s. A `pc-agents
+  give-way` that is killed: the 2-minute walls check sets the cap from the record's age. Programs the reporter slowed
+  before a crash get their priority back once the next one has seen 2 free minutes.
 - **Old or empty state:** no record, an empty or broken one, one from before the last boot or of a later version:
   `unknown`. After a restart of the receiver's machine its wall clock tells how long ago the last use was, so a jump
-  there can end the 2 minutes early or start them again, no more. Existing configs keep the lock exception off. Older reporters omit `why`. Missing or unfamiliar rule
-  names leave the state unchanged. Older receivers ignore the extra field. Update the shared reader on both
-  the receiver and the filler to see the rule in status. A delayed line from a stalled link counts as `unknown`.
-- **Turned off:** without `inUse` the filler asks nothing. Without `giveWay` the next walls check gives T3 its own
-  CPU share back.
+  there can end the 2 minutes early or start them again, no more. Existing configs keep the lock exception off. Older
+  reporters omit `why`. Missing or unfamiliar rule names leave the state unchanged. Older receivers ignore the extra
+  field. Update the shared reader on both the receiver and the filler to see the rule in status. A delayed line from a
+  stalled link counts as `unknown`.
+- **Turned off:** without `inUse` the filler asks nothing. Without `giveWay` the next walls check gives T3 its own CPU
+  share back.
 
 ## Tests
 
 `python3 -I -B fork-kit/pc-in-use/tests/state.test.py`: the record and the command, with a faked reporter.
 `python3 -I -B fork-kit/pc-in-use/tests/reporter.test.py`: the reporter's rules and log, compiled as C# 5 with `pwsh`
-(skipped without it), and `setup.ps1` against a made-up Windows. The calls into Windows are not tested here. The readers' tests are in their own kits.
+(skipped without it), and `setup.ps1` against a made-up Windows. The calls into Windows are not tested here. The
+readers' tests are in their own kits.
