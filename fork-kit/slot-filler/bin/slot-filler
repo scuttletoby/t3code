@@ -9088,6 +9088,7 @@ START_PICKS = ('account', 'provider', 'model', 'effort')
 # ... but a start records what the item asked for of these in `itemAsked`, so a retry is compared with that.
 ITEM_ASKED, ITEM_ASKED_FIELDS = 'itemAsked', ('provider', 'model', 'effort')
 ADD_BACKLOG_FIELDS = ('repeat', 'expires', 'pick')
+ADD_QUEUE_FIELDS = ('head',)     # read again at pick time, which a backlog item is not
 ISOLATIONS = ('shared', 'worktree')
 
 
@@ -9095,7 +9096,7 @@ def add_problem(f, it, backlog):
     """None when a checked item may go into the queue (or the backlog) now, else why not: what the timer would only
     find out later, at a start or never (an id that is taken, a kind that no allowed machine takes)."""
     iid, name = it['id'], it['id'] + '.json'
-    known = ADD_FIELDS + (ADD_BACKLOG_FIELDS if backlog else ())
+    known = ADD_FIELDS + (ADD_BACKLOG_FIELDS if backlog else ADD_QUEUE_FIELDS)
     odd = sorted(k for k in it if k not in known)
     if odd:
         return (f'unknown field{"s" if len(odd) > 1 else ""} {", ".join(odd)[:200]} (an item has '
@@ -9228,7 +9229,7 @@ def same_started(path, it):
     if not isinstance(rec, dict):
         return False
     gone = object()
-    if any(rec.get(k, gone) != it.get(k, gone) for k in ADD_FIELDS + ADD_BACKLOG_FIELDS
+    if any(rec.get(k, gone) != it.get(k, gone) for k in ADD_FIELDS + ADD_BACKLOG_FIELDS + ADD_QUEUE_FIELDS
            if k not in START_PICKS and (k != 'parentThreadId' or k in it)):
         return False
     asked = rec.get(ITEM_ASKED)
