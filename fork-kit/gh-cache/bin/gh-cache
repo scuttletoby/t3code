@@ -1155,11 +1155,44 @@ def records(stream, since, spans, traces=False, journal=False):
             continue
         try:
             row = json.loads(line)
+            unit = None
             if journal:
                 unit = row.get('_SYSTEMD_USER_UNIT') or row.get('_SYSTEMD_UNIT')
                 row = json.loads(row['MESSAGE'])
-                if unit and row.get('u') in ('fleet', 'schedule-kick'):
-                    row['u'] += '/' + unit
+            if not isinstance(row, dict):
+                continue
+            if row.get('k') == 'rest-304-summary':
+                t = row.get('t')
+                if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not since <= t <= time.time():
+                    continue
+                entries = row.get('entries')
+                if not isinstance(entries, list):
+                    continue
+                base_u = row.get('u')
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    n = entry.get('count')
+                    if type(n) is not int or not 1 <= n <= 1000000:
+                        continue
+                    who = entry.get('u') or base_u or '?'
+                    if journal and unit and who in ('fleet', 'schedule-kick'):
+                        who = who + '/' + unit
+                    out = {
+                        't': t,
+                        'k': 'rest',
+                        'u': who,
+                        'route': entry.get('route', '?'),
+                        'status': 304,
+                        'count': n,
+                    }
+                    for field in ('resource', 'reset', 'login'):
+                        if field in entry:
+                            out[field] = entry[field]
+                    yield out
+                continue
+            if journal and unit and row.get('u') in ('fleet', 'schedule-kick'):
+                row['u'] += '/' + unit
             if traces:
                 a = row['attributes']
                 stamp = int(row['endTimeUnixNano']) / 1e9
@@ -1258,12 +1291,16 @@ def show_callers(root, args):
             who = row.get('u') or '?'
             if not isinstance(who, str) or not who.isprintable():
                 continue
+            raw_count = row.get('count', 1)
+            count = raw_count if type(raw_count) is int and 1 <= raw_count <= 1000000 else 1
             if args.jsonl:
                 fields = {
                     k: row[k]
                     for k in ['t', 'u', 'k', 'r', 'route', 'status', 'login', 'resource', *QUOTA_HEADERS]
                     if k in row
                 }
+                if (status == 304 or row.get('r') == '304') and count > 1:
+                    fields['count'] = count
                 print(json.dumps(dict(fields, machine=machine, route=route)))
                 continue
             key = (
@@ -1278,7 +1315,7 @@ def show_callers(root, args):
             if row.get('r') == 'paused':
                 c[4] += 1
             elif status == 304 or row.get('r') == '304':
-                c[1] += 1
+                c[1] += count
             elif route == 'rate_limit':
                 c[3] += 1
             elif (isinstance(status, int) and 200 <= status < 300) or row.get('r') == 'miss':

@@ -2157,22 +2157,120 @@ class GitHubETags(unittest.TestCase):
 
     def test_journal_counts_each_reply_without_urls_or_credentials_and_can_be_offline(self):
         self.api.answers[self.url] = ('W/"private"', {'workflow_runs': []})
-        gh, tally = self.a_dispatcher()
+        clock = [float(T0)]
+        summary = ff.Summary304(now=lambda: clock[0])
+        tally = ff.Tally(T0)
+        gh = ff.GitHub(
+            'tok',
+            REPO,
+            cache=ff.ETagCache(os.path.join(self.dir, 'github-cache')),
+            tally=tally,
+            summary_304=summary,
+            now=lambda: clock[0],
+        )
         with (
             unittest.mock.patch.dict(os.environ, JOURNAL_STREAM='service'),
             unittest.mock.patch.object(ff.socket, 'socket') as sock,
         ):
             send = sock.return_value.__enter__.return_value.sendto
-            for _ in range(2):
-                gh.call('actions/runs?status=queued')
+            gh.call('actions/runs?status=queued')
+            gh.call('actions/runs?status=queued')
+            gh.call('actions/runs?status=queued')
+            # Charged 200 logged immediately; cached 304s buffered until 5 min elapse or flush
             rows = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list]
-            self.assertEqual([r['status'] for r in rows], [200, 304])
+            self.assertEqual([r['status'] for r in rows], [200])
             self.assertEqual(rows[0]['remaining'], 4200)
             self.assertEqual(set(rows[0]), {'t', 'k', 'u', 'route', 'status', 'remaining'})
             self.assertEqual(rows[0]['route'], 'actions/runs')
+            # Still inside the 5-min window: flush(force=False) emits nothing
+            clock[0] += ff.SUMMARY_304_EVERY - 1
+            self.assertFalse(summary.flush(force=False))
+            self.assertEqual(len(send.call_args_list), 1)
+            # At 5 min: one summary line with count per caller and per route
+            clock[0] += 1
+            self.assertTrue(summary.flush(force=False))
+            rows = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1]['k'], 'rest-304-summary')
+            self.assertEqual(rows[1]['status'], 304)
+            self.assertEqual(rows[1]['total'], 2)
+            self.assertEqual(rows[1]['callers'], {'fleet': 2})
+            self.assertEqual(rows[1]['entries'], [{'u': 'fleet', 'route': 'actions/runs', 'count': 2}])
+            # Second flush with no new 304s emits nothing
+            self.assertFalse(summary.flush(force=True))
+            self.assertEqual(len(send.call_args_list), 2)
+            # An error keeps its own line immediately
+            with unittest.mock.patch.object(
+                ff.urllib.request,
+                'urlopen',
+                side_effect=urllib.error.HTTPError(self.url, 502, 'bad', {}, None),
+            ):
+                with self.assertRaises(urllib.error.HTTPError):
+                    gh.call('actions/runs?status=queued')
+            rows = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list]
+            self.assertEqual(rows[-1]['k'], 'rest')
+            self.assertEqual(rows[-1]['status'], 502)
+            # Offline journal cannot block cached 304 calls or forced flush
             send.side_effect = OSError('offline')
             self.assertEqual(gh.call('actions/runs?status=queued'), {'workflow_runs': []})
-            self.assertEqual((tally.counted, tally.free), (1, 2))
+            summary.flush(force=True)
+            self.assertEqual((tally.counted, tally.free), (2, 3))
+
+    def test_summary_304_groups_multiple_callers_and_flushes_on_stop(self):
+        clock = [float(T0)]
+        summary = ff.Summary304(now=lambda: clock[0])
+        with (
+            unittest.mock.patch.dict(os.environ, JOURNAL_STREAM='service'),
+            unittest.mock.patch.object(ff.socket, 'socket') as sock,
+        ):
+            send = sock.return_value.__enter__.return_value.sendto
+            hdr = {'x-ratelimit-resource': 'core', 'x-ratelimit-reset': '1700003600'}
+            summary.record('vm', 'actions/runs', hdr)
+            summary.record('vm', 'actions/runs', hdr)
+            summary.record('mac', 'actions/jobs', hdr)
+            self.assertEqual(send.call_count, 0)
+            # Clock rollback flushes pending summary instead of hanging forever
+            clock[0] -= 5
+            self.assertTrue(summary.flush(force=False))
+            self.assertEqual(send.call_count, 1)
+            row = json.loads(send.call_args.args[0].split(b': ', 1)[1])
+            self.assertEqual(row['total'], 3)
+            self.assertEqual(row['callers'], {'mac': 1, 'vm': 2})
+            self.assertEqual(
+                row['entries'],
+                [
+                    {'u': 'mac', 'route': 'actions/jobs', 'resource': 'core', 'reset': 1700003600, 'count': 1},
+                    {'u': 'vm', 'route': 'actions/runs', 'resource': 'core', 'reset': 1700003600, 'count': 2},
+                ],
+            )
+
+    def test_cmd_dispatch_flushes_pending_304_summary_on_stop(self):
+        self.api.answers[self.url] = ('W/"p1"', {'workflow_runs': []})
+        cfg_path = os.path.join(self.dir, 'cfg.json')
+        tok_path = os.path.join(self.dir, 'tok')
+        lock_dir = os.path.join(self.dir, 'locks')
+        with open(cfg_path, 'w') as f:
+            json.dump(CFG, f)
+        with open(tok_path, 'w') as f:
+            f.write('tok\n')
+        os.chmod(tok_path, 0o600)
+        args = ff.argparse.Namespace(config=cfg_path, pool=[WAITING], token_file=tok_path, lock_dir=lock_dir, once=False)
+        # Seed cache so dispatch gets a cached 304, then stop on SIGTERM during sleep
+        cache = ff.ETagCache(os.path.join(lock_dir, 'github-cache'))
+        cache.put(self.url, 'W/"p1"', b'{"workflow_runs": []}')
+        with (
+            unittest.mock.patch.dict(os.environ, JOURNAL_STREAM='service'),
+            unittest.mock.patch.object(ff.socket, 'socket') as sock,
+            unittest.mock.patch.object(ff, 'dispatch_pass', side_effect=lambda cfg, gh, hosts, state: gh.call('actions/runs?status=queued')),
+        ):
+            send = sock.return_value.__enter__.return_value.sendto
+            with self.assertRaises(SystemExit):
+                ff.cmd_dispatch(CFG, args, sleep=lambda _: os.kill(os.getpid(), ff.signal.SIGTERM), now=lambda: float(T0))
+            rows = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['k'], 'rest-304-summary')
+            self.assertEqual(rows[0]['total'], 1)
+            self.assertEqual(rows[0]['callers'], {'fleet': 1})
 
     def test_an_unchanged_answer_is_free_for_every_pool_and_a_changed_one_is_read_in_full(self):
         """The vm pool's dispatcher reads the queued runs; the mac pool's (another process, the same cache) and a

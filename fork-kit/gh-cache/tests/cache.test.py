@@ -295,6 +295,53 @@ class Cache(unittest.TestCase):
         self.assertIn(b'offline', partial.stderr)
         self.assertIn(b'worker actions/jobs', partial.stdout)
 
+    def test_callers_reads_rest_304_summaries_with_identical_charged_counts(self):
+        now = time.time() - 5
+        before_path = os.path.join(self.tmp, 'before.jsonl')
+        after_path = os.path.join(self.tmp, 'after.jsonl')
+        charged_rows = [
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/runs', 'status': 200, 'resource': 'core', 'reset': 1700003600},
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/runs', 'status': 200, 'resource': 'core', 'reset': 1700003600},
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/jobs', 'status': 502, 'resource': 'core', 'reset': 1700003600},
+        ]
+        per_call_304 = [
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/runs', 'status': 304, 'resource': 'core', 'reset': 1700003600},
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/runs', 'status': 304, 'resource': 'core', 'reset': 1700003600},
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/runs', 'status': 304, 'resource': 'core', 'reset': 1700003600},
+            {'t': now, 'k': 'rest', 'u': 'fleet/disp.service', 'route': 'actions/jobs', 'status': 304, 'resource': 'core', 'reset': 1700003600},
+        ]
+        summary_304 = {
+            't': now,
+            'k': 'rest-304-summary',
+            'u': 'fleet/disp.service',
+            'status': 304,
+            'since': now - 300,
+            'total': 4,
+            'callers': {'fleet/disp.service': 4},
+            'entries': [
+                {'u': 'fleet/disp.service', 'route': 'actions/runs', 'resource': 'core', 'reset': 1700003600, 'count': 3},
+                {'u': 'fleet/disp.service', 'route': 'actions/jobs', 'resource': 'core', 'reset': 1700003600, 'count': 1},
+            ],
+        }
+        with open(before_path, 'w') as f:
+            for r in charged_rows + per_call_304:
+                f.write(json.dumps(r) + '\n')
+        with open(after_path, 'w') as f:
+            for r in charged_rows + [summary_304]:
+                f.write(json.dumps(r) + '\n')
+        base = [sys.executable, '-IB', WRAPPER, 'callers', '--no-journal', '--traces', os.path.join(self.tmp, 'no-traces')]
+        out_before = subprocess.check_output(base + ['--input', before_path], env=self.env, text=True)
+        out_after = subprocess.check_output(base + ['--input', after_path], env=self.env, text=True)
+        self.assertEqual(out_before, out_after)
+        self.assertIn('   2     3     0       0      0 local fleet/disp.service actions/runs core ? 1700003600', out_after)
+        self.assertIn('   0     1     1       0      0 local fleet/disp.service actions/jobs core ? 1700003600', out_after)
+        # Also verify --jsonl preserves count > 1 for --ssh aggregation
+        jsonl_out = subprocess.check_output(base + ['--input', after_path, '--jsonl'], env=self.env, text=True)
+        parsed = [json.loads(line) for line in jsonl_out.splitlines()]
+        runs_304 = [r for r in parsed if r.get('status') == 304 and r.get('route') == 'actions/runs']
+        self.assertEqual(len(runs_304), 1)
+        self.assertEqual(runs_304[0].get('count'), 3)
+
     def test_watchers_poll_no_faster_than_the_floor(self):
         cases = [(['run', 'watch', '5'], ['run', 'watch', '5', '--interval=60']),
                  (['run', 'watch', '5', '-i', '3', '--exit-status'], ['run', 'watch', '5', '--exit-status', '--interval=60']),
