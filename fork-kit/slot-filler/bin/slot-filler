@@ -1607,11 +1607,12 @@ def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH, psi=PSI_PATH, t
     with open(meminfo) as f:
         for line in f:
             k, _, rest = line.partition(':')
-            if k in ('MemAvailable', 'MemTotal', 'SwapFree', 'SwapTotal'):
+            if k in ('MemAvailable', 'MemFree', 'MemTotal', 'SwapFree', 'SwapTotal'):
                 vals[k] = int(rest.split()[0]) // 1024
     pressure, tier = heavy_level(heavy, timeout)
     r = {'availableMb': vals['MemAvailable'], 'totalMb': vals.get('MemTotal'), 'swapFreeMb': vals.get('SwapFree'),
          'swapTotalMb': vals.get('SwapTotal'), 'pressure': pressure, 'kitTier': tier}
+    r['fileCacheMb'] = max(0, r['availableMb'] - vals.get('MemFree', r['availableMb']))
     if r['pressure'] is None:
         r['pressure'] = psi_level(psi)
     return r
@@ -5099,6 +5100,44 @@ class Filler:
                 and sf < min(floor, st // 2)):
             return None, (f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free) and its '
                           'memory pressure is not known to be calm')
+        on_host, why = self.host_room(name, it)
+        if why:
+            return None, why
+        return left if on_host is None else min(left, on_host), None
+
+    def host_machine(self, name):
+        """The machine that reads the memory of the whole computer `name` runs in, or None (name itself, or not known):
+        the host's `memoryOf`, else the one of its machines whose T3 says it runs Windows
+        (its gate's tier, or its label)."""
+        mates = [n for n in self.host_mates(name) if n != name]
+        of = ((self.cfg.get('hosts') or {}).get(self.cfg['machines'][name].get('host')) or {}).get('memoryOf')
+        if of:
+            return of if of in mates else None
+        windows = [n for n in [name, *mates] if n not in self.offline and isinstance(self.reading(n), dict)
+                   and (self.reading(n).get('capacityTier') == WINDOWS_TIER
+                        or LABEL_OS + 'windows' in (self.reading(n).get('labels') or []))]
+        return windows[0] if windows and name not in windows else None
+
+    def host_room(self, name, it):
+        """(MB left on the computer around a WSL distro after the item's start there, None), (None, why it cannot start),
+        or (None, None): `name` is no such machine, or nobody says which one reads the whole computer. The distro's
+        starts use its file cache first, which Windows already counts as used, so only what goes beyond that cache
+        takes more from Windows. An older T3 there does not say its cache: 0."""
+        of = self.host_machine(name)
+        if of is None:
+            return None, None
+        r, cache = self.reading(of), whole_mb(self.reading(name).get('fileCacheMb')) or 0
+        if of in self.offline or not isinstance(r, dict):
+            return None, f'{name}: the free memory of its computer is not known ({of} gives no reading)'
+        why = self.stale_reading(of, r) if r.get('capacityTier') == WINDOWS_TIER else None
+        if why:
+            return None, f'{name}: {why}'
+        pend, own = self.pending_mb(name, it['kind']), sum(self.cost_mb(i, m) for m, i, _, _ in self.pending if m == of)
+        more, floor = max(0, pend - own + self.cost_mb(it, name) - cache), self.floor_mb(of)
+        left = int(r['availableMb']) - own - more - floor
+        if left < 0:
+            return None, (f'{name}: its computer is low on memory ({of}: {r["availableMb"]} MB available, {own} MB '
+                          f'pending, {more} MB more for {name} beyond its {cache} MB file cache, {floor} MB kept free)')
         return left, None
 
     def swap_counts(self, name, level=None):

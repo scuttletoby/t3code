@@ -199,6 +199,24 @@ const readFacts = (world: World) =>
     ),
   );
 
+it.effect("a Linux machine says how much of its available memory is file cache", () =>
+  Effect.gen(function* () {
+    const read = (meminfo: string) =>
+      readFactsAlone({}).pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              path === "/proc/meminfo" ? Effect.succeed(meminfo) : Effect.die(path),
+          }),
+        ),
+        Effect.map((facts) => facts.fileCacheMb),
+      );
+    const wsl = "MemTotal: 16252928 kB\nMemFree:  2097152 kB\nMemAvailable:  9879552 kB\n";
+    expect(yield* read(wsl)).toBe(7600);
+    expect(yield* read("MemTotal: 1 kB\n")).toBeUndefined();
+  }),
+);
+
 it.effect("on Windows hostResources is Node's available memory, and when it was read", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(1_800_000_000_000);
