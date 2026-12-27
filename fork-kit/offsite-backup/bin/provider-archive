@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -IB
+"""Isolated entry point for the private provider archive."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from offsitebackup.originals import main
+
+sys.exit(main())
