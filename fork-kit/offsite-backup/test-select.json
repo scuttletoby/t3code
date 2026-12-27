@@ -1,5 +1,8 @@
 {
-  "tests": ["fork-kit/offsite-backup/tests/offsite.test.py"],
+  "tests": [
+    "fork-kit/offsite-backup/tests/offsite.test.py",
+    "fork-kit/offsite-backup/tests/originals.test.py"
+  ],
   "inputs": [
     {
       "test": "fork-kit/offsite-backup/**",

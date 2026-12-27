@@ -113,3 +113,123 @@ delete the backup. Keep that token on one machine only, keep the cloud drive's o
 object lock where that matters.
 
 Tests: `python3 -I -B fork-kit/offsite-backup/tests/offsite.test.py` (fake restic, unshare and mount; no root).
+
+## Private provider originals
+
+Run `bin/provider-archive` from this kit as the data owner on a POSIX host. This opt-in
+export uses Python 3.11+ and SQLite. It reads registered roots locally. It never uses a
+provider login or the T3 CLI. There is no automatic install, transfer or expiry.
+
+Keep the configuration private, outside the checkout. For example, with invented aliases:
+
+```json
+{
+  "maxAgeSeconds": 90000,
+  "sources": [
+    {
+      "kind": "claude",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "a",
+      "root": "~/.claude/projects"
+    },
+    {
+      "kind": "codex",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "shared",
+      "root": "~/.codex"
+    },
+    {
+      "kind": "neon",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "b",
+      "root": "/data/profile/antigravity-acp"
+    },
+    {
+      "kind": "history",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "catalog",
+      "root": "~/.local/share/agent-history"
+    },
+    {
+      "kind": "t3",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "app",
+      "root": "~/.t3/userdata",
+      "accounts": { "claudeAgent": "a", "codex": "shared", "codex_2": "shared", "antigravity": "b" }
+    },
+    { "kind": "claude", "origin": "offline", "owner": "primary", "account": "old" }
+  ]
+}
+```
+
+- Use trusted real directories, one per storage root. Register the target of shared
+  links once and map each provider instance to its storage account. Bindings retain
+  the distinct instance IDs. Keep the original machine and account aliases from
+  agent-history. Its optional `sessions` inventory is independent evidence, never a
+  substitute for the originals. Omit a root to declare unavailable coverage.
+- Claude includes project session JSONL, subagents, titles and supported tool results.
+  Codex includes dated rollouts and flat archived rollouts. A move changes the restore
+  path and retains a single identity. Neon reads only UUID conversation databases
+  and digest-named media in `media_cas`. A stable database and WAL pair is recovered
+  in a private temporary directory and exported through SQLite backup. A changed
+  pair, unexpected schema or unknown media layout leaves coverage incomplete.
+- T3 reads version 2 user `message.updated` payloads from `orchestration_events`
+  with event IDs and sequence numbers, checks the latest prompt against projections
+  and retains run, thread, instance and native references. Projection-only prompts
+  are saved with an ordering gap. Attachment references travel with prompts. Back up
+  external T3 attachments with the app data. Use a consistent read-only source
+  snapshot when available to avoid long readers on the live WAL.
+
+```sh
+tool=bin/provider-archive
+store="$HOME/.local/share/agent-history/originals"
+config="$HOME/.config/provider-archive.json"
+"$tool" init "$store"
+"$tool" capture "$store" "$config"
+"$tool" check "$store" "$config"
+```
+
+Initialize once in a trusted parent. An interrupted init leaves a directory that
+must be inspected and moved aside before another init. Capture refuses a missing
+store, wrong key, old schema or insufficient free space (default 8 GiB reserve,
+configurable with `reserveBytes`). It commits compressed blocks, revision records
+and the keyed inventory seal together. A failed transaction rolls back. Retry
+rereads sources including unchanged names and sizes. Missing and shorter files
+never discard prior bytes. A partial scan preserves readable originals and reports
+gaps. Run capture after source changes and on a catch-up schedule. Run check separately
+from the collector and monitor both exit codes as well as a missed schedule.
+Both perform full reads. Budget for source growth, old revisions, scratch space and
+a separate restore. Files created and erased between observations cannot be proven.
+
+Only coverage counts go to stdout on a scan. Exit 1 means incomplete (including
+unavailable, skipped, pending, stale or unresolved data), 2 means failure. Unbound
+native sessions can be standalone CLI use. Review those counts separately. Send
+only integers to a coverage ledger. Never export the database, digests or identifiers
+to telemetry. The archive is private plaintext, including any sensitive text already
+inside conversations. Use an encrypted local volume and the encrypted off-site
+repository. Keep profile exclusions intact, including all provider credential stores.
+
+Back up the **whole export directory** in a snapshot mount covered by `paths`.
+Require `originals.sqlite` and the 32-byte `inventory.key` in `mustExist` after
+the first capture. Keep any SQLite journal alongside the database. Retain every
+snapshot. Restore the directory from restic into a new private location, as its owner.
+If a snapshot caught a write, allow SQLite to recover its journal on that private
+copy before verification. Compare revision counts with the capture receipt for
+that snapshot. A self-consistent older copy alone cannot prove freshness.
+
+```sh
+"$tool" verify "$restored_store"
+"$tool" restore "$restored_store" "$new_private_directory"
+python3 -IB tests/originals.test.py
+```
+
+Verify checks every revision and block. Restore also writes each revision as a
+numbered file with a JSON manifest giving its scope, kind, ID and original relative
+path. It never writes through a path supplied by a transcript. Discard incomplete
+restore output and retry into a fresh directory. Stop the new jobs to roll back,
+retaining the export, key and encrypted copies.

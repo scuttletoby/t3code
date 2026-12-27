@@ -1,0 +1,280 @@
+"""Private, append-only provider export. Only integer coverage totals may leave this process."""
+
+import argparse
+import hmac
+import io
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import time
+import zlib
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from . import sources
+
+
+def encode(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid archive")
+
+
+def initialize(folder):
+    # Explicit initialization. Losing a mount or key must never start another history.
+    folder.mkdir(mode=0o700)
+    key = os.urandom(32)
+    (folder / "inventory.key").write_bytes(key)
+    with closing(sqlite3.connect(folder / "originals.sqlite")) as db, db:
+        db.executescript("""
+            CREATE TABLE blocks(id BLOB PRIMARY KEY, data BLOB NOT NULL);
+            CREATE TABLE revisions(n INTEGER PRIMARY KEY, record BLOB NOT NULL);
+            CREATE TABLE head(version INTEGER PRIMARY KEY, captured INTEGER, seal BLOB);
+        """)
+        db.execute(
+            "INSERT INTO head VALUES(1,0,?)", (hmac.digest(key, b"0", "sha256"),)
+        )
+
+
+class Inventory:
+    def __init__(self, db, key, write, counts):
+        self.db, self.key, self.write, self.counts = db, key, write, counts
+        self.chain = hmac.new(key, digestmod="sha256")
+        self.latest = {}
+        self.observed = {}
+        self.longest = {}
+        self.native = set()
+        self.bound = set()
+        self.expected = set()
+        self.registered = set()
+
+    def digest(self, data):
+        return hmac.digest(self.key, data, "sha256").hex()
+
+    def index(self, record):
+        item = json.loads(record)
+        name = tuple(item["identity"])
+        self.chain.update(len(record).to_bytes(8, "big") + record)
+        self.longest[name] = max(self.longest.get(name, 0), item["length"])
+        self.latest[name] = item
+        self.counts["revisions"] += 1
+
+    def inspect(self):
+        require(self.db.execute("PRAGMA quick_check").fetchall() == [("ok",)])
+        [(version, self.captured, seal)] = self.db.execute("SELECT * FROM head")
+        require(version == 1)
+        for (record,) in self.db.execute("SELECT record FROM revisions ORDER BY n"):
+            self.index(record)
+        require(hmac.compare_digest(self.seal(self.captured), seal))
+        require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
+        registry = self.latest.get(("registry", "", "", "", "sources", ""))
+        if registry:
+            buf = io.BytesIO()
+            self.read(registry, buf)
+            self.registered = {tuple(record) for record in json.loads(buf.getvalue())}
+
+    def seal(self, stamp):
+        chain = self.chain.copy()
+        chain.update(str(stamp).encode())
+        return chain.digest()
+
+    def read(self, item, target=None):
+        digest = hmac.new(self.key, digestmod="sha256")
+        length = 0
+        for block in item["blocks"]:
+            [(packed,)] = self.db.execute(
+                "SELECT data FROM blocks WHERE id=?", (bytes.fromhex(block),)
+            )
+            data = zlib.decompress(packed)
+            require(self.digest(data) == block)
+            digest.update(data)
+            length += len(data)
+            if target is not None:
+                target.write(data)
+        require(length == item["length"] and digest.hexdigest() == item["digest"])
+
+    def verify(self, output=None):
+        # Re-read even historical bytes from the destination, independently of source discovery.
+        if output:
+            output.mkdir(mode=0o700)
+        for n, raw in self.db.execute("SELECT n,record FROM revisions ORDER BY n"):
+            item = json.loads(raw)
+            if output:
+                # A manifest can never supply an output path.
+                with (output / str(n)).open("xb") as target:
+                    self.read(item, target)
+                (output / f"{n}.json").write_bytes(raw)
+            else:
+                self.read(item)
+            self.counts["verifiedRevisions"] += 1
+
+    def add(self, identity, path, stream):
+        digest = hmac.new(self.key, digestmod="sha256")
+        blocks = []
+        length = 0
+        while data := stream.read(256 * 1024):
+            block = self.digest(data)
+            if (
+                self.write
+                and not self.db.execute(
+                    "SELECT 1 FROM blocks WHERE id=?", (bytes.fromhex(block),)
+                ).fetchone()
+            ):
+                self.db.execute(
+                    "INSERT INTO blocks VALUES(?,?)",
+                    (bytes.fromhex(block), zlib.compress(data, 1)),
+                )
+            digest.update(data)
+            blocks.append(block)
+            length += len(data)
+        item = {
+            "identity": list(identity),
+            "path": path,
+            "length": length,
+            "digest": digest.hexdigest(),
+            "blocks": blocks,
+        }
+        if identity in self.observed:
+            if self.observed[identity]["digest"] != item["digest"]:
+                self.counts["conflicts"] += 1
+                # Preserve both copies, even during an interrupted archive move.
+                identity = (*identity, path)
+                item["identity"] = list(identity)
+            else:
+                self.counts["duplicates"] += 1
+                return
+        self.observed[identity] = item
+        if identity[0] != "registry":
+            self.counts["sourceBytes"] += length
+        old = self.latest.get(identity)
+        if identity[4] in ("session", "sidecar", "media") and length < self.longest.get(
+            identity, 0
+        ):
+            self.counts["shortened"] += 1
+        if old != item:
+            if old and old["digest"] == item["digest"]:
+                self.counts["moves"] += 1
+            elif old and old["length"] == length:
+                self.counts["replacements"] += 1
+            if self.write:
+                record = encode(item)
+                self.db.execute("INSERT INTO revisions(record) VALUES(?)", (record,))
+                self.index(record)
+            else:
+                self.counts["pending"] += 1
+
+    def row(self, identity, data):
+        self.add(identity, "", io.BytesIO(encode(data)))
+
+    def reconcile(self):
+        self.counts.update(
+            sourceItems=sum(k[0] != "registry" for k in self.observed),
+            destinationItems=sum(k[0] != "registry" for k in self.latest),
+            missing=len(self.latest.keys() - self.observed.keys()),
+            nativeSessions=len(self.native),
+            unbound=len(self.native - self.bound),
+            missingNative=len(self.bound - self.native),
+            missingHistory=len(self.expected - self.native),
+        )
+        # Include the ordered chunk references, scope, lengths and restore paths.
+        for name, item in self.observed.items():
+            if self.latest.get(name) != item and self.write:
+                raise ValueError("inventory mismatch")
+        if self.write and self.observed:
+            if self.counts["sourceItems"]:
+                self.captured = int(time.time())
+            self.db.execute(
+                "UPDATE head SET captured=?,seal=?",
+                (self.captured, self.seal(self.captured)),
+            )
+
+
+FAILURES = (
+    "missing",
+    "missingNative",
+    "missingHistory",
+    "shortened",
+    "conflicts",
+    "stale",
+    "pending",
+    "empty",
+    "unverified",
+    "skipped",
+    "runGaps",
+    "promptGaps",
+    "unresolved",
+    "unknownVersion",
+    "torn",
+)
+
+
+def run(action, folder, config=None, output=None):
+    counts = Counter()
+    if action == "init":
+        initialize(folder)
+        return counts
+    for path in (folder, folder / "inventory.key", folder / "originals.sqlite"):
+        s = path.lstat()
+        require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
+        require(
+            stat.S_ISDIR(s.st_mode)
+            if path == folder
+            else stat.S_ISREG(s.st_mode) and s.st_nlink == 1
+        )
+    key = (folder / "inventory.key").read_bytes()
+    require(len(key) == 32)
+    write = action == "capture"
+    if write and shutil.disk_usage(folder).free < config.get("reserveBytes", 8 * 2**30):
+        raise OSError("space")
+    mode = "rw" if write else "ro"
+    uri = (folder / "originals.sqlite").absolute().as_uri() + "?mode=" + mode
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        archive = Inventory(db, key, write, counts)
+        archive.inspect()
+        if action in ("capture", "check"):
+            sources.scan(config, archive)
+            archive.reconcile()
+            if not 0 <= time.time() - archive.captured <= config["maxAgeSeconds"]:
+                counts["stale"] += 1
+        if not archive.captured:
+            counts["empty"] += 1
+        archive.verify(output)
+        if write and shutil.disk_usage(folder).free < config.get(
+            "reserveBytes", 8 * 2**30
+        ):
+            raise OSError("space")
+    return counts
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "action", choices=("init", "capture", "check", "verify", "restore")
+    )
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("argument", nargs="?", type=Path)
+    args = parser.parse_args()
+    try:
+        config = (
+            json.loads(args.argument.read_bytes())
+            if args.action in ("capture", "check")
+            else None
+        )
+        output = args.argument if args.action == "restore" else None
+        require(args.action != "restore" or output)
+        counts = run(args.action, args.folder, config, output)
+        print(json.dumps(dict(counts), sort_keys=True))
+        return int(any(counts[k] for k in FAILURES))
+    except Exception as exc:  # noqa: BLE001 - all input failures must be redacted
+        # Never pass SQLite errors, source paths, config, or malformed prompt fragments to the journal.
+        print(json.dumps({"failed": 1, "error": type(exc).__name__}))
+        return 2
