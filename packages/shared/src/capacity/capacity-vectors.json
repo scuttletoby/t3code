@@ -2406,8 +2406,8 @@
       "patch": {
         "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
         "pieces": [{ "kind": "job-test", "demandMb": 768 }],
-        "psi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 },
-        "capPsi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 }
+        "psi": { "someAvg10Pct": 5, "fullAvg10Pct": 3 },
+        "capPsi": { "someAvg10Pct": 5, "fullAvg10Pct": 3 }
       },
       "ask": { "kind": "job-test", "declaredMb": 4608 },
       "previous": { "level": "elevated", "calmSinceMs": 1000000 },
@@ -2415,16 +2415,33 @@
       "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
     },
     {
-      "name": "#2850: a recovering job must wait for an independent read",
-      "why": "A burst of calm samples less than 25 seconds apart counts as one.",
+      "name": "#2850: mild machine stalls on a quiet slice allow a job that fits",
+      "why": "Full exceeds 2%, but all machine stalls together remain below 5%. Two running jobs leave ample budget and cores.",
       "facts": "host-12gb-idle",
       "patch": {
-        "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+        "psi": { "someAvg10Pct": 2.72, "fullAvg10Pct": 2.51 },
+        "boxPsi": { "someAvg10Pct": 0.17, "fullAvg10Pct": 0.17 },
+        "pieces": [
+          { "kind": "job-test", "demandMb": 768 },
+          { "kind": "job-test", "demandMb": 768 }
+        ]
+      },
+      "ask": { "kind": "job-build", "declaredMb": 4608 },
+      "previous": { "level": "elevated", "calmSinceMs": null },
+      "nowMs": 1025000,
+      "expect": { "level": "elevated", "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "#2850: low machine pressure cannot hide a busy slice",
+      "why": "The slice is at the full calm threshold. The budget alone cannot open a place.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "boxPsi": { "someAvg10Pct": 1.5, "fullAvg10Pct": 1 },
         "pieces": [{ "kind": "job-test", "demandMb": 768 }]
       },
-      "ask": { "kind": "job-test", "declaredMb": 4608 },
-      "previous": { "level": "elevated", "calmSinceMs": 1000000 },
-      "nowMs": 1024999,
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "elevated", "calmSinceMs": null },
+      "nowMs": 1025000,
       "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
     },
     {

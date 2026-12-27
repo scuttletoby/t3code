@@ -512,12 +512,14 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
 
     def fail():
         if pressure['level'] != 'ok':
-            # During a quiet recovery jobs above the floor still pay their full cost.
-            since = pressure['calmSinceMs']
+            # Small machine-wide stalls can keep elevated set for minutes on a quiet job slice.
+            # Check raw PSI (full is a subset of some), then require normal CPU and budget room.
+            calm, psi = rule['pressure']['calm'], r['psi']
             if not (spec['group'] == 'job' and group_live >= rule['floors']['job'] > 0
-                    and is_num(since) and is_num(now_ms)
-                    and now_ms - since >= rule['pressure']['elevatedConfirmSeconds'] * 1000
-                    and _quiet_psi(rule, r['psi']) and _quiet_psi(rule, r['boxPsi'])):
+                    and r['osLevel'] in (None, 'ok') and r['swap'] != 'unreadable'
+                    and r['availableMb'] * 100 >= margin * calm['availableAtLeastMarginPercent']
+                    and isinstance(psi, dict) and psi['fullAvg10Pct'] <= psi['someAvg10Pct'] < calm['psiSomeAvg10Pct']
+                    and _quiet_psi(rule, r['boxPsi'])):
                 return 'elevated'
         if spec['group'] == 'job':
             job_cores = sum(p['cost']['centiCores'] for p in live if p['group'] == 'job')

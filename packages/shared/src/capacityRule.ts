@@ -549,18 +549,23 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const coreLimit = Math.floor((readings.centiCores * rule.jobCoresPercent) / 100);
   const fail = ((): CapacityReason | null => {
     if (pressure.level !== "ok") {
-      // During a quiet recovery jobs above the floor still pay their full cost.
-      const since = pressure.calmSinceMs;
-      const recovering =
+      // Small machine-wide stalls can keep elevated set for minutes on a quiet job slice.
+      // Check raw PSI (full is a subset of some), then require normal CPU and budget room.
+      const { psi } = readings;
+      const { calm } = rule.pressure;
+      const quietJob =
         spec.group === "job" &&
         rule.floors.job > 0 &&
         groupLive >= rule.floors.job &&
-        isFiniteNumber(since) &&
-        isFiniteNumber(input.nowMs) &&
-        input.nowMs - since >= rule.pressure.elevatedConfirmSeconds * 1000 &&
-        quietPsi(rule, readings.psi) &&
+        (readings.osLevel === null || readings.osLevel === "ok") &&
+        readings.swap !== "unreadable" &&
+        readings.availableMb * 100 >= marginMb * calm.availableAtLeastMarginPercent &&
+        psi !== null &&
+        psi !== "unreadable" &&
+        psi.fullAvg10Pct <= psi.someAvg10Pct &&
+        psi.someAvg10Pct < calm.psiSomeAvg10Pct &&
         quietPsi(rule, readings.boxPsi);
-      if (!recovering) return "elevated";
+      if (!quietJob) return "elevated";
     }
     if (spec.group === "job") {
       const jobCores = live.reduce(
