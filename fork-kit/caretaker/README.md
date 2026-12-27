@@ -315,7 +315,7 @@ fork-kit/caretaker/bin/caretaker-user-install --report mac \
 ```
 
 copies `caretaker` there, writes `~/.config/caretaker/report.json` (ssh command, globs), makes the key
-`~/.ssh/caretaker-report` and runs `caretaker report` every minute (Linux: systemd user timer; macOS: launchd;
+`~/.ssh/caretaker-report` and runs `caretaker report` every 3 minutes (Linux: systemd user timer; macOS: launchd;
 Windows: scheduled task, `pythonw`, no window). It is done only when the scheduler's own first run finished well
 (its exit status); otherwise it exits 2 and says why (key not pinned yet, a macOS privacy prompt for its python
 with that python's path, or the run's exit status). While the run goes on it prints a "still running" line
