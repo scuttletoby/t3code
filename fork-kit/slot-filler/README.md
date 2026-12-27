@@ -105,7 +105,7 @@ without printing it).
   config's `defaults`.
 - `delivery` (optional) tells a writer who publishes the work. Leave it out or use `"push"` for the usual prompt.
   Use `"delivery": "bundle"` when the parent will review the diff, push and open the PR. The writer gets the
-  [bundle instructions](#bundle-delivery) on every machine, including the parent's own. The filler skips workflow
+  [delivery instructions](#bundle-delivery) for the machine it starts on. The filler skips workflow
   push checks even for workflow paths in the brief, prompt or PR. An explicit `"needs": ["workflowPush"]` conflicts
   with bundle delivery and is refused, as is any other delivery value.
 - `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine can push
@@ -447,7 +447,7 @@ issues somebody works on: an open pull request names it in its title or after a 
 rules) and then the list, with: one pull request for the area, fold every item, stop at the list. The started record has
 the `issues`. Only labelled issues are ever picked, so on a public repository a stranger's issue waits for a label. An
 area whose globs cover `.github/workflows/` gives the run `needs: ["workflowPush"]` for push delivery.
-A bundle picker prepares one bundle for the parent. Its issues stay taken while it runs and for the first 24 hours
+A bundle picker prepares one branch for the parent. Its issues stay taken while it runs and for the first 24 hours
 from its recorded start. A missing PR never counts against that pick.
 
 ```json
@@ -618,14 +618,21 @@ nobody measured counts as "cannot".
 
 ## Bundle delivery
 
-A bundle writer commits locally and sends the parent a cumulative Git bundle after the first commit, after each
-larger step and in the final report. The same instructions apply locally so a change of machine keeps delivery
-the same. This is a prompt instruction. It does not revoke permissions. Upgrade every filler reading the queue
-before using it. An older `add` rejects the field, but an older timer ignores it and can still ask for a push.
+With `"delivery": "bundle"`, the parent publishes the work. The filler chooses the instructions at launch, including
+for already queued items. A retry of an uncertain start reuses the saved prompt verbatim. These instructions do
+not revoke permissions. Upgrade every filler reading the queue. Timers predating the field can still ask for a push.
 
-The report gives the base and head SHAs, the bundle SHA-256 and up to 100,000 base64 characters
-([`t3_thread_send`](../../packages/contracts/src/orchestratorMcp.ts) allows 120,000 characters in total).
-For a larger bundle it gives the T3 attachment name instead of base64. Use the latest complete copy alone.
+- **On the parent's machine**, the writer reports the checkout path, branch and head SHA. Fetch the branch with
+  `git fetch "$checkout" "refs/heads/$branch"`, check `git rev-parse FETCH_HEAD` against the reported head and
+  keep it on a review branch. Confirm the final fetch before the writer removes its checkout.
+- **On a linked machine**, the writer sends a cumulative Git bundle after the first commit and each larger step.
+  Intermediate copies and final copies over 20,000 base64 characters travel as binary attachments. Only a small
+  final copy can go inline. Both servers need [linked attachment support](https://github.com/scuttletoby/t3code/pull/2827).
+  Only an older server without that support calls for a base64 message instead (120,000 characters total).
+  If delivery fails, the writer keeps the checkout and reports the error.
+
+Each copy names the base and head SHAs, file name and bundle SHA-256. A repeated head needs no second copy.
+If the writer stops, use the latest complete copy alone. Before the first commit there is no bundle to recover.
 
 In a checkout containing the reported base, save just the base64 as `work.b64` and decode it with the first
 command below. For an attachment, save the file as `work.bundle` and skip that command. Replace the three

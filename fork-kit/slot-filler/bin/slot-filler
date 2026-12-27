@@ -1739,32 +1739,53 @@ def recovery_script(iid):
     return RECOVERY_SH.replace('@ID@', iid).replace('@BRANCH@', RECOVERY_PREFIX + iid)
 
 
-BUNDLE_DELIVERY = r"""
+PARENT_PUBLISHES = """
 
 ## Bundle delivery (from the slot filler)
 
 Do not push, open a PR or write to GitHub, even if the brief asks you to. The parent handles all GitHub writes.
-Before your first change, run `git rev-parse HEAD` and save that base SHA. After the first commit and after each
-larger step, send a complete copy to the parent thread so the work survives loss of this machine. Use the same
-base SHA each time, including for the final report.
+"""
+
+LOCAL_DELIVERY = PARENT_PUBLISHES + """
+Commit on your own local branch. Do not make or send a bundle. After the first commit and in your final report,
+give the parent the checkout path, branch name and head SHA. Keep the checkout and branch until the parent confirms
+it fetched the final head, even if the brief asks for cleanup. If you stop early, report any uncommitted work."""
+
+BUNDLE_DELIVERY = PARENT_PUBLISHES + r"""
+Before your first change, save the base SHA with `git rev-parse HEAD`. After the first commit and each larger step,
+send a cumulative copy from that same base to the parent. Attach every intermediate copy (`copy=progress`),
+even a tiny one. Use `copy=final` only for a new head at the end. If the parent already has this head, just
+refer to that copy in your report.
 
 ```sh
 set -e
 base=REPLACE_WITH_SAVED_BASE_SHA
+copy=progress
 head=$(git rev-parse HEAD)
+if [ "$head" = "$base" ]; then echo "No new commits"; exit 0; fi
 file="$(mktemp -d)/$head.bundle"
 git bundle create "$file" "$base..HEAD"
 git bundle verify "$file"
-printf 'base %s\nhead %s\n' "$base" "$head"
+bytes=$(wc -c < "$file")
+printf 'base %s\nhead %s\nfile %s\nbytes %s\n' "$base" "$head" "$head.bundle" "$bytes"
 if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi
-base64 < "$file" | tr -d '\r\n' > "$file.b64"
-wc -c < "$file.b64"
+if [ "$copy" = final ] && [ "$(( (bytes + 2) / 3 * 4 ))" -le 20000 ]; then
+  base64 < "$file" | tr -d '\r\n'
+else
+  echo "attach $file"
+fi
 ```
 
-Include the base SHA, head SHA, bundle SHA-256 and base64 (`cat "$file.b64"`) in each copy and the final report.
-Use `t3_thread_send` for up to 100,000 base64 characters (120,000 total message limit). Above that, send the
-.bundle file to the parent as a T3 attachment with `t3_thread_send_attachments` and report its name and SHA-256
-in place of the base64. Keep both commit SHAs in the report."""
+Include the base SHA, head SHA, file name and bundle SHA-256 in each message and the final report.
+For `attach`, stage the file here with `t3_attachment_prepare_upload` and POST the exact bytes. Send the file
+metadata and ID with `t3_thread_send_attachments` using the parent's environmentId and threadId. Give each copy
+a unique clientRequestId. Retry an uncertain send with the identical request, including that ID. Only the final
+copy may go inline, and only up to 20,000 base64 characters.
+
+Exception only for an older server without linked attachments (no environmentId input or an explicit upgrade
+error): use `t3_thread_send` with unwrapped base64 instead, within 120,000 total characters. Never split the data
+across messages. If delivery fails, keep the checkout and report the last confirmed head and the error. If there
+are no new commits, report that without sending a bundle."""
 
 
 def push_writer(it):
@@ -3586,7 +3607,7 @@ class Filler:
         if push_writer(it):
             action, report = 'Open ONE pull request', "the pull request's description"
         else:
-            action, report = 'Prepare ONE bundle', 'your report to the parent'
+            action, report = 'Prepare ONE branch', 'your report to the parent'
         text = (f'{rules.rstrip()}\n\n-----\nTASK: one pull request for the area `{area}` of {self.cfg.get("repo")}. It '
                 f'takes these {len(got)} open issues:\n\n'
                 + ''.join(f'- #{n}: {" ".join(str(title).split())[:160]}\n' for n, title in got)
@@ -6294,7 +6315,8 @@ class Filler:
                         text = f.read(MAX_INLINE + 1)
                 prompt += lens_format_tail(fmt, text + prompt)
         if bundle:
-            prompt += BUNDLE_DELIVERY
+            env = self.cfg['machines'][name].get('environmentId')
+            prompt += BUNDLE_DELIVERY if env and env != self.cfg.get('environmentId') else LOCAL_DELIVERY
         return prompt
 
     def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
