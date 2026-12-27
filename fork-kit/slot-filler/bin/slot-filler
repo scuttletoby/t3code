@@ -157,6 +157,9 @@ def waits_for_problem(it):
     return None
 
 
+CHARGE_RE = re.compile(r'; the rule charges ([0-9]+) MB\)')      # capacity_check's charge, for the gate's bar
+
+
 def note_key(line):
     """Normalize ticking numbers (reading age, usage/pace/reserve percents) and the error of a failed run count (it may
     carry a request id or a time) so a held item stays quiet."""
@@ -2087,7 +2090,8 @@ class Filler:
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.asks = {}          # linked machine whose reading failed -> (times asked, the last time)
         self.full_why = {}      # machine -> why not even a light start fits there this pass
-        self.mem_bars = {}      # machine -> (MB, item id, kind): the least its capacity gate refused this pass (gate)
+        self.mem_bars = {}      # machine -> (MB, item id, kind, MB the rule charged or None): the least its capacity
+        #                         gate refused this pass (gate)
         self.slow = {}          # machine -> why: a start there got no answer in time; nothing more is asked there
         self.pending = []       # (machine, item, item id, start time or None): starts whose cost may still count
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
@@ -5836,11 +5840,13 @@ class Filler:
         bars = self.mem_bars.setdefault(name, [])
         bar = bars[-1] if bars else None
         if bar and need is not None and need >= bar[0]:
-            return f'{name} keeps its memory for {bar[1]} (refused {bar[0]} MB there this pass)'
+            charged = f', the rule charges {bar[3]} MB' if bar[3] else ''
+            return f'{name} keeps its memory for {bar[1]} (refused {bar[0]} MB there this pass{charged})'
         why = self.capacity(name, kind, mb)
         if why:
             if need is not None and 'capacity unreadable' not in why:   # a refusal for memory, not a broken rule
-                bars.append((need, it['id'], kind))
+                charged = CHARGE_RE.search(why)
+                bars.append((need, it['id'], kind, int(charged.group(1)) if charged else None))
             return why
         if bar and not self.capacity(name, bar[2], bar[0]):
             return f'{name} has {bar[0]} MB again for {bar[1]}, which goes first next pass'
@@ -5867,7 +5873,14 @@ class Filler:
             except (KeyError, ValueError):
                 return f'{name} capacity unreadable ({" ".join(command)})'
             return None if ok else f'{name} low on memory ({line.strip()[:80]})'
-        return None if rc == 0 else f'{name} capacity NOT OK ({" ".join(command)})'
+        if rc == 0:
+            return None
+        # t3-capacity's answer names what the rule really charges (need=, e.g. a kind's learned peak above the MB
+        # asked): say so, or the line names only the asked MB and reads as if that much would have fit.
+        need = re.search(r'(?:^|[\s(])need=(\d+)MB', out or '')
+        asked = command[-1] if re.fullmatch(r'[0-9]+', command[-1]) else None
+        charged = f'; the rule charges {need.group(1)} MB' if need and need.group(1) != asked else ''
+        return f'{name} capacity NOT OK ({" ".join(command)}{charged})'
 
     # --- usage -----------------------------------------------------------------------------------------------
     def usage_cfg(self):
