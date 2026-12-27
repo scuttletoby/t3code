@@ -126,9 +126,10 @@ def leak(data, env):
 # rule-guard's words: a command with none of them anywhere in its text (quotes and backslashes taken out, as for
 # leak-guard) and no `<<` (a heredoc) breaks none of its rules. The T3 names and the heavy commands' first words come
 # from the machine file; the package runners can start either. rm: rmVar (#870). systemctl, the D-Bus clients and a
-# cgroup.freeze file: unitFreeze (12-19). sed: sedLink, sedVar; mv: mvMode (#2389); docker: dbVolume (#2646)
+# cgroup.freeze file: unitFreeze (12-19). sed: sedLink, sedVar; mv: mvMode (#2389). docker, in any case
+# and as a part of a word (Docker, com.docker.backend): dbVolume (#2646), sharedDocker
 RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp', 'rm', 'systemctl',
-              'busctl', 'gdbus', 'dbus-send', 'cgroup.freeze', 'sed', 'mv', 'docker')
+              'busctl', 'gdbus', 'dbus-send', 'cgroup.freeze', 'sed', 'mv')
 SEARCH_WORDS = {'find', 'bfs', 'grep', 'egrep', 'fgrep', 'rg', 'fd', 'ag'}
 # secretRead (#870): a command or a Read/Grep path with none of these in it (any case) names no secrets or key file
 # by its name; a glob or a brace (`.e*`, `{.env,x}`) may name one, in a path or with a program that reads files
@@ -184,7 +185,7 @@ def rule(data, env):
             or os.path.normpath(ev.get('cwd') or '.').replace('//', '/') in config.SEARCH_ROOTS):
         words.update(SEARCH_WORDS)
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
-    return ('<<' not in plain and not found.search(plain) and not SECRET_HINT.search(plain)
+    return ('<<' not in plain and 'docker' not in plain.lower() and not found.search(plain) and not SECRET_HINT.search(plain)
             and not (GLOB.search(plain) and READ_WORDS.search(plain)))
 
 
