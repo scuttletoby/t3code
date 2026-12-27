@@ -54,13 +54,12 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   that job even on the owner's light lane. The separate full-history check in Fork checks still
   runs at night on main for that lane and on the pull request for other authors. Fork-follow checks
   the whole series against upstream before and after each rebase.
-  A pull request is judged by its base's list, never by its own: a new seam,
-  `pending` or `forkFiles` entry counts once the owner merges it (a new seam line takes two pull
-  requests, [below](#adding-a-seam-line)). Its own list is only parsed: a malformed one (bad JSON,
-  an unknown or duplicate key, a `files` or `pending` key that is not a plain repository path, a
-  `lost` entry not in the form below, a line in both `added` and `announced`, or none) is refused
-  (a repeated `"//"` comment key is a duplicate too: give each comment its own `//name` key), since once merged it would stop every
-  later run. Every list the checker reads (main's, the merge-base's, fork-follow's head) is parsed
+  The light lane uses the merge commit's seam entries and `forkFiles`. It still measures reductions
+  against the base. Other pull requests need new entries on the base first
+  ([below](#adding-a-seam-line)). All lanes refuse missing or malformed lists. Invalid entries
+  include unknown or duplicate keys, a `files` or `pending` key that is not a plain repository path,
+  a malformed `lost` entry, and a line in both `added` and `announced`. Give each comment its own
+  `//name` key because a repeated `"//"` key is also a duplicate. Every list the checker reads (main's, the merge-base's, fork-follow's head) is parsed
   the same way: one with a duplicate key stops the run (exit 3), naming the commit and the key, as
   JSON keeps only the last of two equal keys and the other entry would be shown but never apply.
   `pending` maps upstream files
@@ -104,9 +103,8 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   run on the merge commit has only two commits, so it passes `--no-upstream` and leaves the count
   to fork-checks. Left higher, the next run from upstream refuses main for the spare room; set
   lower or dropped, for the lines still there. Neither in `pending` nor moved may a change gain a fork line (an upstream
-  line swapped for one is one more), whatever its list says. It reads its own list only to
-  refuse, never to widen the gate, and does not hold a list-only change (the file's text
-  unchanged), which may correct main. Right after a rebase, below the ceiling is not refused: when upstream takes a fork line word for word, the rebase drops
+  line swapped for one is one more), whatever its list says. A list-only change can correct main.
+  Right after a rebase, below the ceiling is not refused: when upstream takes a fork line word for word, the rebase drops
   it, and the ceiling could not have been lowered first. fork-follow then lowers it itself, in a
   commit of its own on the rebased series ("fork seams: lower counts after the rebase onto …", each
   change in its body and in the run's summary), and checks the lowered list again before it goes
@@ -208,8 +206,14 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
 
 ### Adding a seam line
 
-A pull request is judged by main's list, so a change that adds a line to an upstream file and its
-seam entry together is refused. It takes two pull requests, each green:
+On the owner's light lane, put the new lines under `added` in
+`docs/fork/seams/<upstream path>.json` in the same pull request as the code. No announcement is
+needed. For a guarded upstream file, the pull request number and path must still be approved in
+[`fork-upstream-files-approvals.json`](../../.github/fork-upstream-files-approvals.json) on main.
+After approval, start a fresh run against the updated main. Re-running the old merge commit uses
+the old main.
+
+For other pull requests, the base's list applies. Make two pull requests in order.
 
 1. **Announce** (list only, reviewed by the code lens: the list falls to the
    `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
@@ -297,12 +301,11 @@ request that edits those files follows. A `pending` file is not for new fork lin
 predate the rule and only move out. So only the operator adds a `pending` file or raises a ceiling
 or a `lost` count, after upstream's own change made the count rise: in the rebased series, or with
 a list-only pull request to main once it is pushed (fork-follow's refusal says how). The code
-holds this: a pull request's run counts every ceiling and `lost` entry its own list changes from
-upstream (above), so a new or raised one passes only when the tree already has those lines, as
+holds this through Fork checks, which counts changed ceilings and `lost` entries from
+upstream (at night on main for light runs), so a new or raised one passes only when the tree already has those lines, as
 after upstream's own change. What else it holds:
 
-- A pull request's run is judged by main's list. Main's `lost` counts are fork-follow's to check,
-  and main's ceilings refuse a change that shrinks a pending file without lowering it in its own
+- Fork-follow checks main's `lost` counts. A change that shrinks a pending file must lower its ceiling in its own
   list: a pending file may change but not grow. A new `pending` entry (counted, so only for lines
   the tree already has) does loosen it: that file's lines may then change, though not grow.
 - From upstream, fork-follow refuses a ceiling or count above the real count ("lower it", or
@@ -311,7 +314,7 @@ after upstream's own change. What else it holds:
 
 When the list or the files under it change, the check fails closed:
 
-- **No list, an empty one, or one it cannot read** (bad JSON, `{}` with no `files`, an unknown
+- **No list, an empty file, or one it cannot read** (bad JSON, an unknown
   key such as a newer check's): a pull request's run against a base without the list is refused
   (open it against main); a branch whose merge-base has none is refused ("update the branch"); a
   list it cannot read stops the run with a crash (exit 3), which fork-follow reports as a failed

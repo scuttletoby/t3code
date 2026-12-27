@@ -1,7 +1,6 @@
-// Refuses fork changes to listed upstream files, so every upstream sync applies to them cleanly.
-// Usage: fork-upstream-files-check.cjs [--config-ref <rev>] <base> <head> <files>; as a script it also
-// runs fork-test-names-check.cjs. Judged from the merge-base of <base> and <head> (upstream changes
-// reaching <base> through fork-follow's rebase are not the branch's), as git tree entries; nothing runs.
+// Usage: [--config-ref <rev>] <base> <head> <files> also runs the test-name ratchet.
+// --light-pr <number> <main> only checks guarded files on HEAD^1..HEAD.
+// Compare git tree entries from the merge-base to exclude upstream changes reaching main through fork-follow.
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -176,7 +175,23 @@ function parseArgs(argv) {
   return { configRef: argv[1], positional: argv.slice(2) };
 }
 
-function main(argv) {
+// A dispatched head run has no pull_request event. Never infer its number from commit subjects.
+function lightPullRequest(number, mainRef) {
+  const pr = Number(number);
+  if (!Number.isSafeInteger(pr) || pr <= 0 || !mainRef) {
+    console.error("Usage: fork-upstream-files-check.cjs --light-pr <number> <main>");
+    return 2;
+  }
+  const workflow = git(["show", `${mainRef}:.github/workflows/fork-checks.yml`]);
+  const lists = [...workflow.matchAll(/^ +UPSTREAM_FILES: (.+)$/gm)];
+  if (lists.length !== 1 || !lists[0][1].trim()) {
+    console.error("Expected one nonempty UPSTREAM_FILES line in main's fork-checks.yml");
+    return 1;
+  }
+  return main(["--config-ref", mainRef, "HEAD^1", "HEAD", lists[0][1]], pr);
+}
+
+function main(argv, pullRequest) {
   const { configRef, positional } = parseArgs(argv);
   const [base, head, ...rest] = positional;
   const listed = parseList(rest);
@@ -193,7 +208,7 @@ function main(argv) {
     let pr;
     try {
       approvals = parseApprovals(textAt(configRef, APPROVALS));
-      pr = eventPullRequest();
+      pr = pullRequest ?? eventPullRequest();
     } catch (error) {
       console.error(
         `${APPROVALS} at ${configRef} cannot be read: ${error instanceof Error ? error.message : error}`,
@@ -252,8 +267,8 @@ module.exports = {
   subjectPullRequest,
 };
 
-if (require.main === module) {
-  const argv = process.argv.slice(2);
+function run(argv) {
+  if (argv[0] === "--light-pr") return lightPullRequest(argv[1], argv[2]);
   // Fork checks' step runs this script, and with it the test-name ratchet on the same <base> <head>
   // (fork-test-names-check.cjs): a step of its own would be a workflow change. Each says its reasons.
   const files = main(argv);
@@ -266,5 +281,9 @@ if (require.main === module) {
     );
     names = 3;
   }
-  process.exitCode = Math.max(files, names);
+  return Math.max(files, names);
+}
+
+if (require.main === module) {
+  process.exitCode = run(process.argv.slice(2));
 }

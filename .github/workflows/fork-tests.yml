@@ -19,8 +19,9 @@ name: Fork tests
 # when upstream's ci.yml or release.yml test jobs change and this copy did not
 # follow (.github/scripts/fork-tests-drift.cjs). The fork's own script tests run
 # side by side in `workflows` and `tooling_tests`.
-# Every pull request checks the merge commit against its base's seam list (#2808). On the owner's own pull requests
-# and their head runs (changes' `light` output), the lints, two upstream compares and separate fork-checks steps
+# Every pull request checks the merge commit against its base's seam list, except the owner's own pull requests
+# and their head runs (changes' `light` output). Those use the merge commit's list and check guarded files against
+# main's approvals here, since the lints, two upstream compares and separate fork-checks steps
 # still skip. The nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
 # main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
 # its last run whose fork checks passed. The repository is public, so `light` is the owner's only: the pull request's
@@ -193,6 +194,7 @@ jobs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
+      pr_number: ${{ github.event.pull_request.number || steps.resolve.outputs.pr_number }}
       typecheck: ${{ steps.release.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
       build: ${{ steps.release.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build || steps.detect_head.outputs.build }}
       desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch || steps.detect_head.outputs.desktop_launch }}
@@ -385,6 +387,7 @@ jobs:
               { echo "pr=true"; echo "event_path=$RUNNER_TEMP/head-run-event.json"; } >> "$GITHUB_OUTPUT"
               IFS='=' read -r _ author_id base <<< "${pairs[0]}"
               # The branch the pull request merges into: the `tested` step records a main commit only when it is main.
+              echo "pr_number=${prs[0]}" >> "$GITHUB_OUTPUT"
               echo "pr_base=$base" >> "$GITHUB_OUTPUT"
               # The owner's light lane (the header; the same script as a pull request run): the bot ids of the base
               # commit (the merge commit's first parent), the head's pusher from the activity list.
@@ -875,6 +878,30 @@ jobs:
             !/.repos/
           sparse-checkout-cone-mode: false
 
+      # The conveyor classifies a job by its first failure. Run both gates before any night-only step.
+      # Only light runs can record the new lines in this same change. Fork checks counts from upstream
+      # separately (on main at night for light runs).
+      - name: Check pull request seams
+        if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
+        env:
+          SEAM_REF: ${{ needs.changes.outputs.light == 'true' && 'HEAD' || 'HEAD^1' }}
+        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" --no-upstream HEAD^1 HEAD
+
+      # Fork checks skips light runs. For a stacked PR the merge's first parent isn't main.
+      - name: Check pull request upstream approvals
+        if: ${{ !cancelled() && needs.changes.outputs.light == 'true' }}
+        env:
+          PR_NUMBER: ${{ needs.changes.outputs.pr_number }}
+          MAIN_SHA: ${{ needs.changes.outputs.tested_main }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ -z "$MAIN_SHA" ]]; then
+            . .github/scripts/fork-git-retry.sh
+            git_retry fetch -q --depth=1 --filter=blob:none --no-tags origin "refs/heads/$DEFAULT_BRANCH"
+            MAIN_SHA=$(git rev-parse FETCH_HEAD)
+          fi
+          node .github/scripts/fork-upstream-files-check.cjs --light-pr "$PR_NUMBER" "$MAIN_SHA"
+
       # Pinned release, verified by checksum, downloaded with retries (as fork-secret-scan.yml's gitleaks,
       # fork-release-downloads.test.py). Upstream's own workflows use runner
       # labels this fork does not have, so only the fork's workflows are linted.
@@ -974,16 +1001,6 @@ jobs:
       - name: Compare upstream's setup-ci-deps with the fork's copy
         if: ${{ needs.changes.outputs.light != 'true' }}
         run: node .github/scripts/fork-setup-copy-check.cjs
-
-      # Fork lines in upstream files stay the seam lines pinned in .github/fork-seams.json (a fork
-      # setting goes in forkSettings.ts, not upstream's settings.ts). A pull request's run checks out
-      # its merge commit, whose first parent is the base: the lines the pull request adds. Its two
-      # commits have no upstream history. Fork checks counts changed entries from upstream separately
-      # (on main at night for light runs). Use a distinct name here because the conveyor treats the
-      # full-history step "Fork lines in upstream files" as night-only, even on older installations.
-      - name: Check pull request seams
-        if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
-        run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
 
   # Before balancing, this job owns the composite actions' (fork-ci/), the fleet walls'
   # (.github/scripts/fork-fleet-walls*), the host kits' (fork-kit/), the kits' that need root, and the secret scan's
@@ -2553,8 +2570,8 @@ jobs:
           }
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
-              'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
+              'sha', 'pr_number', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main',
+              'tested_tree', 'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -3232,7 +3249,7 @@ jobs:
                   'tooling': 'all', 'tooling_tests': 'true', 'tier': 'full'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
           # scan's own tests run for a scanner change and in Fork tests full only; `light` skips no test job).
-          NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
+          NOT_SCOPE = {'sha', 'pr_number', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url',
                        'secret_tests', 'shards', 'timings', 'light', 'main_verify', 'split'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the

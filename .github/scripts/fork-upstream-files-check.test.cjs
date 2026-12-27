@@ -367,7 +367,11 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
     const file = LISTED[0];
     const approval = (pr, files = [file]) =>
       JSON.stringify({ approvals: [{ pr, files, decision: "https://example.invalid/decision" }] });
-    const base = repo.commit(UPSTREAM_TREE, "upstream");
+    const workflow = ".github/workflows/fork-checks.yml";
+    const base = repo.commit(
+      { ...UPSTREAM_TREE, [workflow]: fs.readFileSync(WORKFLOW, "utf8") },
+      "upstream",
+    );
     repo.git("checkout", "-q", "-b", "pr", base);
     const head = repo.commit({ [file]: `${UPSTREAM_TREE[file]}// fork\n` }, "pr");
     // The pull request's own approval does not count: the file is read at the config ref only.
@@ -383,6 +387,31 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
       approved.output.includes(`${file}: changed, approved for this pull request by https://`),
       approved.output,
     );
+    // A light head run has no PR event. Only main can grant the edit, even when the branch
+    // supplies its own approval, changes the guarded paths and names an approved PR in its subject.
+    repo.git("checkout", "-q", "-b", "light", base);
+    repo.commit(
+      { [file]: "// fork\n", [APPROVALS]: approval(7), [workflow]: "  UPSTREAM_FILES: " + OTHER },
+      "edit (#7)",
+    );
+    const light = (number, ref) =>
+      spawnSync(process.execPath, [SCRIPT, "--light-pr", number, ref], {
+        cwd: repo.dir,
+        encoding: "utf8",
+      });
+    for (const [number, ref] of [
+      ["7", base],
+      ["8", main],
+    ]) {
+      const result = light(number, ref);
+      assert.equal(result.status, 1, result.stderr);
+      assert.ok(result.stderr.includes(`- ${file}: this branch changes it`), result.stderr);
+    }
+    assert.equal(light("", main).status, 2);
+    const allowed = light("7", main);
+    assert.equal(allowed.status, 0, allowed.stderr);
+    assert.match(allowed.stdout, /approved for this pull request/);
+    repo.git("checkout", "-q", "main");
     // Another pull request, a run without an event (its commit "pr" names no pull request), and no
     // config ref stay refused.
     assert.equal(repo.check(base, head, undefined, { configRef: main, pr: 8 }).code, 1);
