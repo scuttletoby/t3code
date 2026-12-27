@@ -1,0 +1,11 @@
+{
+  "why": "For #2809, both shared-home ownership cases must reuse the local server without trying to start another. Keep these assertions until upstream checks the same behavior.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "assert.isEmpty(result.events.filter((event) => event.startsWith(\"start \")));",
+      "assert.isEmpty(result.events.filter((event) => event.startsWith(\"start \")));"
+    ]
+  }
+}
