@@ -2,4 +2,4 @@
 - Why: a busy agent machine is almost never quiet, so updates gave up after two hours (#886, #2198).
 - Setting: none (machine file: `golive.pauseWaitSeconds`).
 - Default: always.
-- PR: [#886](https://github.com/scuttletoby/t3code/issues/886)
+- PR: [#3097](https://github.com/scuttletoby/t3code/pull/3097)
