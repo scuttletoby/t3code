@@ -322,7 +322,7 @@ class Coverage(unittest.TestCase):
         # A `changes` output a job reads (its if:, a step's if:, an env) can narrow what it tests: the part must name
         # it, or a narrowed run would be recorded as full. Outputs that only route, name or skip the whole job do not.
         not_narrowing = {'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'probe_seconds', 'warmed_by',
-                         'warmed_by_url', 'tested_main', 'tested_tree', 'tier', 'shards', 'timings'}
+                         'warmed_by_url', 'tested_main', 'tested_tree', 'tier', 'shards', 'timings', 'split'}
         for part, (job, full) in parts_map().items():
             spec = WF['jobs'][job]
             if part == 'tooling_map':   # one step of Lint, with no if: of its own
@@ -332,6 +332,16 @@ class Coverage(unittest.TestCase):
             with self.subTest(part=part):
                 self.assertLessEqual(read - not_narrowing, set(full))
         self.assertLessEqual(not_narrowing, set(WF['jobs']['changes']['outputs']))
+
+    def test_neither_half_of_an_incomplete_split_is_reusable(self):
+        pair = {'workflows', 'tooling_tests'}
+        for job in pair:
+            for status in (None, 'failure', 'cancelled', 'skipped'):
+                with self.subTest(job=job, status=status):
+                    _, selected, _ = self.run_step(results={job: status})
+                    self.assertEqual(selected, pair)
+        _, selected, _ = self.run_step({'split': None})
+        self.assertEqual(selected, pair)
 
     def test_a_run_whose_app_gates_are_off_records_its_app_parts_selected(self):
         narrowed = {'typecheck': 'false', 'build': 'false', 'desktop_launch': 'false', 'test': 'false',
