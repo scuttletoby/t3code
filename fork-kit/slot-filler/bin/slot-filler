@@ -251,6 +251,13 @@ GATE_TIERS = ('full', 'machine', 'macos')
 # (mem_room) and then that machine's T3 slot rule. So its reading must be a fresh one (stale_reading).
 WINDOWS_TIER = 'windows'
 READING_MAX_AGE_S = 120   # maximum age for starts that rely on free memory alone
+# A linked machine whose reading failed is asked again (#3004): at once, then once more this much later in the run.
+READ_ASKS, READ_AGAIN_S = 3, 20
+READINGS_FILE = 'readings.json'   # each linked machine's last good reading: {machine: {'at', 'reading'}}
+# A machine this busy gets work only when no calm one has room: here the share of the last minute in which work waited
+# for a CPU (PSI some avg60 %), on a linked machine its CPU use now (%).
+CPU_PSI_PATH = '/proc/pressure/cpu'
+CPU_BUSY_PSI, CPU_BUSY_PERCENT = 25, 85
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'
@@ -1624,6 +1631,15 @@ def psi_level(path=PSI_PATH):
     return 'elevated' if some >= PSI_ELEVATED_SOME or full >= PSI_ELEVATED_FULL else 'none'
 
 
+def read_cpu_wait(path=CPU_PSI_PATH):
+    """The percent of the last minute in which some work here waited for a CPU, or None (no such file, or an odd one)."""
+    try:
+        with open(path) as f:
+            return float(re.search(r'^some .*\bavg60=([0-9.]+)', f.read(), re.M).group(1))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH, psi=PSI_PATH, timeout=HEAVY_TIMEOUT_S):
     """This machine's memory now: {'availableMb', 'totalMb', 'swapFreeMb', 'swapTotalMb', 'pressure', 'kitTier'},
     meminfo read in-process, pressure ('none' | 'elevated' | 'severe') and kitTier from
@@ -1979,6 +1995,7 @@ class World:
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
+        self.cpu_wait = read_cpu_wait
         self.system = local_system
         self.pc_state = pc_in_use.read
         self._learned = None
@@ -2065,12 +2082,14 @@ class Filler:
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
         self.latency_file = os.path.join(self.state, LINK_LATENCY_FILE)
+        self.readings_file = os.path.join(self.state, READINGS_FILE)
         self.keep_latency = False   # a run sets it: each pass's linked read times go to latency_file (status reads)
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
+        self.asks = {}          # linked machine whose reading failed -> (times asked, the last time)
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.mem_bars = {}      # machine -> (MB, item id, kind): the least its capacity gate refused this pass (gate)
         self.slow = {}          # machine -> why: a start there got no answer in time; nothing more is asked there
-        self.pending = []       # (machine, item, item id, settled child): starts whose cost may still count
+        self.pending = []       # (machine, item, item id, start time or None): starts whose cost may still count
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
         #                         hour, writers started in 10 minutes], or why the count failed; one count a pass (run_room)
         self.count_errors = {}  # repo -> one diagnostic for the whole queue
@@ -5054,8 +5073,8 @@ class Filler:
         """The machine's memory now: a dict, None (no reading: a T3 there without the memory route), or why it
         failed (a string: the machine is skipped for this pass, never taken as free or full after it). This machine
         is read here (read_local_memory: meminfo, and its level from `heavy facts`), again after each start here;
-        linked ones in one call to T3, once per pass."""
-        if name in self.readings:
+        linked ones in one call to T3, once per pass; one that failed is asked again later in it (read_linked)."""
+        if name in self.readings and not self.ask_again(name):
             return self.readings[name]
         if not self.cfg['machines'][name].get('environmentId'):
             try:
@@ -5069,25 +5088,84 @@ class Filler:
         self.read_linked()
         return self.readings.get(name, f'{name} memory not read; skipped this pass')
 
+    def ask_later(self, name):
+        """Whether a machine whose reading failed is still asked again in this pass, so it is not written off yet."""
+        return isinstance(self.readings.get(name), str) and 0 < self.asks.get(name, (0,))[0] < READ_ASKS
+
+    def ask_again(self, name):
+        return (self.ask_later(name)
+                and (self.w.now() - self.asks[name][1]).total_seconds() >= READ_AGAIN_S)
+
     def read_linked(self):
+        """Every linked machine not read yet, side by side in one call. One slow answer must not cost an idle machine
+        the pass (#3004): a run then uses that machine's last good reading while it is fresh (its age counts,
+        machine_pending_mb), else asks it once more at once, and again later in the pass (ask_again)."""
         envs = {m['environmentId']: name for name, m in self.cfg['machines'].items()
-                if m.get('environmentId') and name not in self.readings and name not in self.offline}
+                if m.get('environmentId') and name not in self.offline
+                and (name not in self.readings or self.ask_again(name))}
         if not envs:
             return
+        first = not any(name in self.asks for name in envs.values())
+        if not self.ask_linked(envs):
+            return
+        kept = self.kept_readings()
+        now = iso(self.w.now())
+        good = {name: {'at': now, 'reading': self.readings[name]} for name in envs.values()
+                if isinstance(self.readings[name], dict)}
+        failed = {env: name for env, name in envs.items() if isinstance(self.readings[name], str)}
+        if self.keep_latency:       # a run, not `status` or make-room: those need the memory as it is now
+            for env, name in list(failed.items()):
+                r = self.recent_reading(name, kept)
+                if r is not None:
+                    self.readings[name] = r
+                    del failed[env]
+        if failed and first and self.ask_linked(failed, latency=False):
+            good.update({name: {'at': now, 'reading': self.readings[name]} for name in failed.values()
+                         if isinstance(self.readings[name], dict)})
+        if good and self.keep_latency:
+            try:
+                write_json(self.readings_file, {n: r for n, r in dict(kept, **good).items() if n in self.cfg['machines']})
+            except OSError as e:
+                self.note('readings', f'last good memory readings not kept ({e})')
+
+    def kept_readings(self):
+        """{machine: {'at', 'reading'}} as the last runs left it; a missing, broken or half-written file, and any entry
+        that is not such a record, is no reading."""
+        try:
+            kept = read_json(self.readings_file)
+        except (OSError, ValueError):
+            return {}
+        return {n: r for n, r in kept.items() if isinstance(r, dict) and parse_time(r.get('at')) is not None
+                and isinstance(r.get('reading'), dict) and whole_mb(r['reading'].get('availableMb')) is not None
+                } if isinstance(kept, dict) else {}
+
+    def reading_age(self, rec):
+        """Seconds since the kept reading was taken here."""
+        return (self.w.now() - parse_time(rec['at'])).total_seconds()
+
+    def recent_reading(self, name, kept):
+        """The machine's last good reading while a start may still rely on it (READING_MAX_AGE_S, by this machine's
+        clock and by its own), or None."""
+        rec = kept.get(name)
+        if rec is None or not 0 <= self.reading_age(rec) <= READING_MAX_AGE_S or self.stale_reading(name, rec['reading']):
+            return None
+        return rec['reading']
+
+    def ask_linked(self, envs, latency=True):
+        """Asks T3 for the memory of `envs` ({environmentId: machine}) into self.readings. False: T3 has no answer."""
         try:
             as_ = next((p for p, a in self.parents.items() if not a['gone']), self.cfg['parentThreadId'])
             got = self.w.api.memory(as_, sorted(envs))
         except ApiError as e:
-            got = None
             self.note('memory', f'linked machines\' memory unknown ({e}): a machine with maxAgents is placed by its '
                       'count, any other waits')
-        else:
-            self.notes_seen.add('memory')
-            self.notes.pop('memory', None)
+            for name in envs.values():
+                self.readings.setdefault(name, None)      # a machine asked again keeps why it failed
+            return False
+        self.notes_seen.add('memory')
+        self.notes.pop('memory', None)
         for env, name in envs.items():
-            if got is None:
-                self.readings[name] = None
-                continue
+            self.asks[name] = (self.asks.get(name, (0,))[0] + 1, self.w.now())
             a = got.get(env)
             if not isinstance(a, dict):
                 self.readings[name] = f'{name} gave no memory reading; skipped this pass'
@@ -5098,9 +5176,20 @@ class Filler:
                                       'skipped this pass'
             else:
                 self.readings[name] = a
-        if got is not None and self.keep_latency:
+        if self.keep_latency and latency:
             self.keep_link_latency({name: got[env].get('readMs') for env, name in envs.items()
                                     if isinstance(got.get(env), dict)})
+        return True
+
+    def cpu_busy(self, name):
+        """Whether the machine has too little CPU left to be a first choice (CPU_BUSY_PSI, CPU_BUSY_PERCENT). One that
+        does not say is not busy: memory alone ranks it, as before."""
+        if self.cfg['machines'][name].get('environmentId'):
+            r = self.reading(name)
+            use = r.get('cpuPercent') if isinstance(r, dict) else None
+            return isinstance(use, (int, float)) and use >= CPU_BUSY_PERCENT
+        wait = self.w.cpu_wait()
+        return wait is not None and wait >= CPU_BUSY_PSI
 
     def keep_link_latency(self, read_ms):
         """This pass's read time of each linked machine (T3's readMs: the read over its link, a failed or timed-out
@@ -5120,7 +5209,7 @@ class Filler:
 
     def read_pending(self, children):
         """The starts whose cost still counts on their machine:
-        - a live child, marked settled once its start is at least settleSeconds old. Without a usable start time
+        - a live child, with its start time: it is settled once that is settleSeconds before the machine's reading. Without a usable start time
           it stays at full cost while live. The machine's current reading decides what a settled child costs;
         - a start record whose task T3 does not show yet, or an unanswered intent marker, at most settleSeconds old
           (memory.settleSeconds).
@@ -5158,7 +5247,7 @@ class Filler:
             if age is not None and age < -FUTURE_SKEW_S:
                 continue
             if (age is not None and age < settle) or live(rec):
-                out.append((rec['machine'], rec, rec.get('id'), age is not None and age >= settle))
+                out.append((rec['machine'], rec, rec.get('id'), at.timestamp() if at else None))
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -5166,7 +5255,7 @@ class Filler:
                 continue
             if (isinstance(intent, dict) and not intent.get('stopped') and intent.get('machine') in self.cfg['machines']
                     and isinstance(intent.get('item'), dict) and young(intent.get('at'))):
-                out.append((intent['machine'], intent['item'], intent['item'].get('id'), False))
+                out.append((intent['machine'], intent['item'], intent['item'].get('id'), None))
         self.pending = out
 
     def pending_mb(self, name, kind='writer'):
@@ -5175,7 +5264,8 @@ class Filler:
         return sum(self.machine_pending_mb(n, kind) for n in self.host_mates(name) if n != host)
 
     def machine_pending_mb(self, name, kind):
-        """Price starts on one machine. A fresh reading already includes settled children of every provider.
+        """Price starts on one machine. A fresh reading already includes settled children of every provider: those that
+        started settleSeconds before it was taken (a kept reading is older than now, recent_reading).
         Where a linked machine has no gate, keep one shared allowance for growth."""
         m, r = self.cfg['machines'][name], self.reading(name)
         linked = m.get('environmentId')
@@ -5185,8 +5275,13 @@ class Filler:
         else:
             cap = m.get('capacity') or {}
             gated = fresh and r.get('kitTier') == 'full' and cap.get(kind, cap.get('default'))
+        taken = self.w.now().timestamp()
+        if linked and fresh:
+            taken = min(taken, r['sampledAt'] / 1000)
+        settle = self.mem_cfg('settleSeconds', SETTLE_S)
         pending = shared = 0
-        for machine, it, _, settled in self.pending:
+        for machine, it, _, at in self.pending:
+            settled = at is not None and taken - at >= settle
             if machine != name or (settled and gated):
                 continue
             cost = self.cost_mb(it, name)
@@ -5199,7 +5294,7 @@ class Filler:
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here. A
         writer also takes hostedJobsPerWriter of its repository's run-cap room for this pass."""
-        self.pending.append((name, it, it.get('id'), False))
+        self.pending.append((name, it, it.get('id'), None))
         room = self.run_rooms.get(self.item_repo(it)) if push_writer(it) else None
         if isinstance(room, list):
             if room[0] <= 0:     # only run_cap_hold's longest hold lets a writer get here without room
@@ -5657,12 +5752,15 @@ class Filler:
     def lacks_system(self, name, it):
         """Why the machine does not run the system the item needs (`needs: ["os:linux"]`), or None. Measured, never
         listed by hand: this machine's from the running filler (World.system), a linked one's from the `os:` label its
-        T3 reports (its placement facts). A machine that does not say counts as one that does not run it."""
+        T3 reports (its placement facts). A machine that does not say, or was not read, counts as one that does not
+        run it."""
         want = item_system(it)
         if want is None:
             return None
         if self.cfg['machines'][name].get('environmentId'):
             r = self.reading(name)
+            if isinstance(r, str):
+                return r       # not read, so nothing is known: say that, not that the machine names no system
             labels = (r.get('labels') or []) if isinstance(r, dict) else []
             has = [x[len(LABEL_OS):] for x in labels if isinstance(x, str) and x.startswith(LABEL_OS)]
         else:
@@ -5735,17 +5833,24 @@ class Filler:
         kind, mb = it['kind'], it.get('capacityMb')
         rule = self.capacity_rule(name, kind, mb)
         need = rule[3] if rule and not rule[4] else None
-        bar = self.mem_bars.get(name)
+        bars = self.mem_bars.setdefault(name, [])
+        bar = bars[-1] if bars else None
         if bar and need is not None and need >= bar[0]:
             return f'{name} keeps its memory for {bar[1]} (refused {bar[0]} MB there this pass)'
         why = self.capacity(name, kind, mb)
         if why:
             if need is not None and 'capacity unreadable' not in why:   # a refusal for memory, not a broken rule
-                self.mem_bars[name] = (need, it['id'], kind)
+                bars.append((need, it['id'], kind))
             return why
         if bar and not self.capacity(name, bar[2], bar[0]):
             return f'{name} has {bar[0]} MB again for {bar[1]}, which goes first next pass'
         return None
+
+    def drop_bars(self, it):
+        """The item starts on a machine with room, so no machine that refused it before keeps memory for it (#3004).
+        The refusals of the items before it still hold."""
+        for name, bars in self.mem_bars.items():
+            self.mem_bars[name] = [b for b in bars if b[1] != it['id']]
 
     def capacity_check(self, name, command, free, verdict=False):
         rc, out = self.w.run(command)
@@ -7546,7 +7651,7 @@ class Filler:
                 if r:
                     reasons.append(r)
                     light = self.room(name, 'other', counts) or self.mem_room(name, {'kind': 'other'})[1]
-                    if light:
+                    if light and not self.ask_later(name):
                         full.add(name)       # not even a light start fits there this pass
                         self.full_why.setdefault(name, light)
                     continue
@@ -7555,6 +7660,7 @@ class Filler:
             # alone (no reading there: an older T3), the item's (or the config's) order, as before.
             if all(left is not None for left, _, _ in ranked):
                 ranked.sort(key=lambda x: (-x[0], x[1]))
+            ranked.sort(key=lambda x: self.cpu_busy(x[2]))       # a machine short of CPU comes last (#3004)
             if ranked and it['kind'] == 'lens':
                 self.fold_lenses(it, [x[0] for x in items[at + 1:]], pinned, asked,
                                  {x[0]['id']: x[3] for x in items[at + 1:] if x[3]})
@@ -7588,6 +7694,7 @@ class Filler:
                 if r:
                     reasons.append(r)
                     continue
+                self.drop_bars(it)
                 got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None,
                                  agents=counts[name]['agents'])
                 if got in ('started', 'unknown'):     # no clear answer: it may run there
@@ -7698,6 +7805,7 @@ class Filler:
                     tc = {'jobKind': jk, 'provider': prov, 'instance': inst, 'model': entry.get('model'),
                           'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
+                    self.drop_bars(it)
                     got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc,
                                      agents=counts[name]['agents'])
                     if got in ('started', 'unknown'):     # no clear answer: it may run there
@@ -7791,6 +7899,23 @@ class Filler:
         if host_w is not None:
             free_w = min(free_w, host_w, free_a)
         return free_a, max_a, free_w, max_w, disk
+
+    def no_writer_why(self, name, counts):
+        """Why the machine takes no writer now, whatever the item (a person at it, its caps, its gate, its memory, its
+        capacity rule), or None."""
+        it = {'kind': 'writer'}
+        return (self.pc_refuses(name, it) or self.room(name, 'writer', counts) or self.lacks_gate(name, it)
+                or self.mem_room(name, it)[1] or self.capacity(name, 'writer'))
+
+    def queued_machines(self):
+        """The `machines` of each item file in the queue (None: any machine). An unreadable one is left out."""
+        out = []
+        for path in self.queue_files(self.q):
+            with contextlib.suppress(OSError, ValueError):
+                d = read_json(path)
+                if isinstance(d, dict):
+                    out.append(d.get('machines') if isinstance(d.get('machines'), list) else None)
+        return out
 
     def startable(self, name):
         """None when some account could start there now (usage), else why none can (reserve mode: only important
@@ -8450,12 +8575,17 @@ def status(cfg, world=None, out=None):
         for name in sorted(set(offline) - set(cfg['machines'])):
             print(f'{name}: offline (last run): {offline[name]}', file=out)
         pinned = list(f.pinned(stopped=False).values())
+        kept, queued = f.kept_readings(), f.queued_machines()
         for name in cfg['machines']:
             c = counts[name]
+            last = ''
+            if name in kept:
+                last = (f'; last good reading {max(0, round(f.reading_age(kept[name])))} s ago '
+                        f'({kept[name]["reading"]["availableMb"]} MB available)')
             if name in offline:
                 _, disk = f.disk_room(name, c['agents'])
                 print(f'{name}: offline (last run): {offline[name]}; no free slots counted'
-                      + (f'; {disk}' if disk else ''), file=out)
+                      + (f'; {disk}' if disk else '') + last, file=out)
                 continue
             free_a, max_a, free_w, max_w, disk = f.free(name, counts, pinned.count(name))
             r = f.reading(name)
@@ -8480,6 +8610,12 @@ def status(cfg, world=None, out=None):
                     if isinstance(r, dict) else None)
             if sys_ is not None:
                 mem += f'; system {", ".join(x for x in sys_ if x) or "not said"}'
+            mem += last
+            why = f.no_writer_why(name, counts)
+            mem += f'; {"starts no writer now: " + why if why else "a writer fits"}'
+            may = sum(not ms or name in ms for ms in queued)
+            mem += f'; {may} of {len(queued)} queued items may run there'
+            mem += '; short of CPU: work goes elsewhere first' if f.cpu_busy(name) else ''
             use = f.pc_use(name)
             if use:
                 mem += f'; host {cfg["machines"][name]["host"]} {use[1]} ({use[2]})'
