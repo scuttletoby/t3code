@@ -3105,7 +3105,7 @@ MUTATIONS = {
     'garbled tickets count': ("return Ticket(name, {'v': None, 'kind': '?', 'mb': DEFAULT_MB, 'state': 'admitted',",
                               "return Ticket(name, {'v': None, 'kind': '?', 'mb': 1, 'state': 'waiting',",
                               'test_a_garbled_or_old_live_ticket_counts_as_admitted_at_3072'),
-    'the queue folder is checked': ('or st.st_mode & 0o022:', 'or False:',
+    'the queue folder is checked': (' and not st.st_mode & 0o022', '',
                                     'test_a_queue_folder_others_can_change_is_refused'),
     'only the ticket of the scope is its reservation': (" and t.data.get('scope') == scope:", ':',
                                                        'test_only_the_admitted_ticket_of_the_scope_is_its_reservation'),
