@@ -43,8 +43,10 @@ jobs:
         uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # No leading slash: Git Bash on Windows rewrites an argument starting with / into a Windows path (MSYS path
+          # conversion) before git sees it, and the checkout then has no files.
           sparse-checkout: |
-            /fork-kit/clock/windows/
+            fork-kit/clock/windows
 
       - name: Run set-w32time.ps1 from each start state
         shell: powershell
