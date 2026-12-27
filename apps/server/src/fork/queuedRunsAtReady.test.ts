@@ -161,15 +161,17 @@ const queuedThread = Effect.fn(function* (name: string) {
     branch: null,
     worktreePath: process.cwd(),
   });
+  const handoff = name === "handoff pending";
   for (const type of ["start_immediately", "queue_after_active"] as const) {
-    if ((name === "z idle" || name === "handoff pending") && type === "queue_after_active") {
+    const write = handoff && type === "start_immediately";
+    if ((name === "z idle" || handoff) && type === "queue_after_active") {
       // A handoff keeps the queue held for the new session. An ordinary agent report waits.
-      const id =
-        name === "handoff pending" ? HANDOFF_MESSAGE_PREFIX + threadId + ":source" : "older-agent";
+      const id = handoff ? HANDOFF_MESSAGE_PREFIX + threadId + ":source" : "older-agent";
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         threadId,
-        commandId: CommandId.make(id),
+        commandId: CommandId.make("server:" + id),
+        ...(handoff ? { freshContext: true } : {}),
         messageId: MessageId.make(id),
         createdBy: "agent",
         creationSource: "server",
@@ -181,12 +183,14 @@ const queuedThread = Effect.fn(function* (name: string) {
     }
     yield* orchestrator.dispatch({
       type: "message.dispatch",
-      ...(name === SERVER_START_CUT && type === "start_immediately"
+      ...(write || (name === SERVER_START_CUT && type === "start_immediately")
         ? { createdBy: "agent", creationSource: "server" }
         : { createdBy: "user", creationSource: "web" }),
       commandId: CommandId.make(`${threadId}:${type}`),
       threadId,
-      messageId: MessageId.make(`${threadId}:${type}`),
+      messageId: MessageId.make(
+        write ? handoffWriteIds(threadId, "source").messageId : `${threadId}:${type}`,
+      ),
       text: type,
       attachments: [],
       modelSelection,
@@ -194,6 +198,9 @@ const queuedThread = Effect.fn(function* (name: string) {
     });
   }
   const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+  if (handoff || name === "z idle") {
+    expect(runs.map((run) => run.status)).toEqual(["starting", "queued", "queued"]);
+  }
   return {
     threadId,
     first: runs.find((run) => run.status === "starting")!,
@@ -331,6 +338,11 @@ describe("QueuedRunsAtReady", () => {
         for (const [name, { threadId, queued }] of threads) {
           const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
           if (name === "handoff pending") {
+            expect(runs.map((run) => [run.userMessageId, run.status])).toEqual([
+              [handoffWriteIds(threadId, "source").messageId, "completed"],
+              [HANDOFF_MESSAGE_PREFIX + threadId + ":source", "queued"],
+              [queued.userMessageId, "queued"],
+            ]);
             const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
             const pending = queuedRunsInDeliveryOrder({ runs, messages });
             expect(pending.map((run) => [run.userMessageId, run.queueHeld])).toEqual([
