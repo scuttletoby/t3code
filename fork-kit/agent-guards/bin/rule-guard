@@ -161,6 +161,17 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             command after the image other than the server, `--entrypoint`, `--version`/`--help`), and a mount or an
             image in a variable (not known). The reason gives the same command with a tmpfs there, a small redo log
             and `docker rm -fv` at the end.
+  sharedDocker while other agents work, what takes Docker away from all of them (they share the
+            machine's one Docker Desktop): quitting or stopping it (`docker desktop stop|restart`, `osascript` with
+            `quit app "Docker"`, killall, pkill, `kill $(pgrep ..)` and `launchctl stop|bootout|..` of its processes),
+            and deleting an image of ruleGuard.sharedImages (none by default): `docker rmi` / `image rm` by its name,
+            digest or id (docker is asked for the id) or of an image in a variable, `docker image|system prune` with
+            `-a` (without it only for a pin with a digest: such an image may have no tag), `compose down --rmi all`; a
+            prune with `--filter label=..` passes. Other agents: T3's count of running agents, and every agent process
+            (claude, codex, ..) that is not T3's nor of this agent's own tree; without that count every agent process
+            but this agent's own. Not to be told (no process list, a command for another machine): refused as if they
+            work. Containers are never judged: `docker rm`, `stop`, `restart`, `container prune` pass
+            (agent_guards.shareddocker).
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before the
@@ -195,8 +206,11 @@ slice by its own name (list it), `systemctl stop`, `set-property`, units piped i
 cgroup.freeze path after a `cd` it cannot follow; for issueFiling, a GraphQL `createIssue` (it names a node id, not a
 repo), `gh issue transfer` and curl to the issues API; for dbVolume, `docker compose` (its file names the volumes),
 podman and nerdctl, an image built FROM mariadb under another name, the docker API, and a docker flag newer than
-DOCKER_RUN_BOOL that takes no value (the image is then not seen).
+DOCKER_RUN_BOOL that takes no value (the image is then not seen); for sharedDocker, a script file, the Docker menu or a
+click, `brew` replacing Docker, a shutdown, `ps | grep Docker | xargs kill`, `docker tag` moving the pinned name, another
+agent inside this agent's process (a subagent) and an agent that starts just after the check.
 
+`rule-guard --only RULE[,RULE]` judges only those rules (the macOS install wires `--only sharedDocker`).
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
@@ -209,7 +223,7 @@ NAME = 'rule-guard'
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -228,7 +242,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
     'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [], 'issueCheckedRepos': [],
     'wideSearchRoots': ['/', '/home', '/Users'],
-    'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'],
+    'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'], 'sharedImages': [],
     'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
@@ -3421,6 +3435,20 @@ def cancel_by_name_reason(cmds):
             '`gh run list -w fork-tests.yml ...` (`gh workflow list` shows each name\'s file).')
 
 
+def shared_docker_reason(cmds, ctx):
+    """sharedDocker: the refusal of a command that stops Docker Desktop or deletes a pinned image, or None."""
+    from agent_guards import shareddocker
+    calls = []
+    for cmd in cmds:
+        ws, k = command_at(cmd.words)
+        if k < len(ws) and not cmd.script:
+            name = base(ws[k])
+            calls.append(shareddocker.Call(name, ws[k + 1:], stdin_text(cmd, ctx) if name == 'osascript' else '',
+                                           any(base(w) == 'xargs' for w in ws[:k]), cmd.remote))
+    why = shareddocker.refusal(calls, SETTINGS.get('sharedImages', []), HID)   # .get: the kit's lib may be an older one
+    return f'Refused by {NAME}: {why}' if why else None
+
+
 def gh_env_repo(ws, k, env):
     """The GH_REPO the gh command at ws[k] gets: the agent's own, or what an export that reaches it set (Cmd.env),
     then the NAME=value words and env's `-u NAME`, `--unset NAME` and `-i` before it."""
@@ -3551,6 +3579,10 @@ def decide(command, cwd=None):
         why = ctx.run(reasons, cmd, ctx)
         if why:
             return why
+    if 'sharedDocker' not in OFF and 'docker' in command.lower():
+        why = ctx.run(shared_docker_reason, r.cmds, ctx)
+        if why:
+            return why
     if 'runCancel' not in OFF:
         why = ctx.run(cancel_by_name_reason, [c for c in r.cmds if not c.script])
         if why:
@@ -3563,7 +3595,9 @@ def decide(command, cwd=None):
 def main(argv=None):
     """Exit 2 with the reason on stderr refuses; 0 lets the command run; 1 (this guard failed) lets it run, loudly."""
     argv = sys.argv[1:] if argv is None else argv
-    if argv:
+    if len(argv) == 2 and argv[0] == '--only' and set(argv[1].split(',')) <= set(RULES):
+        OFF.update(set(RULES) - set(argv[1].split(',')))
+    elif argv:
         sys.stderr.write(f'usage: {NAME} (hook: PreToolUse JSON on stdin; its settings entry: `agent-guards hooks`)\n')
         return 1
     try:
