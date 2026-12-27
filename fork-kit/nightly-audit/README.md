@@ -62,7 +62,7 @@ Per project, once a night, inside the project's window (UTC, from its config):
    on the issue once per version, never skipped silently. The night reads its issue before it can finish, so it never
    closes over a posted report.
 
-   Writers mention small leftovers only in their PR. Only owner decisions, real risks, large or blocked work may
+   Writers fix small leftovers in their PR. Only owner decisions, real risks, large or blocked work may
    get separate issues. For everything else each writer posts one comment starting with `<!-- nightly-audit-leftovers -->`
    on the report. The locked audit collects these into one `Nightly audit <night>: leftovers` issue, only when
    needed. Each source link identifies one entry, so edits update it even after the night ends. Closing reports
