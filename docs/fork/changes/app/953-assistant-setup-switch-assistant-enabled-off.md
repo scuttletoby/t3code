@@ -2,4 +2,4 @@
 - Why: Keep one thread across projects without choosing a missing provider during setup.
 - Setting: `server.assistant`, `server.mcpProfiles`
 - Default: on
-- PR: [#953](https://github.com/scuttletoby/t3code/pull/953), [#1528](https://github.com/scuttletoby/t3code/issues/1528), [#1597](https://github.com/scuttletoby/t3code/issues/1597)
+- PR: [#953](https://github.com/scuttletoby/t3code/pull/953), [#1528](https://github.com/scuttletoby/t3code/issues/1528), [#1597](https://github.com/scuttletoby/t3code/issues/1597), [#3048](https://github.com/scuttletoby/t3code/pull/3048)
