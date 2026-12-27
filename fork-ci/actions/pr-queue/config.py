@@ -212,7 +212,7 @@ KEYS = {
                    'gate: a push to an armed PR that is already up to date merges unread)'),
     'wait_seconds': (False, _int(5, 600), 'whole seconds, 5-600'),
     'poll_seconds': (False, _int(1, 60), 'whole seconds, 1-60'),
-    'list_limit': (False, _int(1, 100), 'how many open PRs the queue reads, 1-100'),
+    'list_limit': (False, _int(1, 100), 'open PRs per page, 1-100'),
     'update_when_base_was_red': (False, lambda v: isinstance(v, bool),
                                  'true only when every required check\'s job runs the tested-base action, else false'),
     'head_check_app': (False, _int(1, 2 ** 53),

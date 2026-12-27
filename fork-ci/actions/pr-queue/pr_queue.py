@@ -205,7 +205,18 @@ CACHE_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare
 UNTRUSTED_FILES = ('info/grafts', 'shallow', 'objects/info/alternates', 'objects/info/http-alternates',
                    'info/attributes')
 VIEW = 'number,state,isDraft,autoMergeRequest,mergeStateStatus,headRefOid,baseRefName,comments,reviews,commits'
-LIST = 'number,title,isDraft,autoMergeRequest,mergeStateStatus,createdAt,statusCheckRollup,headRefOid,baseRefName'
+PAGE = 'pageInfo{hasNextPage endCursor}'
+CHECKS = ('contexts(first:100,after:$more){' + PAGE + ' nodes{__typename '
+          '... on StatusContext{context state targetUrl createdAt description} '
+          '... on CheckRun{name status conclusion startedAt completedAt detailsUrl '
+          'checkSuite{workflowRun{workflow{name}}}}}}')
+LABELS = 'labels(first:100,after:$more){' + PAGE + ' nodes{name}}'
+OPEN_PRS = ('query OpenPRs($owner:String!,$name:String!,$first:Int!,$after:String,$more:String){'
+            'repository(owner:$owner,name:$name){pullRequests(states:OPEN,orderBy:{field:CREATED_AT,direction:DESC},'
+            'first:$first,after:$after){totalCount ' + PAGE + ' nodes{number title isDraft autoMergeRequest{enabledAt} '
+            'mergeStateStatus createdAt headRefOid baseRefName commits(last:1){nodes{commit{id oid statusCheckRollup{'
+            + CHECKS + '}}}}')
+FAST_FIELDS = ' author{login} url isCrossRepository reviewDecision'
 # What gh pr view never fetches for reviews (gh 2.102 asks only id, author login, authorAssociation, submittedAt, body,
 # state, commit, reactionGroups) yet prints with Go's defaults (`includesCreatedEdit: false`): read with one query of
 # our own, by PR, 100 reviews a page. lens.Review trusts a review's flags only from this answer (lens.REVIEW_FLAGS).
@@ -3030,16 +3041,118 @@ class Queue:
             return fast_lane.FastLane(self).sweep(dry=True)
         return self.run(True)
 
+    def list_query(self, query, *args):
+        r = self.gh('api', 'graphql', '-f', f'query={query}', *args)
+        if r.returncode:
+            raise ValueError(r.stderr.strip()[:300] or 'GitHub gave no answer')
+        answer = json.loads(r.stdout)
+        if answer.get('errors'):
+            raise ValueError('GraphQL errors in the list')
+        return answer['data']
+
+    def list_items(self, node, key):
+        """A PR's labels or its head commit's checks. Never judge a PR on a prefix of either."""
+        labels = key == 'labels'
+        items, seen, after = [], set(), None
+        node_id = node['id']
+        while True:
+            found = node['labels'] if labels else node['statusCheckRollup']['contexts']
+            nodes, after = connection(found, after)
+            items.extend(nodes)
+            if after is None:
+                return items
+            if not nodes or not after or after in seen:
+                raise ValueError(f'no next page of {key}')
+            seen.add(after)
+            fields = 'PullRequest{' + LABELS if labels else 'Commit{statusCheckRollup{' + CHECKS + '}'
+            query = 'query($id:ID!,$more:String!){node(id:$id){... on ' + fields + '}}}'
+            node = self.list_query(query, '-f', f'id={node_id}', '-f', f'more={after}')['node']
+
+    def read_listed_pr(self, pr, labels):
+        """Give the queue the same labels and checks (including workflowName) as gh pr view."""
+        required = ('headRefOid', 'baseRefName', 'createdAt', 'mergeStateStatus')
+        if not isinstance(pr['isDraft'], bool) or not all(isinstance(pr[k], str) and pr[k] for k in required):
+            raise ValueError('invalid PR metadata')
+        if self.cfg.fast and (not isinstance(pr['isCrossRepository'], bool) or 'reviewDecision' not in pr):
+            raise ValueError('missing fork or review status')
+        last, = pr.pop('commits')['nodes']
+        commit = last['commit']
+        if commit['oid'] != pr['headRefOid']:
+            raise ValueError('head changed while listing')
+        checks = self.list_items(commit, 'checks') if commit['statusCheckRollup'] is not None else []
+        for c in checks:
+            workflow = ((c.pop('checkSuite', None) or {}).get('workflowRun') or {}).get('workflow')
+            c['workflowName'] = (workflow or {}).get('name') or ''
+        pr['statusCheckRollup'] = checks
+        if labels:
+            pr['labels'] = self.list_items(pr, 'labels')
+            if not all(isinstance(label['name'], str) for label in pr['labels']):
+                raise ValueError('invalid label')
+
+    def open_prs(self):
+        """(PRs, complete). Read newest first as gh does, sort only after collecting all pages. A cursor is
+        not a snapshot: a changed count or a repeated PR makes this list unsafe for pruning."""
+        owner, name = self.repo.split('/')
+        labels = self.cfg.fast or self.cfg.priority_labels
+        query = OPEN_PRS + (' id ' + LABELS if labels else '')
+        query += (FAST_FIELDS if self.cfg.fast else '') + '}}}}'
+        prs, cursors, after, total = {}, set(), None, None
+        problem = None
+        try:
+            while True:
+                data = self.list_query(query, '-f', f'owner={owner}', '-f', f'name={name}',
+                                       '-F', f'first={self.cfg.list_limit}', *(['-f', f'after={after}'] if after else []))
+                page = data['repository']['pullRequests']
+                nodes, after = connection(page, after)
+                count = page['totalCount']
+                if type(count) is not int or count < 0:
+                    raise ValueError('invalid open PR count')
+                if total is None:
+                    total = count
+                elif count != total:
+                    problem = 'open PR count changed while listing'
+                for pr in nodes:
+                    n = pr.get('number') if isinstance(pr, dict) else None
+                    if type(n) is not int or n <= 0:
+                        problem = 'invalid PR number'
+                        continue
+                    if n in prs:
+                        problem = f'PR #{n} listed twice'
+                        del prs[n]   # keep only the latest observation, even if it is unreadable
+                    try:
+                        self.read_listed_pr(pr, labels)
+                    except (ValueError, KeyError, TypeError, AttributeError) as e:
+                        problem = f'could not read #{n}: {e}'
+                        continue
+                    prs[n] = pr
+                if after is None:
+                    if len(prs) != total:
+                        problem = problem or f'expected {total} open PRs'
+                    break
+                if not nodes or not after or after in cursors:
+                    raise ValueError('no next page of open PRs')
+                cursors.add(after)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            problem = str(e) or 'invalid response'
+        if problem:
+            print(f'::error::pr-queue: incomplete open PR list after {len(prs)} PRs: {problem}')
+        return list(prs.values()), problem is None
+
     def run(self, dry):
         """One sweep in age order: update or wait for the first PR that can move. An UNKNOWN merge state (GitHub is
         still computing it, often for seconds after a push to the base) is listed again every poll_seconds, at most
         wait_seconds, before the PR is passed over, so a younger PR is not updated ahead of it."""
         waits = self.cfg.wait_seconds // self.cfg.poll_seconds
         self.dry = dry
+        complete = True
         while True:
-            code = self.sweep(dry, waits > 0)
+            prs, listed = self.open_prs()
+            complete = complete and listed
+            if complete and not dry:
+                self.prune_records(prs)
+            code = self.sweep(prs, dry, waits > 0)
             if code is not None:
-                return code
+                return code or int(not complete)
             waits -= 1
             self.sleep(self.cfg.poll_seconds)
 
@@ -3056,23 +3169,8 @@ class Queue:
         rank = next((i for i, w in enumerate(wanted) if w.casefold() in names), len(wanted))
         return (0 if p.get('mergeStateStatus') in WAITS_FOR + ('UNKNOWN',) else 1, rank, created)
 
-    def sweep(self, dry, may_wait):
+    def sweep(self, prs, dry, may_wait):
         """run()'s one look at the list; None: list again (an UNKNOWN merge state, only when may_wait)."""
-        limit = self.cfg.list_limit
-        fields = LIST + ',labels' if self.cfg.priority_labels else LIST   # without the key: today's call exactly
-        r = self.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(limit), '--json', fields)
-        try:
-            prs = json.loads(r.stdout) if r.returncode == 0 else None
-        except ValueError:
-            prs = None
-        if not isinstance(prs, list):
-            print(f'gh pr list failed: {r.stderr.strip()[:300] or "no JSON list"}')
-            return 1
-        if len(prs) >= limit:
-            print(f'WARNING: gh listed {len(prs)} open PRs, the list_limit: GitHub lists the newest first, so the '
-                  'oldest waiting ones may be missing. Raise list_limit (at most 100) or close old PRs')
-        elif not dry:   # every open PR is in the list: what none of them names any more is never asked about again
-            self.prune_records(prs)
         # README.md, "Config changes": before the order, every armed PR, whichever holds the queue
         verdicts, rollups = self.rejudge_all(prs, lambda p: bool(p.get('autoMergeRequest')), dry)
         cache = {}   # commit_checks: the base's checks read once per run

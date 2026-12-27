@@ -156,6 +156,29 @@ def failed(err='HTTP 502'):
     return argparse.Namespace(returncode=1, stdout='', stderr=err)
 
 
+def listing(a):
+    return tuple(a[:2]) == ('api', 'graphql') and a[3].startswith('query=query OpenPRs(')
+
+
+def open_page(prs, total=None, more=None):
+    """The list query's GraphQL connections, from PRs in the shape gh pr view prints."""
+    nodes = []
+    for p in prs:
+        checks = [dict(c, checkSuite={'workflowRun': {'workflow': {'name': c.get('workflowName')}}})
+                  for c in p['statusCheckRollup']]
+        commit = {'id': 'commit', 'oid': p['headRefOid'], 'statusCheckRollup': {'contexts': page(checks)}}
+        nodes.append(dict(p, id='pr', labels=page(p.get('labels', [])), commits={'nodes': [{'commit': commit}]}))
+    found = dict(page(nodes, more), totalCount=len(nodes) if total is None else total)
+    return ok(json.dumps({'data': {'repository': {'pullRequests': found}}}))
+
+
+def list_reply(a, prs):
+    first = int(next(x[6:] for x in a if x.startswith('first=')))
+    start = int(next((x[len('after=p'):] for x in a if x.startswith('after=p')), '0'))
+    end = start + first
+    return open_page(prs[start:end], len(prs), f'p{end}' if end < len(prs) else None)
+
+
 class QueueGh:
     """`gh` for one armed PR #7 that is BEHIND main, at head `h1` (real commits of World `w`). update-branch makes the
     PR head `after` (GitHub shows it after `polls` more views). `fail`: kinds whose gh call fails; `kill_at`: the kind
@@ -194,8 +217,10 @@ class QueueGh:
     def kind(a):
         if a[:2] == ('pr', 'merge'):
             return 'disarm' if '--disable-auto' in a else 'arm'
-        return {('pr', 'view'): 'view', ('pr', 'comment'): 'comment', ('pr', 'update-branch'): 'update',
-                ('pr', 'list'): 'list'}.get(tuple(a[:2]), ' '.join(a[:2]))
+        if listing(a):
+            return 'list'
+        return {('pr', 'view'): 'view', ('pr', 'comment'): 'comment', ('pr', 'update-branch'): 'update'}.get(
+            tuple(a[:2]), ' '.join(a[:2]))
 
     def __call__(self, *a):
         self.calls.append(a)
@@ -211,7 +236,7 @@ class QueueGh:
                 return flags_page(*self.reviews, inline=self.inline)
             return self.flags.pop(0) if self.flags else failed('no more pages')
         if kind == 'list':
-            return ok(json.dumps([self.view()]))
+            return open_page([self.view()])
         if kind == 'disarm':
             if self.armed is None and self.off_says:
                 return failed(self.off_says)
@@ -270,8 +295,8 @@ def page_info(more):
     return {'hasNextPage': more is not None, 'endCursor': None if more is NO_CURSOR else more}
 
 
-def inline_page(nodes=(), more=None):
-    """One page of a review's inline comments; more: the endCursor of a next page (NO_CURSOR: there is one, no cursor)."""
+def page(nodes=(), more=None):
+    """One page of a GraphQL connection; more: the endCursor of a next page (NO_CURSOR: there is one, no cursor)."""
     return {'pageInfo': page_info(more), 'nodes': list(nodes)}
 
 
@@ -280,17 +305,16 @@ def flags_page(*reviews, edited=False, hidden=False, more=None, typename='User',
     (inline_node), under a review of their own that gh pr view does not list (PRR_inline; inline_more: the endCursor
     of that review's next page of them)."""
     nodes = [{'id': r['id'], 'includesCreatedEdit': edited, 'isMinimized': hidden, 'url': f'https://x/{r["id"]}',
-              'author': {'__typename': typename, 'login': 'owner'}, 'comments': inline_page()} for r in reviews]
+              'author': {'__typename': typename, 'login': 'owner'}, 'comments': page()} for r in reviews]
     if inline or inline_more:
         nodes.append({'id': 'PRR_inline', 'includesCreatedEdit': False, 'isMinimized': False, 'url': 'https://x/PRR_inline',
-                      'author': {'__typename': 'User', 'login': 'owner'}, 'comments': inline_page(inline, inline_more)})
-    page = page_info(more)
-    return ok(json.dumps({'data': {'repository': {'pullRequest': {'reviews': {'pageInfo': page, 'nodes': nodes}}}}}))
+                      'author': {'__typename': 'User', 'login': 'owner'}, 'comments': page(inline, inline_more)})
+    return ok(json.dumps({'data': {'repository': {'pullRequest': {'reviews': page(nodes, more)}}}}))
 
 
 def more_comments_page(nodes=(), more=None):
     """One page of MORE_COMMENTS_QUERY's answer: a review's next 100 inline comments."""
-    return ok(json.dumps({'data': {'node': {'comments': inline_page(nodes, more)}}}))
+    return ok(json.dumps({'data': {'node': {'comments': page(nodes, more)}}}))
 
 
 def override(sha, when):   # an override comment as the project's ready command posts it
@@ -819,9 +843,9 @@ class Main(Base):
     @staticmethod
     def listing(fake, prs):
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
+            if listing(a):
                 fake.calls.append(a)
-                return ok(json.dumps(prs))
+                return list_reply(a, prs)
             return fake(*a)
         return gh
 
@@ -848,18 +872,31 @@ class Main(Base):
             with self.subTest(r=r):
                 code, out = self.main(lambda *a: r)
                 self.assertEqual(code, 1, out)
-                self.assertIn('gh pr list failed', out)
+                self.assertIn('::error::pr-queue: incomplete open PR list', out)
 
-    def test_a_full_listing_warns_that_old_prs_may_be_missing(self):   # GitHub lists the newest PRs first
-        q = make_queue(self.w.dir, config.parse(json.dumps({**CFG_RAW, 'list_limit': 2})), remote=self.w.remote)
+    def test_oldest_green_pr_on_the_last_page_moves_first(self):
+        self.q.cfg = config.parse(json.dumps({**CFG_RAW, 'list_limit': 50}))
         f = self.fake()
-        code, out = self.main(self.listing(f, [self.listed(3, armed=False), self.listed(4, armed=False)]), q=q)
-        self.assertEqual(code, 0)
-        self.assertIn('WARNING: gh listed 2 open PRs, the list_limit', out)
-        list_call = next(a for a in f.calls if QueueGh.kind(a) == 'list')
-        self.assertEqual(list_call[list_call.index('--limit') + 1], '2')
-        code, out = self.main(self.listing(f, [self.listed(3, armed=False)]), q=q)
-        self.assertNotIn('WARNING', out)
+        prs = [dict(self.listed(n), createdAt='2026-11-08T00:00:00Z') for n in range(107, 7, -1)]
+        prs.append(self.listed(7, rollup=StuckUpToDate.checks()))
+        code, out = self.main(self.listing(f, prs))
+        self.assertEqual((code, f.armed), (0, self.up), out)
+        calls = [a for a in f.calls if listing(a)]
+        self.assertEqual([x for a in calls for x in a if x.startswith('after=')], ['after=p50', 'after=p100'])
+        self.assertTrue(all('first=50' in a for a in calls))
+
+    def test_incomplete_listing_still_acts_once_and_fails_without_pruning(self):
+        first = open_page([self.listed()], 2, 'next')
+        for last in (failed(), ok('not json'), open_page([], 2), open_page([self.listed()], 2),
+                     open_page([self.listed(8, armed=False)], 3), open_page([self.listed(8, armed=False)], 2, NO_CURSOR)):
+            with self.subTest(last=last):
+                pages = iter([first, last])
+                updated = []
+                self.q.update = lambda n, dry: updated.append(n) or 0
+                self.q.prune_records = self.fail
+                code, out = self.main(lambda *a: next(pages))
+                self.assertEqual((code, updated), (1, [7]), out)
+                self.assertIn('::error::pr-queue: incomplete open PR list', out)
 
     def test_a_dry_run_takes_no_lock_and_shows_a_stopped_plan(self):   # it reads only: it never holds up a real run
         self.q.write_state({'repo': REPO, 'pr': 5, 'old': self.c, 'base': 'main', 'read': self.c})
@@ -2036,8 +2073,8 @@ class RedChecks(unittest.TestCase):
                    'headRefOid': head or self.H, 'baseRefName': 'main'}]
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:2] == ('pr', 'view'):
                 if 'view' in fail:
                     return failed('boom')
@@ -2175,8 +2212,8 @@ class StuckUpToDate(unittest.TestCase):
                    'baseRefName': 'main'}]
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:2] == ('pr', 'view'):
                 head = self.H2 if moved is True else moved if moved and self.posted else self.H1
                 return ok(json.dumps({'headRefOid': head, 'comments': [own(c) for c in comments]}))
@@ -2457,13 +2494,11 @@ class StuckUpToDate(unittest.TestCase):
         def records():
             with open(self.q.state + Q.RERUNS) as f, open(self.q.state + Q.NOTES) as g:
                 return json.load(f), json.load(g)
-        # Not while the list may miss an open PR (list_limit of them listed), nor in a dry run: nothing changes.
+        # A dry run changes nothing. A full final page with no next cursor is complete and can prune.
         before = records()
-        for cfg, dry in ((dataclasses.replace(self.q.cfg, list_limit=2), False), (self.q.cfg, True)):
-            self.q.cfg = cfg
-            self.sweep(self.checks(), dry=dry)
-            self.assertEqual(records(), before)
-        self.q.cfg = dataclasses.replace(self.q.cfg, list_limit=CFG.list_limit)
+        self.sweep(self.checks(), dry=True)
+        self.assertEqual(records(), before)
+        self.q.cfg = dataclasses.replace(self.q.cfg, list_limit=2)
         self.sweep(self.checks())
         self.assertEqual(records(), (sorted(kept[2:]), {}))
 
@@ -2587,7 +2622,7 @@ class StuckUpToDate(unittest.TestCase):
                 self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
                 self.addCleanup(shutil.rmtree, self.d, True)
                 self.q = make_queue(self.d)
-                if red := kw.pop('first_red', None):
+                if kw.pop('first_red', None):
                     self.q.cfg = dataclasses.replace(self.q.cfg, blob=self.NEW_CFG)
                     green = {**self.HEAD_RED, 'conclusion': 'SUCCESS'}
                     code, out = self.sweep(self.checks(build='FAILURE', review_check=None) + [green],
@@ -2850,13 +2885,10 @@ class UnknownMergeState(unittest.TestCase):
         self.updated, lists = [], []
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
+            if listing(a):
                 lists.append(1)
                 first = 'UNKNOWN' if len(lists) <= unknown_lists else 'BEHIND'
-                return ok(json.dumps([{'number': n, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1},
-                                       'mergeStateStatus': first if n == 1 else 'BEHIND', 'statusCheckRollup': [],
-                                       'createdAt': f'2026-11-07T00:00:0{n}Z', 'headRefOid': f'{n}' * 40,
-                                       'baseRefName': 'main'} for n in (1, 2)]))
+                return open_page([Main.listed(1, first), Main.listed(2)])
             raise AssertionError(a)
         self.q.gh = self.q.gh_write = gh
         self.q.update = lambda n, d: self.updated.append(n) or 0
@@ -2866,6 +2898,15 @@ class UnknownMergeState(unittest.TestCase):
         code, out = self.sweep(unknown_lists=2)
         self.assertEqual((code, self.updated, self.sleeps), (0, [1], [CFG.poll_seconds] * 2), out)
         self.assertIn('#1: merge state UNKNOWN', out)
+
+    def test_a_poll_cannot_hide_a_failed_page_or_prune_after_it(self):
+        pages = iter([open_page([Main.listed(1, 'UNKNOWN')], 2, 'next'), failed(), open_page([Main.listed(1)])])
+        self.q.gh = lambda *a: next(pages)
+        self.q.prune_records = self.fail
+        updated = []
+        self.q.update = lambda n, dry: updated.append(n) or 0
+        code, out = run_quiet(self.q.run, False)
+        self.assertEqual((code, updated, self.sleeps), (1, [1], [CFG.poll_seconds]), out)
 
     def test_an_unknown_state_that_stays_is_passed_over_after_wait_seconds(self):
         tries = CFG.wait_seconds // CFG.poll_seconds
@@ -2920,8 +2961,8 @@ class RedOnOldBase(unittest.TestCase):
         heads = {n: head for n, head, _ in prs}
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:2] == ('pr', 'view'):
                 return ok(json.dumps({'headRefOid': heads[int(a[2])], 'comments': [own(c) for c in comments]}))
             if a[:2] == ('pr', 'comment'):
@@ -3038,7 +3079,7 @@ class RedOnOldBase(unittest.TestCase):
         code, out = self.one({'build': [(self.RUN, 'FAILURE', self.M1)], 'test': [(self.RUN, 'FAILURE', self.M1)]}, main)
         self.assertEqual((self.updated, len(self.posted)), ([], 1), out)
         self.assertIn(f'required check test is red on {self.H[:12]}', self.posted[0])
-        self.assertIn(f'skip #7: required check test failed and an update would not fix it yet', out)
+        self.assertIn('skip #7: required check test failed and an update would not fix it yet', out)
 
     def test_the_wait_notice_is_told_again_when_the_check_it_names_turns_green_on_the_base(self):   # r4 (:729/:361)
         runs = {'build': [(self.RUN, 'FAILURE', self.M1)], 'test': [(self.RUN, 'FAILURE', self.M1)]}
@@ -3341,9 +3382,9 @@ class TwoPrs:
                 'comments': [], 'reviews': [], 'commits': [{'oid': self.h9}], 'labels': []}
 
     def __call__(self, *a):
-        if a[:2] == ('pr', 'list'):
+        if listing(a):
             self.seven.calls.append(a)
-            return ok(json.dumps([self.view9(), self.seven.view()]))
+            return open_page([self.view9(), self.seven.view()])
         if not (a[:1] == ('pr',) and len(a) > 2 and a[2] == '9'):
             return self.seven(*a)
         if a[1] == 'view':
@@ -4947,8 +4988,8 @@ class Conflict(unittest.TestCase):
 
         def gh(*a):
             self.calls.append(a)
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:3] == ('pr', 'view', '7'):
                 if 'view' in fail:
                     return failed('boom')
@@ -5016,7 +5057,7 @@ class Conflict(unittest.TestCase):
 
     def test_a_dry_run_posts_nothing_and_reads_only_the_list(self):
         self.assertEqual(self.sweep(dry=True), 0)
-        self.assertEqual((self.posted, [a[:2] for a in self.calls]), ([], [('pr', 'list')]))
+        self.assertEqual((self.posted, [QueueGh.kind(a) for a in self.calls]), ([], ['list']))
         self.assertIn('skip #7: merge conflict with main', self.out)
 
     def test_a_conflict_is_said_before_a_red_check_of_the_same_head(self):   # only a push ends it: the red goes too
@@ -5030,8 +5071,8 @@ class Conflict(unittest.TestCase):
         listed = [dict(self.listed(7, 'DIRTY', self.H), baseRefName='x`\nlens: y')]
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:2] == ('pr', 'view'):
                 return ok(json.dumps({'headRefOid': self.H, 'mergeStateStatus': 'DIRTY', 'autoMergeRequest': {'m': 1},
                                       'comments': []}))
@@ -5196,7 +5237,7 @@ class InlineReviewComments(Base):
 class InlineCommentsQuery(ReviewFlagsQuery):
     """review_flags' inline comments: every page of every review, and any doubt is a failure of the whole read."""
     test_more_than_100_reviews_are_read_page_by_page = test_any_page_that_fails_fails_the_whole_read = None
-    test_a_next_page_without_a_new_cursor_fails = test_more_pages_than_the_limit_fail = None
+    test_a_next_page_without_a_new_cursor_fails = None
     test_a_node_without_both_flags_is_left_out = None   # the flags' own tests run once, in ReviewFlagsQuery
 
     def bodies(self):
@@ -5716,7 +5757,7 @@ class TwoTokens(Base):
         tokens, code, out = self.queue_run(self.fake())
         self.assertEqual(code, 0, out)
         self.assertEqual([QueueGh.kind(a) for a in tokens.of('pat')], ['disarm', 'update', 'arm'])
-        self.assertTrue(any(a[:2] == ('pr', 'list') for a in tokens.of('run')))
+        self.assertTrue(any(listing(a) for a in tokens.of('run')))
         self.assertEqual([a for a in tokens.of('run') if a[:2] in WRITES], [])
 
     def test_the_branch_update_uses_the_pat(self):   # one by GITHUB_TOKEN would start no workflow
@@ -5728,7 +5769,7 @@ class TwoTokens(Base):
         f = self.fake()
         tokens, code, out = self.queue_run(f, run_reads_checks=False)
         self.assertEqual(code, 1, out)
-        self.assertIn('gh pr list failed: GraphQL: Resource not accessible by integration', out)
+        self.assertIn('incomplete open PR list after 0 PRs: GraphQL: Resource not accessible by integration', out)
         self.assertEqual(tokens.of('pat'), [], 'nothing written, and no read retried with the PAT')
         self.assertEqual((f.armed, f.updated, f.comments), (self.c, False, []))
         self.assertFalse(self.plan_exists())
@@ -5810,7 +5851,7 @@ print('[]' if a[:2] == ['pr', 'list'] else '{}')
 
     def test_reads_get_the_run_token_and_writes_the_pat_and_nothing_else(self):
         q = self.queue()
-        r = q.gh('pr', 'list', '--repo', REPO, '--json', Q.LIST)
+        r = q.gh('pr', 'list', '--repo', REPO, '--json', 'number,statusCheckRollup')
         self.assertEqual((r.returncode, r.stdout.strip()), (0, '[]'), r.stderr)
         self.assertEqual(q.gh_write('pr', 'update-branch', '7', '--repo', REPO).returncode, 0)
         self.assertEqual([(c['args'][:2], c['tokens']) for c in self.logged()],
@@ -5842,10 +5883,10 @@ print('[]' if a[:2] == ['pr', 'list'] else '{}')
             f.write('no-checks')
         code, out = run_quiet(self.queue().main)
         self.assertEqual(code, 1, out)
-        self.assertIn("::error::pr-queue: the run's GITHUB_TOKEN may not read this (pr list)", out)
+        self.assertIn("::error::pr-queue: the run's GITHUB_TOKEN may not read this (api graphql)", out)
         self.assertIn(Q.READ_PERMISSIONS, out)
         self.assertIn('the calling workflow\'s job must grant them too', out)
-        self.assertEqual([c['args'][:2] for c in self.logged()], [['pr', 'list']], 'nothing after the failed read')
+        self.assertEqual([c['args'][:2] for c in self.logged()], [['api', 'graphql']], 'nothing after the failed read')
 
     def test_the_old_way_fails_as_a_caller_s_queue_did(self):   # the PAT reading the list is what GitHub refuses
         q = self.queue(read='pat-token')
@@ -6419,8 +6460,8 @@ class GateApp(unittest.TestCase):
                    'baseRefName': 'main'} for n, head, rollup in ((1, self.H1, forged), (2, self.H2, []))]
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:2] == ('pr', 'view'):
                 return ok(json.dumps({'headRefOid': self.H1, 'comments': []}))
             if a[:2] == ('pr', 'comment'):
@@ -6604,8 +6645,8 @@ class Notify(unittest.TestCase):
         updated = []
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                return ok(json.dumps(listed))
+            if listing(a):
+                return open_page(listed)
             if a[:3] == ('pr', 'view', '7'):
                 return ok(json.dumps({'headRefOid': head, 'mergeStateStatus': state, 'autoMergeRequest': {'m': 1},
                                       'comments': [own(c) for c in self.comments]}))
@@ -6983,9 +7024,9 @@ class PriorityLabels(unittest.TestCase):
         updated, fields = [], []
 
         def gh(*a):
-            if a[:2] == ('pr', 'list'):
-                fields.append(a[a.index('--json') + 1])
-                return ok(json.dumps(lists[min(len(fields), len(lists)) - 1]))
+            if listing(a):
+                fields.append(a[3])
+                return open_page(lists[min(len(fields), len(lists)) - 1])
             raise AssertionError(a)
         self.q.gh = self.q.gh_write = gh
         self.q.update = lambda n, d: updated.append(n) or (Q.PASSED if passed else 0)
@@ -7010,7 +7051,7 @@ class PriorityLabels(unittest.TestCase):
             with self.subTest(name):
                 order, fields, out = self.sweep([prs], raw, passed=True)
                 self.assertEqual(order, want, out)
-                self.assertEqual(fields, [Q.LIST + ',labels' if raw.get('priority_labels') else Q.LIST],
+                self.assertEqual(['labels(' in query for query in fields], [bool(raw.get('priority_labels'))],
                                  'the list asks for labels only when the key names one')
 
     def test_a_pr_that_may_be_in_flight_holds_the_queue_whatever_its_labels(self):
@@ -7094,8 +7135,8 @@ class FastGh:
 
     def __call__(self, *a):
         a = list(a)
-        if a[:2] == ['pr', 'list']:
-            return ok(json.dumps(list(self.prs.values())))
+        if listing(a):
+            return list_reply(a, list(self.prs.values()))
         if a[:2] == ['pr', 'view']:
             if 'view' in self.fail:
                 return failed()
@@ -7291,15 +7332,51 @@ class FastLane(unittest.TestCase):
         self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False)], out)
 
     def test_every_green_ready_pr_merges_in_one_sweep_at_its_head(self):
-        gh = FastGh([self.pr(1), self.pr(2), self.pr(3, {'test': None}), self.pr(4, isDraft=True),
-                     self.pr(5, autoMergeRequest=None), self.pr(6, labels=[{'name': 'Hold'}]),
-                     self.pr(7, author={'login': 'app/stranger'}), self.pr(8, author={'login': 'app/owner-agents'}),
-                     self.pr(9, {'test': 'none'})])
+        prs = [self.pr(1), self.pr(2), self.pr(3, {'test': None}), self.pr(4, isDraft=True),
+               self.pr(5, autoMergeRequest=None), self.pr(6, labels=[{'name': 'Hold'}]),
+               self.pr(7, author={'login': 'app/stranger'}), self.pr(8, author={'login': 'app/owner-agents'}),
+               self.pr(9, {'test': 'none'})]
+        prs += [self.pr(n, isDraft=True, createdAt='2026-12-20T00:00:00Z', headRefOid=f'{n:040x}')
+                for n in range(10, 111)]
+        gh = FastGh(reversed(prs))
         out = self.sweep(gh)
         self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False), ('pr', 'merge', '2', False),
                                       ('pr', 'merge', '8', False)], out)
         self.assertTrue(all('sha=' + f'{int(w[3].split("/")[-2]):02}' * 20 in w for w in gh.writes), gh.writes)
         self.assertNotIn('update-branch', out + repr(gh.writes))
+
+    def test_a_hold_or_pending_check_past_the_first_page_still_blocks_a_merge(self):
+        gh = FastGh([self.pr(1), self.pr(2), self.pr(3)])
+
+        def read(*a):
+            if listing(a):
+                answer = json.loads(gh(*a).stdout)
+                one, two, _ = answer['data']['repository']['pullRequests']['nodes']
+                one['labels'] = page([{'name': 'other'}], 'labels')
+                contexts = two['commits']['nodes'][0]['commit']['statusCheckRollup']['contexts']
+                contexts['pageInfo'] = page_info('checks')
+                return ok(json.dumps(answer))
+            if 'more=labels' in a:
+                return ok(json.dumps({'data': {'node': {'labels': page([{'name': 'hold'}])}}}))
+            if 'more=checks' in a:
+                rollup = {'contexts': page([fast_check('test', None)])}
+                return ok(json.dumps({'data': {'node': {'statusCheckRollup': rollup}}}))
+            return gh(*a)
+        out = self.sweep(read)
+        self.assertEqual(gh.kinds(), [('pr', 'merge', '3', False)], out)
+
+    def test_a_later_page_failure_merges_the_green_pr_but_fails_without_cleanup(self):
+        gh = FastGh([self.pr(1), self.pr(2)])
+        with tempfile.TemporaryDirectory() as d:
+            q = make_queue(d, cfg=dataclasses.replace(self.CFG, list_limit=1))
+            q.gh = lambda *a: failed() if 'after=p1' in a else gh(*a)
+            q.gh_write = gh
+            q.prune_records = self.fail
+            code, out = run_quiet(q.main)
+        self.assertEqual((code, gh.kinds()), (1, [('pr', 'merge', '1', False)]), out)
+        self.assertIn('incomplete open PR list after 1 PRs', out)
+        self.sweep(gh)
+        self.assertEqual([x[2] for x in gh.kinds()], ['1', '2'])
 
     def test_a_green_blocked_pr_merges_by_rest_at_its_head_counting_only_the_pinned_apps_run(self):
         # GitHub can leave a green PR BLOCKED (#2829 in the project): the REST merge asks GitHub now, pinned to the
