@@ -1,3 +1,5 @@
+> **Installing this fork?** [Choose a fork download and set up your first account](./docs/fork/README.md#install-the-fork-today). The install instructions below are for stock T3 Code.
+
 <p align="center">
   <a href="https://t3.codes">
     <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
