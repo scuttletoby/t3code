@@ -111,7 +111,11 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
   An item GitHub does not return is unknown, never "closed".
 - **Bulk guard.** More than 5 issue closes, 25 branch deletes or 5 queue cancels planned for one repository in
   one run (times `maxClosingScale`) does none of that type and reports it.
-- **Budget.** A run starts only with `minRemaining` GraphQL and REST points left (default 1000 each). A normal
+- **Budget.** A run starts only with `minRemaining` GraphQL and REST points left (defaults 1000 and
+  1500). The core reading comes from a fresh authenticated user response. When a response brings it
+  to or below the reserve, later calls in this pass stop. Set top-level `"actionsGhAs": ["owner/repo"]` to read
+  Actions runs, jobs and logs through that repository's installed `gh-as` App (Actions read). Token failures
+  surface as read errors. Writes still use the configured user. A normal
   run reads open PRs; 3 days of merged PRs and the issues they name only when a PR was merged or a merged PR
   changed since the last scan, the last scan planned writes, or `every.merged` minutes (30) passed (the newest
   merged PR comes with the open-PR read); a board every `every.board` minutes; files every `every.docs` minutes;

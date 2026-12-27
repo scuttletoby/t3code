@@ -1,10 +1,10 @@
-"""The one GitHub client of the caretaker: `gh api` with the user's login, every call counted (a 304 answer to a
+"""The one GitHub client of the caretaker: `gh api` with the user's or configured App login, every call counted (a 304 answer to a
 conditional GET apart, as `notModified`: it costs no rate limit).
 
 A GraphQL answer that holds `errors` is an error, never half an answer: the caller acts on nothing from it (README,
 "Safety"). `GhError.missing` is True only for a REST 404 or a GraphQL NOT_FOUND, so a gone branch or issue is told
 apart from GitHub not answering."""
-import json, subprocess
+import json, re, subprocess
 
 
 class GhError(Exception):
@@ -14,16 +14,65 @@ class GhError(Exception):
 
 
 class Gh:
-    def __init__(self, gh='gh', timeout=60, run=subprocess.run):
+    def __init__(self, gh='gh', timeout=60, run=subprocess.run, actions_apps=(), reserve=0):
         self.gh = gh
         self.timeout = timeout
-        self.run = run
+        self._run = run
+        self.actions_apps = set(actions_apps)
+        self.reserve = reserve
+        self.core_left = None
         self.calls = {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
 
-    def _gh(self, args, stdin=None):
+    def actions_scope(self, repo):
+        return ('app:' if repo in self.actions_apps else 'user:') + repo
+
+    def reader(self, path):
+        match = re.match(r'^repos/([^/]+/[^/]+)/actions/(runs|jobs|workflows)(?:[/?]|$)', path)
+        if match and match[1] in self.actions_apps:
+            return ['gh-as', '--repo', match[1], 'gh']
+        return [self.gh]
+
+    def run(self, cmd, **kwargs):
+        # Prune and conditional snapshot reads share this transport. Stop the rest of
+        # this pass before the next request, including writes based on partial reads.
+        if self.core_left is not None and self.core_left <= self.reserve:
+            raise GhError(f'GitHub budget low ({self.core_left} core left), pausing this pass')
+        # Plain REST requests (including writes) must update the reserve too. Leave
+        # GraphQL and redirected log downloads alone, and preserve the caller's body.
+        strip = (
+            cmd[:2] == [self.gh, 'api']
+            and cmd[2] != 'graphql'
+            and not cmd[2].endswith('/logs')
+            and '--include' not in cmd
+            and '-i' not in cmd
+        )
+        if strip:
+            cmd = [*cmd, '--include']
+        p = self._run(cmd, **kwargs)
+        if cmd[0] == self.gh and ('--include' in cmd or '-i' in cmd):
+            head, sep, body = (p.stdout or '').replace('\r\n', '\n').partition('\n\n')
+            if strip and sep and head.startswith('HTTP/'):
+                p.stdout = body
+            headers = {
+                k.strip().lower(): v.strip()
+                for line in head.splitlines()[1:]
+                for k, sep, v in [line.partition(':')]
+                if sep
+            }
+            left = headers.get('x-ratelimit-remaining', '')
+            if headers.get('x-ratelimit-resource') == 'core' and left.isdecimal() and len(left) <= 10:
+                self.core_left = int(left) if self.core_left is None else min(self.core_left, int(left))
+        return p
+
+    def _gh(self, args, stdin=None, reader=None):
         try:
-            p = self.run([self.gh, 'api', *args], input=stdin, capture_output=True, text=True,
-                         timeout=self.timeout)
+            p = self.run(
+                [*(reader or [self.gh]), 'api', *args],
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
         except (OSError, subprocess.TimeoutExpired) as e:
             raise GhError(f'gh api {args[0]}: {e}')
         if p.returncode != 0:
@@ -66,14 +115,15 @@ class Gh:
             self.calls['writes'] += 1
         args = [path, '--method', method]
         if body is None:
-            return self._gh(args)
+            return self._gh(args, reader=self.reader(path) if method == 'GET' else None)
         return self._gh(args + ['--input', '-'], json.dumps(body))
 
     def get_if_changed(self, path, etag=None):
         """A REST GET sent with the ETag of an earlier answer: (None, etag) when GitHub answers 304 (unchanged; an
         authorised 304 does not count against the rate limit, so it is counted apart), else (data, new etag)."""
-        args = [self.gh, 'api', '-i', path] if not etag else [self.gh, 'api', '-i', '-H', f'If-None-Match: {etag}',
-                                                               path]
+        args = [*self.reader(path), 'api', '-i', path]
+        if etag:
+            args += ['-H', f'If-None-Match: {etag}']
         try:
             p = self.run(args, capture_output=True, text=True, timeout=self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -108,7 +158,7 @@ class Gh:
         """A REST answer that is plain text (a job's log), not JSON."""
         self.calls['rest'] += 1
         try:
-            p = self.run([self.gh, 'api', path], capture_output=True, text=True, timeout=self.timeout)
+            p = self.run([*self.reader(path), 'api', path], capture_output=True, text=True, timeout=self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise GhError(f'gh api {path}: {e}')
         if p.returncode != 0:
@@ -118,10 +168,15 @@ class Gh:
         return p.stdout or ''
 
     def remaining(self):
-        """{'core': n, 'graphql': n}: what is left this hour (the rate_limit call itself is free)."""
-        data = self._gh(['rate_limit'])
-        r = (data or {}).get('resources') or {}
+        """The quota endpoint can report another core counter. Only trust a fresh real response."""
+        self.core_left = None
+        self.get_if_changed('user')
+        if self.core_left is None:
+            raise GhError('GitHub user read without core rate-limit headers')
+        if self.core_left <= self.reserve:
+            return {'core': self.core_left}
+        data = self.graphql('query { rateLimit { remaining } }')
         try:
-            return {k: int(r[k]['remaining']) for k in ('core', 'graphql')}
+            return {'core': self.core_left, 'graphql': int(data['rateLimit']['remaining'])}
         except (KeyError, TypeError, ValueError):
-            raise GhError('rate_limit: an answer without core and graphql')
+            raise GhError('GraphQL answer without remaining points')
