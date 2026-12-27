@@ -7055,6 +7055,13 @@ MUTATIONS = {
     'memory: this machine is read again after a start here': (
         "                self.readings.pop(n, None)\n", "                pass\n",
         'Memory.test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start'),
+    'windows: only a fresh reading passes': (
+        "        if tier == WINDOWS_TIER:\n            return self.stale_reading(name, r)\n",
+        "        if tier == WINDOWS_TIER:\n            return None\n",
+        'Memory.test_a_windows_machine_without_a_fresh_memory_reading_takes_nothing_that_needs_memory'),
+    'windows: a reading with no memory is no older T3': (
+        "a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER", "a.get('noMemory') is True",
+        'Memory.test_a_windows_machine_without_a_fresh_memory_reading_takes_nothing_that_needs_memory'),
     'memory: a reservation expires': (
         "return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle", "return t is not None",
         'Memory.test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires'),
@@ -7071,7 +7078,7 @@ MUTATIONS = {
         "and isinstance(r, dict) and r.get('kitTier') == 'full')", ")",
         'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
     'memory: an older linked T3 with no memory is placed by its count': (
-        "elif a.get('noMemory') is True:", "elif False:",
+        "elif a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER:", "elif False:",
         'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
     'workflowPush: unknown pull request files need it': (
         "        if t is not False:\n            it['needs'] = ['workflowPush']\n",
@@ -7825,6 +7832,9 @@ class Memory(Base):
         self.assertEqual(self.started_ids(), ['o1'])
         why = [l for l in self.log_lines() if 'waiting w1' in l]
         self.assertTrue('local: its host desk is in use' in why[0] and 'north: its host desk is in use' in why[0], why)
+        self.windows_north(availableMb=60000)                  # a Windows machine's free memory never overrules it
+        self.run_filler()
+        self.assertNotIn('w1', self.started_ids())
 
         self.cfg['hosts']['desk']['inUse'] = {'file': path}    # lightAgents is off unless the config says so
         self.item('o2', kind='other')
@@ -8272,6 +8282,49 @@ class Memory(Base):
         self.assertEqual({i: self.machine_of(i) for i in self.started_ids()}, {'l1': 'north', 'w1': 'north',
                                                                                 'o1': 'north'})
 
+    def windows_north(self, **reading):
+        """north runs Windows and says so; its memory was read `age` seconds ago (None: it does not say when)."""
+        age = reading.pop('age', 5)
+        at = {} if age is None else {'sampledAt': int((NOW.timestamp() - age) * 1000)}
+        self.w.api.mem['env-north'] = dict({'availableMb': 6000, 'pressure': 'none', 'capacityTier': 'windows'}, **at,
+                                           **reading)
+
+    def test_a_windows_machine_takes_writers_and_measured_items_while_its_free_memory_lasts(self):
+        # No memoryFloorMb there and no capacityMb on the writers: the default floor (1024) and writer cost (1536).
+        self.windows_north(availableMb=1024 + 2 * 1536 + 700)
+        for iid in ('w1', 'w2', 'w3'):
+            self.item(iid, machines=['north'])
+        self.item('o1', kind='other', capacityMb=701, priority=-1, machines=['north'])
+        self.run_filler()                                    # one pass, one reading: both starts count
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+        waits = {i: next(l for l in self.log_lines() if f'waiting {i}:' in l) for i in ('w3', 'o1')}
+        self.assertIn('north low on memory (4796 MB available, 3072 MB pending, 1536 MB needed, 1024 MB kept free)',
+                      waits['w3'])
+        self.assertIn('3072 MB pending, 701 MB needed', waits['o1'])
+        self.item('o2', kind='other', capacityMb=700, machines=['north'])
+        self.run_filler()                                    # the next pass still counts both
+        self.assertEqual(self.started_ids(), ['o2', 'w1', 'w2'])
+
+    def test_a_windows_machine_without_a_fresh_memory_reading_takes_nothing_that_needs_memory(self):
+        self.cfg['machines']['north']['maxAgents'] = 5       # a count cap never stands in for the reading
+        self.item('w1', machines=['north'])
+        self.item('o1', kind='other', capacityMb=700, machines=['north'])
+        old = 'north memory reading is not from the last 120 s'
+        for reading, why in (({'availableMb': 1700}, 'north low on memory (1700 MB available'), ({'age': 121}, old),
+                             ({'age': -61}, old), ({'age': None}, 'north memory reading has no time'),
+                             ({'availableMb': None}, 'north memory unreadable'),
+                             ({'availableMb': None, 'noMemory': True, 'error': 'no memory in its answer'},
+                              'north memory unreadable (no memory in its answer)')):
+            with self.subTest(reading=reading):
+                self.windows_north(**reading)
+                self.run_filler()
+                self.assertEqual(self.started_ids(), [])
+                for iid in ('w1', 'o1'):
+                    self.assertIn(why, [l for l in self.log_lines() if f'waiting {iid}:' in l][-1])
+        self.windows_north(age=120)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['o1', 'w1'])
+
     def test_an_os_need_goes_only_where_the_measured_system_matches(self):
         self.w.local_memory['availableMb'] = 60000          # local has the most room, but runs linux
         self.item('m1', needs=['os:macos'])
@@ -8291,6 +8344,11 @@ class Memory(Base):
         sf.status(self.cfg, self.w, out)
         self.assertIn('; system linux', out.getvalue())
         self.assertIn('; system macos', out.getvalue())
+        self.windows_north(labels=['os:windows'])            # a writer it has room for, but its brief needs linux
+        self.item('w1', needs=['os:linux'], machines=['north'])
+        self.run_filler()
+        self.assertTrue(any('waiting w1:' in l and 'north runs windows; the item needs linux' in l
+                            for l in self.log_lines()))
         self.assertEqual([sf.local_system(p) for p in ('linux', 'darwin', 'win32', 'sunos5')],
                          ['linux', 'macos', 'windows', None])
 
@@ -8433,6 +8491,19 @@ class Memory(Base):
         self.assertIn('slot-filler restore w-far', tasks['Task w-far'])
         self.assertNotIn('Push safety', tasks['Task w-here'])        # its disk is this one: nothing is lost
         self.assertNotIn('Push safety', tasks['Task lens-far'])      # a lens pushes nothing
+
+    def test_a_child_on_windows_is_told_the_kits_commands_are_not_there(self):
+        gone, tests = 'the commands `t3-capacity` and `heavy` do not exist here', 'Run only the tests you touched, one'
+        self.item('w-kit', machines=['north'])
+        self.run_filler()
+        self.windows_north()
+        self.item('w-win', machines=['north'])
+        self.item('lens-win', kind='lens', machines=['north'])
+        self.run_filler()
+        tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')}
+        self.assertEqual({t: (gone in x, tests in x) for t, x in tasks.items()},
+                         {'Task w-kit': (False, False), 'Task w-win': (True, True), 'Task lens-win': (True, False)})
+        self.assertGreater(tasks['Task w-win'].index(gone), tasks['Task w-win'].index('Your whole brief follows'))
 
     def test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine(self):
         self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']

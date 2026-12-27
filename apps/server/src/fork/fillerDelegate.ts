@@ -749,8 +749,8 @@ export interface MachineMemory {
    */
   readonly learnedCostMb?: Readonly<Record<string, number>>;
   /**
-   * Its capacity gate's tier (its `capacityTier`): where it is not `full`, `machine` or `macos`,
-   * no writer goes.
+   * Its capacity gate's tier (its `capacityTier`): a writer goes only where it is `full`, `machine`
+   * or `macos`, or `windows` with a fresh memory reading. Also given with `noMemory`.
    */
   readonly capacityTier?: string;
   readonly error?: string;
@@ -792,8 +792,12 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
       : gb !== undefined
         ? Math.floor(gb * 1000)
         : undefined;
+  const capacityTier =
+    typeof content.capacityTier === "string"
+      ? { capacityTier: content.capacityTier.slice(0, 40) }
+      : {};
   if (availableMb === undefined) {
-    return { environmentId, error: "no memory in its answer", noMemory: true };
+    return { environmentId, error: "no memory in its answer", noMemory: true, ...capacityTier };
   }
   const totalBytes = count(host?.totalMemoryBytes);
   const totalGb = count(machine?.memoryTotalGb);
@@ -818,9 +822,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
       : {}),
     ...(sampledAt === undefined ? {} : { sampledAt }),
     ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
-    ...(typeof content.capacityTier === "string"
-      ? { capacityTier: content.capacityTier.slice(0, 40) }
-      : {}),
+    ...capacityTier,
   };
 }
 

@@ -110,6 +110,10 @@ INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief foll
 # An item with `template` + `vars` (in place of `brief`): its brief is <briefTemplates>/<template>.md with each `{name}`
 # replaced by its var; `${name}` is left for the shell. It always goes inline, after the machine's preamble.
 TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief follows.\n\n{preamble}{text}' + RESULT_RULE
+# Added to a new start's task on a machine of tier `windows`, after the brief, whose rules may name these commands.
+WINDOWS_NO_KIT = ('\n\nThis machine runs Windows: the commands `t3-capacity` and `heavy` do not exist here, whatever '
+                  'the text above says.{tests}\n')
+WINDOWS_TESTS = ' Run only the tests you touched, one at a time, and leave whole-repo checks to CI.'
 TEMPLATE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 TEMPLATE_VAR_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 TEMPLATE_FIELD_RE = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
@@ -233,6 +237,10 @@ OS_NEEDS = tuple(LABEL_OS + x for x in SYSTEMS)   # ... at most one per item: th
 # `macos` is a Mac's kit judging on vm_stat, the OS pressure level and its T3 agents; heavy's Basic tier, a reading
 # there that failed, and `none`, no kit read there, never say OK; `unknown`: no answer yet, so it cannot say).
 GATE_TIERS = ('full', 'machine', 'macos')
+# Windows has no kit by design, so no gate waits there: free memory alone decides, by this filler's own check
+# (mem_room) and then that machine's T3 slot rule. So its reading must be a fresh one (stale_reading).
+WINDOWS_TIER = 'windows'
+READING_MAX_AGE_S = 120   # a Windows machine's memory reading older than this starts nothing there that needs memory
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'
@@ -4777,7 +4785,7 @@ class Filler:
             a = got.get(env)
             if not isinstance(a, dict):
                 self.readings[name] = f'{name} gave no memory reading; skipped this pass'
-            elif a.get('noMemory') is True:
+            elif a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER:
                 self.readings[name] = None     # an older T3 there reports no memory: its count decides, if it has one
             elif a.get('error') or whole_mb(a.get('availableMb')) is None:
                 self.readings[name] = f'{name} memory unreadable ({str(a.get("error") or "no availableMb")[:120]}); ' \
@@ -5218,7 +5226,8 @@ class Filler:
         """Why a linked machine's capacity gate cannot pass the item, by what the gate says there (its facts'
         capacityTier, GATE_TIERS), or None. Only for an item that waits on the gate there: a writer (before its
         tests) or one with capacityMb. This machine's gate is its `capacity` rule, which the filler runs itself with
-        the item's MB. A T3 too old to say (no capacityTier, or no reading) is placed as before."""
+        the item's MB. A T3 too old to say (no capacityTier, or no reading) is placed as before. Windows has no gate:
+        its fresh reading passes here, and mem_room then prices the start."""
         if not self.cfg['machines'][name].get('environmentId'):
             return None
         if it.get('kind') != 'writer' and it.get('capacityMb') is None:
@@ -5227,7 +5236,21 @@ class Filler:
         tier = r.get('capacityTier') if isinstance(r, dict) else None
         if tier is None or tier in GATE_TIERS:
             return None
+        if tier == WINDOWS_TIER:
+            return self.stale_reading(name, r)
         return f"{name}'s capacity gate cannot pass (its kit's tier: {str(tier)[:40]})"
+
+    def stale_reading(self, name, r):
+        """Why a linked machine's memory reading is too old to start on, or None: by its own time (sampledAt, ms, that
+        machine's clock), so one with no time, or a clock more than FUTURE_SKEW_S ahead, is no fresh reading. The
+        words stay the same while the age moves, so an item that waits logs once."""
+        at = whole_mb(r.get('sampledAt'))
+        if at is None:
+            return f'{name} memory reading has no time (sampledAt), and only fresh free memory decides on Windows'
+        if not -FUTURE_SKEW_S <= self.w.now().timestamp() - at / 1000 <= READING_MAX_AGE_S:
+            return (f'{name} memory reading is not from the last {READING_MAX_AGE_S} s (or its clock is wrong), and '
+                    'only fresh free memory decides on Windows')
+        return None
 
     def lacks_system(self, name, it):
         """Why the machine does not run the system the item needs (`needs: ["os:linux"]`), or None. Measured, never
@@ -5932,6 +5955,7 @@ class Filler:
         fmt = self.lens_post_format(it) if prompt is None else ''
         # A new lens task says, before its format, that CI runs the tests (a kept prompt already says it).
         no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' and prompt is None else ''
+        no_kit = self.no_kit_note(name, it) if prompt is None else ''
         inline = m.get('inlineBrief', bool(m.get('environmentId')))
         if prompt is not None:
             pass
@@ -5954,12 +5978,13 @@ class Filler:
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
             head = TEMPLATE_TASK if it.get('template') else INLINE_TASK
-            prompt = head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + no_tests + fmt
+            prompt = (head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + no_tests + no_kit
+                      + fmt)
             if it['kind'] == 'writer' and inline:
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
-                kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id']) + no_tests
+                kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id']) + no_tests + no_kit
             if fmt:
                 text = ''
                 with contextlib.suppress(OSError, UnicodeError):   # the lens reads the brief itself
@@ -5985,6 +6010,14 @@ class Filler:
         if pr_number_ok(tie) and same_repo(self.item_repo(it), self.parent_repo(parent)):
             body['issue'] = tie     # the gate reads the parent's project's repository: never another repo's number
         return body
+
+    def no_kit_note(self, name, it):
+        """What a new start on a Windows machine is told on top of its brief ('' elsewhere): the kit's commands are not
+        there. A lens has its own line on tests (LENS_NO_TESTS)."""
+        r = self.reading(name) if self.cfg['machines'][name].get('environmentId') else None
+        if not isinstance(r, dict) or r.get('capacityTier') != WINDOWS_TIER:
+            return ''
+        return WINDOWS_NO_KIT.format(tests='' if it['kind'] == 'lens' else WINDOWS_TESTS)
 
     def lens_post_format(self, it):
         """The text of the lens post format file the config names for a lens item's repository (`lensPostFormat`: one
