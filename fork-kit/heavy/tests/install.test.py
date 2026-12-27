@@ -1229,6 +1229,17 @@ class OneFile(FakeHost):
         uid, answers = pw.pw_uid, {}
         k.run_as = lambda _pw, args: answers.get(args[0], (0, ''))
         self.assertIn('user manager is not running', self.kit(k, 'check', '--user', pw.pw_name)[1])
+        # A masked manager must stay masked. Check the delegation without starting any process as that user.
+        group = '/sys/fs/cgroup/work.slice/build.service'
+        os.makedirs(self.path(group + '/heavy-agents'))
+        for leaf, content in [('cgroup.controllers', b'memory pids'), ('memory.max', b'536870912'),
+                              ('cgroup.subtree_control', b''), ('cgroup.procs', b'')]:
+            self.write_old(group + '/' + leaf, content)
+        answers['queue'] = (1, 'must not run outside the unit')
+        self.assertEqual(self.kit(k, 'check', '--user', pw.pw_name)[0], 0)
+        self.write_old(group + '/memory.max', b'max')
+        self.assertEqual(self.kit(k, 'check', '--user', pw.pw_name)[0], 1)
+        answers.clear()
         os.makedirs(self.path(f'/run/user/{uid}/systemd'))
         self.write_old(f'/run/user/{uid}/systemd/private', b'')
         self.assertIn('memory controller is not delegated', self.kit(k, 'check', '--user', pw.pw_name)[1])

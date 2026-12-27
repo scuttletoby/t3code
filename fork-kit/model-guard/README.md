@@ -684,7 +684,7 @@ hand after an install or a settings change.
 sha=$(git ls-remote https://github.com/FORK_OWNER/FORK refs/heads/ci-release | cut -f1) && curl -fsSL "https://raw.githubusercontent.com/FORK_OWNER/FORK/$sha/fork-kit/model-guard/bootstrap.sh" -o /root/model-guard-bootstrap.sh && sh /root/model-guard-bootstrap.sh --repo FORK_OWNER/FORK --sha "$sha"
 ```
 
-Upgrade: the same line again; it removes the old version folders once the new one is in use. Remove:
+Run the same line to upgrade. The previous version stays available for rollback. Remove:
 `/usr/local/sbin/model-guard-install uninstall`. Its steps: the kit's managed settings file (first, so no session
 runs the hook once the kit's files go; a folder in its place is reported and left alone), the hook link, the
 install record, the old version folders, the installer link, `/usr/local/libexec/model-guard`, and last the lock
@@ -749,8 +749,8 @@ once the kit is gone: take that entry out too.
   `model-guard.json` there that is not a plain file, is refused with a message, never overwritten. A version file
   that others can write, or that is a link, is made again. The kit never writes the policy, the machine file,
   `managed-settings.json` or any other settings file.
-- **Old version folders** are removed by the prune step once the record names the new version; a stop before it
-  leaves them, and the next run removes them. A stray file or link in `versions/` is removed, never followed.
+- **Old version folders** stay until the new install record names both the active version and its predecessor.
+  Pruning keeps those two versions and removes older copies. It removes stray links without following them.
 - **The uninstall stops half-way:** run `/usr/local/sbin/model-guard-install uninstall` again; the installer link
   stays until its version folder goes. After a stop between the installer link and the lock, run
   `/usr/local/libexec/model-guard/current/sbin/model-guard-install uninstall` if it is still there; when only
