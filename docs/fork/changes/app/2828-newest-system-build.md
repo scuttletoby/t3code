@@ -1,0 +1,5 @@
+- Change: a machine asked to update to a release without a desktop build for its system installs the newest build there is for it, if that is newer than the one it runs.
+- Why: the asking app names its own version, and the machine refused every older build, even one it had already downloaded and that was newer than its own.
+- Setting: none.
+- Default: always.
+- PR: [#2828](https://github.com/scuttletoby/t3code/issues/2828)
