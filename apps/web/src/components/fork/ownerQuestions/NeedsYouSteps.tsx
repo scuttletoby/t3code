@@ -27,6 +27,7 @@ import {
   stepDoneSaved,
   stepsReadArrived,
 } from "./needsYouSteps.logic";
+import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 /** How often the page reads the steps again while it is open. */
 const READ_EVERY_MS = 30_000;
@@ -135,12 +136,9 @@ export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof use
         <h2 className="px-3 text-xs font-medium text-muted-foreground">Needs you at a machine</h2>
       ) : null}
       {view.rows.map((row) => (
-        <div
-          key={row.id}
-          className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
-        >
+        <div key={row.id} className={NEEDS_YOU_ROW}>
           <MonitorSmartphoneIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
             <p className="text-sm">{row.title}</p>
             <p className="text-sm break-words">{row.step}</p>
             {row.detail ? <p className="text-xs text-muted-foreground">{row.detail}</p> : null}

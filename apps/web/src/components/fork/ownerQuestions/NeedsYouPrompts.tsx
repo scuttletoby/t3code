@@ -18,6 +18,7 @@ import { PromptMirrorAnswer } from "../promptMirror/PromptMirrorAnswer";
 import { answerHere } from "../promptMirror/promptMirrorAnswer.logic";
 import { readPromptIndex } from "../promptMirror/promptMirrorApi";
 import { promptIndexShownWhere, promptMirrorEntryTitle } from "../promptMirror/promptMirrorItems";
+import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 /** How often the rows are read again while the page is open. */
 const PROMPT_INDEX_POLL_MS = 15_000;
@@ -70,10 +71,10 @@ export function NeedsYouPrompts({ rows }: { readonly rows: ReadonlyArray<Row> })
         return (
           <div
             key={`${entry.machine?.environmentId ?? ""}\u0000${entry.childThreadId}\u0000${entry.promptId ?? ""}`}
-            className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
+            className={NEEDS_YOU_ROW}
           >
             <Icon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className={`${NEEDS_YOU_ROW_TEXT} gap-1`}>
               <p className="text-sm">{promptMirrorEntryTitle(entry)}</p>
               {entry.why ? <p className="text-xs text-muted-foreground">{entry.why}</p> : null}
               <p className="text-xs text-muted-foreground">{promptIndexShownWhere(row)}</p>
