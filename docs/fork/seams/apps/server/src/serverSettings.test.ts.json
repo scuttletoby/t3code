@@ -4,7 +4,7 @@
   "announced": {
     "since": "2026-12-27",
     "added": [
-      "import { defaultsMarker } from \"./fork/installDefaults.ts\"; // Fork: #2955",
+      "import { defaultsMarker } from \"./fork/installDefaults.ts\"; // Fork: new-install defaults",
       "yield* fileSystem.writeFileString(defaultsMarker(serverConfig.settingsPath), \"new\\n\"); // Fork: started before"
     ]
   }
