@@ -6,7 +6,7 @@
 import {
   AuthOrchestrationReadScope,
   type MirrorEntry,
-  type OrchestrationV2Subagent,
+  OrchestrationV2Subagent,
   PROMPT_MIRROR_PATH,
   type PromptMirror,
   ThreadId,
@@ -36,7 +36,19 @@ const LABEL_MAX = 80;
 const READ_CONCURRENCY = 4;
 
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
-const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const settled = {
+  idle: false,
+  pending: false,
+  running: false,
+  waiting: false,
+  completed: true,
+  failed: true,
+  cancelled: true,
+  interrupted: true,
+} satisfies Record<OrchestrationV2Subagent["status"], boolean>;
+const taskStatuses = OrchestrationV2Subagent.fields.status.literals;
+const SETTLED_TASK = new Set(taskStatuses.filter((status) => settled[status]));
+const OPEN_TASK_STATUSES = taskStatuses.filter((status) => !SETTLED_TASK.has(status));
 
 const foldLabel = (text: string | null): string | null => {
   if (text === null) return null;
@@ -141,7 +153,9 @@ const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
   parentThreadId: ThreadId,
   index: IndexRead | null,
 ) {
-  const parent = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+  const parent = yield* threads.getThreadRecords(parentThreadId, ["subagents"], {
+    subagentStatuses: OPEN_TASK_STATUSES,
+  });
   const tasks = parent.subagents.filter(isOpenTask);
   const entries = yield* Effect.forEach(
     tasks,

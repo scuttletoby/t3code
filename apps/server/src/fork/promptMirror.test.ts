@@ -21,9 +21,16 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, type HttpServerRequest } from "effect/http";
 
+import {
+  makePersistenceLayers,
+  makeThread,
+  threadCreatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PromptIndex from "./promptIndex.ts";
@@ -145,7 +152,7 @@ const layerThreads = (world: World) =>
           : Effect.succeed(CHILD as never)) as never,
   });
 
-const serve = (world: World) =>
+const serve = (world: World, threadsLayer = layerThreads(world)) =>
   Effect.gen(function* () {
     const read: RemoteTaskPrompts.ReadRemotePrompts = () =>
       Effect.sync(() => {
@@ -173,7 +180,7 @@ const serve = (world: World) =>
     const services = yield* Layer.build(
       HttpRouter.serve(route, { disableListenLog: true, disableLogger: true }).pipe(
         Layer.provideMerge(layerFakeAuth),
-        Layer.provideMerge(layerThreads(world)),
+        Layer.provideMerge(threadsLayer),
         Layer.provideMerge(NodeHttpServer.layerTest),
       ),
     );
@@ -256,6 +263,82 @@ describe("the prompt mirror route", () => {
         // A reason the child wrote is not a status: the card has the label only.
         expect(JSON.stringify(mirror)).not.toContain("to ship");
       }),
+    ),
+  );
+
+  it.effect("keeps open prompts through damaged history but fails a damaged candidate", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        yield* store.apply(
+          threadCreatedEvent("event:parent", makeThread(parentThread, yield* DateTime.now)),
+        );
+        const get = yield* serve(
+          makeWorld(),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => store.getThreadShell(id).pipe(Effect.orDie),
+            getThreadRecords: (id, fields, filter) =>
+              store.getThreadRecords(id, fields, filter).pipe(Effect.orDie),
+          }),
+        );
+        const read = () =>
+          get("reader").pipe(
+            Effect.flatMap((response) => response.json),
+            Effect.map(decodeMirror),
+          );
+        expect((yield* read()).entries).toEqual([]);
+
+        const insert = (name: string, status: string, fields: Record<string, unknown> | null) => {
+          const id = NodeId.make(`node:${name}`);
+          const payload =
+            fields === null
+              ? {}
+              : task(id, {
+                  status,
+                  runId: null,
+                  parentNodeId: childNode,
+                  createdBy: "agent",
+                  driver: "codex",
+                  providerThreadId: null,
+                  nativeTaskRef: null,
+                  model: null,
+                  startedAt: null,
+                  completedAt: null,
+                  updatedAt: "2026-01-01T00:00:00.000Z",
+                  remoteChild: { environmentId: box, threadId: boxThread, label: "box" },
+                  ...fields,
+                });
+          return sql`
+            INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+            VALUES (${id}, ${parentThread}, ${childNode}, 'codex', 'app_owned', ${status},
+                    '2026-01-01T00:00:00.000Z', ${JSON.stringify(payload)})
+          `;
+        };
+        for (const status of ["idle", "pending", "running", "waiting"])
+          yield* insert(status, status, {});
+        yield* insert("native", "running", { origin: "provider_native" });
+        yield* insert("answered", "waiting", { result: "done" });
+        yield* insert("disposed", "pending", {
+          completionDelivery: { state: "disposed", observedByRunId: null },
+        });
+        yield* insert("ended", "cancelled", null);
+        yield* insert("old", "obsolete", null);
+        const cards = (yield* read()).entries;
+        expect(cards.map((entry) => entry.taskId)).toEqual([
+          "node:idle",
+          "node:idle",
+          "node:pending",
+          "node:pending",
+          "node:running",
+          "node:running",
+          "node:waiting",
+          "node:waiting",
+        ]);
+        yield* insert("unreadable", "waiting", null);
+        expect((yield* get("reader")).status).toBe(503);
+      }).pipe(Effect.provide(makePersistenceLayers().layerStores)),
     ),
   );
 
