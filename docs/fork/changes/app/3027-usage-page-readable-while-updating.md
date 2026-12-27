@@ -1,0 +1,5 @@
+- Change: On the web and desktop Usage page an answer stays readable while a computer reads its usage again, and a small line says which computer or agent is still being read. Upstream fades every figure until the slowest computer has answered.
+- Why: One slow or silent computer left the whole page dark, for good when it never answered.
+- Setting: none
+- Default: always
+- PR: [#3027](https://github.com/scuttletoby/t3code/issues/3027)
