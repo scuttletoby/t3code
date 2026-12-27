@@ -512,9 +512,9 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
 
     def fail():
         if pressure['level'] != 'ok':
-            # During a quiet recovery allow one job above the floor, still paying its full cost.
+            # During a quiet recovery jobs above the floor still pay their full cost.
             since = pressure['calmSinceMs']
-            if not (spec['group'] == 'job' and 0 < group_live == rule['floors']['job']
+            if not (spec['group'] == 'job' and group_live >= rule['floors']['job'] > 0
                     and is_num(since) and is_num(now_ms)
                     and now_ms - since >= rule['pressure']['elevatedConfirmSeconds'] * 1000
                     and _quiet_psi(rule, r['psi']) and _quiet_psi(rule, r['boxPsi'])):

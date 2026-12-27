@@ -2369,10 +2369,11 @@
       "expect": { "level": "elevated", "admit": true, "reason": "fits" }
     },
     {
-      "name": "#2850: a recovering slice cannot release the whole queue",
-      "why": "With a second job running the elevated hold applies again.",
+      "name": "#2850: a quiet recovery still checks the CPU limit",
+      "why": "Two test jobs take 340 of 450 centicores. A third would need 510.",
       "facts": "host-12gb-idle",
       "patch": {
+        "cpuCores": 5,
         "boxPsi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
         "pieces": [
           { "kind": "job-test", "demandMb": 768 },
@@ -2382,7 +2383,7 @@
       "ask": { "kind": "job-test", "declaredMb": 4608 },
       "previous": { "level": "elevated", "calmSinceMs": 1000000 },
       "nowMs": 1025000,
-      "expect": { "level": "elevated", "admit": false, "reason": "elevated" }
+      "expect": { "level": "elevated", "admit": false, "reason": "cores" }
     },
     {
       "name": "#2850: recovery cannot borrow from a reservation",

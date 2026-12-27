@@ -72,10 +72,10 @@ A piece is admitted, in this order:
 
 1. **Refused at once:** unreadable readings; its group's ceiling reached; level `severe`.
 2. **Admitted (`fits`)** when the level is `ok`, a job's cores fit (`sum of live job cores + its cores <=
-   jobCoresPercent of cores`) and `cost <= free`. During `elevated` recovery one job above a positive job
+   jobCoresPercent of cores`) and `cost <= free`. During `elevated` recovery jobs above a positive job
    floor can also pass these same checks after `elevatedConfirmSeconds` of calm. Both machine and slice
    PSI must be readable and below the calm thresholds before any cap discount on this read. The level
-   stays elevated and further jobs wait for normal recovery.
+   stays elevated. Every start must fit the remaining budget and cores.
 3. **Else admitted under the floor (`floor`)** when fewer than `floors[group]` pieces of its group run and
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,

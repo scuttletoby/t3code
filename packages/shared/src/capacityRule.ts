@@ -549,12 +549,12 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const coreLimit = Math.floor((readings.centiCores * rule.jobCoresPercent) / 100);
   const fail = ((): CapacityReason | null => {
     if (pressure.level !== "ok") {
-      // During a quiet recovery allow one job above the floor, still paying its full cost.
+      // During a quiet recovery jobs above the floor still pay their full cost.
       const since = pressure.calmSinceMs;
       const recovering =
         spec.group === "job" &&
-        groupLive > 0 &&
-        groupLive === rule.floors.job &&
+        rule.floors.job > 0 &&
+        groupLive >= rule.floors.job &&
         isFiniteNumber(since) &&
         isFiniteNumber(input.nowMs) &&
         input.nowMs - since >= rule.pressure.elevatedConfirmSeconds * 1000 &&
