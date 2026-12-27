@@ -1,0 +1,11 @@
+{
+  "why": "#3023: when the app cannot start, its Open releases button opens this fork's releases instead of stock T3 Code's. One import of the fork file updates/forkUpdateTrack.ts and one line in the button's case; in a build with upstream's releases it opens nothing and upstream's line runs.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import * as ForkUpdateTrack from \"../updates/forkUpdateTrack.ts\"; // Fork: its own releases",
+      "if (yield* ForkUpdateTrack.openReleases(electronShell)) return; // Fork: its own releases"
+    ]
+  }
+}

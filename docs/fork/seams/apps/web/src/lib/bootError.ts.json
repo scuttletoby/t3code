@@ -1,0 +1,11 @@
+{
+  "why": "#3023: the page shown when the app cannot start links to this fork's download instead of stock T3 Code's. One import of the fork file lib/forkReleases.ts and one call before the page is shown.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { pointAtForkDownload } from \"./forkReleases\"; // Fork: its own download",
+      "pointAtForkDownload(more); // Fork: its own download, not stock T3 Code's"
+    ]
+  }
+}
