@@ -1108,7 +1108,7 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `daily.outDir`                           | `~/.local/state/fork-cleaner/daily`       | where `daily` writes its files                                                                            |
 | `daily.keepDays`                         | 30                                        | days `daily` keeps its dated files (1 or more)                                                            |
 | `daily.compare[]`                        | none                                      | the old tools' dry runs: `name`, `command` (absolute program, no shell), `pattern` (one group)            |
-| `daily.lowFreeGB`                        | 50                                        | run mode: the hourly start runs only while less than this is free (0: never)                              |
+| `daily.lowFreeGB`                        | 50                                        | run mode: threshold for whole runs (0 disables low-space starts)                                          |
 | `daily.lowFreePath`                      | `~/`                                      | the folder whose disk `lowFreeGB` is about                                                                |
 | `report.warnFreeGB`                      | 60                                        | the report warns below this many GB free on the home folder's disk (0: never); see The report             |
 
@@ -1130,8 +1130,15 @@ GitHub is read with the `gh` command of the user the cleaner runs as.
 `fork-cleaner daily --hourly` is what the kit's one timer (`fork-cleaner.timer`, every hour) runs: the **low-disk
 safety net**. A start runs whole only in `run` mode and only while the disk of `lowFreePath` has less than
 `lowFreeGB` free (50: twice `t3-capacity`'s disk floor), or to go on after a run of the same UTC day that stopped
-early (below); otherwise it says why it does nothing and exits 0, and writes no file. There is no whole run once a
-day any more: finished checkouts go on their events ([checkout-cleanup](../checkout-cleanup/README.md) `event`, when
+early (below). On a healthy disk in `run` mode, the first successful pass each UTC day runs just the
+`checkpoints` rule when `checkpoints.repos` is configured. This uses the same old-timer check, lock, log, database
+recheck, atomic ref transaction and Git maintenance as a full run. It leaves unfinished deletes from other rules
+and the whole-run status alone. It records the day in `last-checkpoints.json` in the daily output folder. A missing
+or unreadable marker, failure or interruption lets the next hourly start try again. Otherwise it exits without work.
+Checkpoint retention has no byte limit. Untracked files that Git does not ignore can remain in live snapshots
+even after they leave the working folder.
+
+Finished checkouts go on their events ([checkout-cleanup](../checkout-cleanup/README.md) `event`, when
 a thread ends or a pull request closes), so list a repository's worktree folders in checkout-cleanup's `roots` too.
 `fork-cleaner daily` by hand always runs whole. `cleaner.daily.mode` in the machine file says what a run does:
 

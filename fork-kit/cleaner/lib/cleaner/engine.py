@@ -28,8 +28,8 @@ fork-cleaner report   one line: GB per class on this host, and what runs freed s
 fork-cleaner compare  what plan would delete next to what the old tools' dry runs would (cleaner.daily.compare)
 fork-cleaner daily    what the timer runs: plan, report and compare (cleaner.daily.mode "compare", the default),
                       or run and report ("run", refused while a timer in cleaner.daily.oldTimers is on or unknown)
-                      --hourly (the timer, every hour): the first start of a day runs whole, a later one only in
-                      run mode with less than cleaner.daily.lowFreeGB free; any exit but 0 sends an alert
+                      --hourly (the timer, every hour): in run mode, run all rules on low space or to resume,
+                      otherwise only configured checkpoints once per UTC day. Any failure sends an alert
 
 What may go is decided by five rules (worktrees, clones, docker, tmp, agent-scratch) and the "cleaner" section of the
 machine file; three more delete no content: compress-cold replaces cold files in the folders it names by a checked
@@ -357,7 +357,7 @@ def _groups(things, key):
     return sorted(groups.items())
 
 
-def _execute(cfg, facts, really, say, log, budget=None):
+def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False):
     def out(line):
         line = one_line(line)
         say(line)
@@ -374,12 +374,19 @@ def _execute(cfg, facts, really, say, log, budget=None):
         entries, unread_journal = [], True
     else:
         unread_journal = False
-    half, journal, finish = half_deleted(cfg, entries, facts)
-    if really and journal != entries:
-        write_journal(cfg, journal)
-    halves = {kept.path for kept in half} | {item.path for item in finish}
-    plan = rules.plan(cfg, facts, measure=not really, skip=halves)
-    plan.items += finish
+    if checkpoints_only:
+        # Never resume another rule's partial deletes or rewrite its journal on a healthy disk.
+        half, journal, finish = [], entries, []
+        halves = {entry['path'] for entry in entries}
+        plan = rules.Plan()
+        rules.checkpoints.plan_checkpoints(cfg, facts, plan, measure=not really)
+    else:
+        half, journal, finish = half_deleted(cfg, entries, facts)
+        if really and journal != entries:
+            write_journal(cfg, journal)
+        halves = {kept.path for kept in half} | {item.path for item in finish}
+        plan = rules.plan(cfg, facts, measure=not really, skip=halves)
+        plan.items += finish
     if unread_journal:              # a plan only: anything may be half deleted, so nothing would be deleted
         plan.kept += [rules.Kept(item.label, item.rule, 'could not read', 'the journal of deletes in progress cannot '
                                  'be read, and it may name this as half deleted', item.size)
@@ -445,7 +452,7 @@ def _execute(cfg, facts, really, say, log, budget=None):
     return 1 if unread_journal or unread or failed else 0
 
 
-def execute(cfg, facts, really, say=print, budget=None):
+def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=False):
     """One plan (really=False) or one run. Returns the exit code. `budget` (a Budget, a run only): when it runs out,
     the run starts no new delete and says what it left (budget.left); stopping early is no failure."""
     if not really:
@@ -465,7 +472,7 @@ def execute(cfg, facts, really, say=print, budget=None):
         say(f'fork-cleaner: cannot open the log {cfg.log_file} or its lock ({ex.strerror}): nothing deleted')
         return 1
     try:
-        return _execute(cfg, facts, really, say, log, budget)
+        return _execute(cfg, facts, really, say, log, budget, checkpoints_only)
     except LogError as ex:
         say(f'fork-cleaner: stopped, cannot write {ex}: nothing more deleted')
         return 1
