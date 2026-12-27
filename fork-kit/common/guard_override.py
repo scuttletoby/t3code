@@ -352,8 +352,29 @@ def _file_request(folder, guard, thread_id, title, tool_name, canonical, sha, cw
             'same call passes once.'), rid
 
 
+def withdraw_requests(guard, same_work, env=None):
+    """Remove this thread's own open requests of `guard` whose tool input `same_work(tool_input)` says is no longer
+    waiting for the owner (issue #3070), so their cards leave the screen. It can only take a question away: approvals
+    live in the server's memory, never in these files. A request that cannot be read stays until it expires."""
+    env = os.environ if env is None else env
+    thread_id = (env.get(THREAD_ENV) or '').strip()
+    folder = approvals_dir(env)
+    if not thread_id or not folder:
+        return
+    req_dir = os.path.join(folder, 'requests')
+    for r in _pending_requests(req_dir):
+        if r.get('kind') != 'override' or r.get('guard') != guard or r.get('threadId') != thread_id:
+            continue
+        try:
+            if same_work(json.loads(r['command'])['input']):
+                os.unlink(os.path.join(req_dir, f'{r["id"]}.json'))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue
+
+
 def check_or_request(guard, tool_name, tool_input, reason, ev=None, env=None, *,
-                     machine_path=None, owner_uid=0, server_url_override=None, log_path=None, now=None):
+                     machine_path=None, owner_uid=0, server_url_override=None, log_path=None, now=None,
+                     ask_owner=True):
     """Check T3 server for a UI-approved one-time override; if absent, file a pending confirmation card.
 
     Returns (status, note_or_None, info_or_None):
@@ -361,6 +382,7 @@ def check_or_request(guard, tool_name, tool_input, reason, ev=None, env=None, *,
       - ('declined', note, id_or_None) -> owner explicitly declined; do not file a new request
       - ('pending', note, request_id_or_None) -> pending confirmation filed (or already open)
       - ('unavailable', None, None) -> outside T3, server unreachable, or fail-closed error (no override)
+      - ('not-asked', None, None) -> no approval, and `ask_owner=False`: the caller has another way on, so no card
     """
     if not isinstance(guard, str) or not GUARD_NAME.match(guard) or guard in DISALLOWED_GUARDS:
         return 'unavailable', None, None
@@ -432,6 +454,8 @@ def check_or_request(guard, tool_name, tool_input, reason, ev=None, env=None, *,
         return 'declined', note, rid
     if why not in ('none', 'expired', 'used'):
         return 'unavailable', None, None
+    if not ask_owner:
+        return 'not-asked', None, None
     title = task_title(tool_name, tool_input)
     try:
         note, rid = _file_request(folder, guard, thread_id, title, str(tool_name or ''), canonical, sha, cwd, reason,
