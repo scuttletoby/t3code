@@ -110,6 +110,7 @@ The one with the slot filler (and, for a CI runner, the one its loop asks).
    ```
 3. Turn it on in the slot filler's config, for the `host` that the PC's machines share
    ([slot-filler](../slot-filler/README.md#config)):
+
    ```json
    "hosts": { "<host>": { "inUse": { "file": "~/.local/state/pc-in-use/<name>.json", "lightAgents": true } } }
    ```
