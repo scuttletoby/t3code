@@ -528,7 +528,7 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'warmed_by': '',
-         'warmed_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
+         'warmed_by_url': '', 'split': 'plan', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
 SUITE = ['workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server']
 # Fork tests' red-main jobs (#862 S6): after fork_ci_result on a push of main, never part of a suite.
 MAIN_RED = {'main_red', 'main_red_issue'}
@@ -587,6 +587,8 @@ class Mark(unittest.TestCase):
             'a skipping push, jobs green': needs({'warmed_by': '10'}),
             'tree unknown': needs({'tested_tree': ''}),
             'a new changes output': needs({'test_tooling': 'some'}),
+            'no split plan': needs({'split': ''}),
+            'missing split job': {k: v for k, v in needs().items() if k != 'workflows'},
             'a test job skipped': needs(tooling_tests='skipped'),
             'a test job failed': needs(test_web='failure'),
             'a test job missing': {k: v for k, v in needs().items() if k != 'lint'} | {},

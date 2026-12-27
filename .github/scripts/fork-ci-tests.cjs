@@ -1,7 +1,7 @@
 // Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed (LIST, or ENTRIES below) and runs
 // here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
 // (only fork-tests.yml, or as RUN_ELSEWHERE says). Unlisted, runner-less, or gone-once-listed tests fail.
-// Arguments pick a part by path prefix (`fork-kit/`, `!fork-kit/`); FORK_CI_TEST_SHARD, FORK_CI_TEST_SELECT narrow it.
+// FORK_CI_TEST_SPLIT moves proven files between the two prefix sets before selection and sharding.
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -421,59 +421,82 @@ function expectedSeconds(files, weights, jobs) {
   return Math.max(each.reduce((total, seconds) => total + seconds, 0) / jobs, ...each, 0);
 }
 
-// Replay the two ordinary parts only. Keep scripts in workflows and charge each tooling test
-// in start order, even a pinned one. Compare total work before estimating four-worker wall time.
-function shadowPlan(tooling, scripts, entries, canMove) {
+// Scripts stay put. Count a pin when it would start and break ties towards tooling.
+function moves(tooling, scripts, entries, canMove) {
   const weights = new Map(entries.map(({ file, weight }) => [file, weight ?? UNWEIGHTED]));
-  const kit = [];
-  const workflow = [...scripts];
-  const pinned = [];
+  const moved = [];
   let kitLoad = 0;
   let workflowLoad = scripts.reduce((sum, file) => sum + weights.get(file), 0);
   for (const file of order(tooling, entries)) {
-    const movable = canMove(file);
-    if (!movable) pinned.push(file);
-    if (movable && kitLoad > workflowLoad) {
-      workflow.push(file);
+    if (kitLoad > workflowLoad && canMove(file)) {
+      moved.push(file);
       workflowLoad += weights.get(file);
     } else {
-      kit.push(file);
       kitLoad += weights.get(file);
     }
   }
-  const side = (before, after) => ({
-    files: order(after, entries),
-    currentSeconds: expectedSeconds(before, weights, 4),
-    shadowSeconds: expectedSeconds(after, weights, 4),
-  });
-  return { tooling_tests: side(tooling, kit), workflows: side(scripts, workflow), pinned };
+  return moved;
 }
 
-// Observations only, after the real records are written. No other job or attempt supplies state.
-// Use this call's prefixes and their complement, so a change to just one call shows up as disagreement.
-function logShadow(to, sha, parts, entries, present, selected) {
-  if (to.job !== "tooling_tests" && to.job !== "workflows") return;
-  try {
-    const tooling = [];
-    const scripts = [];
-    for (const { file, runBy } of entries) {
-      if (runBy || !present.includes(file) || (selected && !selected.has(file))) continue;
-      const isTooling = inPart(file, parts) === (to.job === "tooling_tests");
-      (isTooling ? tooling : scripts).push(file);
-    }
-    // A new or edited test stays pinned until this version has passed in the other checkout.
-    const proven = new Set((readFile(".github/fork-ci-workflows.sha256") ?? "").split("\n"));
-    const plan = shadowPlan(tooling, scripts, entries, (file) => {
+const TOOLING = ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"];
+
+function plannedMoves(ordinary, entries, selected) {
+  const files = ordinary.filter((file) => !selected || selected.has(file));
+  const proven = new Set((readFile(".github/fork-ci-workflows.sha256") ?? "").split("\n"));
+  return moves(
+    files.filter((file) => inPart(file, TOOLING)),
+    files.filter((file) => !inPart(file, TOOLING)),
+    entries,
+    (file) => {
       const digest = crypto
         .createHash("sha256")
         .update(fs.readFileSync(path.join(ROOT, file)))
         .digest("hex");
       return proven.has(`${digest}  ${file}`);
-    });
-    console.log("Tooling shadow " + JSON.stringify({ sha, attempt: to.run_attempt, ...plan }));
+    },
+  );
+}
+
+// Changes owns the decision. Reproduce it from this checkout before starting any test.
+function readSplit(to, parts, entries, present, selected, count) {
+  const raw = process.env.FORK_CI_TEST_SPLIT;
+  // The CI lane uses lane-* job ids and always runs the full original prefix sets.
+  if (raw === undefined && !["workflows", "tooling_tests"].includes(to?.job)) return null;
+  const fail = () => {
+    throw new Error("Missing or inconsistent tooling split. Re-run all jobs in Fork tests.");
+  };
+  let split;
+  try {
+    split = JSON.parse(raw);
   } catch {
-    console.log("Tooling shadow unavailable");
+    fail();
   }
+  const ordinary = entries
+    .filter((e) => !e.runBy && present.includes(e.file))
+    .map((e) => e.file)
+    .sort();
+  const expected = to?.job === "workflows" ? TOOLING.map((prefix) => "!" + prefix) : TOOLING;
+  if (
+    !to ||
+    !["workflows", "tooling_tests"].includes(to.job) ||
+    count !== 1 ||
+    JSON.stringify(parts) !== JSON.stringify(expected) ||
+    split?.v !== 1 ||
+    split.run_id !== to.run_id ||
+    split.sha !== headSha() ||
+    !Number.isInteger(split.attempt) ||
+    split.attempt < 1 ||
+    split.attempt > to.run_attempt ||
+    split.selection !== process.env.FORK_CI_TEST_SELECT ||
+    !["fixed", "balanced"].includes(split.mode) ||
+    !ordinary.length ||
+    !Array.isArray(split.own) ||
+    JSON.stringify(split.ordinary) !== JSON.stringify(ordinary) ||
+    JSON.stringify(split.moved) !==
+      JSON.stringify(split.mode === "fixed" ? [] : plannedMoves(ordinary, entries, selected))
+  )
+    fail();
+  return split;
 }
 
 // A warning (null: none) when a shard took more than twice its expected time and over a minute more. Each weight is
@@ -1040,6 +1063,7 @@ function command(file, run = null, env = process.env, counts = null, tmp = null)
   const childEnv = quietGit(env);
   if (tmp && !run?.root) childEnv.TMPDIR = tmp;
   delete childEnv.FORK_CI_TEST_RECORDS;
+  delete childEnv.FORK_CI_TEST_SPLIT;
   delete childEnv.FORK_CI_TEST_COUNTS;
   // A runner run by node --test (its own tests) must not hand that on: node would report to it, not to the reporters.
   delete childEnv.NODE_TEST_CONTEXT;
@@ -1560,9 +1584,20 @@ async function main(
   const to = recordsTo();
   const { index, count } = readShard();
   const listed = readEntries();
-  const entries = listed.filter((entry) => inPart(entry.file, parts));
+  const selected = readSelect();
+  if (parts[0] === "--partition") {
+    const { tests, ordinary, balance } = JSON.parse(fs.readFileSync(0, "utf8"));
+    const own = expectedKeys(listed, tests, readFile).filter((key) => key.includes(" "));
+    const moved = balance ? plannedMoves(ordinary, listed, selected) : [];
+    console.log(JSON.stringify({ own, moved }));
+    return;
+  }
   const everyPresent = presentTests();
-  const present = everyPresent.filter((file) => inPart(file, parts));
+  const split = readSplit(to, parts, listed, everyPresent, selected, count);
+  const moved = new Set(split?.moved);
+  const belongs = (file) => inPart(file, parts) !== moved.has(file);
+  const entries = listed.filter((entry) => belongs(entry.file));
+  const present = everyPresent.filter(belongs);
   const result = plan(entries, present, everInHistory, readFile);
   const weight = new Map(entries.map((entry) => [entry.file, entry.weight]));
   const rows = [];
@@ -1581,7 +1616,6 @@ async function main(
     }
   // A pull request's selection: only its affected tests run, the shards split those. Each part still checks the
   // whole list above (unlisted, deleted, no runner), selected or not.
-  const selected = readSelect();
   const mine = shard(
     selected ? result.run.filter((file) => selected.has(file)) : result.run,
     entries,
@@ -1597,7 +1631,7 @@ async function main(
     failed += 1;
     console.log(`::error file=${file}::quarantine entry ${file} ${why}`);
   }
-  for (const entry of ledger.expired.filter((each) => inPart(each.test, parts)))
+  for (const entry of ledger.expired.filter((each) => belongs(each.test)))
     console.log(
       `::warning file=${entry.file}::quarantine entry ${entry.file} (${entry.test} ${entry.name}) ended at ` +
         `${entry.until}: remove it`,
@@ -1658,13 +1692,13 @@ async function main(
     const sha = headSha();
     writeRecords(to, `part-${index}of${count}-${parts.join("_") || "all"}`, {
       sha,
+      ...(split && { split }),
       call: { parts, shard: `${index}/${count}` },
       every,
       all: selected ? every.filter((key) => selected.has(keyFile(key))) : every,
       owed: mine.map((file) => runKey(file)).toSorted(),
       results: records,
     });
-    logShadow(to, sha, parts, listed, everyPresent, selected);
   }
   for (const { file, note } of judged.stale)
     console.log(`::warning file=${file}::${note} in ${entryFile(file)}`);
@@ -1760,7 +1794,7 @@ module.exports = {
   judge,
   prChanges,
   expectedSeconds,
-  shadowPlan,
+  moves,
   slowNote,
   findTests,
   presentTests,

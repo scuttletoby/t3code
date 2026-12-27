@@ -19,6 +19,7 @@ how .github/workflows/fork-tests.yml uses them.
 Needs PyYAML, node, git, bash and jq. Each check prints ok/FAIL; any FAIL exits 1.
 """
 
+import copy
 import json
 import os
 import pathlib
@@ -597,8 +598,18 @@ check("workflow: an app job's use of this repo's action pinned by commit names n
       and names(f"uses: {REPO}/fork-ci/actions/checkout@main") == {"fork-ci/actions/checkout"}
       and names(f"uses: {REPO}/fork-ci/actions/checkout@{'a' * 40}\nrun: fork-ci/actions/checkout/x.sh")
       == {"fork-ci/actions/checkout/x.sh"})
-named = set()
-for name in app_jobs + ["changes", "merged steps"]:
+# Only the two Changes checkouts may name the split inputs. Keep scanning every command and app
+# job for the same paths: changing the placement of tooling tests cannot affect an app gate.
+SPLIT_INPUTS = {"/.github/scripts/fork-ci-tests.cjs", "/.github/fork-ci-workflows.sha256", "/docs/fork/ci-tests/",
+                "/fork-kit/**/*.test.*", "/fork-ci/**/*.test.*", "/.github/scripts/**/*.test.*"}
+detector = copy.deepcopy(changes)
+for checkout in detector["steps"][:2]:
+    paths = checkout["with"]["sparse-checkout"].split()
+    check(f"workflow: {checkout['name']} includes every split input", SPLIT_INPUTS <= set(paths),
+          sorted(SPLIT_INPUTS - set(paths)))
+    checkout["with"]["sparse-checkout"] = " ".join(path for path in paths if path not in SPLIT_INPUTS)
+named = names(yaml.safe_dump(detector, width=10_000))
+for name in app_jobs + ["merged steps"]:
     part = [st for st in lint_steps if st.get("name") in every] if name == "merged steps" else jobs[name]
     named |= names(yaml.safe_dump(part, width=10_000))
 # A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.

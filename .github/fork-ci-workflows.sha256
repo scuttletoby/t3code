@@ -1,5 +1,5 @@
 # Ordinary tooling tests passed on the workflows checkout and namespace setup in run 51953471386.
-# Only these exact files can move in the shadow plan. Recheck both sparse traces and run
+# Only these exact files can move to workflows. Recheck both sparse traces and run
 # the test in workflows before adding or renewing its sha256sum. Own runs never move.
 # Excluded after that trial: four files with allowed skips (head_check, review_guide, checkout-cleanup
 # cleanup, heavy install) and seven gh-apps tests whose dynamic imports prevent a full sparse trace.
