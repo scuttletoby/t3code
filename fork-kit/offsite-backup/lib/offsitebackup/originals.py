@@ -67,11 +67,16 @@ class Inventory:
 
     def inspect(self):
         require(self.db.execute("PRAGMA quick_check").fetchall() == [("ok",)])
-        [(version, self.captured, seal)] = self.db.execute("SELECT * FROM head")
-        require(version == 1)
+        [(self.version, self.captured, seal, *extra)] = self.db.execute(
+            "SELECT * FROM head"
+        )
+        require(self.version in (1, 2) and len(extra) == self.version - 1)
+        state = extra[0] if extra else None
+        require(self.version == 1 or isinstance(state, bytes))
         for (record,) in self.db.execute("SELECT record FROM revisions ORDER BY n"):
             self.index(record)
-        require(hmac.compare_digest(self.seal(self.captured), seal))
+        require(hmac.compare_digest(self.seal(state), seal))
+        self.state = json.loads(state) if state is not None else {}
         require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
         registry = self.latest.get(("registry", "", "", "", "sources", ""))
         if registry:
@@ -79,10 +84,90 @@ class Inventory:
             self.read(registry, buf)
             self.registered = {tuple(record) for record in json.loads(buf.getvalue())}
 
-    def seal(self, stamp):
+    def seal(self, state):
         chain = self.chain.copy()
-        chain.update(str(stamp).encode())
+        chain.update(str(self.captured).encode())
+        if state is not None:
+            chain.update(b"\0scan\0" + state)
         return chain.digest()
+
+    def begin_scan(self, config):
+        period = config.get("fullReadSeconds", 7 * 86400)
+        require(type(period) is int and period >= 0)
+        self.started = time.time()
+        last = self.state.get("scanned", 0)
+        full = self.state.get("full", 0)
+        reuse = (
+            0 < full <= last <= self.started
+            and self.captured <= self.started
+            and self.started - full < period
+        )
+        self.full = full if reuse else self.started
+        self.previous = (
+            {tuple(k): v for k, v in self.state.get("verified", [])} if reuse else {}
+        )
+        self.retries = {tuple(k): v for k, v in self.state.get("retries", [])}
+        self.verified = {}
+        self.failed = set()
+        self.counts.update(
+            filesRead=0, filesUnchanged=0, changedWhileRead=0, sourceBytes=0
+        )
+
+    def unchanged(self, identity, path, stamps):
+        old = self.latest.get(identity)
+        if (
+            not old
+            or old["path"] != path
+            or identity in self.observed
+            or identity in self.retries
+            or self.previous.get(identity) != stamps
+        ):
+            return False
+        self.observed[identity] = old
+        self.verified[identity] = stamps
+        self.counts["filesUnchanged"] += 1
+        return True
+
+    def file_read(self, identity, stamps, after, valid):
+        self.counts["filesRead"] += 1
+        if stamps != after:
+            self.counts["changedWhileRead"] += 1
+            self.retries[identity] = self.retries.get(identity, 0) + 1
+            if self.retries[identity] >= 3 or not after[0]:
+                self.failed.add(identity)
+        elif not valid:
+            # Even a pending file first seen by check can disappear before capture.
+            self.retries[identity] = 0
+        else:
+            self.retries.pop(identity, None)
+            # A coarse filesystem clock can hide another write in the same tick.
+            if all(max(s[3:]) < (self.started - 2) * 1e9 for s in stamps if s):
+                self.verified[identity] = stamps
+
+    def save_scan(self):
+        # Keep retries across missing roots. Only a verified read clears one.
+        self.failed.update(self.retries.keys() - self.observed.keys())
+        self.counts["unverified"] += len(self.failed)
+        for identity in self.failed:
+            self.verified.pop(identity, None)
+            self.retries.setdefault(identity, 0)
+        finished = time.time()
+        if finished < self.started:
+            self.verified.clear()
+        state = encode(
+            {
+                "scanned": finished,
+                "full": self.full,
+                "verified": list(self.verified.items()),
+                "retries": list(self.retries.items()),
+            }
+        )
+        if self.version == 1:
+            self.db.execute("ALTER TABLE head ADD COLUMN scan BLOB")
+        self.db.execute(
+            "UPDATE head SET version=2,captured=?,seal=?,scan=?",
+            (self.captured, self.seal(state), state),
+        )
 
     def read(self, item, target=None):
         digest = hmac.new(self.key, digestmod="sha256")
@@ -140,7 +225,9 @@ class Inventory:
             "digest": digest.hexdigest(),
             "blocks": blocks,
         }
-        if identity in self.observed:
+        duplicate = identity in self.observed
+        if duplicate:
+            self.verified.pop(identity, None)
             if self.observed[identity]["digest"] != item["digest"]:
                 self.counts["conflicts"] += 1
                 # Preserve both copies, even during an interrupted archive move.
@@ -148,14 +235,17 @@ class Inventory:
                 item["identity"] = list(identity)
             else:
                 self.counts["duplicates"] += 1
-                return
+                return False
         self.observed[identity] = item
         if identity[0] != "registry":
             self.counts["sourceBytes"] += length
         old = self.latest.get(identity)
-        if identity[4] in ("session", "sidecar", "media") and length < self.longest.get(
-            identity, 0
-        ):
+        shortened = identity[4] in (
+            "session",
+            "sidecar",
+            "media",
+        ) and length < self.longest.get(identity, 0)
+        if shortened:
             self.counts["shortened"] += 1
         if old != item:
             if old and old["digest"] == item["digest"]:
@@ -168,6 +258,7 @@ class Inventory:
                 self.index(record)
             else:
                 self.counts["pending"] += 1
+        return not duplicate and not shortened and self.latest.get(identity) == item
 
     def row(self, identity, data):
         self.add(identity, "", io.BytesIO(encode(data)))
@@ -186,13 +277,8 @@ class Inventory:
         for name, item in self.observed.items():
             if self.latest.get(name) != item and self.write:
                 raise ValueError("inventory mismatch")
-        if self.write and self.observed:
-            if self.counts["sourceItems"]:
-                self.captured = int(time.time())
-            self.db.execute(
-                "UPDATE head SET captured=?,seal=?",
-                (self.captured, self.seal(self.captured)),
-            )
+        if self.write and self.counts["sourceItems"]:
+            self.captured = int(time.time())
 
 
 FAILURES = (
@@ -232,14 +318,16 @@ def run(action, folder, config=None, output=None):
     write = action == "capture"
     if write and shutil.disk_usage(folder).free < config.get("reserveBytes", 8 * 2**30):
         raise OSError("space")
-    mode = "rw" if write else "ro"
+    scan = action in ("capture", "check")
+    mode = "rw" if scan else "ro"
     uri = (folder / "originals.sqlite").absolute().as_uri() + "?mode=" + mode
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        db.execute("BEGIN IMMEDIATE" if scan else "BEGIN")
         archive = Inventory(db, key, write, counts)
         archive.inspect()
-        if action in ("capture", "check"):
+        if scan:
+            archive.begin_scan(config)
             sources.scan(config, archive)
             archive.reconcile()
             if not 0 <= time.time() - archive.captured <= config["maxAgeSeconds"]:
@@ -247,6 +335,8 @@ def run(action, folder, config=None, output=None):
         if not archive.captured:
             counts["empty"] += 1
         archive.verify(output)
+        if scan:
+            archive.save_scan()
         if write and shutil.disk_usage(folder).free < config.get(
             "reserveBytes", 8 * 2**30
         ):

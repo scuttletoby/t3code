@@ -35,7 +35,7 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 def signature(s):
     if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
         raise ValueError("unsafe file")
-    return s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns
+    return [s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns]
 
 
 @contextmanager
@@ -54,19 +54,17 @@ def stamp(directory, name):
 
 
 @contextmanager
-def snapshot(directory, name):
+def snapshot(directory, names, before):
     # Stage a stable pair before SQLite opens it. No checkpoint, recovery, shm creation or
     # symlink following on the source. A concurrent write/checkpoint invalidates the pair.
-    names = (name, name + "-wal", name + "-journal")
-    before = [stamp(directory, n) for n in names]
-    if before[2]:
-        raise ValueError("journal")
     with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp) / name
+        base = Path(tmp) / names[0]
         for n, exists in zip(names, before):
             if exists:
                 with opened(directory, n) as src, (Path(tmp) / n).open("xb") as dst:
                     shutil.copyfileobj(src, dst)
+                    if signature(os.fstat(src.fileno())) != exists:
+                        raise ValueError("changed")
         if before != [stamp(directory, n) for n in names]:
             raise ValueError("changed")
         target = Path(tmp) / "conversation.sqlite"
@@ -104,6 +102,55 @@ def files(root, counts):
             yield fd, name, (Path(folder) / name).relative_to(root).as_posix()
 
 
+def session_valid(stream, kind, key, counts):
+    # Metadata can identify aliases. Never relabel a file on a guess.
+    first = stream.readline(8 * 1024 * 1024)
+    valid = True
+    try:
+        row = json.loads(first)
+        native = row.get("sessionId") if kind == "claude" else row["payload"]["id"]
+        if native and native != key:
+            counts["unresolved"] += 1
+            valid = False
+    except (ValueError, KeyError, TypeError, AttributeError):
+        counts["torn"] += 1
+        valid = False
+    if first:
+        stream.seek(-1, os.SEEK_END)
+    if stream.read(1) != b"\n":
+        counts["torn"] += 1
+        valid = False
+    stream.seek(0)
+    return valid
+
+
+def collect_file(directory, name, identity, path, archive):
+    kind, _, _, _, category, key = identity
+    database = kind == "neon" and category == "session"
+
+    names = (name, name + "-wal", name + "-journal") if database else (name,)
+    before = [stamp(directory, n) for n in names]
+    if not before[0] or (database and before[2]):
+        raise ValueError("unavailable")
+    if archive.unchanged(identity, path, before):
+        return
+
+    source = snapshot(directory, names, before) if database else opened(directory, name)
+    with source as stream:
+        valid = (
+            database
+            or category != "session"
+            or session_valid(stream, kind, key, archive.counts)
+        )
+        matched = archive.add(identity, path, stream)
+        after = [stamp(directory, n) for n in names]
+        if not database and before == after:
+            after = [signature(os.fstat(stream.fileno()))]
+            if before == after and stream.tell() != before[0][2]:
+                raise ValueError("incomplete read")
+        archive.file_read(identity, before, after, valid and matched)
+
+
 def collect(root, sub, scope, archive):
     kind, origin, owner, account = scope
     counts = archive.counts
@@ -130,37 +177,14 @@ def collect(root, sub, scope, archive):
         else:
             counts["skipped"] += 1
             continue
+        identity = (*scope, category, key)
         try:
-            before = stamp(directory, name)
-            database = kind == "neon" and match
-            with (snapshot if database else opened)(directory, name) as stream:
-                if match and not database:
-                    # Metadata can identify aliases. Never relabel a file on a guess.
-                    first = stream.readline(8 * 1024 * 1024)
-                    try:
-                        row = json.loads(first)
-                        native = (
-                            row.get("sessionId")
-                            if kind == "claude"
-                            else row["payload"]["id"]
-                        )
-                        if native and native != key:
-                            counts["unresolved"] += 1
-                    except (ValueError, KeyError, TypeError, AttributeError):
-                        counts["torn"] += 1
-                    if first:
-                        stream.seek(-1, os.SEEK_END)
-                    if stream.read(1) != b"\n":
-                        counts["torn"] += 1
-                    stream.seek(0)
-                archive.add((*scope, category, key), path, stream)
-                if stamp(directory, name) != before:
-                    counts["unverified"] += 1
-                if match:
-                    sessions += 1
-                    archive.native.add((kind, origin, owner, account, key))
+            collect_file(directory, name, identity, path, archive)
+            if match:
+                sessions += 1
+                archive.native.add((kind, origin, owner, account, key))
         except ERRORS:
-            counts["unverified"] += 1
+            archive.failed.add(identity)
     return sessions
 
 
