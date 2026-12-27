@@ -33,7 +33,7 @@ def _text(data):
 
 
 def capacity_pipe(data, env):
-    """The guard's own first step: a command that does not hold a capacity check's name anywhere in its text."""
+    """The guard's own first step: a command that does not hold a capacity check or detach command name."""
     from agent_guards import config
     settings, problem = config.load('capacityPipe')
     checks = tuple(settings['commands'])
@@ -45,7 +45,7 @@ def capacity_pipe(data, env):
     if ev.get('tool_name') not in {'Bash', 'Monitor'}:   # a set, as the guard's (an unhashable name raises there)
         return True
     cmd = (ev.get('tool_input') or {}).get('command')
-    return not isinstance(cmd, str) or not any(c in cmd for c in checks)
+    return not isinstance(cmd, str) or not any(c in cmd for c in checks + ('setsid', 'nohup', 'disown'))
 
 
 def memory_index(data, env):

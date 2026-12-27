@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IB
-"""Claude Code PreToolUse hook (Bash, Monitor): refuse a command that pipes the output of a capacity check.
+"""Claude Code PreToolUse hook (Bash, Monitor): guard capacity checks and detached jobs.
 Part of fork-kit/agent-guards (README.md there: install, settings entry, the machine file's "agent-guards" section).
 
 The checks are the commands in the machine file's capacityPipe.commands (default ["t3-capacity"]): a tool that
@@ -12,6 +12,9 @@ and one under `set -o pipefail`: nothing needs the pipe, and "is the status used
 reliably. Passes: `t3-capacity N && cmd`, `t3-capacity`, `t3-capacity; echo $?`, `if t3-capacity N; then ..`,
 `t3-capacity N > file && cmd`, `out=$(t3-capacity N) && cmd`, `t3-capacity N || ..`, and a group that gates inside
 and is piped as a whole (`{ t3-capacity N && cmd; } | tail`).
+
+On systemd, also refuse setsid, nohup ... & and disown (#2967). They leave the job in the agent's scope.
+Duration is unknowable here: the launch form is the signal. A systemd-run wrapper protects only its own command.
 
 How it reads a command (small on purpose: what it guards is a mistake):
   - shell text as a shell reads it: quotes, backslashes, comments, redirections, `&& || ; & |` and newlines;
@@ -36,7 +39,7 @@ heredoc into a non-shell, xargs / find -exec, a wrapper's long flag with its val
 Monitor are not read.
 
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code
-treats as "hook failed, run the command". Exit 2 (refuse) is only ever the answer to a pipe it found. The settings
+treats as "hook failed, run the command". Exit 2 (refuse) is only ever the answer to a mistake it found. The settings
 entry (`agent-guards hooks`) also exits 1 with a line on stderr when this file is missing (a bare `python3 <missing>`
 would exit 2 and refuse every Bash call). A broken machine file section: the default command list, one line on
 stderr. Tests: fork-kit/agent-guards/tests/capacity-pipe.test.py
@@ -57,6 +60,9 @@ def _settings():
 SETTINGS, SETTINGS_PROBLEM = _settings()
 CHECKS = tuple(SETTINGS['commands'])   # the capacity checks whose output must not be piped
 NAME = 'capacity-pipe-guard'
+DETACH = ('setsid', 'nohup', 'disown')
+EXAMPLE = ('systemd-run --user --unit=agent-job-$$ --collect --same-dir --service-type=exec '
+           '-p "StandardOutput=append:$PWD/job.log" -p StandardError=inherit sleep 60')
 HID = '\x00'   # text the guard cannot know ($X, ${..}, the output of $(..)), as part of a word
 MAX_DEPTH = 40
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'su', 'runuser'}   # `<shell> .. -c TEXT`; a heredoc into one is commands
@@ -67,7 +73,9 @@ WRAPPERS = {   # a command follows them; value: their one-letter flags that take
     'time': 'fo', 'command': '', 'builtin': '', 'nohup': '', 'setsid': '', 'chrt': 'TPD', 'taskset': '',
     'flock': 'wEc', 'numactl': 'CNmpiu', 'doas': 'uCa', 'runuser': 'ugGwsc', 'systemd-run': 'puEMH', 'unbuffer': '',
     'chronic': '', 'heavy': ''}
-LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure'}}   # long flags whose value is the next word
+LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure', '--stall', '--step'},
+               'systemd-run': {'--unit', '--slice', '--description', '--property', '--setenv', '--uid', '--gid',
+                               '--working-directory', '--service-type'}}
 POSITIONAL = {'chrt': 1, 'taskset': 1, 'flock': 1}   # words they take before the command: priority, mask, lock file
 KEYWORDS = {'!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'}   # a command follows them
 OPENERS = {'{', 'if', 'while', 'until'}        # ... and these open a group that CLOSERS end
@@ -97,6 +105,10 @@ class Piped(Exception):
     """The command pipes a check's output (args[0]: the check)."""
 
 
+class Detached(Exception):
+    """The launch stays in the agent's scope."""
+
+
 def base(word):
     return word.rsplit('/', 1)[-1]
 
@@ -110,16 +122,17 @@ def split_string(text):
 
 
 def command_at(ws):
-    """(words, index of the command word) of a simple command: behind NAME=value and wrappers; index len(words) when
+    """(words, index of the command word, wrappers) of a simple command: behind NAME=value and wrappers; index len(words) when
     there is none. words is ws, or ws with an `env -S TEXT` value split into the words env runs."""
-    i, splits = 0, 0
+    i, splits, wrappers = 0, 0, set()
     while i < len(ws):
         if ASSIGN.match(ws[i]):
             i += 1
             continue
         if base(ws[i]) not in WRAPPERS:
-            return ws, i
+            return ws, i, wrappers
         name = base(ws[i])
+        wrappers.add(name)
         asks, values, left = name == 'command', WRAPPERS[name], POSITIONAL.get(name, 0)
         i += 1
         while i < len(ws) and (PLAIN.match(ws[i]) or ASSIGN.match(ws[i]) or left):
@@ -128,7 +141,7 @@ def command_at(ws):
                 left, i = left - 1, i + 1
                 continue
             if asks and w in ('-v', '-V'):
-                return ws, len(ws)   # `command -v x` only looks x up
+                return ws, len(ws), wrappers   # `command -v x` only looks x up
             split = None   # env -S TEXT / --split-string TEXT: the words env runs are the words of TEXT
             step = 1
             if w.startswith('--'):   # a long flag with its value as the next word: only those in LONG_VALUES
@@ -151,7 +164,7 @@ def command_at(ws):
                 ws, splits = ws[:i] + split_string(split[0]) + split[1], splits + 1
                 continue
             i += step
-    return ws, len(ws)
+    return ws, len(ws), wrappers
 
 
 def shell_text(shell, w, rest):
@@ -193,9 +206,8 @@ def takes_value(shell, w):
     return False
 
 
-def handed_on(ws, depth):
+def handed_on(ws, k, depth, jobs):
     """Read the shell text a simple command hands on. True when a shell is among its words (its heredoc is commands)."""
-    ws, k = command_at(ws)   # first: env -S TEXT puts the words of TEXT in place
     shell, skip = None, False
     for n, w in enumerate(ws):
         if skip:   # su -s /bin/sh -c ..: the value of a flag is no shell of its own
@@ -205,21 +217,20 @@ def handed_on(ws, depth):
         elif shell:
             text = shell_text(shell, w, ws[n + 1:])
             if text is not None:
-                read(text, depth=depth + 1)
+                read(text, depth=depth + 1, jobs=jobs)
                 break
             skip = takes_value(shell, w)
     if k < len(ws):
         word, args = base(ws[k]), ws[k + 1:]
         if word == 'eval':
-            read(' '.join(args), depth=depth + 1)
+            read(' '.join(args), depth=depth + 1, jobs=jobs)
         elif word in TEXT_ARGS:
             for a in args:
-                if any(t in a for t in CHECKS):
-                    read(a, depth=depth + 1)
+                read(a, depth=depth + 1, jobs=jobs)
     return bool(shell)
 
 
-def dollar(s, i, out, depth):
+def dollar(s, i, out, depth, jobs):
     """s[i] is `$` or a backtick: commands inside are read, the value is hidden. Returns the index behind it."""
     n = len(s)
     if s[i] == '`':
@@ -229,13 +240,13 @@ def dollar(s, i, out, depth):
                 j += 1
             buf.append(s[j])
             j += 1
-        read(''.join(buf), depth=depth + 1)
+        read(''.join(buf), depth=depth + 1, jobs=jobs)
         out.append(HID)
         return j + 1
     nxt = s[i + 1:i + 2]
     if nxt == '(':
         out.append(HID)
-        return read(s, i + 2, ')', depth + 1)
+        return read(s, i + 2, ')', depth + 1, jobs)
     if nxt == '{':
         j, open_ = i + 2, 1
         while j < n and open_:
@@ -248,7 +259,7 @@ def dollar(s, i, out, depth):
     return m.end() if m else i + 1
 
 
-def word(s, i, depth):
+def word(s, i, depth, jobs):
     """One word from s[i:], as the shell would hand it on (quotes gone): (text, index behind it)."""
     n, out = len(s), []
     while i < n and s[i] not in ' \t\n;&|()<>':
@@ -277,13 +288,13 @@ def word(s, i, depth):
                         out.append(s[i + 1] if s[i + 1] in '"\\$`' else s[i:i + 2])
                     i += 2
                 elif s[i] in '$`':
-                    i = dollar(s, i, out, depth)
+                    i = dollar(s, i, out, depth, jobs)
                 else:
                     out.append(s[i])
                     i += 1
             i += 1
         elif c in '$`':
-            i = dollar(s, i, out, depth)
+            i = dollar(s, i, out, depth, jobs)
         else:
             out.append(c)
             i += 1
@@ -303,17 +314,18 @@ def heredoc(s, i, delim, tabs):
     return '\n'.join(lines), min(i, len(s))
 
 
-def read(s, i=0, closer='', depth=0):
-    """Read the commands in s[i:], to the `)` that ends this $(..) (closer) or to the end; raise Piped where
-    a check's output goes into a pipe. Returns the index it stopped at."""
+def read(s, i=0, closer='', depth=0, jobs=False):
+    """Read to the closing parenthesis or end and return that index. Raise Piped or Detached on a match."""
     n = len(s)
-    if depth > MAX_DEPTH or (i == 0 and not any(t in s for t in CHECKS)):   # i == 0: once per text, not once per $(..) in it
+    names = CHECKS + DETACH if jobs else CHECKS
+    if depth > MAX_DEPTH or (i == 0 and not any(t in s for t in names)):   # once per text, not once per $(..)
         return n   # nothing (more) to find; past MAX_DEPTH the rest is not read
     ws, doc, groups, pending = [], {}, [], []
     tool = False   # the command or group that just ended is a check (its last command is): its name
+    nohup = False   # & backgrounds the whole pipeline or AND/OR list
 
     def end():
-        nonlocal ws, doc, tool
+        nonlocal ws, doc, tool, nohup
         cmd, ws, mine, doc = ws, [], doc, {}
         while cmd and (cmd[0] in KEYWORDS or cmd[0] in ('function', 'time')):
             if cmd[0] == 'time':   # the keyword `time [-p] [--]` times what follows, also `{ ..; }` and `if ..`
@@ -336,9 +348,17 @@ def read(s, i=0, closer='', depth=0):
             if groups and groups[-1] != '(':
                 groups.pop()   # tool stays: the group ends with what its last command was
         else:
-            cmd, k = command_at(cmd)
-            tool = base(cmd[k]) if k < len(cmd) and base(cmd[k]) in CHECKS else False
-            mine['shell'] = handed_on(cmd, depth)
+            cmd, k, wrappers = command_at(cmd)
+            name = base(cmd[k]) if k < len(cmd) else None
+            tool = name if name in CHECKS else False
+            local = jobs and 'systemd-run' not in wrappers
+            if local and k < len(cmd):
+                if 'setsid' in wrappers or name == 'disown':
+                    raise Detached
+                nohup |= 'nohup' in wrappers
+            # The capacity reader looks for shells anywhere. Text arguments like echo bash -c are not launches.
+            mine['jobs'] = local and (name in SHELLS or name in ('eval', 'watch') or 'runuser' in wrappers)
+            mine['shell'] = handed_on(cmd, k, depth, mine['jobs'])
 
     while i < n:
         c = s[i]
@@ -351,14 +371,16 @@ def read(s, i=0, closer='', depth=0):
             i = n if j < 0 else j
         elif c == '\n':
             end()
+            nohup = False
             i += 1
             for delim, tabs, owner in pending:
                 body, i = heredoc(s, i, delim, tabs)
                 if owner.get('shell'):
-                    read(body, depth=depth + 1)
+                    read(body, depth=depth + 1, jobs=owner['jobs'])
             pending = []
         elif c == ';':
             end()
+            nohup = False
             i += 1
         elif c == '(':
             end()
@@ -388,20 +410,25 @@ def read(s, i=0, closer='', depth=0):
         elif c == '&' and not s.startswith('&>', i):
             end()
             tool = False
-            i += 2 if s.startswith('&&', i) else 1
+            if s.startswith('&&', i):
+                i += 2
+            elif nohup:
+                raise Detached
+            else:
+                i += 1
         elif c in '<>&':
             op = REDIR.match(s, i).group()
             i += len(op)
             if op in ('<', '>') and s[i:i + 1] == '(':
-                i = read(s, i + 1, ')', depth + 1)   # <(..) and >(..) are commands
+                i = read(s, i + 1, ')', depth + 1, jobs)   # <(..) and >(..) are commands
                 continue
             while i < n and s[i] in ' \t':
                 i += 1
-            target, i = word(s, i, depth)
+            target, i = word(s, i, depth, jobs)
             if op in ('<<', '<<-'):
                 pending.append((target, op == '<<-', doc))
         else:
-            text, j = word(s, i, depth)
+            text, j = word(s, i, depth, jobs)
             if not (text.isdigit() and s[j:j + 1] in ('<', '>')):   # the 2 of 2>&1 is no word
                 ws.append(text)
             i = max(j, i + 1)
@@ -409,12 +436,18 @@ def read(s, i=0, closer='', depth=0):
     return n
 
 
-def piped(command):
-    """The check whose output this Bash command pipes, or None."""
+def refusal(command):
+    """The reason to refuse this Bash command, or None."""
+    jobs = any(t in command for t in DETACH) and os.path.isdir('/run/systemd/system')
     try:
-        read(command)
+        read(command, jobs=jobs)
     except Piped as e:
-        return e.args[0]
+        return reason(e.args[0])
+    except Detached:
+        return (f'Refused by {NAME}: setsid, nohup and disown leave the job in the session scope. '
+                'Stopping the session kills it. Run in the foreground or start a separate user service. '
+                'Replace sleep 60 with your command (keep builds and tests under heavy). '
+                f'Both streams append to job.log:\n{EXAMPLE}')
     return None
 
 
@@ -427,18 +460,18 @@ def main(argv=None):
     event = None
     try:
         event = json.loads(sys.stdin.read())
-        tool = None
+        message = None
         if event.get('tool_name') in TOOLS:
             command = (event.get('tool_input') or {}).get('command')
-            tool = piped(command) if isinstance(command, str) else None
-        if not tool:
+            message = refusal(command) if isinstance(command, str) else None
+        if not message:
             _say_problem(event)
             return 0
     except BaseException as e:   # fail open: this guards a mistake, not an attack
         sys.stderr.write(f'{NAME}: failed ({type(e).__name__}: {e}); the command is NOT checked and runs. '
                          'Tell the owner if this repeats.\n')
         return 1
-    sys.stderr.write(reason(tool) + '\n')
+    sys.stderr.write(message + '\n')
     if SETTINGS_PROBLEM:    # exit 2: stderr is what the agent reads
         sys.stderr.write(_problem_text() + '\n')
     return 2
