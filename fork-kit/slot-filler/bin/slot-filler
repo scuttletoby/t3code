@@ -113,6 +113,10 @@ INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief foll
 # An item with `template` + `vars` (in place of `brief`): its brief is <briefTemplates>/<template>.md with each `{name}`
 # replaced by its var; `${name}` is left for the shell. It always goes inline, after the machine's preamble.
 TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief follows.\n\n{preamble}{text}' + RESULT_RULE
+# Added to a new start's task on a machine of tier `windows`, after the brief, whose rules may name these commands.
+WINDOWS_NO_KIT = ('\n\nThis machine runs Windows: the commands `t3-capacity` and `heavy` do not exist here, whatever '
+                  'the text above says.{tests}\n')
+WINDOWS_TESTS = ' Run only the tests you touched, one at a time, and leave whole-repo checks to CI.'
 TEMPLATE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 TEMPLATE_VAR_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 TEMPLATE_FIELD_RE = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
@@ -241,6 +245,10 @@ OS_NEEDS = tuple(LABEL_OS + x for x in SYSTEMS)   # ... at most one per item: th
 # `macos` is a Mac's kit judging on vm_stat, the OS pressure level and its T3 agents; heavy's Basic tier, a reading
 # there that failed, and `none`, no kit read there, never say OK; `unknown`: no answer yet, so it cannot say).
 GATE_TIERS = ('full', 'machine', 'macos')
+# Windows has no kit by design, so no gate waits there: free memory alone decides, by this filler's own check
+# (mem_room) and then that machine's T3 slot rule. So its reading must be a fresh one (stale_reading).
+WINDOWS_TIER = 'windows'
+READING_MAX_AGE_S = 120   # a Windows machine's memory reading older than this starts nothing there that needs memory
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'
@@ -1321,12 +1329,15 @@ def load_config(path):
             raise ConfigError(f'config {path}: "hosts.{host}.memoryOf" must name the machine of that host whose T3 '
                               'reads the whole computer\'s memory (the Windows side, not a WSL distro)')
         use = caps.get('inUse')
-        if 'inUse' in caps and not (isinstance(use, dict) and set(use) <= {'file', 'lightAgents'}
+        if 'inUse' in caps and not (isinstance(use, dict) and set(use) <= {'file', 'lightAgents', 'alsoStartWhen'}
                                     and isinstance(use.get('file'), str) and os.path.isabs(expand(use['file']))
-                                    and isinstance(use.get('lightAgents', False), bool)):
+                                    and isinstance(use.get('lightAgents', False), bool)
+                                    and isinstance(use.get('alsoStartWhen', []), list)
+                                    and all(x in (pc_in_use.SETTLING, pc_in_use.UNKNOWN)
+                                            for x in use.get('alsoStartWhen', []))):
             raise ConfigError(f'config {path}: "hosts.{host}.inUse" must be {{"file": "<absolute path>", '
-                              '"lightAgents": true or false}}: the record `pc-in-use receive` keeps for that computer '
-                              '(fork-kit/pc-in-use)')
+                              '"lightAgents": true or false, "alsoStartWhen": a list of "settling" and "unknown"}}: '
+                              'the record `pc-in-use receive` keeps for that computer (fork-kit/pc-in-use)')
     wake = c.get('wake')
     if wake is not None:
         files = wake.get('files', []) if isinstance(wake, dict) else None
@@ -4713,16 +4724,18 @@ class Filler:
 
     def pc_refuses(self, name, it):
         """Why the machine's computer takes no start of this item now, or None: its people play a game or use a
-        full-screen program, or nobody can tell (unknown counts as in use). A light agent (no writer, no capacityMb
-        above a light start's) may still start where `lightAgents` says so. One sentence per state, so an item that
-        waits is logged once; `status` says more."""
+        full-screen program, or did a moment ago (settling), or nobody can tell (unknown). `alsoStartWhen` names which of
+        the last two take starts all the same. A light agent (no writer, no capacityMb above a light start's) may still
+        start where `lightAgents` says so. One sentence per state, so an item that waits is logged once; `status` says
+        more."""
         got = self.pc_use(name)
-        if got is None or got[1] == pc_in_use.FREE:
+        if got is None or got[1] == pc_in_use.FREE or got[1] in got[0].get('alsoStartWhen', []):
             return None
         light = it.get('kind') != 'writer' and (whole_mb(it.get('capacityMb')) or 0) <= COLD_COST_MB['light']
         if light and got[0].get('lightAgents'):
             return None
-        said = 'is in use' if got[1] == pc_in_use.IN_USE else 'does not say whether it is in use'
+        said = {pc_in_use.IN_USE: 'is in use', pc_in_use.SETTLING: 'was in use a moment ago'}.get(
+            got[1], 'does not say whether it is in use')
         return f'{name}: its host {self.cfg["machines"][name]["host"]} {said}'
 
     # --- memory ----------------------------------------------------------------------------------------------
@@ -4803,7 +4816,7 @@ class Filler:
             a = got.get(env)
             if not isinstance(a, dict):
                 self.readings[name] = f'{name} gave no memory reading; skipped this pass'
-            elif a.get('noMemory') is True:
+            elif a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER:
                 self.readings[name] = None     # an older T3 there reports no memory: its count decides, if it has one
             elif a.get('error') or whole_mb(a.get('availableMb')) is None:
                 self.readings[name] = f'{name} memory unreadable ({str(a.get("error") or "no availableMb")[:120]}); ' \
@@ -5051,13 +5064,15 @@ class Filler:
 
     def host_machine(self, name):
         """The machine that reads the memory of the whole computer `name` runs in, or None (name itself, or not known):
-        the host's `memoryOf`, else the one of its machines whose T3 says it runs Windows."""
+        the host's `memoryOf`, else the one of its machines whose T3 says it runs Windows
+        (its gate's tier, or its label)."""
         mates = [n for n in self.host_mates(name) if n != name]
         of = ((self.cfg.get('hosts') or {}).get(self.cfg['machines'][name].get('host')) or {}).get('memoryOf')
         if of:
             return of if of in mates else None
         windows = [n for n in [name, *mates] if n not in self.offline and isinstance(self.reading(n), dict)
-                   and LABEL_OS + 'windows' in (self.reading(n).get('labels') or [])]
+                   and (self.reading(n).get('capacityTier') == WINDOWS_TIER
+                        or LABEL_OS + 'windows' in (self.reading(n).get('labels') or []))]
         return windows[0] if windows and name not in windows else None
 
     def host_room(self, name, it):
@@ -5071,6 +5086,9 @@ class Filler:
         r, cache = self.reading(of), whole_mb(self.reading(name).get('fileCacheMb')) or 0
         if of in self.offline or not isinstance(r, dict):
             return None, f'{name}: the free memory of its computer is not known ({of} gives no reading)'
+        why = self.stale_reading(of, r) if r.get('capacityTier') == WINDOWS_TIER else None
+        if why:
+            return None, f'{name}: {why}'
         pend, own = self.pending_mb(name, it['kind']), sum(self.cost_mb(i, m) for m, i, _, _ in self.pending if m == of)
         more, floor = max(0, pend - own + self.cost_mb(it, name) - cache), self.floor_mb(of)
         left = int(r['availableMb']) - own - more - floor
@@ -5280,7 +5298,8 @@ class Filler:
         """Why a linked machine's capacity gate cannot pass the item, by what the gate says there (its facts'
         capacityTier, GATE_TIERS), or None. Only for an item that waits on the gate there: a writer (before its
         tests) or one with capacityMb. This machine's gate is its `capacity` rule, which the filler runs itself with
-        the item's MB. A T3 too old to say (no capacityTier, or no reading) is placed as before."""
+        the item's MB. A T3 too old to say (no capacityTier, or no reading) is placed as before. Windows has no gate:
+        its fresh reading passes here, and mem_room then prices the start."""
         if not self.cfg['machines'][name].get('environmentId'):
             return None
         if it.get('kind') != 'writer' and it.get('capacityMb') is None:
@@ -5289,7 +5308,21 @@ class Filler:
         tier = r.get('capacityTier') if isinstance(r, dict) else None
         if tier is None or tier in GATE_TIERS:
             return None
+        if tier == WINDOWS_TIER:
+            return self.stale_reading(name, r)
         return f"{name}'s capacity gate cannot pass (its kit's tier: {str(tier)[:40]})"
+
+    def stale_reading(self, name, r):
+        """Why a linked machine's memory reading is too old to start on, or None: by its own time (sampledAt, ms, that
+        machine's clock), so one with no time, or a clock more than FUTURE_SKEW_S ahead, is no fresh reading. The
+        words stay the same while the age moves, so an item that waits logs once."""
+        at = whole_mb(r.get('sampledAt'))
+        if at is None:
+            return f'{name} memory reading has no time (sampledAt), and only fresh free memory decides on Windows'
+        if not -FUTURE_SKEW_S <= self.w.now().timestamp() - at / 1000 <= READING_MAX_AGE_S:
+            return (f'{name} memory reading is not from the last {READING_MAX_AGE_S} s (or its clock is wrong), and '
+                    'only fresh free memory decides on Windows')
+        return None
 
     def lacks_system(self, name, it):
         """Why the machine does not run the system the item needs (`needs: ["os:linux"]`), or None. Measured, never
@@ -5994,6 +6027,7 @@ class Filler:
         fmt = self.lens_post_format(it) if prompt is None else ''
         # A new lens task says, before its format, that CI runs the tests (a kept prompt already says it).
         no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' and prompt is None else ''
+        no_kit = self.no_kit_note(name, it) if prompt is None else ''
         inline = m.get('inlineBrief', bool(m.get('environmentId')))
         if prompt is not None:
             pass
@@ -6016,12 +6050,13 @@ class Filler:
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
             head = TEMPLATE_TASK if it.get('template') else INLINE_TASK
-            prompt = head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + no_tests + fmt
+            prompt = (head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + no_tests + no_kit
+                      + fmt)
             if it['kind'] == 'writer' and inline:
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
-                kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id']) + no_tests
+                kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id']) + no_tests + no_kit
             if fmt:
                 text = ''
                 with contextlib.suppress(OSError, UnicodeError):   # the lens reads the brief itself
@@ -6047,6 +6082,14 @@ class Filler:
         if pr_number_ok(tie) and same_repo(self.item_repo(it), self.parent_repo(parent)):
             body['issue'] = tie     # the gate reads the parent's project's repository: never another repo's number
         return body
+
+    def no_kit_note(self, name, it):
+        """What a new start on a Windows machine is told on top of its brief ('' elsewhere): the kit's commands are not
+        there. A lens has its own line on tests (LENS_NO_TESTS)."""
+        r = self.reading(name) if self.cfg['machines'][name].get('environmentId') else None
+        if not isinstance(r, dict) or r.get('capacityTier') != WINDOWS_TIER:
+            return ''
+        return WINDOWS_NO_KIT.format(tests='' if it['kind'] == 'lens' else WINDOWS_TESTS)
 
     def lens_post_format(self, it):
         """The text of the lens post format file the config names for a lens item's repository (`lensPostFormat`: one
@@ -7654,9 +7697,14 @@ class Filler:
 
     def give_back(self, host, room):
         """Undoes a make-room as far as it goes now, each step saved: [what is still open]. Every run tries that
-        again, so a machine that sleeps gets its part once it answers."""
-        left = []
+        again, so a machine that sleeps gets its part once it answers. While the host is really in use its T3s stay
+        drained, since a release starts at once what waited there; a stopped job goes on when a start of it may."""
+        left, recs = [], self.started_records()
         for name in list(room['release']):
+            use = self.pc_use(name)
+            if use and use[1] == pc_in_use.IN_USE:
+                left.append(f'{name} still starts nothing new: its host {host} is in use')
+                continue
             ans = self.room_machine(name, 'release') if name in self.cfg['machines'] else {}
             if ans.get('state') == 'refused' and ans.get('code') != 'older':     # an older T3 was never held
                 left.append(f'{name} still starts nothing new: {ans.get("why")}')
@@ -7666,8 +7714,9 @@ class Filler:
             room['release'].remove(name)
             self.save_room(host, room)
         for rec in list(room['stopped']):
-            why = f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else \
-                self.continue_job(host, rec)
+            why = (f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
+                   self.pc_refuses(rec['machine'], recs.get(rec['taskId']) or {'kind': 'writer'})
+                   or self.continue_job(host, rec))
             if why:
                 left.append(f'"{rec["title"]}" waits to go on: {why}')
                 continue
@@ -7887,7 +7936,8 @@ def give_back(cfg, host, world=None, out=None):
             print(f'slot-filler: {e}', file=out)
             return 1
         f.save_notes()
-    print(f'{host}: given back; its floor is the config\'s again; stopped jobs: {"; ".join(jobs) or "none"}', file=out)
+    print(f'{host}: {"not all" if room["release"] else "all"} machines given back; the floor is the config\'s again; '
+          f'stopped jobs: {"; ".join(jobs) or "none"}', file=out)
     for why in left:
         print(f'{why}; each run of the filler tries again', file=out)
     return 1 if left else 0

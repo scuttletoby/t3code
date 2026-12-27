@@ -899,10 +899,11 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   `hosts` (optional, top level) `{"<host>": {"maxAgents": N, "maxWriters": N}}` caps them together, beside each
   machine's own caps. The linked machine's T3 checks its own model policy, usage pacing and slot gate again when the
   start arrives; it does not know `hosts`, which only this filler applies.
-- `hosts.<host>.inUse` (optional): `{"file": "<absolute or ~/ path>", "lightAgents": false}`, the record that
-  [pc-in-use](../pc-in-use/README.md) keeps for a computer its people also play on. Unless it says `free` (no record, an
-  old or a broken one counts as in use), no writer and no item with a `capacityMb` above a light start's begins on any
-  machine of that host; other items only with `lightAgents: true`. It is read again right before each start. A start
+- `hosts.<host>.inUse` (optional): `{"file": "<absolute or ~/ path>", "lightAgents": false, "alsoStartWhen": []}`, the
+  record that [pc-in-use](../pc-in-use/README.md) keeps for a computer its people also play on. Unless it says `free`, no
+  writer and no item with a `capacityMb` above a light start's begins on any machine of that host; other items only with
+  `lightAgents: true`. `alsoStartWhen` lists the states that take starts as `free` does: `"settling"` (a game closed
+  less than 2 minutes ago), `"unknown"` (no record, an old or a broken one), or both. `in use` never does. It is read again right before each start. A start
   there without a clear answer is only looked up meanwhile, and asked again once the computer is free. Running agents
   go on. `status` prints the state and why.
 - `hosts.<host>.roomFloorMb` (optional): the MB `make-room` frees there ([Make room](#make-room)).
@@ -1505,7 +1506,7 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   not read PSI there. earlyoom stays the last guard.
 - A WSL distro and the Windows around it (`host`): a start in the distro must also leave the floor of the whole
   computer free, by the reading of the machine that sees it: the host's `memoryOf`, else the one whose T3 reports the
-  `os:windows` label. `Windows' available - its own pending - max(0, the distro's pending + cost - its file cache) -
+  `capacityTier` `windows` (its reading must be fresh, as for a start there) or the `os:windows` label. `Windows' available - its own pending - max(0, the distro's pending + cost - its file cache) -
   its floor >= 0`. The distro's file cache (`fileCacheMb`, what its `MemAvailable` counts beyond `MemFree`) is memory
   Windows already counts as used, and the start reuses it first, so it counts as free for a start in the distro. For a
   start on the Windows side it does not: Windows cannot use it until WSL gives it back ([Make room](#make-room)).
@@ -1517,9 +1518,18 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
 - The capacity gate (#2459): a writer, or an item with `capacityMb`, goes to a linked machine only when its reading's
   `capacityTier` (its T3's facts: its kit's tier) is `full`, `machine` or `macos` (a Mac with the kit installed per
   user: heavy README, "macOS, per user"). Elsewhere (`basic`, also a reading there that failed; `none`: no kit read
-  there; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its kit's tier:
-  ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
+  though the system has one; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its
+  kit's tier: ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
   to say (no `capacityTier`) is placed as before. This machine's gate is its `capacity` rule (below).
+- Windows (tier `windows`): no kit exists for it, by design, so no gate waits there and free memory alone decides, for
+  writers too. The check above runs on its reading as on any other (no `memoryFloorMb`: `memory.floorMb`; no
+  `capacityMb`: the kind's cost, so no start goes unpriced), then that machine's T3 asks its own slot rule. The reading
+  must be fresh: one older than 120 s by its own time (`sampledAt`), with no time, or from a clock more than 60 s ahead
+  starts no writer and no `capacityMb` item, and one with no memory is never placed by count. T3's memory rule there is
+  full only in `agentSlots.mode: "enforce"`; the other modes know only `minFreeMemoryMb`. A new child there is told,
+  after its brief, that `t3-capacity` and `heavy` do not exist, to run only the tests it touched, one at a time, and to leave
+  whole-repo checks to CI. An item whose brief cannot do without a Linux command must say so with `needs: ["os:linux"]`:
+  the filler never guesses it from the text. A Windows T3 from before this tier says `none`, and stays refused.
 
 The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
 the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose
@@ -1569,6 +1579,11 @@ memory it cannot read it stops nothing.
 `give-back` ends those drains (never one someone else set), puts the config's floor back and sends each stopped job a
 message to go on in its own thread; T3 records that as a new task of the same parent, and the item's `started/` record
 moves to it. Commands and servers a job had running are gone, and the message says so.
+
+With [`inUse`](../pc-in-use/README.md) set for the host, `give-back` starts nothing while its people use it. As long as
+the PC is `in use` its T3s stay drained, because the end of a drain starts at once what waited there. The drains end when
+it is `settling`, `unknown` or `free`; a stopped job goes on when the filler may start such a job there (`free`, or a
+state in `alsoStartWhen`; a light one with `lightAgents`). Every run looks again, so nobody has to repeat the command.
 
 **The state question.** `<stateDir>/room.json` names each held host and its stopped jobs, and is written before each stop.
 Run either command again at any time: a job is stopped, told and continued once. After a kill half-way the same command

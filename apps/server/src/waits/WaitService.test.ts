@@ -532,8 +532,15 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
 
         const own = yield* service.list({ threadId: THREAD, projectId: PROJECT });
         assert.isTrue(own.enabled);
+        assert.deepStrictEqual(own.supervisorRows, { count: 1 });
+        assert.isUndefined(own.supervisor);
+        const asked = yield* service.list({
+          threadId: THREAD,
+          projectId: PROJECT,
+          supervisor: true,
+        });
         assert.deepStrictEqual(
-          own.supervisor?.rows.map((entry) => entry.key),
+          asked.supervisor?.rows.map((entry) => entry.key),
           ["mine"],
         );
         assert.isUndefined(own.storeError);
@@ -563,7 +570,7 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
           includeEnded: true,
         });
         assert.deepStrictEqual(elsewhere.waits, []);
-        assert.deepStrictEqual(elsewhere.supervisor?.rows, []);
+        assert.deepStrictEqual(elsewhere.supervisorRows, { count: 0 });
 
         const stored = yield* storedWaits(filePath);
         assert.strictEqual(stored[0]?.parentThreadId, PARENT);
