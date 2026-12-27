@@ -1124,14 +1124,10 @@ function fetchConfigEnv(run) {
 }
 
 /**
- * Fetches upstream's default branch from `url` (commits only, negotiated from `tips`) and returns
- * { rev: its merge-base with `main` }, whose files the clone has, or { problem } (shallow clone,
- * unreachable, slow, no common history, or a branch holding `main`). Options are for tests.
- *
- * The fetch goes into a throwaway bare repository that borrows the checkout's objects (alternates),
- * never into the checkout: commits without their trees there make it a partial clone of upstream,
- * whose every later read of those commits fetches one object at a time, and git then writes the
- * filter into its config. The checkout's objects, refs and config stay as they were.
+ * Fetches upstream's default branch from `url` (commits only, negotiated from `tips`) into a throwaway
+ * store on the checkout's objects, never the checkout (tree-less commits there make it partial), and
+ * returns { rev: its merge-base with `main` } or { problem } (shallow clone, unreachable, slow, no
+ * common history, or a branch holding `main`). Options are for tests.
  */
 function upstreamBase(
   url,
