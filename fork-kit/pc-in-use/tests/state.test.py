@@ -198,12 +198,33 @@ class State(unittest.TestCase):
 
     def test_clocks_that_drift_apart_are_not_a_late_report(self):
         r = self.receiver()
-        for _ in range(4 * 60 * 24 * 3):          # 3 days, the PC's clock 200 ppm slow: 52 s behind at the end
+        up = 0
+        for rate in (1.0002, 1.05, 0.95):        # the same connection, a day at each rate
+            with self.subTest(rate=rate):
+                for _ in range(4 * 60 * 24):
+                    up += 15000
+                    self.c.tick(15 * rate)
+                    self.assertFalse(r.late(up, self.c.boot))
+                # A ten-minute stall. Even the penultimate line is old. The last is current.
+                self.c.tick(600 * rate)
+                for remaining in reversed(range(40)):
+                    up += 15000
+                    self.assertEqual(r.late(up, self.c.boot), remaining > 0, remaining)
+
+    def test_fresh_reports_recover_after_sleep_without_reconnecting(self):
+        r = self.receiver()
+        r.line(self.line('free', up=0))
+        self.c.tick(3600)
+        self.c.wall -= 7200
+        # A buffered report before sleep, then two from after it. The link still has a backlog.
+        for up in (15000, 3540000, 3555000):
+            r.line(self.line('free', up=up))
+            self.assertEqual(self.state(), p.UNKNOWN)
+        # The clocks disagree by 30 s about the sleep. Regular reports must clear that error.
+        for up in range(3570000, 3660000, 15000):
+            r.line(self.line('free', up=up))
             self.c.tick(15)
-            self.c.lag += 15 * 200e-6
-            self.assertFalse(r.late((self.c.boot - self.c.lag) * 1000, self.c.boot))
-        self.c.lag += 30                          # and a late one is still seen
-        self.assertTrue(r.late((self.c.boot - self.c.lag) * 1000, self.c.boot))
+        self.assertEqual(self.state(), p.FREE)
 
     def test_the_newest_connection_owns_the_record(self):
         old, new = self.receiver(), self.receiver()

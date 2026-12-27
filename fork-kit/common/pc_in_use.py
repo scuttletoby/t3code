@@ -18,8 +18,8 @@ RULES = ('Clear', 'GameProcess', 'GameWindow', 'FullScreen', 'Busy', 'Direct3D',
          'Locked', 'ScreenSaver', 'OtherUser', 'Unreadable')
 SETTLE_S, STALE_S = 120, 60
 JUMP_S = 5             # the wall clock moved this much against the time since boot: a clock jump
-LATE_S = 10            # a line this much later than the quickest ones of its connection says nothing about now
-DRIFT = 0.001          # two machines' clocks drift apart; far less than this
+LATE_S = 10            # a line this far behind says nothing about now
+RATE_WINDOW_S = 60     # learn the receiver's boot seconds per PC second over four ordinary reports
 LINE_MAX = 200
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 
@@ -98,20 +98,36 @@ class Receiver:
         self.wall, self.boot, self.boot_id = wall, boot, this_boot()
         self.me = f'{os.getpid()}-{os.urandom(6).hex()}'
         self.rec = None         # what this connection wrote last
-        self.base = self.last_boot = self.last_up = None
+        self.last_boot = self.last_up = None
+        self.rate, self.lag = 1, 0
+        self.sample_boot = self.sample_up = 0
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
 
     def late(self, up, now):
-        """Whether this line took long to come: against the quickest delay of the connection, which may creep up with
-        the clocks' drift. A PC clock that went back is late too."""
-        delay = now - up / 1000
-        back = self.last_up is not None and up < self.last_up
-        if self.base is None or back:
-            self.base = delay
-        else:
-            self.base = min(self.base + DRIFT * max(0, now - self.last_boot), delay)
+        """Track queued seconds from the two uptimes alone. A VM's boot clock can run several percent fast or slow."""
+        last_up, last_boot = self.last_up, self.last_boot
         self.last_up, self.last_boot = up, now
-        return back or delay - self.base > LATE_S
+        if last_up is None or up < last_up:
+            self.rate, self.lag = 1, 0
+            self.sample_boot = self.sample_up = 0
+            return last_up is not None
+
+        sent, elapsed = (up - last_up) / 1000, now - last_boot
+        self.lag = max(0, self.lag + elapsed / self.rate - sent)
+        late = self.lag > LATE_S
+        # A stall adds to the queue and a burst drains it. Keep the lag across sleep too: more old lines may follow.
+        # Only learn the rate from consecutive intervals within 20% of the reporter's pace.
+        if sent >= RATE_WINDOW_S or abs(elapsed - sent) > sent / 5:
+            self.sample_boot = self.sample_up = 0
+            return late
+
+        self.sample_boot += elapsed
+        self.sample_up += sent
+        if self.sample_up >= RATE_WINDOW_S:
+            # A minute at the reporter's pace also retires any error from sleep or a change of rate.
+            self.rate = self.sample_boot / self.sample_up
+            self.sample_boot = self.sample_up = self.lag = 0
+        return late
 
     def line(self, text):
         """Takes one line. False: a newer connection owns the file, so this one must end."""
