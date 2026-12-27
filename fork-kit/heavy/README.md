@@ -867,6 +867,14 @@ It finds:
    left alone. A delete stopped half-way leaves part of the store, which the next sweep removes; pnpm refetches what
    a store lacks.
 
+   **A pnpm store on disk** at the root of a local filesystem (pnpm puts one there for a checkout on a filesystem
+   other than its usual store's, such as a disk image of worktrees) is **pruned** (`pnpm store prune`, which keeps
+   every file a checkout still links) when at least `storePruneMiB` of it is linked by no checkout, under the same
+   in-use rule. Pruning never removes the store: it is what lets the next checkout there hard-link instead of copy.
+   pnpm links only within one mount point, even across bind mounts of the same filesystem, so a checkout reached
+   through a bind mount gets its own store at that mount's root; each is pruned on its own. An install that starts
+   during a prune can miss a file; running it again fetches it.
+
 Before every signal it checks that the pid still belongs to the same process (start time and user, through a
 pidfd), so a reused pid is never hit. It never touches itself or the processes that started it.
 
@@ -937,6 +945,7 @@ object uses the defaults below (a dry run that reports).
 | `knownContainers`  | `[]`                         | container name globs never touched or reported                    |
 | `testPatterns`     | `[]`                         | regular expressions; a match on the own command = test-shaped     |
 | `ignorePatterns`   | tmux, screen, login shells   | regular expressions on the whole command line; a match = left out |
+| `storePruneMiB`    | `1024`                       | prune a pnpm store on disk once this much of it is unlinked       |
 
 The default `ignorePatterns` are `^(tmux|screen|SCREEN)( |:|$)` and `^-` (a login shell). The code never stops a
 session leader or multiplexer anyway; the patterns also keep them out of the report. A list of your own replaces

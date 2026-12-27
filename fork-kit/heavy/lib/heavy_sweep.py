@@ -28,6 +28,8 @@ It finds, for the user it runs as:
       another user's processes is reported.
   (d) a pnpm store of this user at the root of a tmpfs (/dev/shm/.pnpm-store, left by an install in a worktree
       there): removed when none of the user's processes has a file in it or runs pnpm on that tmpfs; else reported.
+      One at the root of a local disk filesystem with at least heavy.sweep.storePruneMiB that no checkout links is
+      pruned (`pnpm store prune`) under the same rule.
 
 Settings: the "heavy" section of the machine file (fork-kit/common/README.md), key "sweep". No file, no
 section, an unknown key or a newer version: nothing is checked or stopped, the reason is printed, exit 1.
@@ -44,6 +46,8 @@ KEEP_PREFIX = 'heavy-keep-'        # heavy names a scope kept with HEAVY_KEEP=1 
 DEFAULT_REPORT = '~/.local/state/heavy-sweep'
 LOG_MAX = 1 << 20
 STORE_NAME = '.pnpm-store'      # pnpm's store at the root of the filesystem of a project not on its usual store's
+DISK_FS = frozenset({'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'bcachefs'})   # local: lstat never hangs
+PRUNE_TIMEOUT = 300
 MAX_TEXT = 160
 # Session leaders and terminal multiplexers: their command line can name a program they only started (`tmux new
 # python3 a.test.py`), and they host other sessions. Never test-shaped, never stopped, never entered by a stop.
@@ -142,6 +146,7 @@ SPEC = {
     'knownContainers': (list, [], _globs),
     'testPatterns': (list, [], _regexes),
     'ignorePatterns': (list, list(DEFAULT_IGNORE), _regexes),
+    'storePruneMiB': ((int, float), 1024, lambda v: None if v >= 0 else 'must be 0 or more'),
 }
 SECTION_SPEC = {'sweep': (dict, machine_file.REQUIRED, None), 'queue': (dict, None, None),  # heavy_queue.py
                 'capacity': (dict, None, None),                                               # heavy_facts.py
@@ -426,7 +431,8 @@ class Sweep:
     sample_seconds = 1.0
     stop_grace = 5.0
     note_dirs = None            # the folders of docker-label's notes; None = the user's own (note_bases)
-    mountinfo = '/proc/self/mountinfo'     # where the tmpfs mounts are (stray pnpm stores)
+    mountinfo = '/proc/self/mountinfo'     # where the mounts are (stray pnpm stores)
+    pnpm = None                 # found as the user's shell would (pnpm_path); '' = none
 
     def __init__(self):
         self.uid = os.getuid()
@@ -649,9 +655,9 @@ class Sweep:
 
     # ---------- stray pnpm stores ----------
 
-    def memory_mounts(self):
-        """The mount points whose top (visible) filesystem is tmpfs or ramfs, or None when the mount list cannot be
-        read. Stacked mounts resolve the same way as bin/heavy's fs_type(): the last mount at a mount point wins."""
+    def top_mounts(self):
+        """{mount point: type of its top (visible) filesystem}, or None when the mount list cannot be read. Stacked
+        mounts resolve the same way as bin/heavy's fs_type(): the last mount at a mount point wins."""
         try:
             with open(self.mountinfo, encoding='utf-8', errors='surrogateescape') as f:
                 lines = f.read().splitlines()
@@ -665,7 +671,40 @@ class Sweep:
             if sep and len(parts) >= 5 and rest:
                 point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), parts[4])
                 top[point] = rest[0]
-        return sorted(p for p, kind in top.items() if kind in ('tmpfs', 'ramfs'))
+        return top
+
+    def memory_mounts(self):
+        """The mount points whose top filesystem is tmpfs or ramfs, or None when the mount list cannot be read."""
+        top = self.top_mounts()
+        return None if top is None else sorted(p for p, kind in top.items() if kind in ('tmpfs', 'ramfs'))
+
+    def unused_bytes(self, store):
+        """Bytes on disk of the store's files that no checkout links (link count 1): what `pnpm store prune` frees."""
+        try:
+            versions = list(os.scandir(store))
+        except OSError:
+            return 0
+        total = 0
+        for version in versions:
+            if not (version.name.startswith('v') and version.is_dir(follow_symlinks=False)):
+                continue
+            with contextlib.suppress(OSError):
+                for bucket in os.scandir(os.path.join(version.path, 'files')):
+                    with contextlib.suppress(OSError):
+                        for f in os.scandir(bucket.path):
+                            st = f.stat(follow_symlinks=False)
+                            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                                total += st.st_blocks * 512
+        return total
+
+    def pnpm_path(self):
+        """pnpm as the user's own shell finds it; a timer's PATH lacks the user's folders."""
+        if self.pnpm:
+            return self.pnpm if os.access(self.pnpm, os.X_OK) else ''
+        home = os.path.expanduser('~')
+        folders = [os.environ.get('PNPM_HOME', ''), os.path.join(home, '.local', 'bin'),
+                   os.path.join(home, '.local', 'share', 'pnpm'), os.environ.get('PATH', '')]
+        return shutil.which('pnpm', path=os.pathsep.join(f for f in folders if f)) or ''
 
     def _non_dumpable(self, entry):
         """True when Linux made a same-UID process's /proc/<pid> entry root-owned because the process is non-dumpable
@@ -744,6 +783,10 @@ class Sweep:
             return a.startswith('-C') and on_mount(a[2:])
 
         for p in procs.values():
+            # The user's own systemd manager can hold a capability the sweep lacks (CAP_WAKE_ALARM), so its /proc
+            # entries cannot be read; it never runs pnpm or opens a store file.
+            if p.comm == 'systemd' and p.cgroup.endswith(f'/user@{self.uid}.service/init.scope'):
+                continue
             pnpm = p.comm in ('pnpm', 'vp') or any(program(a).startswith('pnpm') for a in p.argv or [])
             used = self.uses(p.pid, store)
             if used is True:
@@ -762,10 +805,11 @@ class Sweep:
                 return f'pid {p.pid} {p.comm} runs pnpm on {mount}'
         return ''
 
-    def stray_stores(self, procs):
-        """Plan items for pnpm stores left at the root of a memory filesystem (/dev/shm/.pnpm-store: an install in a
-        worktree there, which removing the worktree leaves behind; bin/heavy points pnpm elsewhere). One of this
-        user's that nothing uses is removed; one in use is reported; another user's, or a link, is left alone."""
+    def stray_stores(self, procs, cfg):
+        """Plan items for pnpm stores at the root of a filesystem. In memory (/dev/shm/.pnpm-store: an install in a
+        worktree there, which removing the worktree leaves behind; bin/heavy points pnpm elsewhere): removed. On a
+        local disk, with at least storePruneMiB no checkout links: pruned. Either only when nothing uses it, else
+        reported; another user's, or a link, is left alone."""
         items = []
         for mount in self.memory_mounts() or []:
             store = os.path.join(mount, STORE_NAME)
@@ -780,7 +824,68 @@ class Sweep:
                           'age': max(0.0, self._now() - st.st_mtime), 'dev': st.st_dev, 'ino': st.st_ino,
                           'why': f'pnpm store in memory; in use: {busy}' if busy else
                           'pnpm store in memory that no process uses'})
+        # On disk the store is what makes checkouts there cheap, so it is pruned (files no checkout links), never
+        # removed. Each mount point is its own: pnpm cannot hard-link across two mounts of one filesystem.
+        seen, floor = set(), cfg['storePruneMiB'] * (1 << 20)
+        for mount, kind in sorted((self.top_mounts() or {}).items()):
+            store = os.path.join(mount, STORE_NAME)
+            try:
+                st = os.lstat(store) if kind in DISK_FS else None
+            except OSError:
+                continue
+            if (not st or not stat.S_ISDIR(st.st_mode) or st.st_uid != self.uid
+                    or (st.st_dev, st.st_ino) in seen):
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            unused = self.unused_bytes(store)
+            if unused < max(floor, 1):
+                continue
+            busy = self.store_users(self.scan(), store, mount)
+            what = f'pnpm store with {unused / (1 << 20):.0f} MiB that no checkout links'
+            items.append({'kind': 'store', 'action': 'report' if busy else 'prune', 'procs': [], 'path': store,
+                          'mount': mount, 'unused': unused, 'age': max(0.0, self._now() - st.st_mtime),
+                          'dev': st.st_dev, 'ino': st.st_ino,
+                          'why': f'{what}; in use: {busy}' if busy else f'{what}; no process uses it'})
         return items
+
+    def prune_store(self, item):
+        """'pruned, N MiB freed', 'in use now: ...' or 'not pruned: ...'. Looks again first, as remove_store does;
+        an install that starts during the prune may miss a file it was about to link, and its rerun fetches it."""
+        path = item['path']
+        try:
+            now = os.lstat(path)
+        except OSError as e:
+            return f'not pruned: {e.strerror}'
+        if ((now.st_dev, now.st_ino) != (item['dev'], item['ino']) or not stat.S_ISDIR(now.st_mode)
+                or now.st_uid != self.uid):
+            return 'not pruned: it changed since the plan'
+        busy = self.store_users(self.scan(), path, item['mount'])
+        if busy:
+            return f'in use now: {busy}'
+        pnpm = self.pnpm_path()
+        if not pnpm:
+            return 'not pruned: no pnpm found (PNPM_HOME, ~/.local/bin, ~/.local/share/pnpm, PATH)'
+        env = dict(os.environ, COREPACK_ENABLE_DOWNLOAD_PROMPT='0')
+        try:
+            # pnpm prunes only the store version it uses (<store>/v11); an older one in the same folder stays.
+            where = subprocess.run([pnpm, 'store', 'path', '--store-dir', path], cwd='/', env=env, timeout=60,
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            version = where.stdout.strip().splitlines()[-1] if where.returncode == 0 and where.stdout.strip() else ''
+            if os.path.dirname(version) != path or not os.path.isdir(version):
+                return f'not pruned: pnpm uses {version or "no store"} there ({clip(where.stderr.strip())})'
+            before = os.statvfs(path)
+            done = subprocess.run([pnpm, 'store', 'prune', '--store-dir', path], cwd='/', env=env,
+                                  timeout=PRUNE_TIMEOUT, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f'not pruned: {clip(str(e))}'
+        if done.returncode != 0:
+            return f'not pruned: pnpm store prune exit {done.returncode} ({clip(done.stderr.strip())})'
+        try:
+            after = os.statvfs(path)
+        except OSError:
+            return 'pruned'
+        freed = max(0, after.f_bavail - before.f_bavail) * after.f_frsize
+        return f'pruned, {freed / (1 << 20):.0f} MiB freed'
 
     def remove_store(self, item):
         """'removed', 'already gone', 'in use now: ...' or 'not removed: ...'. Looks again first: the same folder,
@@ -976,7 +1081,7 @@ class Sweep:
                 plan.append({'kind': 'process', 'action': 'report', 'procs': ps,
                              'why': f'{why}; not test-shaped'})
 
-        plan += self.stray_stores(procs)
+        plan += self.stray_stores(procs, cfg)
         stopping = {item['unit'] for item in plan if item['kind'] == 'scope' and item['action'] == 'stop'}
         for c in self.containers() or []:
             item = self.judge_container(c, cfg, procs, members, stopping)
@@ -1030,7 +1135,7 @@ class Sweep:
 
     def run(self, cfg, act):
         procs, plan = self.find(cfg)
-        counts = {'stopped': 0, 'reported': 0, 'removed': 0, 'stores': 0, 'problems': 0}
+        counts = {'stopped': 0, 'reported': 0, 'removed': 0, 'stores': 0, 'pruned': 0, 'problems': 0}
         lines = []
         for item in plan:
             ps = item['procs']
@@ -1088,15 +1193,16 @@ class Sweep:
             elif item['kind'] == 'store':
                 head = f'{item["path"]} ({duration(item["age"])} since it last changed); {item["why"]}'
                 if item['action'] == 'report' or not act:
-                    verb = 'would remove' if item['action'] == 'remove' else 'report only'
+                    verb = f'would {item["action"]}' if item['action'] != 'report' else 'report only'
                     counts['reported'] += item['action'] == 'report'
                     lines.append(f'{verb}: {head}')
                     self.log(f'{verb.replace(" ", "-")} {head}')
                     continue
-                self.log(f'removing {head}')
-                result = self.remove_store(item)
+                self.log(f'{"pruning" if item["action"] == "prune" else "removing"} {head}')
+                result = self.prune_store(item) if item['action'] == 'prune' else self.remove_store(item)
                 counts['stores'] += result == 'removed'
-                counts['problems'] += result.startswith('not removed')
+                counts['pruned'] += result.startswith('pruned')
+                counts['problems'] += result.startswith(('not removed', 'not pruned'))
                 lines.append(f'{result}: {head}')
                 self.log(f'result store {item["path"]}: {result}')
             else:
@@ -1227,7 +1333,7 @@ def sweep_main(argv, sweep=None, out=None, err=None):
         except Refused as e:
             return refuse(f'{e}; nothing checked', True, out, err)
         print(json.dumps({'v': 1, 'at': stamp, 'leftovers': leftovers_json(plan),
-                          'stop': [item_json(i) for i in plan if i['action'] in ('stop', 'remove')],
+                          'stop': [item_json(i) for i in plan if i['action'] in ('stop', 'remove', 'prune')],
                           'report': [item_json(i) for i in plan if i['action'] == 'report'],
                           'notes': s.notes}, sort_keys=True), file=out)
         return 0
@@ -1266,11 +1372,12 @@ def sweep_main(argv, sweep=None, out=None, err=None):
             except Refused as e:
                 s.log(f'refused: {e}')
                 return refuse(f'{e}; nothing stopped', False, out, err)
-            would = sum(1 for i in plan if i['action'] in ('stop', 'remove')) if not act else 0
+            would = sum(1 for i in plan if i['action'] in ('stop', 'remove', 'prune')) if not act else 0
             summary = (f'heavy sweep {stamp}, {mode}: '
                        + (f'{would} to stop or remove, ' if not act else
                           f'{counts["stopped"]} processes stopped, {counts["removed"]} containers removed, '
-                          + (f'{counts["stores"]} pnpm stores removed, ' if counts['stores'] else ''))
+                          + (f'{counts["stores"]} pnpm stores removed, ' if counts['stores'] else '')
+                          + (f'{counts["pruned"]} pnpm stores pruned, ' if counts['pruned'] else ''))
                        + f'{counts["reported"]} reported' + (f', {counts["problems"]} problems'
                                                               if counts['problems'] else ''))
             report = '\n'.join([summary] + [f'  {line}' for line in lines] + [f'  note: {n}' for n in s.notes]) + '\n'
@@ -1321,6 +1428,8 @@ def item_json(item):
         out.update(id=item['id'], name=item['name'])
     if item['kind'] == 'store':
         out['path'] = item['path']
+        if 'unused' in item:
+            out['unusedBytes'] = item['unused']
     if item['procs']:
         out['pids'] = [p.pid for p in item['procs']]
         out['comm'] = item['procs'][0].comm
