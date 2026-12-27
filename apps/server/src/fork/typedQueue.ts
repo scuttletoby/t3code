@@ -53,7 +53,7 @@ export function automatic(
 
 // Auto deliberately queues while no provider turn is attached. For a person in that window,
 // reuse Steer's validation and durable steerWhenReadyRunId instead of waiting for turn end.
-export function parkOnStart(
+export const parkOnStart = Effect.fn("TypedQueue.parkOnStart")(function* (
   adapters: ProviderAdapterRegistryV2Shape,
   command: Send,
   mode: Send["dispatchMode"],
@@ -64,21 +64,21 @@ export function parkOnStart(
     command.deliveryIntent !== "auto" ||
     !typedSend(command)
   )
-    return Effect.succeed(false);
+    return false;
   const target = projection.runs.findLast(isActiveRun);
-  if (!target || target.status === "waiting") return Effect.succeed(false);
+  if (!target || target.status === "waiting") return false;
   const turns = providerTurnCapabilities(projection, target);
-  if (turns) return Effect.succeed(turns.supportsActiveSteering);
+  if (turns) return turns.supportsActiveSteering;
   // A starting run need not have a session yet. Never turn a safe queue into an
   // unsupported steer or an interrupt/restart just because the session is missing.
-  return adapters.get(target.providerInstanceId).pipe(
+  return yield* adapters.get(target.providerInstanceId).pipe(
     Effect.flatMap((adapter) => adapter.getCapabilities()),
     Effect.map(
       ({ turns }) => turns.supportsActiveSteering && turns.activeSteeringInterruptsTools !== true,
     ),
     Effect.orElseSucceed(() => false),
   );
-}
+});
 
 type Promotion = Extract<OrchestrationV2ServerCommand, { type: "queued-message.promote-to-steer" }>;
 
