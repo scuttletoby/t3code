@@ -365,15 +365,25 @@ function runSpeed(runs, weights) {
 }
 
 // Why a test's weight must change (null: it need not), from its time on a runner of `speed` (runSpeed()): a weight
-// missing on a test over 30 s, or off by more than half or double and by more than 30 s (load moves times less than
-// that). Only a warning, in every run: weights only spread the tests over the shards, and one slow runner can push a
-// test far over its weight.
+// missing on a test over 30 s, or off by more than FAR times and by more than 30 s (load moves times less than that).
+// Only a warning, in every run: weights only spread the tests over the shards, and one slow runner can push a test far
+// over its weight.
+const FAR = 1.5;
 function weightNote(file, weight, seconds, speed = 1) {
   const usual = Math.max(1, Math.round(seconds / speed));
   const took = `${file} took ${Math.round(seconds)} s${speed === 1 ? "" : ` (~${usual}s on a usual runner)`}`;
   if (weight === null) return usual > 30 ? `${took} and has no weight: add "~${usual}s"` : null;
-  return Math.abs(usual - weight) > 30 && (usual > 2 * weight || usual < weight / 2)
+  return Math.abs(usual - weight) > 30 && (usual > FAR * weight || usual < weight / FAR)
     ? `${took}, its weight is ~${weight}s: make it "~${usual}s"`
+    : null;
+}
+
+// Why all weights need a refresh (null: they do not): the tests took more than FAR times theirs. No runner is that slow
+// (0.75 to 1.4 in 554 jobs of December 2026), so the weights are too low. No weightNote() shows an error they share.
+function speedNote(speed) {
+  return speed > FAR
+    ? `the tests here took ${speed.toFixed(1)} times their weights, more than a slow runner explains: refresh the ` +
+        `weights (docs/fork/ci-tests/README.md, "Refresh the weights")`
     : null;
 }
 
@@ -1738,6 +1748,8 @@ async function main(
   }
   for (const { file, note } of judged.stale)
     console.log(`::warning file=${file}::${note} in ${entryFile(file)}`);
+  const old = speedNote(judged.speed);
+  if (old) console.log(`::warning::${old}`);
   const slow = slowNote(mine, weight, jobs, seconds);
   if (slow) console.log(`::warning::${slow}`);
   for (const run of runs) {
@@ -1831,8 +1843,10 @@ module.exports = {
   prChanges,
   expectedSeconds,
   moves,
+  SERIAL,
   serialSeconds,
   slowNote,
+  speedNote,
   findTests,
   presentTests,
   runAll,

@@ -31,9 +31,9 @@ file says nothing more. It never says `run by`: that test's line is in `.github/
   job, the rest in the workflows job), by extension (sh, py, cjs, mjs, js).
 - `~<seconds>s`: the same, with its usual time on CI: the longest start first, and a part split into
   shards (`FORK_CI_TEST_SHARD`) is split by them. Tests without one start first and count as 10 s. A
-  test over 30 s without one, or far from its weight (more than 30 s and more than double or under
-  half, after allowing for the runner's speed), gets a warning with the weight to write. It never fails
-  the run: one slow runner can cause it.
+  test over 30 s without one, or far from its weight (more than 30 s and more than 1.5 times or under
+  two thirds, after allowing for the runner's speed), gets a warning with the weight to write. It never
+  fails the run: one slow runner can cause it.
 - Then, for a Python test only and always, its format: `unittest` (its tests are unittest tests,
   counted through `fork-ci-unittest.py`) or `ok lines` (it prints ok lines, below). The runner judges
   it by this word alone: a unittest test that wrote no plan line, or an ok-lines test without its end
@@ -51,6 +51,29 @@ A test's own `fork-ci:` comment lines say more (the runner reads them):
   each: it must skip exactly the named ones (`fork-contracts.test.py` pins them all).
   Such a test always runs in the tooling job; every other test of that job may run in the workflows job
   instead (`plannedMoves` in `fork-ci-tests.cjs`), and does in a pull request that adds or changes it.
+
+## Refresh the weights
+
+When a run warns that its tests took more than 1.5 times their weights, or several tests get a weight
+note, write all weights anew from the records of the newest 60 green runs (this needs `gh` with read
+access to Actions):
+
+    dir=$(mktemp -d)
+    for run in $(gh run list -w fork-tests.yml -s success -L 60 --json databaseId -q '.[].databaseId'); do
+      gh run download "$run" -D "$dir/$run" \
+        -p 'fork-test-records-workflows-*' -p 'fork-test-records-tooling_tests-*'
+    done
+    node .github/scripts/fork-ci-weights.cjs --records "$dir"
+
+- Never pick a weight by hand from one run: runners differ by half. The command takes each test's
+  median over the runs, after dividing every job's times by that job's speed. It works the speed out
+  from the records, not from the old weights: measured against those, an error all weights share looks
+  like a slow runner and stays.
+- The same records give the same weights. One within 3 s or a tenth of the measured time stays.
+- A test measured fewer than 3 times keeps what it has, and the command names it. A record it cannot
+  read is left out and named. With fewer than 20 jobs it writes nothing.
+- It prints the measured seconds of the tests with a step of their own; `SERIAL` in `fork-ci-tests.cjs`
+  holds those by hand.
 
 ## The rules
 
