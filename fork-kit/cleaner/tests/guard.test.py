@@ -4,7 +4,7 @@ refusal in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/cleaner/tests/guard.test.py
 """
-import fcntl, os, shutil, subprocess, sys, unittest
+import fcntl, os, shutil, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -955,10 +955,12 @@ class GitFolders(GuardCase):
 
     def test_strange_git_answers_mean_keep(self):
         d, repo = self.job()
+        self.commit(repo)
+        self.push(repo)
         self.allowed(d)
         real = self.c.facts.git
         for what, change in {'ls-remote': lambda out: out + 'not an object id\trefs/heads/x\n',
-                             'cat-file': lambda out: ''.join(out.splitlines(True)[1:])}.items():
+                             'cat-file': lambda out: out.replace('commit ' + self.head(repo) + '\n', '')}.items():
             def answer(cwd, *args, **kw):
                 out = real(cwd, *args, **kw)
                 return change(out) if args[0] == what else out
@@ -1032,11 +1034,18 @@ class GitFolders(GuardCase):
         later = self.clone('later', into=self.mkdir('elsewhere'))
         newer = self.commit(later, 'newer.txt')
         self.git(later, 'push', '-q', 'origin', 'HEAD:refs/heads/other')    # GitHub has a commit the clone has not
-        self.assertEqual(self.c.facts.present(repo, [newer]), set())
-        self.allowed(d)
-        missing = subprocess.run(['git', '-c', 'protocol.allow=never', 'cat-file', '-e', newer], cwd=repo,
-                                 capture_output=True)
-        self.assertNotEqual(missing.returncode, 0, 'the cleaner fetched the commit')
+        real = self.c.facts._run
+
+        def offline(argv, what, cwd, env, stdin):
+            if 'ls-remote' not in argv:
+                self.assertIn('protocol.allow=never', argv)
+                self.assertEqual(env.get('GIT_NO_LAZY_FETCH'), '1')
+                self.assertNotIn(newer, ' '.join(argv) + (stdin or ''))
+            return real(argv, what, cwd, env, stdin)
+
+        with mock.patch.object(self.c.facts, '_run', offline):
+            self.allowed(d)
+        self.assertNotIn(newer, self.git(repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)'))
 
 
 MUTATIONS = {
@@ -1193,7 +1202,7 @@ MUTATIONS = {
                                       'doubt = None', GitFolders, 'test_a_folder_it_cannot_search_means_keep'),
     'git: reflog commits': ('guard', "lonely(where, ['--all', '--reflog'], sorted(", "lonely(where, ['--all'], sorted(",
                             GitFolders, 'test_a_commit_only_the_reflog_still_has'),
-    'git: a live answer, not tracking refs': ('guard', "lonely(where, ['--all', '--reflog'], sorted(present(where, has, bare)), bare)",
+    'git: a live answer, not tracking refs': ('guard', "lonely(where, ['--all', '--reflog'], sorted(here), bare)",
                                               "lonely(where, ['--all', '--reflog'], ['--remotes'], bare)",
                                               GitFolders, 'test_a_commit_only_a_stale_tracking_ref_names'),
     'git: a remote on this machine': ('guard', 'if not all(elsewhere(url) for url in remote_urls(where, name, bare)):', 'if False:',
@@ -1213,7 +1222,7 @@ MUTATIONS = {
                                GitFolders, 'test_what_counts_as_another_machine'),
     'git: a remote helper': ('facts', "if re.match(r'^[A-Za-z][A-Za-z0-9+.-]*::', url):", 'if False:',
                              GitFolders, 'test_what_counts_as_another_machine'),
-    'git: deinitialised submodules (tmp)': ('guard', 'refusal = modules_refusal(path, where if bare else os.path.join(where, \'.git\'))',
+    'git: deinitialised submodules (tmp)': ('guard', 'refusal = modules_refusal(facts, path, where if bare else os.path.join(where, \'.git\'))',
                                             'refusal = None', GitFolders, 'test_a_deinitialised_submodule_keeps_its_history'),
     'git: no lazy fetch': ('facts', "offline = args[0] != 'ls-remote'", 'offline = False',
                            GitFolders, 'test_a_partial_clone_is_never_made_to_fetch'),
@@ -1223,7 +1232,8 @@ MUTATIONS = {
                          'pass', GitFolders, 'test_a_git_link_is_never_passed_over'),
     'git: ls-remote line check': ('facts', 'if not OID.match(oid) or not tab or not ref:', 'if False:',
                                   GitFolders, 'test_strange_git_answers_mean_keep'),
-    'git: cat-file answered for each': ('facts', 'if len(out) != len(oids):', 'if False:', GitFolders, 'test_strange_git_answers_mean_keep'),
+    'git: cat-file lists the local tip': ('facts', 'if any(oid not in local for oid in required):', 'if False:',
+                                          GitFolders, 'test_strange_git_answers_mean_keep'),
     'git: stash entries': ('guard', "if git_code(where, 'rev-parse', '-q', '--verify', 'refs/stash', bare=bare) == 0:", 'if False:',
                            GitFolders, 'test_stash_entries'),
     'git: worktrees': ('guard', 'if len(worktrees) > 1:', 'if False:', GitFolders, 'test_a_clone_other_worktrees_hang_off'),

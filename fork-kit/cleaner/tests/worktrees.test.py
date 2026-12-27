@@ -78,6 +78,70 @@ class Worktrees(Case):
         self.assertEqual(code, 0)
         self.assertEqual([line for line in lines if line.startswith('deleted ')], [])
 
+    def test_partial_clone_lists_once_even_at_the_last_check_and_never_asks_for_missing_heads(self):
+        hub = self.origin()
+        self.git(hub, 'config', 'uploadpack.allowFilter', 'true')
+        clone = self.path('base')
+        self.git(self.dir, 'clone', '-q', '--filter=blob:none', f'https://github.com/{fx.REPO}.git', clone)
+        done = self.finished('done', clone)
+        mine = self.finished('mine', clone, number=8)
+        missing = [self.git(hub, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', str(n)) for n in range(10)]
+        for n, oid in enumerate(missing, 10):
+            self.pr(done, n, oid=oid, branch=f'other-{n}')
+        cfg = self.repo_cfg()
+        real, lists = self.c.facts._git, []
+
+        def watched(cwd, args, bare, stdin):
+            for oid in missing:
+                self.assertNotIn(oid, ' '.join(args) + (stdin or ''))
+            answer = real(cwd, args, bare, stdin)
+            self.assertNotIn('not allowed', answer.stderr)
+            if args[0] == 'cat-file':
+                self.assertIn('--batch-all-objects', args)
+                lists.append(cwd)
+                if fault == 'failed':
+                    answer.returncode = 1
+                elif fault == 'cut':
+                    answer.stdout = answer.stdout[:-1]
+                elif fault == 'invalid':
+                    answer.stdout += 'unexpected ' + self.head(clone) + '\n'
+                elif fault == 'empty':
+                    answer.stdout = ''
+                elif fault == 'short':
+                    answer.stdout = 'commit ' + self.head(clone) + '\n'
+            return answer
+
+        with mock.patch.object(self.c.facts, '_git', watched):
+            for fault in ('failed', 'cut', 'invalid', 'empty', 'short'):
+                with self.subTest(fault=fault):
+                    lists.clear()
+                    plan = self.plan(cfg)
+                    for tree in (done, mine):
+                        self.assertKept(plan, tree, 'could not read', 'cat-file')
+                    self.assertEqual(len(lists), 1)
+            fault = None
+            self.commit(mine, 'unpushed.txt')
+            lists.clear()
+            lines = []
+            read = self.c.rules.tree_answer
+
+            def judge(cfg, facts, repo, path):
+                if path == mine:
+                    self.assertTrue(any(line.startswith(f'would delete {done} ') for line in lines), lines)
+                return read(cfg, facts, repo, path)
+
+            with mock.patch.object(self.c.rules, 'tree_answer', judge):
+                self.assertEqual(self.c.engine.execute(cfg, self.facts(cfg), False, lines.append), 0, lines)
+            self.assertEqual(len([line for line in lines if done in line or mine in line]), 2, lines)
+            self.assertEqual(len(lists), 1)
+            lists.clear()
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(len(lists), 1)
+            self.assertFalse(os.path.exists(done))
+            self.assertTrue(os.path.isfile(os.path.join(mine, 'unpushed.txt')))
+            self.assertIn('commits not in the merged PR', '\n'.join(lines))
+
     def test_an_open_pull_request_keeps_it(self):
         tree = self.finished()
         self.pr(tree, 8, state='open')
@@ -246,6 +310,9 @@ class Worktrees(Case):
         tree = self.finished()
         self.merged[0]['headRefOid'] = '1' * 40             # GitHub's head is a commit this clone does not have
         self.assertKept(self.planned(), tree, 'commits not in the merged PR')
+        self.pr(tree, 8, hours=72)
+        self.pr(tree, 9, hours=1, oid='2' * 40)
+        self.assertKept(self.planned(), tree, 'merged under 24 h ago', '#9')
 
     def test_a_worktree_behind_the_merged_head_may_go(self):
         tree = self.finished()
@@ -402,6 +469,11 @@ class Worktrees(Case):
         self.assertTrue(os.path.isfile(os.path.join(tree, 'written-after-the-plan.txt')))
         self.assertEqual([line.split()[0] for line in lines], ['REFUSED'], lines)
         self.assertIn('uncommitted or untracked', lines[0])
+        self.merged[0]['headRefOid'] = self.commit(tree, 'written-after-the-plan.txt')
+        failed, lines = self.delete_all(cfg, facts, plan.items)
+        self.assertIn('local tip missing', lines[0])
+        self.assertTrue(os.path.isdir(tree))
+        self.assertDeletes(self.plan(cfg), tree)      # a new run sees the new commit
 
     def test_git_removes_it_without_force(self):
         tree = self.finished()
@@ -1041,14 +1113,14 @@ class MergedBranches(Case):
 
     def test_the_last_check_reads_the_branch_again_and_git_deletes_only_what_it_judged(self):
         clone = self.merged_branch()
+        scratch = self.worktree(clone, 'w', 'scratch', into=self.mkdir('w2'))
+        self.commit(scratch, 'new.txt')
+        self.push(scratch)                                          # on GitHub, but in no merged pull request
         cfg = self.branch_cfg()
         facts = self.facts(cfg)
         plan = self.c.rules.plan(cfg, facts)
         self.assertEqual(self.branch_items(plan), [(clone, 'work/a')])
         main = self.git(clone, 'rev-parse', 'main')
-        scratch = self.worktree(clone, 'w', 'scratch', into=self.mkdir('w2'))
-        self.commit(scratch, 'new.txt')
-        self.push(scratch)                                          # on GitHub, but in no merged pull request
         self.git(clone, 'branch', '-f', 'work/a', self.head(scratch))
         failed, lines = self.delete_all(cfg, facts, plan.items)
         self.assertEqual([line.split()[0] for line in lines], ['REFUSED'], lines)
@@ -1501,7 +1573,7 @@ MUTATIONS = {
                                         'test_a_worktree_pushed_to_the_default_branch_goes_with_the_key'),
     'pushedToDefault: HEAD in the default branch': ('rules', "if git_code(path, 'merge-base', '--is-ancestor', head, main) != 0:",
                                                     'if False:', PushedToDefault, 'test_a_head_the_default_branch_does_not_hold_keeps_it'),
-    'pushedToDefault: read live, commit here': ('rules', 'if main not in present(path, [main]):', 'if False:', PushedToDefault,
+    'pushedToDefault: read live, commit here': ('rules', 'if main not in facts.present(path, [main]):', 'if False:', PushedToDefault,
                                                 'test_githubs_default_branch_is_read_live_and_must_be_here'),
     'pushedToDefault: insteadOf to a mirror here': ('rules', 'if here is not None:  # pushed: origin here', 'if False:',
                                                     PushedToDefault, 'test_an_insteadof_to_a_mirror_here_keeps_it'),
@@ -1533,8 +1605,10 @@ MUTATIONS = {
     'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    upstream",
                                "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    upstream",
                                Worktrees, 'test_a_pull_request_closed_without_a_merge_finishes_it_too'),
-    'closed PR: under a day': ('rules', "return Refusal(f'{word} under", "return None and (f'{word} under", Worktrees,
-                               'test_a_closed_pull_request_keeps_what_a_merged_one_keeps'),
+    'closed PR: under a day': ('rules', 'if age < cfg.merged_hours * 3600:', "if word != 'closed' and age < cfg.merged_hours * 3600:",
+                               Worktrees, 'test_a_closed_pull_request_keeps_what_a_merged_one_keeps'),
+    'a missing PR head cannot shorten the wait': ('rules', 'doubt = missing_age(cfg, facts, ended, here)', 'doubt = None',
+                                                   Worktrees, 'test_a_pull_request_head_it_cannot_compare_with_keeps_it'),
     'merged under 24 h ago': ('rules', 'if age < cfg.merged_hours * 3600:', 'if False:', Worktrees, 'test_merged_less_than_a_day_ago_keeps_it'),
     'the 24 h floor': ('config', "'mergedHours': (int, MIN_MERGED_HOURS, _at_least(MIN_MERGED_HOURS))", "'mergedHours': (int, MIN_MERGED_HOURS, None)",
                        Worktrees, 'test_merged_less_than_a_day_ago_keeps_it'),
@@ -1588,8 +1662,8 @@ MUTATIONS = {
     'clone: a locked worktree whose folder is gone': ('rules', "there.\n        others = [e['worktree'] for e in entries[1:] if e.get('locked') is not None or os.path.lexists",
                                                       "there.\n        others = [e['worktree'] for e in entries[1:] if os.path.lexists",
                                                       Clones, 'test_a_locked_worktree_whose_folder_is_gone_keeps_the_clone'),
-    'clone: a live answer, not tracking refs': ('rules', 'has = sorted(here | present(path, refs.values()))',
-                                                "has = sorted(here | present(path, refs.values())) + ['--remotes']",
+    'clone: a live answer, not tracking refs': ('rules', 'has = sorted(here | facts.present(path, refs.values()))',
+                                                "has = sorted(here | facts.present(path, refs.values())) + ['--remotes']",
                                                 Clones, 'test_a_commit_only_a_stale_tracking_ref_names_keeps_the_clone'),
     'clone: a closed PR head is on GitHub': ('rules', "for row in prs['merged'] + prs['closed'] + prs['open']]",
                                              "for row in prs['merged'] + prs['open']]", Clones,
@@ -1610,9 +1684,9 @@ MUTATIONS = {
                                                   Worktrees, 'test_a_git_remove_that_was_killed_or_failed_half_way_is_half_deleted'),
     'PR lists: read again before each delete': ('facts', 'self._prs = {}', "self._prs = getattr(self, '_prs', {})", Worktrees,
                                                 'test_the_pull_request_lists_are_read_for_the_plan_and_again_before_each_delete'),
-    'submodules: a worktree': ('rules', 'modules = guard.modules_refusal(path, git_dir)', 'modules = None', Worktrees,
+    'submodules: a worktree': ('rules', 'modules = guard.modules_refusal(facts, path, git_dir)', 'modules = None', Worktrees,
                                'test_a_deinitialised_submodule_in_a_worktree_keeps_it'),
-    'submodules: a clone': ('rules', 'modules = guard.modules_refusal(path, git_dir)', 'modules = None', Clones,
+    'submodules: a clone': ('rules', 'modules = guard.modules_refusal(facts, path, git_dir)', 'modules = None', Clones,
                             'test_a_deinitialised_submodule_keeps_the_clone'),
     'clone: an origin on this machine': ('rules', 'if here_refusal is not None:  # origin here', 'if False:', Clones,
                                          'test_an_origin_that_git_turns_into_a_folder_here_keeps_the_clone'),

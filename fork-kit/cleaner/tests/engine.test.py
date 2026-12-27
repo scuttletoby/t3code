@@ -762,6 +762,10 @@ class Engine(Case):
         self.journal(cfg, {'kind': 'path', 'path': young, 'rule': 'tmp', 'at': '2026-01-01T00:00:00Z'},
                      {'kind': 'worktree', 'path': tree, 'rule': 'worktrees', 'at': '2026-01-01T00:00:00Z'},
                      {'kind': 'path', 'path': self.path('tmp', 'gone'), 'rule': 'tmp', 'at': '2026-01-01T00:00:00Z'})
+        code, lines = self.run_cleaner(cfg, really=False)
+        self.assertEqual(code, 1, lines)
+        self.assertFalse(any(line.startswith(f'would delete {tree} ') for line in lines), lines)
+        self.assertIn(f'kept {tree} (worktrees: half deleted:', '\n'.join(lines))
         code, lines = self.run_cleaner(cfg)
         self.assertEqual(code, 1, lines)
         self.assertTrue(os.path.isdir(young) and os.path.isdir(tree))
@@ -1098,7 +1102,7 @@ MUTATIONS = {
     'tmp: the last check in the temp folder only': ('rules', 'if os.path.dirname(item.path) != cfg.tmp_root:', 'if False:',
                                                     Tmp, 'test_the_last_check_takes_only_entries_of_the_temp_folder'),
     'docker: no --force': ('facts', "'volume', 'rm', name)", "'volume', 'rm', '--force', name)", Docker, 'test_docker_is_asked_again_just_before_the_delete'),
-    'plan deletes nothing': ('engine', "if not really:\n            out(f'{would} {told}')", "if False:\n            out(f'{would} {told}')", Engine, 'test_plan_changes_nothing_and_writes_no_log'),
+    'plan deletes nothing': ('engine', "if not really:\n            show_planned(item, out)", "if False:\n            show_planned(item, out)", Engine, 'test_plan_changes_nothing_and_writes_no_log'),
     'plan writes no log': ('engine', 'log = Log(cfg) if really else None', 'log = Log(cfg)', Engine, 'test_plan_changes_nothing_and_writes_no_log'),
     'one log line per delete': ('engine', "out(f'{done} {getattr(item, \"result\", None) or told}')", 'pass',
                                 Engine, 'test_run_writes_one_log_line_for_each_delete'),
