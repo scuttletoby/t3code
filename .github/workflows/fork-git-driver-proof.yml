@@ -1,0 +1,150 @@
+name: Git driver launcher isolation
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - .github/workflows/fork-git-driver-proof.yml
+permissions:
+  contents: read
+jobs:
+  isolation:
+    if: github.repository == 'scuttletoby/t3code' && github.head_ref == 'perf/git-test-file-launcher' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/fork-setup-ci-deps
+        with:
+          save-pnpm-store: false
+      - name: Exercise the file fixture and process lifecycle twice
+        working-directory: apps/server
+        env:
+          T3_CACHED_TEST_INCLUDE: "1"
+        run: |
+          cat > src/fork/LauncherProof.test.ts <<'PROOF'
+          import { afterAll, expect, it, vi } from "vite-plus/test";
+          import * as fs from "node:fs";
+          import * as NodeServices from "@effect/platform-node/NodeServices";
+          import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+          import * as NodeSpawner from "@effect/platform-node/NodeChildProcessSpawner";
+          import * as HostProcess from "@t3tools/shared/HostProcess";
+          import * as Effect from "effect/Effect";
+          import * as Layer from "effect/Layer";
+          import * as Fiber from "effect/Fiber";
+          import * as Deferred from "effect/Deferred";
+          import * as FileSystem from "effect/FileSystem";
+          import { ChildProcess, ChildProcessSpawner } from "effect/process";
+          import { makeGitTestLauncher } from "../../testkit/ForkGitTestLauncher.ts";
+          import { ProcessLauncher } from "../process/ProcessLauncher.ts";
+          import * as Git from "../vcs/GitVcsDriver.ts";
+          import * as ServerConfig from "../config.ts";
+
+          for (const os of ["win32", "darwin"] as const) {
+            const mock = vi.spyOn(HostProcess.Platform, "defaultValue").mockReturnValue(os);
+            const selected = makeGitTestLauncher();
+            mock.mockRestore();
+            it(os + " selects the direct Node layer", () => expect(selected).toBe(NodeSpawner.layer));
+          }
+
+          let previous, oldDir, child, helper, restarted;
+          afterAll(() => {
+            expect(restarted).toBeGreaterThan(1);
+            expect(fs.existsSync("/proc/" + restarted)).toBe(false);
+            console.log("File cleanup verified", restarted);
+          });
+          const launcher = makeGitTestLauncher();
+          const layer = Git.layer.pipe(
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "git-proof-" })),
+            Layer.provideMerge(launcher),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+          const run = (body) => Effect.runPromise(Effect.gen(body).pipe(Effect.scoped, Effect.provide(layer)));
+
+          it.fails("leave a child and repository in a failing case", () => run(function* () {
+            const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+            previous = yield* Git.GitVcsDriver;
+            yield* previous.initRepo({ cwd: dir });
+            const result = yield* previous.execute({
+              operation: "proof", cwd: dir, env: { T3_GIT_PROOF: "first" },
+              args: ["-c", "alias.probe=!echo $PWD:$T3_GIT_PROOF", "probe"]
+            });
+            expect(result.stdout.trim()).toBe(dir + ":first");
+            const parent = yield* (yield* ProcessLauncher).currentPid;
+            expect(parent).toBeGreaterThan(1);
+            expect(parent).not.toBe(process.pid);
+            const handle = yield* ChildProcess.make("sleep", ["60"]);
+            expect(fs.readFileSync("/proc/" + handle.pid + "/status", "utf8")).toContain("PPid:\t" + parent + "\n");
+            child = handle.pid;
+            helper = parent;
+            oldDir = dir;
+            throw new Error("intentional fixture failure");
+          }));
+
+          it("cancels the failed case's child and isolates driver, cwd, repo and env", () => run(function* () {
+            expect(child).toBeGreaterThan(1);
+            expect(fs.existsSync("/proc/" + child)).toBe(false);
+            expect(fs.existsSync(oldDir)).toBe(false);
+            const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+            expect(dir).not.toBe(oldDir);
+            const driver = yield* Git.GitVcsDriver;
+            expect(driver).not.toBe(previous);
+            expect(yield* (yield* ProcessLauncher).currentPid).toBe(helper);
+            yield* driver.initRepo({ cwd: dir });
+            const result = yield* driver.execute({
+              operation: "proof", cwd: dir, args: ["-c", "alias.probe=!echo $PWD:$T3_GIT_PROOF", "probe"]
+            });
+            expect(result.stdout.trim()).toBe(dir + ":");
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const err = yield* Effect.flip(spawner.spawn(ChildProcess.make(dir + "/missing")));
+            expect(err.reason._tag).toBe("NotFound");
+          }));
+
+          it("interrupts a live command without losing the launcher", () => run(function* () {
+            const started = yield* Deferred.make<number>();
+            const task = yield* Effect.gen(function* () {
+              const handle = yield* ChildProcess.make("sleep", ["60"]);
+              yield* Deferred.succeed(started, handle.pid);
+              yield* handle.exitCode;
+            }).pipe(Effect.scoped, Effect.forkChild);
+            const pid = yield* Deferred.await(started);
+            yield* Fiber.interrupt(task);
+            expect(fs.existsSync("/proc/" + pid)).toBe(false);
+            expect(yield* (yield* ProcessLauncher).currentPid).toBe(helper);
+          }));
+
+          it("fails an in-flight command on helper death and launches the next one", () => run(function* () {
+            const active = yield* (yield* ProcessLauncher).currentPid;
+            expect(active).toBe(helper);
+            expect(active).toBeGreaterThan(1);
+            expect(active).not.toBe(process.pid);
+            const handle = yield* ChildProcess.make("sh", ["-c", "read line"]);
+            process.kill(active, "SIGKILL");
+            const err = yield* Effect.flip(handle.exitCode);
+            expect(err._tag).toBe("PlatformError");
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const pid = Number(yield* spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"])));
+            expect(pid).toBeGreaterThan(1);
+            expect(pid).not.toBe(process.pid);
+            expect(pid).not.toBe(active);
+            expect(yield* (yield* ProcessLauncher).currentPid).toBe(pid);
+            restarted = pid;
+          }));
+          PROOF
+          vp test run src/fork/LauncherProof.test.ts --reporter=verbose
+          vp test run src/fork/LauncherProof.test.ts --reporter=verbose
+      - name: Check existing process runner coverage
+        if: always()
+        working-directory: apps/server
+        env:
+          T3_CACHED_TEST_INCLUDE: "1"
+        run: vp test run src/processRunner.test.ts
+      - name: Run repository changed-file checks on the draft
+        if: always()
+        run: |
+          rm -f apps/server/src/fork/LauncherProof.test.ts
+          vp run check:changed HEAD^1 --concurrency 1
