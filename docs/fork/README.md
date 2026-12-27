@@ -1,6 +1,8 @@
 # The fork: settings and install
 
-Fork only. This fork is T3 Code with a thin set of changes on top; every change is listed in
+[Download and install the fork](#install-the-fork-today)
+
+This fork is T3 Code with a thin set of changes on top; every change is listed in
 [FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
 its own page in [settings/](settings/README.md)), then how to install the fork today.
 
@@ -391,23 +393,96 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
 
 ## Install the fork today
 
-There is no one-line installer for the fork yet: `t3.codes/install.sh` and upstream's docs install
-upstream's T3 Code. Two ways work today.
+Open the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest) and expand
+**Assets**. Use the files below. The download site, package managers, `npx t3` and the installers
+in the upstream [installation guide](../user/install.md) give you stock T3 Code.
 
-**From a fork release (Linux x64).** The [fork's releases](https://github.com/scuttletoby/t3code/releases)
-have the CLI archive for Linux x64 and Windows x64, and desktop apps for Linux, Windows and macOS.
-The desktop apps are not signed, so macOS and Windows warn before they open. On Linux, the
-installer script takes a mirror and an exact version:
+**Already using T3 Code?** Quit it and stop any background service first. Both use the same data
+folder (`~/.t3` by default, including `userdata`). Make a private backup of the whole folder while
+T3 is stopped. Opening it can upgrade the database and resume unfinished work. For a separate trial,
+set `T3CODE_HOME` to a new absolute folder in the environment that launches the app. To go back,
+quit the fork and use the original folder with the original build. If you shared the folder, keep
+the newer data aside and restore the backup first. Work since the backup won't be in that copy.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/scuttletoby/t3code/main/scripts/install.sh \
-  | T3CODE_VERSION=<version without the v> \
-    T3CODE_RELEASE_BASE_URL=https://github.com/scuttletoby/t3code/releases/download sh
-```
+### Choose a desktop app
 
-`t3 update` on a fork build then looks only at the fork's releases. Every fork switch starts off.
+Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
+release. This checks the download, not the publisher. Only proceed if you trust the source and the
+hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
 
-**From source.** Same as upstream's [development setup](../operations/development.md#first-checkout),
+- **Windows x64** — Choose the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
+  in PowerShell, using the downloaded filename. Run the installer. It's unsigned, so
+  [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
+  may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
+- **Mac with Apple silicon** — Choose `-arm64.dmg`. Check with `shasum -a 256 filename.dmg`.
+  Open the disk image, drag **T3 Code (Beta)** to Applications and open it there. The fork uses its own
+  signature. If Apple can't verify the developer, try opening it once, then use
+  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445)
+  and confirm **Open**.
+- **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
+  then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
+  for updates.
+
+There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
+blockmaps, YAML files and Mac updater ZIP.
+
+### First start
+
+Choose one provider on the Welcome page or in **Settings → Providers**, install it if needed and
+sign in with your own account. Open a local folder and check the permission mode before sending a
+message. New threads default to **Full access**. To approve commands and edits first, select
+**Supervised** in [Settings → Threads → New threads → Permissions](../user/permission-modes.md).
+You can start with one computer and no GitHub repository.
+
+Check **Settings → Fork**. The Assistant prefers Claude, then Codex. Creating its thread doesn't
+send a prompt. Check its model before you send a message. The Assistant keeps
+the provider chosen when the thread was created. It can use the provider's built-in tools.
+On a fresh profile, a long orchestrator conversation can use an extra model turn to write a
+[handoff](settings/server.handoff.md), even while idle. The Assistant skips that writing step.
+Ordinary threads don't hand off by default. [Agent limits](settings/server.agentSlots.md) can delay scheduled work
+or refuse new agents. [Review tools](settings/server.reviewRules.md) expect GitHub and default
+to Claude models. They don't start a review just because you installed the app.
+
+### Updates
+
+Keep the default update track. The desktop app checks the fork's releases at startup, after wake
+and hourly. It can download several updates a day. Choose when to install and restart. To disable
+desktop checks, launch with `T3CODE_DISABLE_AUTO_UPDATE=true` in the app's environment.
+**Settings → Fork → Automatic updates** controls a separate background service and starts off.
+To opt out of product analytics, set `T3CODE_TELEMETRY_ENABLED=false` before launch.
+
+### Command line and services
+
+For the standalone server, extract the whole `-linux-x64.tar.gz` or `-win32-x64.zip` from the
+same release. From its folder, run `./t3 serve` on Linux or `.\t3.exe serve` in PowerShell.
+Use `--base-dir` with a separate absolute folder for an isolated server. Keep pairing details private.
+If Linux warns that browser previews are blocked, see [browser setup](../user/remote-access.md).
+For a machine that already runs a boot service, use the [switch and rollback guide](go-live.md).
+
+### Reach a server from other devices
+
+You can pair directly without a T3 Connect account. The fork's Mac build may have no T3 Connect
+sign-in. Keep the host awake and set up your provider on the machine that runs the agents.
+
+1. On a **trusted private network**, run `./t3 serve --lan` on Linux or `.\t3.exe serve --lan`
+   on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
+   behind a firewall and don't forward its port from the internet.
+2. In a second terminal in that folder, run `./t3 pair` or `.\t3.exe pair`. In the Mac app, choose
+   **Settings → Environments → Add environment → Remote link** and use the server's reachable
+   private address and pairing code. Use a fresh code for each device. The default code gives
+   broad access, including terminal and file access, and expires in five minutes.
+3. For an [unattended host](../user/background-service.md#platform-support), stop the foreground
+   server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
+   systemd user services and lingering to stay up after logout. Windows uses Task Scheduler and
+   needs a signed-in user. Lock the session instead of signing out. Windows Server editions
+   haven't been verified here.
+
+Pairing lets **you** use the server's projects and threads. Only if **agents** on one machine
+should reach another, use [Settings → Environments → Linked environments → Link](../user/remote-access.md#link-another-environment)
+on the source machine. Start with read-only access. Links are one-way unless you also link back.
+Each machine keeps its own data folder and provider logins.
+
+**From source.** Same as upstream's [development setup](../operations/00_development.md#first-checkout),
 with this repository:
 
 ```sh
@@ -418,16 +493,6 @@ node apps/server/dist/bin.mjs
 
 A build made this way does not know it is the fork: its `t3 update` and `t3 service install` would
 fetch upstream's releases. Do not use them on it; update it with `git pull` and a rebuild.
-
-**A machine that already runs T3 as a boot service.** Do not switch it by hand. The go-live kit
-([fork-kit/golive](../../fork-kit/golive/README.md)) is for this, step by step in
-[go-live.md](go-live.md): today it has `check`, the practice `copy`, the way `back` and `status`. Its
-rehearsal on the copy and its switch are not written yet, and the kits are not yet installable from
-the release branch. Until then, try a build on a copy with
-`t3 serve --hold-work --base-dir <copy>` ([updates.md](updates.md#trying-a-build-on-a-copy-serve---hold-work)).
-
-Not there yet: a fork installer URL, a macOS CLI archive, signed desktop apps, and the go-live
-switch.
 
 ## Other fork pages
 
