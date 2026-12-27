@@ -401,10 +401,16 @@ in the upstream [installation guide](../user/install.md) give you stock T3 Code.
 
 **Already using T3 Code?** Quit it and stop any background service first. Both use the same data
 folder (`~/.t3` by default, including `userdata`). Make a private backup of the whole folder while
-T3 is stopped. Opening it can upgrade the database and resume unfinished work. For a separate trial,
-set `T3CODE_HOME` to a new absolute folder in the environment that launches the app. To go back,
+T3 is stopped. Opening it can upgrade the database and resume unfinished work. To keep server data
+separate, set `T3CODE_HOME` to a new absolute folder before every launch. To go back,
 quit the fork and use the original folder with the original build. If you shared the folder, keep
 the newer data aside and restore the backup first. Work since the backup won't be in that copy.
+
+**On Windows, the installer can replace your existing app.** Both builds use the same install
+folder and uninstall entry. Even with a separate `T3CODE_HOME`, they share the desktop profile,
+single-instance lock and `t3code://` links. First launch can also add `t3` to your PATH.
+To keep your installed app, try the [standalone ZIP](#command-line-and-services) with a separate
+data folder.
 
 ### Choose a desktop app
 
@@ -413,7 +419,8 @@ release. This checks the download, not the publisher. Only proceed if you trust 
 hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
 
 - **Windows x64** — Choose the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
-  in PowerShell, using the downloaded filename. Run the installer. It's unsigned, so
+  in PowerShell, using the downloaded filename. `Get-AuthenticodeSignature .\filename.exe`
+  reports `NotSigned`. When you run the installer,
   [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
   may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
 - **Mac with Apple silicon** — Choose `-arm64.dmg`. Check with `shasum -a 256 filename.dmg`.
@@ -430,15 +437,17 @@ blockmaps, YAML files and Mac updater ZIP.
 
 ### First start
 
-Choose one provider on the Welcome page or in **Settings → Providers**, install it if needed and
-sign in with your own account. Open a local folder and check the permission mode before sending a
-message. New threads default to **Full access**. To approve commands and edits first, select
+On the Welcome page, choose **Set up** next to one provider and sign in with your own account.
+To look around first, choose **Start without an agent** and set one up later in **Settings → Providers**.
+Open a local folder and check the permission mode before sending a message. New threads default
+to **Full access**. To approve commands and edits first, select
 **Supervised** in [Settings → Threads → New threads → Permissions](../user/permission-modes.md).
 You can start with one computer and no GitHub repository.
 
-Check **Settings → Fork**. The Assistant prefers Claude, then Codex. Creating its thread doesn't
-send a prompt. Check its model before you send a message. The Assistant keeps
-the provider chosen when the thread was created. It can use the provider's built-in tools.
+Check **Settings → Fork**. The Assistant waits for a usable Claude or Codex account and prefers
+Claude if both are ready. Creating its thread doesn't send a prompt. Check its model before
+you send a message. The Assistant keeps its original provider and can use that provider's
+built-in tools.
 On a fresh profile, a long orchestrator conversation can use an extra model turn to write a
 [handoff](settings/server.handoff.md), even while idle. The Assistant skips that writing step.
 Ordinary threads don't hand off by default. [Agent limits](settings/server.agentSlots.md) can delay scheduled work
@@ -455,9 +464,27 @@ To opt out of product analytics, set `T3CODE_TELEMETRY_ENABLED=false` before lau
 
 ### Command line and services
 
-For the standalone server, extract the whole `-linux-x64.tar.gz` or `-win32-x64.zip` from the
-same release. From its folder, run `./t3 serve` on Linux or `.\t3.exe serve` in PowerShell.
-Use `--base-dir` with a separate absolute folder for an isolated server. Keep pairing details private.
+For the standalone server, check the `-linux-x64.tar.gz` or `-win32-x64.zip` against **SHA256SUMS**
+and extract the whole archive. Open a terminal in the folder containing the executable. Run
+`./t3 serve` on Linux or `.\t3.exe serve` in PowerShell. Keep pairing details private.
+Press **Ctrl+C** to stop the server. On either platform, use `--base-dir` with a new absolute
+folder to keep your trial data separate.
+
+For example, open two PowerShell windows in the folder containing `t3.exe`. Leave the first
+command running while you run the second in the other window.
+
+```powershell
+# First terminal
+.\t3.exe serve --base-dir "$env:LOCALAPPDATA\T3 Trial"
+# Second terminal
+.\t3.exe pair --base-dir "$env:LOCALAPPDATA\T3 Trial"
+```
+
+This link works only on this computer. For a phone, stop the trial server and follow the
+[network steps](#reach-a-server-from-other-devices). Keep the same `--base-dir` on `serve --lan`,
+`pair` and, if you install a service, `up --lan`. Without it, `pair` can find a different server
+or none at all.
+
 If Linux warns that browser previews are blocked, see [browser setup](../user/remote-access.md).
 For a machine that already runs a boot service, use the [switch and rollback guide](go-live.md).
 
@@ -475,8 +502,9 @@ sign-in or its managed tunnel. Keep the host awake and set up your provider on t
    broad access, including terminal and file access, and expires in five minutes.
 3. For an [unattended host](../user/background-service.md#platform-support), stop the foreground
    server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
-   systemd user services and lingering to stay up after logout. Windows uses Task Scheduler and
-   needs a signed-in user. Lock the session instead of signing out. Windows Server editions
+   systemd user services and lingering to stay up after logout. On Windows, `up --lan` sets up
+   a scheduled task for your account. It starts at sign-in and checks every minute to restart
+   a stopped server. Lock the session instead of signing out. Windows Server editions
    haven't been verified here.
 
 Pairing lets **you** use the server's projects and threads. Only if **agents** on one machine
