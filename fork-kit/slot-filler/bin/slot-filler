@@ -73,6 +73,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
+from concurrent.futures import ThreadPoolExecutor
 import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -5078,7 +5079,9 @@ class Filler:
                 return self.w.gh(args)
 
             try:
-                recent, hour = hosted_jobs.count(read, repo, now, path, save=save)
+                # Long-running workflows need a fresh jobs list each. Bound concurrent GETs under the run lock.
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    recent, hour = hosted_jobs.count(read, repo, now, path, save=save, map_jobs=pool.map)
             except hosted_jobs.CountError as e:
                 self.count_errors[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'
                 now = self.w.now()   # a slow failed read also spends the grace period
@@ -8838,16 +8841,17 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        start = said = time.monotonic()
+        start, said = time.monotonic(), None
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
+            except BlockingIOError:
                 now = time.monotonic()
-                if now - said >= say_every_s:
+                if said is None or now - said >= say_every_s:
                     print(f'slot-filler add: waiting for the filler run that holds the lock ({now - start:.0f} s so '
-                          'far); the item is not written yet', file=err, flush=True)
+                          'far). This add has not written the item yet. Wait for the receipt or retry the same item '
+                          'if interrupted.', file=err, flush=True)
                     said = now
                 time.sleep(0.2)
         return add_locked(cfg, text, backlog, check, world, out, err, as_json)

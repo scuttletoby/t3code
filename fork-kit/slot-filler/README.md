@@ -9,9 +9,8 @@ check failed gets one fix-red writer ([Red PRs](#red-prs)). With a focus it star
 and one area's work is one unit: one pull request for its issues, one lens run for its ready lens items ([Focus and
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
-`common/t3_codex_usage.py`, `common/usage_reserve.py`, `common/load_gate.py` and `common/t3_api.py` (T3's route client, shared with
-[unit-watch](../unit-watch/README.md)) inside the kit next to `bin/` when copying it out.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or copy the matching
+[`common/`](../common/) directory alongside `bin/` so the filler and its hosted job counter stay in sync.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
@@ -315,7 +314,8 @@ item, apart from the `account`, `provider`, `model` and `effort` the start recor
 `parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
 `effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
 asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 2 a bad config, command line or unreadable file. While a
-filler run holds the lock, `add` waits for it, however long, and says so once a minute.
+filler run holds the lock, `add` waits and reports the wait on stderr immediately and once a minute after that.
+Wait for the receipt. If interrupted before it arrives, retry with the same item and id.
 
 With `--json` the one answer is an object on stdout, with the same exit codes: `{"id", "state"}`, where `state` is
 `queued`, `inFlight`, `started` (with `taskId`, `childThreadId`, `machine` and `requestId`), `ok` (`--check`) or
@@ -725,7 +725,8 @@ request's Fork tests run is about 9 hosted jobs) more from that room, as it push
 (`common/hosted_jobs.py`, shared with schedule-kick and catch-up-rebase) is made once per repository a pass, only once a
 writer is ready and a machine has room for it: the runs created in the last hour, and the jobs of each run its cache
 (`hosted-jobs-<owner>--<name>.json` in the state folder) does not hold as finished; a count younger than 2 minutes
-is answered from the cache, and through gh-cache an unchanged page costs no quota. `maxRunsPer10Minutes` and
+is answered from the cache, and through gh-cache an unchanged page costs no quota. The filler reads jobs for up
+to four runs at a time, then applies the same cap after all reads finish. `maxRunsPer10Minutes` and
 `maxRunsPerHour` (the run counts before #2438) are no longer read; a config that has them still loads. A held item
 waits, logged as "the run cap holds writer starts: ...", and starts on a later pass. Lenses and other kinds push
 nothing and never wait for it. `slot-filler status` prints the config repository's counts and whether writers start.
