@@ -383,17 +383,67 @@ class NoStrace(Repo):
         self.assertIn('strace is not on PATH; nothing was checked', out)
 
 
-class Action(unittest.TestCase):
+WRAP = '''\
+import os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+open(os.path.join(here, 'sizes.json')).close()   # the wrapper's own input: no test's
+with open(os.path.join(os.environ['RUNNER_TEMP'], 'admissions'), 'a') as f:
+    f.write(sys.argv[1] + '\\n')
+sys.exit(subprocess.run(sys.argv[2:]).returncode if sys.argv[1] != 'gives up' else 0)
+'''
+
+
+class Action(Repo):
     text = open(ACTION).read()
+    script = textwrap.dedent(text.partition('      run: |\n')[2])
+
+    def setUp(self):
+        super().setUp()
+        self.write({'tests/test_a.py': '', 'tests/test_b.py': '', 'tools/wrap.py': WRAP, 'tools/sizes.json': '{}',
+                    '.github/test-select.json': json.dumps({'tests': ['tests/test_*.py']})})
+        self.commit()
 
     def test_runs_only_the_releases_script(self):
-        runs = re.findall(r'^\s*run: (.*)$', self.text, re.M)
-        self.assertEqual(runs, ['python3 -I "$GITHUB_ACTION_PATH/../trace_check.py" --config "$CONFIG" --run "$RUN" '
-                                '--jobs "$JOBS" --report "${REPORT:-$RUNNER_TEMP/trace-check.txt}"'])
+        self.assertEqual(len(re.findall(r'^\s*run: ', self.text, re.M)), 1)
+        self.assertEqual(re.findall(r'^trace=\((.*)\)$', self.script, re.M),
+                         ['python3 -I "$GITHUB_ACTION_PATH/../trace_check.py" --config "$CONFIG" --run "$RUN" '
+                          '--jobs "$JOBS" --report "$report"'])
         self.assertNotIn('uses:', self.text)
 
     def test_inputs_reach_the_script_by_env_only(self):
-        self.assertNotIn('${{', re.search(r'^\s*run: (.*)$', self.text, re.M)[1])
+        self.assertTrue(self.script)
+        self.assertNotIn('${{', self.script)
+
+    def act(self, wrapper):
+        """(exit code, output, what the wrapper was asked) of the action's own script over the two tests."""
+        tmp = tempfile.mkdtemp(prefix='trace-action-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, 'trace-check.txt'), 'w') as f:   # left by an earlier green run
+            f.write('trace-check: 2 tests, 0 misses, 0 not traced or not checked (failed or skipped under the trace)\n')
+        env = {**os.environ, 'GITHUB_ACTION_PATH': os.path.dirname(ACTION), 'RUNNER_TEMP': tmp, 'REPORT': '', 'JOBS': '2',
+               'CONFIG': '.github/test-select.json', 'RUN': 'python3 -I -B {test}', 'WRAPPER': wrapper,
+               'GITHUB_OUTPUT': os.path.join(tmp, 'output')}
+        r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', self.script], cwd=self.d, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        asked = os.path.join(tmp, 'admissions')
+        if not os.path.exists(asked):
+            return r.returncode, r.stdout, []
+        with open(asked) as f:
+            return r.returncode, r.stdout, f.read().splitlines()
+
+    @unittest.skipUnless(shutil.which('strace'), 'needs strace')
+    def test_one_wrapper_holds_the_whole_trace_and_its_files_are_no_tests_inputs(self):
+        for wrapper, asked in (('', []), ('python3 -I tools/wrap.py "one job"\n', ['one job'])):
+            with self.subTest(wrapper=wrapper):
+                rc, out, got = self.act(wrapper)
+                self.assertEqual((rc, got), (0, asked), out)
+                self.assertIn('tests/test_a.py: 1 tracked files touched', out)
+                self.assertIn('trace-check: 2 tests, 0 misses, 0 not traced', out)
+
+    def test_a_wrapper_that_never_runs_the_trace_fails(self):   # an old green report does not stand in for it
+        rc, out, asked = self.act('python3 -I tools/wrap.py "gives up"')
+        self.assertEqual((rc, asked), (1, ['gives up']), out)
+        self.assertIn('the report shows no clean trace', out)
 
 
 if __name__ == '__main__':
