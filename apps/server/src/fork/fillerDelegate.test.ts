@@ -338,6 +338,7 @@ describe("the children list", () => {
       childThreadId: null,
       providerInstanceId: "claudeAgent",
       model: "m",
+      startedAt: null,
     };
     expect(
       FillerDelegate.childrenOf([
@@ -401,6 +402,8 @@ interface Store {
   memory?: Record<string, unknown>;
   /** The environment ids t3_environment_read was asked for, in order. */
   memoryAsked?: Array<string>;
+  /** What the listed child's record says beside `liveChild`. */
+  child?: Record<string, unknown>;
   /** The slot gate (only with `layerGate`) refuses every ask while true. */
   slotsFull?: boolean;
   /** Optional resolved selection returned by delegate_task and stored on the subagent record. */
@@ -420,6 +423,7 @@ const liveChild = {
   childThreadId: "thread:c",
   providerInstanceId: "claudeAgent",
   model: "claude-opus-5-5",
+  startedAt: DateTime.makeUnsafe("2026-11-30T00:00:00.000Z"),
 };
 
 const earlierRun = {
@@ -455,7 +459,7 @@ const layerStore = (store: Store) =>
           turnItems: [],
           runs: [...(store.earlier ?? [earlierRun]), ...(store.runs ?? [])],
           subagents: [
-            liveChild,
+            { ...liveChild, ...store.child },
             ...[...(store.tasks ?? new Map<string, string>()).values()].map((id) => ({
               ...liveChild,
               id,
@@ -579,6 +583,9 @@ const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
         : ({ content: [], structuredContent: answer } as never);
     }
     store.calls.push(request.arguments);
+    if (request.name === "t3_thread_send") {
+      return { content: [], structuredContent: { taskId: "task-continued" } } as never;
+    }
     const code = store.shell?.activeRunId == null ? "parent_not_active" : store.refuse;
     if (code !== undefined) {
       // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
@@ -665,6 +672,14 @@ const serveWith = (layerServices: ReturnType<typeof layerStore>, mcp: FillerDele
       memory: (headers: Record<string, string>, query: string) =>
         client
           .execute(HttpClientRequest.get(`${memoryPath}${query}`, { headers }))
+          .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
+      room: (headers: Record<string, string>, body: unknown) =>
+        client
+          .execute(
+            HttpClientRequest.post(FillerDelegate.FILLER_ROOM_PATH, { headers }).pipe(
+              HttpClientRequest.bodyJsonUnsafe(body),
+            ),
+          )
           .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
       get: (headers: Record<string, string>, query = `?parentThreadId=${parentId}`) =>
         client
@@ -1263,6 +1278,7 @@ describe("the slot filler routes in the server's router", () => {
             childThreadId: "thread:c",
             providerInstanceId: "claudeAgent",
             model: "claude-opus-5-5",
+            startedAt: "2026-11-30T00:00:00.000Z",
           },
         ]);
         expect(JSON.parse(listed.text).parentSettled).toBe(false);
@@ -1356,6 +1372,53 @@ describe("the slot filler routes in the server's router", () => {
         const gone = yield* server.memory(reader, query);
         expect(gone.status).toBe(404);
         expect(JSON.parse(gone.text)).toMatchObject({ code: "parent_missing" });
+      }),
+    ),
+  );
+
+  it.effect("make-room: a stopped child goes on in its own thread, once its task has ended", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          child: {
+            result: null,
+            childThreadId: null,
+            remoteChild: { environmentId: "env-pc", threadId: "thread:there" },
+          },
+        };
+        const server = yield* serve(store);
+        const child = { parentThreadId: parentId, taskId: "task-live" };
+        const resume = { action: "continue", ...child, requestId: "room-1", message: "go on" };
+        expect((yield* server.room({ authorization: "Bearer reader" }, resume)).status).toBe(403);
+        expect(
+          (yield* server.room(operate, { action: "stop", ...child, taskId: "x" })).status,
+        ).toBe(404);
+        // Still ending there: a message now would run with no task here following it.
+        const early = yield* server.room(operate, resume);
+        expect(early.status).toBe(409);
+        expect(JSON.parse(early.text)).toMatchObject({ code: "still_ending" });
+        expect(store.calls).toEqual([]);
+
+        store.child = { ...store.child, status: "interrupted", result: "stopped" };
+        const again = yield* server.room(operate, { action: "stop", ...child });
+        expect(JSON.parse(again.text)).toEqual({ state: "not_running" });
+        const continued = yield* server.room(operate, resume);
+        expect(JSON.parse(continued.text)).toEqual({
+          state: "continued",
+          taskId: "task-continued",
+        });
+        expect(store.calls).toEqual([
+          {
+            environmentId: "env-pc",
+            threadId: "thread:there",
+            message: "go on",
+            mode: "queue",
+            clientRequestId: "room-1",
+          },
+        ]);
       }),
     ),
   );

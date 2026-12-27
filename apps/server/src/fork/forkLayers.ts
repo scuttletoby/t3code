@@ -75,6 +75,7 @@ import * as CacheKeepWarm from "./cacheKeepWarm.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 import * as MachineDrain from "./machineDrain.ts";
+import * as MachineRoom from "./machineRoom.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
@@ -223,6 +224,8 @@ export const layerRoutes = Layer.mergeAll(
     Layer.provide(MachineDrain.layer),
     Layer.provide(ProjectionStore.layer),
   ),
+  // POST /api/fork/machine-room: a linked machine's slot filler makes room here (issue 2855); its token only.
+  MachineRoom.layer.pipe(Layer.provide(ProjectionStore.layer)),
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
   // GET /api/fork/playtest/state and POST /api/fork/playtest/end: the thread's playtest chip and

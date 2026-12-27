@@ -75,6 +75,8 @@ class FakeApi:
         self.links_asked = 0
         self.mem = None         # environmentId -> its memory answer; None: this T3 has no memory route
         self.mem_asked = []     # the environment ids of every memory call
+        self.held, self.rooms_down, self.room_asks = {}, set(), []
+        self.on_stop = lambda child: None
 
     def children(self, parent):
         if self.down:
@@ -151,6 +153,40 @@ class FakeApi:
         if self.down or self.mem is None:
             raise sf.ApiError('GET /api/fork/delegate/memory: HTTP 404')
         return {e: dict(environmentId=e, **self.mem[e]) for e in envs if e in self.mem}
+
+    def room(self, body):
+        """The machine-room route: `held` is environmentId -> who drained it, `rooms_down` the ones that do not answer."""
+        self.room_asks.append(body)
+        action = body['action']
+        if action in ('stop', 'continue'):
+            child = next(c for c in self.live if c['taskId'] == body['taskId'])
+            env = child['environmentId']
+            if env in self.rooms_down:
+                raise sf.ApiError('POST /api/fork/delegate/room: timed out')
+            if action == 'stop':
+                if not child['live']:
+                    return {'state': 'not_running'}
+                if child.get('keeps'):
+                    return {'state': 'kept', 'why': child['keeps']}
+                child.update(live=False, status='interrupted')
+                self.on_stop(child)
+                return {'state': 'stopped'}
+            if self.held.get(env):
+                return {'state': 'refused', 'code': 'slots_full', 'message': 'drained'}
+            if body['requestId'] not in self.by_request:
+                self.by_request[body['requestId']] = body['taskId'] + '-on'
+                self.live.append(dict(child, taskId=body['taskId'] + '-on', live=True, status='running'))
+            return {'state': 'continued', 'taskId': self.by_request[body['requestId']]}
+        env = body['environmentId']
+        if env in self.rooms_down:
+            return {'state': 'refused', 'code': 'unreachable', 'why': 'it did not answer in time'}
+        if action == 'hold':
+            self.held.setdefault(env, sf.ROOM_BY)
+        if action == 'release' and self.held.get(env) == sf.ROOM_BY:
+            del self.held[env]
+        running = [{'title': c.get('title'), 'why': 'turn running'} for c in self.live
+                   if c['live'] and c['environmentId'] == env]
+        return dict({'state': 'held', 'by': self.held[env]} if env in self.held else {'state': 'open'}, running=running)
 
     def notify(self, parent, request_id, text):
         if self.down or self.notify_refuse == 'gone':
@@ -7561,6 +7597,23 @@ MUTATIONS = {
     'an unclear start on a PC in use is only looked up': (
         "            hold = in_use\n", "",
         'Memory.test_an_unclear_start_on_a_pc_in_use_is_looked_up_never_started'),
+    'make-room lets nothing start on its host': (
+        "        why = self.room_holds(name)\n", "",
+        'MakeRoom.test_stops_the_newest_jobs_until_enough_is_free_and_give_back_lets_them_go_on'),
+    'give-back keeps the drain while the PC is in use': (
+        "            if use and use[1] == pc_in_use.IN_USE:\n", "            if False:\n",
+        'MakeRoom.test_give_back_starts_nothing_while_the_pc_is_in_use'),
+    'a stopped job goes on only where a start may': (
+        "                   self.pc_refuses(rec['machine'], recs.get(rec['taskId']) or {'kind': 'writer'})\n",
+        "                   None\n",
+        'MakeRoom.test_give_back_starts_nothing_while_the_pc_is_in_use'),
+    'a stopped job still counts as live': (
+        "            kids = [dict(c, live=True, status='waiting') if c.get('taskId') in stopped else c\n",
+        "            kids = [c\n",
+        'MakeRoom.test_stops_the_newest_jobs_until_enough_is_free_and_give_back_lets_them_go_on'),
+    'a job is noted before it is stopped': (
+        "            f.save_room(host, room)         # before the stop: a job nobody remembers would never go on\n", "",
+        'MakeRoom.test_killed_between_the_note_and_the_stop_the_job_is_neither_lost_nor_told_to_go_on'),
     'no idle alarm for a PC in use': (
         "            if self.pc_refuses(name, {'kind': 'other'}):\n", "            if False:\n",
         'IdleAlarm.test_never_for_a_pc_in_use'),
@@ -7929,13 +7982,15 @@ class Memory(Base):
         self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
 
     def test_a_wrong_host_or_wake_setting_refuses_the_config(self):
-        ok = dict(self.cfg, machines={'local': {'host': 'desk'}}, hosts={'desk': {'maxWriters': 2}},
+        ok = dict(self.cfg, machines={'local': {'host': 'desk'}, 'north': {'environmentId': 'env-north'}},
+                  hosts={'desk': {'maxWriters': 2, 'roomFloorMb': 8192, 'memoryOf': 'local'}},
                   wake={'files': ['~/ended.json']})
         path = self.write('cfg.json', json.dumps(ok))
         self.assertEqual(sf.load_config(path)['wake']['files'], [os.path.expanduser('~/ended.json')])
         for bad in ({'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
                     {'hosts': {'desk': {'maxAgents': '2'}}}, {'hosts': {'desk': {'inUse': None}}},
                     {'hosts': {'desk': {'inUse': {'file': 'desk.json'}}}},
+                    {'hosts': {'desk': {'roomFloorMb': '8192'}}}, {'hosts': {'desk': {'memoryOf': 'north'}}},
                     {'hosts': {'desk': {'inUse': {'file': '/x', 'alsoStartWhen': ['in use']}}}},
                     {'hosts': {'desk': {'inUse': {'file': '/x', 'lightAgent': True}}}}, {'machines': {'local': {'host': ''}}, 'hosts': {}},
                     {'wake': []}, {'wake': {'files': ['ended.json']}}, {'wake': {'waitSeconds': 0}}):
@@ -8780,6 +8835,174 @@ class Memory(Base):
             rec = json.load(f)
         self.assertNotIn('machines', rec)
         self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
+
+
+class MakeRoom(Base):
+    """make-room and give-back on a computer with two machines: Windows (its whole memory) and a WSL distro in it."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['hosts'] = {'pc': {'roomFloorMb': 8192}}
+        self.cfg['machines'].update({'win': {'environmentId': 'env-win', 'host': 'pc', 'memoryFloorMb': 3072},
+                                     'wsl': {'environmentId': 'env-wsl', 'host': 'pc', 'memoryFloorMb': 3072}})
+        self.cfg['usage']['remoteAccounts'].update({e: {'claudeAgent': 'claude-north'} for e in ('env-win', 'env-wsl')})
+        self.w.api.link_status = {'env-win': 'reachable', 'env-wsl': 'reachable'}
+        self.free, self.clock, self.on_sleep = 2000, NOW, lambda: None
+        self.w.now = lambda: self.clock
+        api, memory = self.w.api, self.w.api.memory
+
+        def sleep(seconds):
+            self.clock += datetime.timedelta(seconds=seconds)
+            self.on_sleep()
+
+        def read(parent, envs):
+            api.mem = {'env-win': {'availableMb': self.free, 'totalMb': 32768, 'capacityTier': sf.WINDOWS_TIER,
+                                   'sampledAt': int(self.clock.timestamp() * 1000)},
+                       'env-wsl': {'availableMb': 9000, 'totalMb': 15872}, 'env-north': {'availableMb': 1, 'totalMb': 9}}
+            return memory(parent, envs)
+        self.w.sleep, api.memory = sleep, read
+        api.live = [self.job('old', 1), self.job('new', 3), self.job('mid', 2, env='env-win'),
+                    self.job('elsewhere', 4, env='env-north')]
+        api.on_stop = lambda child: setattr(self, 'free', self.free + 4000)
+
+    @staticmethod
+    def job(name, hour, env='env-wsl', **extra):
+        return {'taskId': name, 'title': f'job {name}', 'live': True, 'status': 'running', 'environmentId': env,
+                'startedAt': f'2026-01-01T0{hour}:00:00.000Z', **extra}
+
+    def room(self, command, *args, **kw):
+        out = io.StringIO()
+        code = command(self.cfg, *args, world=self.w, out=out, **kw)
+        return code, out.getvalue()
+
+    def saved(self, rel):
+        with open(os.path.join(self.tmp, rel)) as f:
+            return json.load(f)
+
+    def make(self, host='pc', **kw):
+        return self.room(sf.make_room, host, **kw)
+
+    def back(self, host='pc'):
+        return self.room(sf.give_back, host)
+
+    def asked(self, action):
+        return [a.get('taskId') or a['environmentId'] for a in self.w.api.room_asks if a['action'] == action]
+
+    def test_stops_the_newest_jobs_until_enough_is_free_and_give_back_lets_them_go_on(self):
+        self.write('queue/started/item-new.json', json.dumps({'id': 'item-new', 'title': 'job new', 'kind': 'writer',
+                                                              'taskId': 'new', 'machine': 'wsl', 'pr': 7}))
+        code, out = self.make()
+        self.assertEqual((code, self.asked('hold'), self.asked('stop')), (0, ['env-win', 'env-wsl'], ['new', 'mid']))
+        self.assertIn('stopped, to go on after give-back: job new; job mid', out)
+        self.assertIn('still runs on wsl: job old', out)
+        self.assertIn('pc: 10000 MB free, 8192 MB asked for', out)
+        [(parent, _, text)] = self.w.api.notified
+        self.assertEqual(parent, 'thread-orch')
+        self.assertIn('job new; job mid', text)
+        # again: nothing more to do, nobody told twice
+        self.assertEqual(self.make()[0], 0)
+        self.assertEqual((self.asked('stop'), len(self.w.api.notified)), (['new', 'mid'], 1))
+        # meanwhile nothing starts there, and a stopped job still counts as live
+        self.item('w1', kind='writer', machines=['win'])        # Windows takes writers (its tier), but not now
+        self.run_filler()
+        f = sf.Filler(self.cfg, self.w)
+        self.assertEqual(self.w.api.starts, [])
+        self.assertIn('make-room keeps its host pc free', '\n'.join(self.log_lines()))
+        self.assertTrue(f.run_live({'taskId': 'new'}))
+        self.assertEqual((f.floor_mb('win'), f.floor_mb('north')), (8192, sf.FLOOR_MB))
+
+        self.assertEqual(self.back()[0], 0)
+        self.assertEqual((self.w.api.held, self.asked('continue')), ({}, ['new', 'mid']))
+        self.assertEqual(self.saved('queue/started/item-new.json')['taskId'], 'new-on')
+        self.assertEqual(self.saved('state/room.json'), {})
+        self.free = 20000
+        self.run_filler()
+        self.assertEqual((len(self.w.api.starts), sf.Filler(self.cfg, self.w).floor_mb('win')), (1, 3072))
+        self.assertEqual(self.back()[0], 0)
+        self.assertEqual(self.asked('continue'), ['new', 'mid'])
+
+    def test_give_back_starts_nothing_while_the_pc_is_in_use(self):
+        self.cfg['hosts']['pc']['inUse'] = {'file': '/x'}
+        state = ['in use', 'GameWindow']
+        self.w.pc_state = lambda path: tuple(state)
+        self.assertEqual(self.make()[0], 0)
+        code, out = self.back()
+        self.assertEqual((code, self.asked('release'), self.asked('continue')), (1, [], []))
+        self.assertIn('win still starts nothing new: its host pc is in use', out)
+        for state[0] in ('settling', 'unknown'):         # not in use: T3 opens, but the jobs wait as any writer does
+            self.run_filler()
+            self.assertEqual((self.w.api.held, self.asked('continue')), ({}, []))
+        self.assertEqual([r['title'] for r in self.saved('state/room.json')['pc']['stopped']], ['job new', 'job mid'])
+        state[0] = 'free'
+        self.run_filler()
+        self.assertEqual((self.asked('continue'), self.saved('state/room.json')), (['new', 'mid'], {}))
+
+    def test_the_distros_cache_is_waited_for_before_any_job_stops(self):
+        def drop():
+            self.free = 9000
+        self.on_sleep = drop
+        self.assertEqual(self.make()[0], 0)
+        self.assertEqual(self.asked('stop'), [])
+
+    def test_a_job_that_would_lose_work_and_an_unread_memory_stop_nothing(self):
+        for c in self.w.api.live:
+            c['keeps'] = 'it waits for an answer, which a stop would lose'
+        code, out = self.make()
+        self.assertEqual(code, 1)
+        self.assertIn('left running on wsl: job new: it waits for an answer', out)
+        self.assertEqual(self.saved('state/room.json')['pc']['stopped'], [])
+        self.w.api.memory = lambda parent, envs: {'env-win': {'error': 'unreachable'}}
+        self.w.api.room_asks.clear()
+        code, out = self.make()
+        self.assertEqual((code, self.asked('stop')), (1, []))
+        self.assertIn('pc: free memory unknown', out)
+
+    def test_nothing_running_and_bad_calls(self):
+        self.w.api.live, self.free = [], 9000
+        self.assertEqual((self.make()[0], self.back()[0], self.back()[0]), (0, 0, 0))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual((self.make('mac')[0], self.back('mac')[0]), (2, 2))
+            del self.cfg['hosts']
+            self.assertEqual((self.make()[0], self.make(floor_mb=100)[0]), (2, 0))
+
+    def test_killed_between_the_note_and_the_stop_the_job_is_neither_lost_nor_told_to_go_on(self):
+        def crash(child):
+            raise Crash()
+        self.w.api.on_stop = crash          # T3 stopped it; the filler never heard
+        self.assertRaises(Crash, self.make)
+        self.assertEqual(self.back()[0], 0)
+        self.assertEqual(self.asked('continue'), ['new'])
+        room = {'held': True, 'floorMb': 8192, 'at': '2026-01-01T00:00:00Z', 'release': ['win', 'wsl'], 'stopped': [
+            {'taskId': 'old', 'parentThreadId': 'thread-orch', 'machine': 'wsl', 'title': 'job old'}]}
+        self.write('state/room.json', json.dumps({'pc': room}))     # died before it asked: that job runs on
+        self.assertEqual(self.back()[0], 0)
+        self.assertEqual(self.asked('continue'), ['new'])
+
+    def test_a_machine_that_does_not_answer_is_named_and_each_run_goes_on_with_it(self):
+        self.w.api.rooms_down = {'env-win'}
+        code, out = self.make()
+        self.assertEqual(code, 1)
+        self.assertIn('win: NOT held', out)
+        self.w.api.rooms_down = {'env-wsl'}
+        code, out = self.back()
+        self.assertEqual(code, 1)
+        self.assertIn('wsl still starts nothing new', out)
+        self.assertEqual(self.w.api.held, {'env-wsl': sf.ROOM_BY})
+        self.w.api.rooms_down = set()
+        self.run_filler()
+        self.assertEqual((self.w.api.held, self.saved('state/room.json')), ({}, {}))
+        self.assertIn('new', self.asked('continue'))
+
+    def test_the_owners_own_drain_stays_and_a_broken_file_starts_nothing(self):
+        self.w.api.held, self.free = {'env-win': 'owner'}, 9000
+        self.assertIn('drained by owner', self.make()[1])
+        self.back()
+        self.assertEqual(self.w.api.held, {'env-win': 'owner'})
+        self.write('state/room.json', '{"pc": {"held": true}}')
+        self.item('w1', kind='writer', machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertIn('room.json is unreadable', '\n'.join(self.log_lines()))
 
 
 class ModelTiers(Base):
