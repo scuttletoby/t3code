@@ -4,12 +4,12 @@ rule in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/update-policy/tests/tick.test.py
 """
-import datetime, functools, json, os, re, shutil, sys, tempfile, unittest
+import contextlib, datetime, functools, json, os, re, shutil, sys, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fixture as fx  # noqa: E402
-from fixture import at, settings, tick, window  # noqa: E402
+from fixture import at, hold, settings, tick, window  # noqa: E402
 import alert  # noqa: E402
 from updatepolicy import exposure, logins  # noqa: E402
 
@@ -760,10 +760,138 @@ MUTATIONS = {
     'block locks are read again right before the restart': (
         'tick', "        err = m.last_look()\n", "        err = None\n",
         'TickOnHost.test_a_lock_taken_after_the_look_stops_the_restart_with_one_alert'),
+    'the hold waits for the job': (
+        'hold', "                if job[2]:\n                    continue\n", "",
+        'Hold.test_a_job_ends_first_and_only_what_the_hold_stopped_starts_again'),
+    'the hold is recorded before the stop': (
+        'hold', "                record(host, stopped + [r])         # first: a stop cut off half-way is still released\n", "",
+        'Hold.test_a_hold_that_stops_half_way_is_released'),
+    'the hold ends with a restart that did not come': (
+        'hold', "asked <= now < asked + tick.MISSED_AFTER", "asked <= now",
+        'Hold.test_when_the_runners_are_held'),
+    'a failed release is kept': (
+        'hold', "        record(host, left)\n        return 1\n", "        pass\n",
+        'Hold.test_a_release_that_fails_or_finds_a_broken_record_is_done_by_the_next_tick'),
+    'no runner starts in a shutdown': (
+        'hold', "    if shutting_down(host):", "    if False:",
+        'Hold.test_no_runner_starts_while_the_machine_goes_down'),
     'one restart-failed per window': (
         'tick', "            st['restartMissed'] = st.get('restartAt')", "            pass",
         'TickOnHost.test_systemctl_reboot_without_check_inhibitors_and_a_refusal_is_one_alert'),
 }
+
+
+class Hold(fx.HostCase):
+    """The runners' hold on a fake systemd: two runners, `a` with a job and `b` that somebody stopped before."""
+    A, B = {'unit': 'a.service'}, {'unit': 'b.service'}
+
+    def setUp(self):
+        super().setUp()
+        self.m = fx.FakeMachine(self.host, at('2026-11-24 04:15'))
+        self.start = self.m.clock
+        self.m.monotonic = lambda: (self.m.clock - self.start).total_seconds()
+        self.s = fx.make_settings(runners=[self.A, self.B])     # window 05:00-07:00, held from 04:15
+        self.pending(SINCE)
+        self.up, self.system, self.start_error = {'a.service'}, 'running', ''
+        self.host.answers['systemctl'] = self.systemctl
+        self.job(True)
+
+    def job(self, runs):
+        self.process(70, '/srv/a/Runner.Listener', cgroup='/a')
+        self.process(71, '/srv/a/Runner.Worker', cgroup='/a')
+        self.write('/sys/fs/cgroup/a/cgroup.procs', '70\n71\n' if runs else '70\n')
+        if not runs:
+            shutil.rmtree(self.root + '/proc/71')
+
+    def systemctl(self, argv):
+        verb, unit = argv[1], argv[-1]
+        if verb == 'is-system-running':
+            return (0, self.system + '\n', '')
+        if verb == 'show':
+            return (0, f'LoadState=loaded\nControlGroup={"/a" if unit in self.up else ""}\n', '')
+        if verb == 'start' and self.start_error:
+            return (1, '', self.start_error)
+        (self.up.add if verb == 'start' else self.up.discard)(unit)
+        return (0, '', '')
+
+    def run_hold(self, *events):
+        """hold.run on the fake clock; events: (when, call), in order."""
+        events = [(at(f'2026-11-24 {t}'), call) for t, call in events]
+
+        def sleep(seconds):
+            self.m.clock += datetime.timedelta(seconds=seconds)
+            while events and self.m.clock >= events[0][0]:
+                events.pop(0)[1]()
+        with mock.patch.object(hold, 'POLL', 5):
+            return hold.run(self.host, self.m, lambda: self.s, sleep)
+
+    def release(self):
+        return hold.release(self.host, self.m, lambda: self.s)
+
+    def keep(self):
+        return hold.keep(self.host, self.m, lambda: self.s)
+
+    def recorded(self):
+        return os.path.exists(self.root + hold.RECORD)
+
+    def test_when_the_runners_are_held(self):
+        booted, tried = at('2026-11-20 00:00'), {'restartWindow': '2026-11-24', 'restartBoot': 'boot-1',
+                                                'restartAt': '2026-11-24T05:00:00Z'}
+        for now, state, change, want in (
+                ('04:14', {}, {}, False), ('04:15', {}, {}, True), ('06:59', {}, {}, True), ('07:00', {}, {}, False),
+                ('05:05', tried, {}, True), ('05:10', tried, {}, False),            # it may still come; it did not
+                ('05:05', dict(tried, restartMissed=tried['restartAt']), {}, False),              # refused
+                ('05:05', {}, {'booted': at('2026-11-24 05:02')}, False), ('05:05', {}, {'pending': None}, False),
+                ('05:05', {}, {'s': dict(self.s, role='live')}, False),
+                ('05:05', {}, {'s': dict(self.s, runners=[])}, False)):
+            with self.subTest(now=now, state=state, change=list(change)):
+                facts = dict(dict(s=self.s, state=state, pending=PENDING, booted=booted, boot='boot-1'), **change)
+                self.assertEqual(hold.due(at(f'2026-11-24 {now}'), **facts), want)
+
+    def test_a_job_ends_first_and_only_what_the_hold_stopped_starts_again(self):
+        self.assertEqual(self.keep(), 0)
+        self.assertEqual(self.host.calls[-1][0], ['systemctl', 'start', '--no-block', hold.UNIT])
+        self.up, seen = {'a.service'}, []
+        self.run_hold(('04:40', lambda: seen.append(set(self.up))), ('04:40', lambda: self.job(False)),
+                      ('04:41', lambda: seen.append(set(self.up))))
+        self.assertEqual(seen, [{'a.service'}, set()])
+        self.assertEqual(self.m.clock, at('2026-11-24 07:00'))          # the window's end ends the hold
+        self.assertEqual(self.release(), 0)
+        self.assertEqual((self.up, self.recorded()), ({'a.service'}, False))
+
+    def test_a_hold_that_stops_half_way_is_released(self):
+        self.job(False)
+
+        def killed():
+            raise KeyboardInterrupt
+        for when in ('before the stop', 'later'):
+            with self.subTest(when), self.assertRaises(KeyboardInterrupt):
+                stop = mock.patch.object(hold.idle, 'runner_systemctl', side_effect=KeyboardInterrupt)
+                with stop if when == 'before the stop' else contextlib.nullcontext():
+                    with mock.patch.object(hold.idle, 'runner_group', lambda _h, r: '/a' if r == self.A else None):
+                        self.run_hold(('04:30', killed))
+            self.assertTrue(self.recorded())
+            self.assertEqual(self.release(), 0)
+            self.assertEqual((self.up, self.recorded()), ({'a.service'}, False))
+            self.m.clock = self.start
+
+    def test_a_release_that_fails_or_finds_a_broken_record_is_done_by_the_next_tick(self):
+        hold.record(self.host, [self.A])
+        self.up, self.start_error, self.m.clock = set(), 'Connection refused', at('2026-11-24 07:05')
+        self.assertEqual(self.keep(), 1)                                # a failed tick: unit-watch says so
+        self.assertTrue(self.recorded())
+        self.start_error = ''
+        self.assertEqual(self.keep(), 0)
+        self.assertEqual((self.up, self.recorded()), ({'a.service'}, False))
+        self.write(hold.RECORD, '{"runners": [')
+        self.up = set()
+        self.assertEqual(self.keep(), 0)
+        self.assertEqual((self.up, self.recorded()), ({'a.service', 'b.service'}, False))
+
+    def test_no_runner_starts_while_the_machine_goes_down(self):
+        hold.record(self.host, [self.A])
+        self.up, self.system = set(), 'stopping'
+        self.assertEqual((self.release(), self.up), (0, set()))
 
 
 class RedCheck(unittest.TestCase):

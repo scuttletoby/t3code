@@ -12,7 +12,7 @@ LIB_ENV = 'UPDATE_POLICY_TEST_LIB'
 LIB = os.environ.get(LIB_ENV) or os.path.join(KIT, 'lib')
 sys.path[:0] = [LIB, COMMON]
 
-from updatepolicy import baseline, cli, idle, settings, tick, window  # noqa: E402,F401
+from updatepolicy import baseline, cli, hold, idle, settings, tick, window  # noqa: E402,F401
 
 UTC = datetime.timezone.utc
 NO_INHIBITORS = (0, '{"type":"a(ssssuu)","data":[[]]}', '')
@@ -136,6 +136,7 @@ class HostCase(unittest.TestCase):
                 os.unlink(link)
             if target:
                 os.symlink(target, link)
+        self.write(f'/proc/{pid}/comm', f'{comm}\n')
         self.write(f'/proc/{pid}/cmdline', '\0'.join(argv) + '\0')
         self.write(f'/proc/{pid}/stat', f'{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194560 0 0 0 0\n')
         self.write(f'/proc/{pid}/status', f'Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')

@@ -25,6 +25,21 @@ class Look(fx.HostCase):
         os.chmod(path, 0)
         self.addCleanup(os.chmod, path, 0o755)
 
+    def test_a_ci_job_on_a_runner_is_busy_a_waiting_runner_is_not(self):
+        group = f'/user.slice/{MANAGER}/ci.slice/ci-runner.service'
+        self.host.users['ci'] = fx.fake_user('ci', 1000)
+        shown = {'systemctl --user': (0, f'LoadState=loaded\nControlGroup={group}\n', '')}
+        self.host.answers.update(shown)
+        runners = [{'unit': 'ci-runner.service', 'user': 'ci'}]
+        self.process(70, '/srv/ci/bin/Runner.Listener', 'run', uid=1000, cgroup=group)
+        self.write(f'/sys/fs/cgroup{group}/cgroup.procs', '70\n')
+        self.assertEqual(self.look(runners=runners), [])
+        self.process(71, '/srv/ci/bin/Runner.Worker', ppid=70, uid=1000, cgroup=group)
+        self.write(f'/sys/fs/cgroup{group}/job/cgroup.procs', '71\n')
+        self.assertEqual(self.look(runners=runners), ['runner ci-runner.service of ci: a CI job runs'])
+        self.host.answers['systemctl --user'] = (0, 'LoadState=not-found\nControlGroup=\n', '')
+        self.assertIn('cannot tell: runner ci-runner.service of ci: no such unit', self.look(runners=runners)[0])
+
     def test_an_empty_machine_is_idle(self):
         self.assertEqual(self.look(), [])
         self.cgroup(f'{MANAGER}/app.slice/app-t3code.service')      # the T3 server itself is no agent
@@ -430,6 +445,9 @@ MUTATIONS = {
     'ignored containers': (
         'idle', "if not _settings.ignored_container(settings, n)]", "]",
         'Look.test_docker_is_asked_only_while_its_daemon_runs'),
+    'a job on a runner is busy': (
+        'idle', "        if group and _part(busy, lambda: runner_job(host, group)):", "        if False:",
+        'Look.test_a_ci_job_on_a_runner_is_busy_a_waiting_runner_is_not'),
     'busy scripts: only free is idle': (
         'idle', "        if verdict != 'free':", "        if verdict == 'busy':",
         'Look.test_busy_scripts_anything_but_free_is_busy'),

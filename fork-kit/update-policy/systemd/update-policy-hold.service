@@ -1,0 +1,14 @@
+# update-policy kit: written by update-policy-install. Do not edit: run the installer again.
+[Unit]
+Description=update-policy hold: CI runners take no new jobs before a pending restart (fork-kit/update-policy)
+# started by the tick (update-policy.service), never at boot
+ConditionPathExists=/usr/local/libexec/update-policy/current/bin/update-policy
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/update-policy/current/bin/update-policy hold
+# runs however the hold ended, a kill too
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/libexec/update-policy/current/bin/update-policy release
+# longer than the longest holdMinutes and windowMinutes together: ends a hold that hangs
+RuntimeMaxSec=17h
+TimeoutStopSec=5min
+UMask=0022

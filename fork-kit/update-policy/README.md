@@ -7,6 +7,8 @@ and containers that do not come back by themselves are cut off. This kit takes r
 - **dev** and **personal** machines restart at their quiet hour when an update needs it, **only when idle**; busy,
   they look again every few minutes until the quiet window ends, then report "restart pending" through the alert
   command and try again the next night;
+- a machine that runs its own **CI runners** can hold them: while a restart is pending they take no new jobs from
+  shortly before the window, so the running jobs end and the machine gets idle ([below](#the-hold));
 - **live** machines never restart by themselves: a needed restart raises an alert (at once, then once a day at the
   quiet hour) and is done by hand in a planned window;
 - **alerts as they happen** (below): a spike of failed ssh logins, a new listening port, a full disk and a missed
@@ -28,6 +30,7 @@ later, for `zoneinfo`); nothing to install but the kit.
 | `update-policy idle`       | looks only: `idle`, or one `busy:` line per reason; exit 0 idle, 75 busy (`--json` too) |
 | `update-policy baseline`   | the daily check: prints only drift and alerts with it; exit 0 none, 1 drift             |
 | `update-policy booted`     | after a boot (`update-policy-boot.service`): says once that the kit's restart came back |
+| `update-policy hold`       | what `update-policy-hold.service` runs ([the hold](#the-hold)); `release` ends it       |
 | `update-policy status`     | the role, the window, a pending restart and what the last ticks saw                     |
 | `update-policy exposure`   | the daily exposure check (below): prints only what needs action; exit 0 none, 1 any     |
 | `update-policy test-alert` | one test alert (`test`) through the alert channel; says which one took it; exit 0 sent  |
@@ -71,6 +74,27 @@ which is the journal under the units (`journalctl -u update-policy`).
 
 After a boot, `update-policy booted` writes `back up: booted ..., N min after the restart asked at ...` to the
 journal when the last restart was the kit's, and alerts `back-up` when `alertOnBoot` is on.
+
+## The hold
+
+A CI runner with a queue starts its next job a second or two after the last one, so a look every `retryMinutes`
+never finds the machine idle, night after night. With `runners` in the machine file, the tick starts
+`update-policy-hold.service` `holdMinutes` before the window while a restart is pending (roles `dev` and `personal`):
+
+- it stops each runner's unit in the moment between two jobs (no `Runner.Worker` process in the unit). GitHub's
+  runner cannot be told to finish its job and then stop, and a plain `systemctl stop` cancels the job. A running job
+  is never cut off: a runner whose job lasts longer than the window stays up, and the machine stays busy;
+- the jobs in the queue go to other runners or wait;
+- the normal idle look then restarts the machine, and the runners' units start with the boot (they must be enabled);
+- with no restart by the end of the window, or a restart that was refused or did not come, it starts them again. It
+  starts only what it stopped itself.
+
+What is left: a job that GitHub hands over in the fraction of a second between the check and the stop is cancelled.
+Taking the runner's labels off on GitHub would close that gap, but needs an admin token on the machine, and a restart
+while GitHub cannot be reached would leave the runner without its labels; a stopped unit is up again after any boot.
+`holdMinutes` should be at least as long as the runners' longest job.
+
+Agents, `heavy` jobs and containers that are not a runner's are not held: they still count as busy.
 
 ## Idle
 
@@ -120,6 +144,8 @@ container names, a script's answer) is escaped to one line, so it cannot forge a
   `delay` locks (`unattended-upgrade-shutdown` holds one all day) do not count, and neither do logged-in sessions
   (a desktop left logged in, an open ssh session).
 
+- **A CI job:** a `Runner.Worker` process in the unit of one of `runners`. A unit that does not exist counts as
+  busy ("cannot tell"), so a wrong name is seen.
 - **Package manager at work:** `apt`, `apt-get`, `aptitude`, `dpkg` or `unattended-upgrade` running.
 - **Busy scripts:** each of `busyScripts` is a [free/v1 script](../common/FREE.md) (absolute path, root's, no
   arguments, 3 seconds); any answer but "free" is busy. `fork-kit/common/free/busy-while-running` is one to copy;
@@ -149,6 +175,11 @@ restart is pending; `baseline` reports it).
     "ignoreContainers": ["dev-db"],
     "heavySlice": "heavy.slice",
     "busyScripts": ["/usr/local/lib/busy/game-running"],
+    "runners": [
+      { "unit": "ci-runner.service", "user": "agent" },
+      { "unit": "ci-runner@2.service" }
+    ],
+    "holdMinutes": 45,
     "baseline": {
       "ports": ["tcp/22@100.64.0.0/10", "udp/41641", "tcp/3773@100.64.0.0/10"],
       "ignoreLoopback": true,
@@ -177,6 +208,8 @@ restart is pending; `baseline` reports it).
 | `ignoreContainers`        | `[]`            | container names (`*`, `?`) that never count                                           |
 | `heavySlice`              | `"heavy.slice"` | the heavy kit's slice name                                                            |
 | `busyScripts`             | `[]`            | free/v1 scripts (absolute paths); any answer but free is busy                         |
+| `runners`                 | `[]`            | this machine's GitHub runners: `unit`, and `user` for a unit of that user's systemd   |
+| `holdMinutes`             | 45              | how long before the window [the hold](#the-hold) starts (0 to 240)                    |
 | `baseline.ports`          | `null`          | the listening ports allowed (below); `null`: no port check                            |
 | `baseline.ignoreLoopback` | `true`          | listeners on 127.0.0.0/8 and ::1 are never drift                                      |
 | `baseline.diskPercent`    | 90              | a disk of `diskPaths` fuller than this is drift                                       |
@@ -434,7 +467,8 @@ update-policy status && update-policy idle; update-policy test-alert; update-pol
 
 1. it writes the system units `update-policy.service` and `.timer` (every 5 minutes),
    `update-policy-baseline.service` and `.timer` (daily), `update-policy-exposure.service` and `.timer` (daily),
-   `update-policy-boot.service` (once after each boot) and `update-policy-logins.service` (all the time)
+   `update-policy-boot.service` (once after each boot), `update-policy-logins.service` (all the time) and
+   `update-policy-hold.service` (started by the tick only)
    to `/etc/systemd/system/`, runs `systemctl daemon-reload`, enables and starts the three timers, enables the boot
    unit and the follower and restarts the follower, so it runs the release just installed. If that fails, it stops
    there: unattended-upgrades' own restarts still apply;
@@ -490,6 +524,12 @@ the one before back when that fails):
 - **Stops half-way, tick:** killed before it writes the state: nothing happened, the next tick looks again. Killed
   after it (or systemctl said yes and no restart came): no second restart in that window, and 10 minutes later the
   same boot id is one `restart-failed` alert; the next window tries again.
+- **Stops half-way, hold:** however the hold service ends (killed too), systemd runs `update-policy release` after it;
+  a release that fails fails the tick, and every tick tries it again. Killed while a restart is still due, the next
+  tick starts it again. The record of what it stopped is written before each stop and lives in `/run`: a machine that
+  was off or restarted has none, and its runners are up (they are stopped, never disabled). A record that cannot be
+  read starts every runner of the machine file. During a shutdown nothing is started. With the timer turned off the
+  hold still ends with the window. Uninstall and `--no-timer` end it.
 - **Old, broken or missing state:** read as empty and said in the journal; the worst it costs is one more look or
   one more alert, and a pending restart dated from the file's time once. A restart already made in this window is
   still known from the boot time.

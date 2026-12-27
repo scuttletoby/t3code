@@ -14,6 +14,7 @@ RESTARTS = ('dev', 'personal')          # roles that may restart themselves; liv
 HHMM_RE = re.compile(r'^([01][0-9]|2[0-3]):([0-5][0-9])\Z')
 USER_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}\Z')
 SLICE_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,200}\.slice\Z')
+UNIT_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.:@\\-]{0,200}\.service\Z')
 PORT_RE = re.compile(r'^(tcp|udp)/([0-9]{1,5})(?:-([0-9]{1,5}))?(?:@(.+))?\Z')
 # values that look like credentials (one list, the shared alert channel's): a secret in the alert command's argv is
 # readable by every user in /proc while it runs: keep it in a root-only file the command reads (README, Machine file).
@@ -79,6 +80,19 @@ def _paths(value):
 
 def _slice(value):
     return None if SLICE_RE.match(value) else 'must be a slice name (it ends in .slice)'
+
+
+def runners_problem(value):
+    if not isinstance(value, list):
+        return 'must be a list'
+    for e in value:
+        if not isinstance(e, dict) or 'unit' not in e or not set(e) <= {'unit', 'user'}:
+            return 'each entry is {"unit": "NAME.service"}, with "user": "NAME" for a unit of that user\'s systemd'
+        if not isinstance(e['unit'], str) or not UNIT_RE.match(e['unit']):
+            return f'{e["unit"]!r} is not a service unit name (it ends in .service)'
+        if 'user' in e and (not isinstance(e['user'], str) or not USER_RE.match(e['user'])):
+            return f'{e["user"]!r} is not a user name'
+    return None
 
 
 def parse_port(text):
@@ -183,6 +197,8 @@ SPEC = {
     'ignoreContainers': (list, [], _patterns),
     'heavySlice': (str, 'heavy.slice', _slice),
     'busyScripts': (list, [], _paths),
+    'runners': (list, [], runners_problem),
+    'holdMinutes': (int, 45, _between(0, 240)),
     'baseline': (dict, {}, None),
     'exposure': (dict, {}, None),
     'logins': (dict, {}, None),

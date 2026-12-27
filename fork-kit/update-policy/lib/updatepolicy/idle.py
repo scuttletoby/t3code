@@ -14,6 +14,7 @@ look(host, settings) returns the reasons it is busy (an empty list: idle). Busy 
   (each running container has a conmon), incus, LXD, classic LXC, libvirt (qemu:///system), less ignoreContainers;
 - a block inhibitor lock on shutdown or sleep (`systemd-inhibit --what=shutdown --mode=block CMD`); logged-in
   sessions do not count;
+- a job on one of the machine file's CI runners (`runners`: a Runner.Worker process in the runner's unit);
 - a package manager at work (apt, apt-get, aptitude, dpkg, unattended-upgrade);
 - a busy script of the machine file (free/v1, fork-kit/common/FREE.md) that does not answer "free".
 
@@ -41,6 +42,7 @@ ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
 DOCKER_LIMIT = 4 << 20
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 GONE = (errno.ENOENT, errno.ESRCH)
+RUNNER_JOB = 'Runner.Worker'         # GitHub's runner starts one for each job, and it ends with the job
 
 
 class Host:
@@ -511,6 +513,63 @@ def containers(host, settings, procs):
     return out
 
 
+# -- CI runners ------------------------------------------------------------------------------------------------------
+
+def runner_name(r):
+    return r['unit'] + (f' of {r["user"]}' if r.get('user') else '')
+
+
+def runner_systemctl(host, r, *args):
+    """systemctl's stdout for the runner's unit, asked as its user for a user unit. Raises CannotTell."""
+    argv, user, env = ['systemctl'], None, None
+    if r.get('user'):
+        user = host.user(r['user'])
+        if user is None:
+            raise CannotTell(f'runners names {r["user"]}, who is not a user here')
+        argv, env = ['systemctl', '--user'], dict(ENV, XDG_RUNTIME_DIR=f'{host.RUN_USER}/{user.pw_uid}')
+    code, out, err = host.run([*argv, *args, r['unit']], timeout=60, user=user, env=env)
+    if code != 0:
+        raise CannotTell(f'runner {runner_name(r)}: systemctl {args[0]}: {err.strip() or f"exit {code}"}')
+    return out
+
+
+def runner_group(host, r):
+    """The runner's cgroup path; None while its unit is stopped."""
+    out = runner_systemctl(host, r, 'show', '--property=LoadState,ControlGroup')
+    facts = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+    group = facts.get('ControlGroup', '')
+    if facts.get('LoadState') != 'loaded' or '..' in group.split('/'):
+        raise CannotTell(f'runner {runner_name(r)}: no such unit (LoadState {facts.get("LoadState")})')
+    return group or None
+
+
+def is_runner_job(host, pid):
+    try:
+        return _read_proc(host, pid, 'comm').decode('utf-8', 'replace').strip() == RUNNER_JOB
+    except OSError as e:
+        if e.errno in GONE:
+            return False
+        raise CannotTell(f'process {pid} cannot be read ({e.strerror})') from None
+
+
+def runner_job(host, group):
+    """The pid of the job's Runner.Worker in the runner's cgroup or below it; None: no job."""
+    def cannot(e):
+        if e.errno not in GONE + (errno.ENODEV,):       # a cgroup that went away meanwhile
+            raise CannotTell(f'{group} cannot be read ({e.strerror})') from None
+    for folder, _dirs, _files in os.walk(host.p(host.CGROUP + group), onerror=cannot):
+        try:
+            with open(os.path.join(folder, 'cgroup.procs'), encoding='ascii') as f:
+                pids = f.read().split()
+        except OSError as e:
+            cannot(e)
+            continue
+        for pid in pids:
+            if is_runner_job(host, pid):
+                return int(pid)
+    return None
+
+
 # -- all of it --------------------------------------------------------------------------------------------------------
 
 def _part(busy, fn):
@@ -556,6 +615,10 @@ def look(host, settings):
             running = [n for n in names if not _settings.ignored_container(settings, n)]
             if running:
                 busy.append(f'{label}: {len(running)} running ({one_line(", ".join(sorted(running)[:5]), 200)})')
+    for r in settings['runners']:
+        group = _part(busy, lambda: runner_group(host, r))
+        if group and _part(busy, lambda: runner_job(host, group)):
+            busy.append(f'runner {runner_name(r)}: a CI job runs')
     locks = _part(busy, lambda: inhibitors(host))
     if locks:
         busy.append('inhibitor lock: ' + '; '.join(f'{one_line(who, 60)} (uid {uid}): {one_line(why, 120)}'

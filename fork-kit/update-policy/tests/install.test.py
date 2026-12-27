@@ -19,7 +19,8 @@ UNIT_DIR = '/etc/systemd/system'
 UNITS = tuple(f'{UNIT_DIR}/{n}' for n in ('update-policy.service', 'update-policy.timer',
                                           'update-policy-baseline.service', 'update-policy-baseline.timer',
                                           'update-policy-boot.service', 'update-policy-exposure.service',
-                                          'update-policy-exposure.timer', 'update-policy-logins.service'))
+                                          'update-policy-exposure.timer', 'update-policy-logins.service',
+                                          'update-policy-hold.service'))
 APT = '/etc/apt/apt.conf.d/zz-update-policy'
 NEEDRESTART = '/etc/needrestart/conf.d/zz-update-policy.conf'
 FILES = UNITS + (NEEDRESTART, APT)
@@ -146,6 +147,7 @@ class Install(fx.FakeHost):
         self.assertEqual(self.calls, [(('disable', '--now', 'update-policy.timer', 'update-policy-baseline.timer',
                                         'update-policy-exposure.timer', 'update-policy-boot.service',
                                         'update-policy-logins.service'), False),
+                                      (('stop', 'update-policy-hold.service'), False),   # after the timer
                                       (('daemon-reload',), False)])
         self.assertEqual(self.there(), [False] * len(FILES))
         self.assertIn('unattended-upgrades\' own Automatic-Reboot setting applies', out)
@@ -154,7 +156,7 @@ class Install(fx.FakeHost):
         self.assertEqual(self.install('--timer')[0], 0)
         self.calls.clear()
         self.assertEqual(self.run_main('uninstall')[0], 0)
-        self.assertEqual([c[0][0] for c in self.calls], ['stop', 'disable', 'daemon-reload'])
+        self.assertEqual([c[0][0] for c in self.calls], ['stop', 'stop', 'disable', 'stop', 'daemon-reload'])
         self.assertEqual(self.there(), [False] * len(FILES))
 
     def test_the_login_follower_runs_each_new_release_and_stops_before_uninstall_looks_for_code_in_use(self):
@@ -168,7 +170,8 @@ class Install(fx.FakeHost):
             code, _, err = self.run_main('uninstall')
         self.assertEqual(code, 1)
         self.assertIn('code of this kit is in use', err)
-        self.assertEqual(seen, [[('stop', 'update-policy-logins.service')]])     # stopped before the look
+        self.assertEqual(seen, [[('stop', 'update-policy-logins.service'),
+                                 ('stop', 'update-policy-hold.service')]])       # stopped before the look
         self.assertEqual(self.calls[-1][0], ('start', 'update-policy-logins.service'))  # refused: on again
         self.assertEqual(self.there(), [True] * len(FILES))
 
@@ -278,7 +281,7 @@ MUTATIONS = {
         'installer', "            if not plan['force']:", "            if False:",
         'test_apt_still_restarting_by_itself_fails_the_install_unless_forced'),
     'the follower stops before the in-use check': (
-        'installer', "            err = self.systemctl('stop', LOGINS)", "            err = None",
+        'installer', "        for unit in (LOGINS, HOLD):", "        for unit in ():",
         'test_the_login_follower_runs_each_new_release_and_stops_before_uninstall_looks_for_code_in_use'),
     'a refused uninstall starts the follower again': (
         'installer', "                self.systemctl('start', LOGINS)", "                pass",
