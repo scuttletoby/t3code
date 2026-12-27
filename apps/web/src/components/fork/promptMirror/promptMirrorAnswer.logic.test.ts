@@ -1,7 +1,9 @@
 // The owner answers a task's secret or link card in the parent thread: which cards
 // can be answered here, on which machine and thread, and which of the task's items is the card?
 import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { MirrorEntry } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import { answerCardItem, answerHere } from "./promptMirrorAnswer.logic";

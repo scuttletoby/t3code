@@ -6,7 +6,7 @@ import {
   HANDOFF_THREADS_MAX,
   type HandoffMode,
   type HandoffSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 export const HANDOFF_MODE_OPTIONS: ReadonlyArray<{
   readonly value: HandoffMode;

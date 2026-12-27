@@ -3,7 +3,8 @@
  * next message was only about to start (recovery at startup, and the same step at a clean stop).
  * Nothing but a send or Resume starts that one again. Once the server is ready this resumes it.
  */
-import { CommandId, type OrchestrationV2Run, type ThreadId } from "@t3tools/contracts";
+import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";

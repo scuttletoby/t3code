@@ -3,16 +3,14 @@
  * starts through the MCP server's own `delegate_task` (installed by fork/mcpT3ToolRule.ts), so every delegate check
  * applies. Until installed, an after-CI start is held, never lost.
  */
+import { type EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  effectiveReviewRules,
-  OrchestratorMcpDelegateTaskInput,
-  type EnvironmentId,
   linkOriginIsFenced,
   type OrchestrationV2ThreadShell,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import type { WaitRecord } from "@t3tools/contracts/waitFor";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";

@@ -4,7 +4,8 @@
  * its report with it: T3 writes the first line from the child's stored record and the model it runs on, checks the
  * pull request's head, and posts (lensReport.ts, lensStartServer.ts).
  */
-import { OrchestratorMcpFailure, PositiveInt } from "@t3tools/contracts";
+import { PositiveInt } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

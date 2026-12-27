@@ -5,13 +5,13 @@
  * keep both. Docs: docs/fork/settings/server.accountThreadRules.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { type ContextMenuItem } from "@t3tools/contracts/ipc";
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import {
   ACCOUNT_THREAD_RULES_MAX,
   type AccountThreadRule,
-  type ContextMenuItem,
-  isListedThreadLineage,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import {
   accountThreadRulePatch,

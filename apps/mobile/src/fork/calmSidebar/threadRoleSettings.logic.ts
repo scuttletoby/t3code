@@ -15,7 +15,8 @@ import {
   roleTitle,
   setRolePatch,
 } from "@t3tools/client-runtime/state/thread-roles";
-import { type ServerSettingsPatch, ThreadId, type ThreadRoles } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ServerSettingsPatch, type ThreadRoles } from "@t3tools/contracts/settings";
 
 const PICK_PREFIX = "fork-role-pick:";
 const REMOVE = "fork-role-remove";

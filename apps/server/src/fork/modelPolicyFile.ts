@@ -7,7 +7,7 @@ import {
   type ModelPolicy,
   MODEL_POLICY_FAIL_CLOSED,
   ModelPolicyFromSettingsFile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

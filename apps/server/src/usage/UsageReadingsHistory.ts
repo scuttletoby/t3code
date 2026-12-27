@@ -1,13 +1,10 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The account hash must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
-import {
-  IsoDateTime,
-  ProviderInstanceId,
-  ServerProviderUsageWindow,
-  TrimmedNonEmptyString,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { IsoDateTime, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { providerAccountIdentity } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";

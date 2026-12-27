@@ -1,10 +1,7 @@
 // Fork: file links that name the environment holding the file.
-import {
-  AssetWorkspaceAssetNotFoundError,
-  ENVIRONMENT_FILE_LINK_THREAD_ID,
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { AssetWorkspaceAssetNotFoundError } from "@t3tools/contracts/assets";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ENVIRONMENT_FILE_LINK_THREAD_ID } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";

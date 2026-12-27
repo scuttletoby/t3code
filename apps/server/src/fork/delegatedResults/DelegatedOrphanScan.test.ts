@@ -4,13 +4,8 @@
  * not answer (fully); busy, stopped or gone parents; threads made after start; a held start.
  */
 import { describe, expect, it } from "@effect/vitest";
-import {
-  type CommandId,
-  EnvironmentId,
-  MessageId,
-  type OrchestrationV2ThreadShell,
-  ThreadId,
-} from "@t3tools/contracts";
+import { type CommandId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

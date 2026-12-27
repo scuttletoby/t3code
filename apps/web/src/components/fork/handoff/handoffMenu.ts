@@ -5,14 +5,14 @@
  * the menu's hook may mock away.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
+import { type ContextMenuItem } from "@t3tools/contracts/ipc";
 import {
   HANDOFF_MIN_TOKENS,
-  type ContextMenuItem,
   type HandoffRouteAnswer,
   type HandoffRouteBlocker,
   type HandoffRouteState,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import type { MessageResolver } from "../../../i18n/messages";
 import type { ThreadActionMenuId } from "../../threadActionMenu.logic";

@@ -1,4 +1,4 @@
-import { DESKTOP_SETTING_CLASSES } from "@t3tools/contracts";
+import { DESKTOP_SETTING_CLASSES } from "@t3tools/contracts/rpc";
 import { describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_DESKTOP_SETTINGS } from "./DesktopAppSettings.ts";

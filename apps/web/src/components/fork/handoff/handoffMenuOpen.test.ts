@@ -2,16 +2,15 @@
  * Fork (HO5): the thread menu hook's state read before it opens (useThreadActionMenu.openMenu).
  * Off (the default) opens at once, with no read; on, it waits for the read, at most its limit.
  */
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ContextMenuItem } from "@t3tools/contracts/ipc";
 import {
-  AuthOrchestrationOperateScope,
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ThreadId,
-  type ContextMenuItem,
   type HandoffRouteState,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 

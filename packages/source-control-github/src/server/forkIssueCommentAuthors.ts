@@ -3,11 +3,8 @@
  * check), from the REST comment list: asking GraphQL would add an enum to upstream's generated
  * schema. Only an issue with a decision reads it; a failed read gives its decisions null.
  */
-import {
-  DEFAULT_OWNER_QUESTION_RULE,
-  isOwnerDecision,
-  type IssueComment,
-} from "@t3tools/contracts";
+import { type IssueComment } from "@t3tools/contracts/issue";
+import { DEFAULT_OWNER_QUESTION_RULE, isOwnerDecision } from "@t3tools/contracts/settings";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

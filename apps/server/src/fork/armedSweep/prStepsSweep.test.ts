@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { AuthOrchestrationReadScope, ThreadId } from "@t3tools/contracts";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

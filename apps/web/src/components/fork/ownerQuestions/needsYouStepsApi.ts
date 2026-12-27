@@ -2,7 +2,8 @@
  * Fork: a machine's needs-you steps and their Done, over that machine's `fork.ownerRead` /
  * `fork.ownerAct` (fork issue 2269), so a step is marked done on the machine that keeps it.
  */
-import type { EnvironmentId, NeedsYouStepDoneAnswer, NeedsYouSteps } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { NeedsYouStepDoneAnswer, NeedsYouSteps } from "@t3tools/contracts/settings";
 
 import { actOwnerView, readOwnerView } from "../ownerViews/ownerViewsApi";
 

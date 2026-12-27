@@ -5,14 +5,10 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import {
-  CALM_HOST_PRESSURE,
-  ENVIRONMENT_FILE_LINK_AGENT_HINT,
-  EnvironmentId,
-  ProviderInstanceId,
-  ServerSettings,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { CALM_HOST_PRESSURE } from "@t3tools/contracts/resourceTelemetry";
+import { ENVIRONMENT_FILE_LINK_AGENT_HINT, ServerSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";

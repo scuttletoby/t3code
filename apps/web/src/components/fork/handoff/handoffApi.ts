@@ -4,13 +4,13 @@
  * Auth as the app's other HTTP calls (environments/primary/httpLayer.ts): the session cookie when
  * the page is served by that server, else the desktop's bearer token.
  */
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   HANDOFF_NOW_PATH,
   HANDOFF_STATE_PATH,
   type HandoffRouteAnswer,
   type HandoffRouteState,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { readDesktopPrimaryBearerToken } from "../../../environments/primary/desktopAuth";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../../environments/primary/target";

@@ -3,20 +3,22 @@ import {
   MessageId,
   NodeId,
   ProjectId,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2Subagent,
-  type TurnTokenUsage,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import * as DateTime from "effect/DateTime";
 
 export const NOW_MS = Date.parse("2026-11-20T12:00:00.000Z");

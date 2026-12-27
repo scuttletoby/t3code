@@ -4,7 +4,7 @@
  * (no clock limit; a long wait is logged), then is loaded again and checked as before. The slot
  * filler's start is no turn of that thread: it never waits here, and wakes an idle parent itself.
  */
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 

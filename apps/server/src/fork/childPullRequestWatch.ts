@@ -4,12 +4,12 @@
  * it on its list. Off unless `childPullRequestWatch`. Docs: docs/fork/README.md. With the setting
  * on or off, each watched link's judged head goes into the head ledger (issue 860 S2).
  */
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
-  ThreadId,
-  ThreadPullRequestLink,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

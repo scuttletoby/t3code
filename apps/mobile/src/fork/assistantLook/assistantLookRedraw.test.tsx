@@ -2,7 +2,7 @@
 // feed has already drawn (the look is part of the list's extraData), not only the rows drawn later;
 // a visual in the assistant's column is drawn and sized at the column's width.
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
-import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
 import { act, createElement, Fragment, useEffect, useMemo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";

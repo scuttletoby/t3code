@@ -3,7 +3,7 @@
  * and posts only while the pull request is at that head and the gate reads the comment as one valid read. Pure: the
  * server (lensStartServer.ts) reads GitHub and the stored children, and posts.
  */
-import type { EffectiveReviewRules } from "@t3tools/contracts";
+import type { EffectiveReviewRules } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 import { readFindings } from "./findings.ts";

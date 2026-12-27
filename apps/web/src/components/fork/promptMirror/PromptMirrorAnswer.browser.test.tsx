@@ -2,7 +2,8 @@
 // bound to the task's machine, only when this app is connected to it? Does saving stay in the card
 // (never submitting the composer around it), and is the machine named as this app names it?
 // The server read, the task's thread, the machine names and upstream's two cards are stubbed.
-import type { MirrorEntry, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { MirrorEntry, PromptMirror } from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";

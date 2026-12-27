@@ -1,6 +1,7 @@
 // Fork (usage limits display settings, fork issue 2748): pure logic tests for Settings > Fork
 // `hiddenUsageWindows` and `usagePlanLabels` helpers.
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

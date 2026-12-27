@@ -2,11 +2,11 @@
 // (`/t3-environment/<environmentId>/<path>`). It reads the file through that environment's
 // own connection and file-read scope (the same `assets.createUrl` as the link's download), never
 // through the thread's environment, and asks nothing while this device cannot read files there.
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   isAbsoluteEnvironmentFilePath,
   parseEnvironmentFileLinkPath,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { lazy, Suspense } from "react";
 

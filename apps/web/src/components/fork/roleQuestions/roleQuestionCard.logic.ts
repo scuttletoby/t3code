@@ -2,7 +2,7 @@
  * Fork (issue 808): the answer card's form, pure: the options picked and the text typed per
  * question, the answers that go to the server, and what the card says after a press.
  */
-import type { RoleQuestionActionAnswer, RoleQuestionCard } from "@t3tools/contracts";
+import type { RoleQuestionActionAnswer, RoleQuestionCard } from "@t3tools/contracts/rpc";
 
 type Question = RoleQuestionCard["questions"][number];
 

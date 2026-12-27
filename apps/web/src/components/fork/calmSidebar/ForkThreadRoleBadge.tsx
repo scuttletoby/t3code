@@ -7,7 +7,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { threadRole } from "@t3tools/client-runtime/state/thread-roles";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useAtomValue } from "@effect/atom-react";
 
 import { useThreadShell } from "../../../state/entities";

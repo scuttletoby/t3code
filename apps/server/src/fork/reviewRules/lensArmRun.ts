@@ -6,9 +6,9 @@
  */
 import {
   isDelegatedAppThread,
-  type EffectiveReviewRules,
   type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { type EffectiveReviewRules } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";

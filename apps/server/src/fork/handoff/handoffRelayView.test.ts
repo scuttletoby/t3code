@@ -3,7 +3,7 @@
  * Each case is a state the relay would not show as "finished"; unsure counts as not finished.
  */
 import { describe, expect, it } from "@effect/vitest";
-import { RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";

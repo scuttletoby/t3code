@@ -10,7 +10,9 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthSettingsWriteScope, type ScopedThreadRef, type ThreadId } from "@t3tools/contracts";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import { mSource } from "gt-react";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";

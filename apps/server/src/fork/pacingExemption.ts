@@ -2,7 +2,8 @@
  * Fork: the starts the usage pacing gate lets through while ahead of pace (`usagePacingExempt`). Only
  * signals server code sets (lens_start's tie, the slot filler's issue), never brief text; an agent's
  * own call has none. Memory only. See docs/fork/settings/server.usagePacingExempt.md.
- */ import type { ProjectId, ServerSettings } from "@t3tools/contracts";
+ */ import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

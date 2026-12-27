@@ -19,7 +19,7 @@ import {
   ownerQuestionTargets,
   readInFull,
   waitingOnYou,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
 import type { ReactNode } from "react";

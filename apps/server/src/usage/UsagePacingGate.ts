@@ -3,13 +3,10 @@
  * verdict of its account. Unknown is never a stop: an unreadable account would block all work.
  * Nothing is stored: a held task is refused and the caller asks again, so a restart loses nothing.
  */
-import type {
-  ProviderInstanceId,
-  ProviderOptionDescriptor,
-  ProviderOptionSelection,
-  ServerProvider,
-  ServerSettings,
-} from "@t3tools/contracts";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import { providerAccountIdentity } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

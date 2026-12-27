@@ -2,7 +2,8 @@
  * Fork (issue 2269): the `owner_device` tool. Which connected T3 app the person uses now, from
  * upstream's activity reports (BackgroundPolicy) and session labels (SessionStore). Read per call.
  */
-import type { AuthClientSession, ClientActivityLease, ClientKind } from "@t3tools/contracts";
+import type { AuthClientSession } from "@t3tools/contracts/auth";
+import type { ClientActivityLease, ClientKind } from "@t3tools/contracts/background";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

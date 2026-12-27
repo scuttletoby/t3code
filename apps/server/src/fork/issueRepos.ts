@@ -10,12 +10,9 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import {
-  FORK_ISSUES_CONFIG_PATH,
-  ForkIssuesConfig,
-  IssueOperationError,
-  type ProjectId,
-} from "@t3tools/contracts";
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { IssueOperationError } from "@t3tools/contracts/issue";
+import { FORK_ISSUES_CONFIG_PATH, ForkIssuesConfig } from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

@@ -1,6 +1,6 @@
 // Fork (lineage pins, issue 2098): which threads an orchestrator's Lineage pins on top.
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import { lineagePins, pinnedUnder, type PinnableThread } from "./lineagePins.logic";

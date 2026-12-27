@@ -1,4 +1,5 @@
-import { type ProviderInstanceId, ServerSettings } from "@t3tools/contracts";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

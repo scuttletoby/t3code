@@ -10,12 +10,12 @@ import type {
   UserPromptExpansionHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentInput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   type ModelPolicyRow,
   modelPolicyRowsText,
   modelPolicyStance,
-  ProviderDriverKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";

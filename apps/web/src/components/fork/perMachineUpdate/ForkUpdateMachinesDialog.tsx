@@ -6,7 +6,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this dialog extension is the fork's own and its new text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { Atom } from "effect/reactivity";
 import { ChevronRightIcon } from "lucide-react";
 import { msg, part, plural, T, useGT, useMessages } from "gt-react";

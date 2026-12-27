@@ -5,14 +5,10 @@
  * the thread's state and plan come from one snapshot, for the thread's own account.
  */
 import { assert, describe, it } from "@effect/vitest";
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
-  ThreadId,
-  TurnId,
-} from "@t3tools/contracts";
+import { ThreadId, TurnId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 
 import { type AccountState, accountStateOf } from "../usage/accountOrder.ts";

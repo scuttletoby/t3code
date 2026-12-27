@@ -10,7 +10,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
-import { type OrchestrationV2DomainEvent, type ThreadId, TurnItemId } from "@t3tools/contracts";
+import { type ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import { ServerConfig } from "../config.ts";

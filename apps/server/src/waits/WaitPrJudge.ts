@@ -3,7 +3,8 @@
  * and caches of link_pull_request and watch_pull_request) and judges with `judgePrChecks`. The
  * settle rule's "seen" head is kept in memory only: after a restart it takes two fresh reads.
  */
-import type { OrchestrationProjectShell, PullRequestRef } from "@t3tools/contracts";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
 import { WaitPrSpec } from "@t3tools/contracts/waitFor";
 import { type Judgement, judgePrChecks, type PrSeen } from "@t3tools/shared/waitFor";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";

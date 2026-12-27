@@ -3,7 +3,7 @@
  * project `hostTools.projects` names (none by default), so no other agent pays for them. A call with no thread (a
  * linked machine's, at the computer) is not asked here: the computer checks it (hostReadTools.ts).
  */
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

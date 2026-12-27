@@ -13,18 +13,19 @@ import {
   type PreToolUseHookInput,
   type Settings as ClaudeSettings,
 } from "@anthropic-ai/claude-agent-sdk";
+import { ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2AppThread,
+  isDelegatedAppThread,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   DEFAULT_SERVER_SETTINGS,
   MCP_BUILTIN_TOOLS_NONE,
   MCP_CARRIED_PROFILES_REFUSE,
   MCP_PROFILE_ALL,
   MCP_PROFILE_ASSISTANT,
-  type OrchestrationV2AppThread,
-  ProjectId,
   type ServerSettings,
-  type ThreadId,
-  isDelegatedAppThread,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { isDelegatedTaskThread } from "@t3tools/provider-core/server/IdAllocator";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

@@ -4,7 +4,7 @@
  * the credential names, never from tool input: a thread taken from input would let a call reach any
  * thread.
  */
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import { loadCaller } from "../../threadAccess.ts";

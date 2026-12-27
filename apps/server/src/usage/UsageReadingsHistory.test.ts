@@ -4,11 +4,12 @@ import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderAuth,
+} from "@t3tools/contracts/providerInstance";
+import {
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider, type ServerProviderAuth } from "@t3tools/contracts/server";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

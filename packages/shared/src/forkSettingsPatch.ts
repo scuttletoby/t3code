@@ -2,6 +2,7 @@
  * Fork: applies the fork part of a settings patch by the rules in contracts' forkSettings.ts
  * (`FORK_PATCH_RULES`), so serverSettings.ts needs one split and one spread for every fork setting.
  */
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   FORK_PATCH_RULES,
   FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT,
@@ -11,7 +12,6 @@ import {
   type ForkPatchRule,
   type PlaytestSettings,
   type ForkServerSettingKey,
-  type ProjectId,
   type ProjectScopedServerSettingKey,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -23,7 +23,7 @@ import {
   isPlaytestProgramFullyQualified,
   placementFactsCommandSaveRefusal,
   removedProviderInstanceSaveProblem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 

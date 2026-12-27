@@ -3,17 +3,18 @@
  * `removedBuiltInProviderInstances`) also clears stale top-level settings references to that
  * instance id, while keeping any explicit replacement the caller's patch already provides.
  */
+import { isManagedSettingPath, type ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  DEFAULT_SERVER_SETTINGS,
-  isManagedSettingPath,
-  type ManagedPolicySummary,
-  type ModelSelection,
   type ProviderInstanceId,
   type ProviderInstanceMutation,
+} from "@t3tools/contracts/providerInstance";
+import {
+  DEFAULT_SERVER_SETTINGS,
   type ServerSettings,
   type ServerSettingsError,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 
 type PrunableProviderSettings = Pick<

@@ -10,7 +10,7 @@ import {
   MCP_T3_TOOL_GROUPS,
   type McpT3ToolGroup,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { useState } from "react";
 
 import { useProjects } from "../../../state/entities";

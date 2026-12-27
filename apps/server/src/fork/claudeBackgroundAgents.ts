@@ -4,7 +4,7 @@
  * keeps upstream's foreground-only rule, enforced by a PreToolUse refusal: its woken run never
  * reports to its parent (issue 1050).
  */ import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
-import { isDelegatedAppThread } from "@t3tools/contracts";
+import { isDelegatedAppThread } from "@t3tools/contracts/orchestrationV2";
 
 import { CLAUDE_AGENT_TOOLS } from "./claudeAgentModelPolicy.ts";
 

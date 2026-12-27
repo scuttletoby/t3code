@@ -4,7 +4,8 @@
  * start catches the deletes the server missed while it was down. An archived thread keeps its
  * questions: it can come back, and its card shows them again.
  */
-import type { OrchestrationV2DomainEvent, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

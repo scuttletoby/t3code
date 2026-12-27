@@ -10,10 +10,16 @@ import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
   type EnvironmentId,
+  type RuntimeRequestId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type OrchestrationV2LinkedSender,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   type ProviderApprovalDecision,
   type ProviderApprovalFullAccessOverride,
   type ProviderApprovalOption,
@@ -21,9 +27,7 @@ import {
   type ProviderRequestKind,
   type ProviderUserInputAnswers,
   type RuntimeMode,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { openTaskRuns, type TaskRef } from "./localTaskPrompts.ts";

@@ -9,17 +9,12 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  CommandId,
-  DEFAULT_PLACEMENT_SETTINGS,
-  DEFAULT_SERVER_SETTINGS,
-  type OrchestratorMcpTarget,
-  ProjectId,
-  ProviderInstanceId,
-  type OrchestrationV2ThreadProjection,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import { type OrchestratorMcpTarget } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_PLACEMENT_SETTINGS, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

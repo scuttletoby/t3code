@@ -3,12 +3,9 @@
  * routes that start agents (`agentSlotRoutes.ts`). The gate is the real one; only what it counts
  * (the threads with a running agent) and the host's memory are made up.
  */
-import {
-  type OrchestrationV2ThreadShell,
-  type ProviderInstanceId,
-  RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

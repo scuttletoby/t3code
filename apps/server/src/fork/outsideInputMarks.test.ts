@@ -5,15 +5,14 @@
  * to its live children before it is removed.
  */
 import { describe, expect, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   HOST_TOOLS_OUTSIDE_INPUT_ALL,
   HOST_TOOLS_OUTSIDE_INPUT_MAX,
   hostToolsAccess,
-  ProjectId,
   ServerSettings as ServerSettingsSchema,
   ServerSettingsError,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";

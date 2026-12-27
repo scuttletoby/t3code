@@ -10,18 +10,21 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   EventId,
-  HOST_TOOLS_OUTSIDE_INPUT_MAX,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ThreadShell,
-  OrchestratorMcpFailure,
-  type OrchestratorMcpScheduledTask,
   ProjectId,
-  ProviderInstanceId,
-  type ScheduledTask,
-  ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpFailure,
+  type OrchestratorMcpScheduledTask,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ScheduledTask, ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
+import { HOST_TOOLS_OUTSIDE_INPUT_MAX } from "@t3tools/contracts/settings";
 import { McpSchema, McpServer } from "effect/ai";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

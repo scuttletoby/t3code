@@ -3,7 +3,10 @@
  * upstream gave it the main-conversation cache TTL. One seam line after the query's options sets
  * CLAUDE_CODE_PROMPT_CACHE_TTL from subagentPromptCacheTtl, as for a local child; explicit env wins.
  */
-import { isDelegatedAppThread, type OrchestrationV2AppThread } from "@t3tools/contracts";
+import {
+  isDelegatedAppThread,
+  type OrchestrationV2AppThread,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 
 const PROMPT_CACHE_TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL";

@@ -1,4 +1,4 @@
-import type { RoleQuestionCard } from "@t3tools/contracts";
+import type { RoleQuestionCard } from "@t3tools/contracts/rpc";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

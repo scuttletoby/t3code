@@ -3,7 +3,7 @@
 // and what a repeat, a lost answer, a moved head or an override the gate does not count do.
 import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
-import { effectiveReviewRules } from "@t3tools/contracts";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";

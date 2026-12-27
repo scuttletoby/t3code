@@ -3,7 +3,7 @@
  * routine ones per receiver grouped by project, task and revision, and counts the wakes that would
  * cost beside the wakes T3 starts today. Pure: the shadow layer feeds it and stores its state.
  */
-import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts";
+import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 
 import { LOST_MESSAGE } from "../remoteTaskMachineLost.ts";

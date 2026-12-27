@@ -4,16 +4,11 @@
  * A sub-orchestrator mark is listed too (issue 2714): the one link from it to its orchestrator.
  * Read only. Docs: docs/fork/assistant.md.
  */
-import {
-  type OrchestrationV2ThreadShell,
-  ProjectId,
-  type ServerProvider,
-  ThreadId,
-  ThreadRoleProblem,
-  type ThreadRoles,
-  threadRoleProblem,
-  threadRoleTitle,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ThreadRoleProblem, threadRoleProblem, threadRoleTitle } from "@t3tools/contracts/rpc";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ThreadRoles } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

@@ -3,7 +3,7 @@
  * that never started reads the same as a person's or the handoff service's cancel of a queued one
  * (`queued-run.cancel`); only the event's command id tells them apart.
  */
-import type { RunId, ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

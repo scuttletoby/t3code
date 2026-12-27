@@ -10,7 +10,7 @@ import {
   type PlaytestToolInput,
   type PlaytestToolOutcome,
   type PlaytestToolResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";

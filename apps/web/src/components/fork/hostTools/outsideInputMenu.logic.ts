@@ -5,16 +5,16 @@
  * `"*"`, which only that mark's own removal lifts.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { type ContextMenuItem } from "@t3tools/contracts/ipc";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import {
-  type ContextMenuItem,
   HOST_TOOLS_OUTSIDE_INPUT_ALL,
   HOST_TOOLS_OUTSIDE_INPUT_MAX,
   type HostToolsOutsideInput,
   type HostToolsSettings,
   MCP_PROFILE_MAX_LINEAGE,
-  type OrchestrationV2ThreadShell,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /** What the item reads of a thread shell (the client's shells of one environment). */
 export type OutsideInputShell = Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage">;

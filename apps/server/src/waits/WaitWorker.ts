@@ -4,7 +4,7 @@
  * cleared by a register or cancel, a settings change, a long check's answer, and the thread and
  * run events that can move work earlier.
  */
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

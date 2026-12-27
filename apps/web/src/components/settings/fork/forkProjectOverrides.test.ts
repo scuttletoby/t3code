@@ -1,12 +1,8 @@
 // Fork: a project's handoff and playtest values replace the environment's whole (the server reads
 // them so), so a field the person removes on a project screen must not come back from the
 // environment's value. Saved through the real writer and the real settings patch.
-import {
-  EnvironmentId,
-  ProjectId,
-  ServerSettings,
-  type ServerSettingsPatch,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ServerSettings, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";

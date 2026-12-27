@@ -3,7 +3,7 @@
  * show and which `assistant.home` to name where. A server whose home is elsewhere keeps none
  * (apps/server/src/fork/assistantKeep.ts). Docs: docs/fork/assistant.md.
  */
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 /** What a client knows of one server. */
 export interface AssistantHomeServer {

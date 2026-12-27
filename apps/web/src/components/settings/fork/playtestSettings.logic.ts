@@ -1,6 +1,6 @@
 /** Fork: the pure parts of the playtest panel (`playtest`, server and project). */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
-import { PlaytestSettings, type PlaytestStep } from "@t3tools/contracts";
+import { PlaytestSettings, type PlaytestStep } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 const STEP_KEYS = ["claim", "renew", "push", "release"] as const;

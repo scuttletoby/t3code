@@ -8,14 +8,13 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
   type EnvironmentId,
   NodeId,
-  PROMPT_MIRROR_PATH,
-  PromptMirror as PromptMirrorShape,
-  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { PROMPT_MIRROR_PATH, PromptMirror as PromptMirrorShape } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

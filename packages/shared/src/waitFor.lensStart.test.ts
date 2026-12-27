@@ -2,13 +2,13 @@
  * Fork (review rules, lens_start after CI): a `pr` wait narrowed to some checks at one head, and the
  * wake line of a wait that starts the review lenses when it passes.
  */
-import type { PullRequestCheck } from "@t3tools/contracts";
+import type { PullRequestCheck } from "@t3tools/contracts/pullRequest";
 import { WaitRecord } from "@t3tools/contracts/waitFor";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { judgePrChecks, type PrSeen, waitKey, wakeMessage } from "./waitFor.ts";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 
 const HEAD = "a".repeat(40);
 const NEWER = "b".repeat(40);

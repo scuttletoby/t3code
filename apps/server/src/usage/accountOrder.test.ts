@@ -3,13 +3,10 @@
  * "spent", "stale" and "reset passed" are the pacer's own verdicts, not a copy of its rules.
  */
 import { assert, describe, it } from "@effect/vitest";
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
-  type UsagePacingInstanceSettings,
-} from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type UsagePacingInstanceSettings } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 
 import { accountStateOf, describeSkipped, orderCandidateIds } from "./accountOrder.ts";

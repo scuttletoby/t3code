@@ -3,7 +3,7 @@
  * once (one id key per orphan, so reruns and restarts never repeat one); drop once upstream records
  * before launch. A reminder takes an agent slot; refused, it is asked again and never given up.
  */
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

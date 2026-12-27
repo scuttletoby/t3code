@@ -5,12 +5,9 @@
  * free, also after a restart. A resume long past its reset still waits and keeps its one id.
  */
 import { assert, describe, expect, it } from "@effect/vitest";
-import {
-  type OrchestrationV2ServerCommand,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

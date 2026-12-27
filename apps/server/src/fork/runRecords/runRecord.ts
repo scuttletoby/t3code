@@ -8,8 +8,8 @@
 import type {
   OrchestrationV2Run,
   OrchestrationV2Subagent,
-  TurnTokenUsage,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 
 /** Bumped only when a field changes meaning; readers skip versions they do not know. */
 const RUN_RECORD_VERSION = 1;

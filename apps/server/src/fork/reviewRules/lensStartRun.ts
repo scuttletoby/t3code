@@ -4,12 +4,12 @@
  * refuses; this file reads what the plan needs, starts the children it names, stores each one, and with `afterCi`
  * hands the start to a wait on the head's CI checks instead. The world is injected, so the tests read no GitHub.
  */
+import { type OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts/orchestratorMcp";
 import {
   type EffectiveReviewRules,
-  type OrchestratorMcpDelegateTaskInput,
   REVIEW_SECOND_LENS,
   type ReviewRunner,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

@@ -5,13 +5,10 @@
  * account the order cannot read never takes the new session.
  */
 import { assert, describe, it } from "@effect/vitest";
-import {
-  type ModelSelection,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 
 import { type AccountState, accountStateOf } from "../../usage/accountOrder.ts";

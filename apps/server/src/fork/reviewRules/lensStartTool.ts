@@ -3,7 +3,8 @@
  * hidden while review rules are off: fork/mcpT3ToolRule.ts). The handler builds the world from the wait service
  * (`Waits.lensStart`) and runs lensStartRun.ts; with `afterCi` it registers the CI wait through that same service.
  */
-import { OrchestratorMcpFailure, PositiveInt } from "@t3tools/contracts";
+import { PositiveInt } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

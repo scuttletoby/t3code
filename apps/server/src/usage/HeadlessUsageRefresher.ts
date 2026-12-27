@@ -3,12 +3,9 @@
  * so the usage history gets readings on a headless server. Only signed-in instances get usage
  * reads. Timed-out health probes use the same serial sweep to retry without a client lease.
  */
-import type {
-  ProviderInstanceId,
-  ServerProvider,
-  ServerSettings,
-  ServerSettingsError,
-} from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as DateTime from "effect/DateTime";

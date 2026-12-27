@@ -10,9 +10,14 @@ import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
   MODEL_POLICY_DRIVER_ALIASES,
   MODEL_POLICY_EFFORT_OPTION_IDS,
   MODEL_POLICY_SESSION_MODE_OPTION_ID,
@@ -21,15 +26,7 @@ import {
   type ModelPolicy,
   type ModelPolicyPick,
   type ModelPolicyRow,
-  type ModelSelection,
-  type OrchestrationV2ThreadShell,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  OrchestratorMcpFailure,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import { DEFAULT_VARIANT_CHOICE_ID } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";

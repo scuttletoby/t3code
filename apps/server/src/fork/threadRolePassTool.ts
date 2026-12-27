@@ -4,13 +4,13 @@
  * thread of its project, or marks one as its sub-orchestrator or gardener; the rules and the
  * compare-and-set save are in threadRolePass.ts.
  */
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isListedThreadLineage,
   linkOriginIsFenced,
   type OrchestrationV2ThreadShell,
-  ServerSettingsError,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ServerSettingsError } from "@t3tools/contracts/settings";
 import { ForkSettingsWriteError } from "@t3tools/shared/forkSettingsPatch";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

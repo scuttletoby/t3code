@@ -4,14 +4,13 @@
  * holds the asking thread's own card (a task's secret or link card, any prompt index card).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   MirrorEntry,
   MirrorKind,
   MirrorUnknownReason,
   PromptIndex,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import {
   CircleHelpIcon,
   HandIcon,

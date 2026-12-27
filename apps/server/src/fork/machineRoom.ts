@@ -3,7 +3,7 @@
  * over its link (`POST /api/fork/machine-room`): hold its new work with the machine drain, name what
  * runs, and stop one delegated child so that it can go on later in its own thread and worktree.
  */
-import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

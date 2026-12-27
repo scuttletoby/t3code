@@ -3,11 +3,9 @@
  * `binaryPath`. Upstream skips `withVersionAdvisory` when `binaryPath` is set so managed updates
  * stay off, which leaves outdated custom binaries looking up to date.
  */
-import {
-  ProviderDriverKind,
-  type AntigravitySettings,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type AntigravitySettings } from "@t3tools/contracts/settings";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
   createProviderVersionAdvisory,

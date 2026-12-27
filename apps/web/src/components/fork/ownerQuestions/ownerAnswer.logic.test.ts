@@ -1,4 +1,4 @@
-import { DEFAULT_OWNER_QUESTION_RULE, type OwnerQuestionRule } from "@t3tools/contracts";
+import { DEFAULT_OWNER_QUESTION_RULE, type OwnerQuestionRule } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

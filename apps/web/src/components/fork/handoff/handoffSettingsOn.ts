@@ -3,7 +3,8 @@
  * the server's rule (handoffOwner.ts); the menus skip the state read when it may not. Unsure (no
  * config or no thread yet) counts as on: the read then answers.
  */
-import { holdsThreadRole, resolveHandoffSettings, type ScopedThreadRef } from "@t3tools/contracts";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
+import { holdsThreadRole, resolveHandoffSettings } from "@t3tools/contracts/settings";
 
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { readThreadShell } from "../../../state/entities";

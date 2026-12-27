@@ -2,7 +2,10 @@
 // (`/t3-environment/<environmentId>/<path>`) reads through that environment, so it needs no
 // workspace here and its path is not under the thread's cwd. No React or store import: the right
 // panel store calls it.
-import { isAbsoluteEnvironmentFilePath, parseEnvironmentFileLinkPath } from "@t3tools/contracts";
+import {
+  isAbsoluteEnvironmentFilePath,
+  parseEnvironmentFileLinkPath,
+} from "@t3tools/contracts/settings";
 
 import type { RightPanelSurface } from "./rightPanelStore";
 

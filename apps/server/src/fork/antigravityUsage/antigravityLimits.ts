@@ -3,7 +3,8 @@
  * flag the account). One run at a time, 30 s cap: every 10 minutes while background usage reads
  * may run, or a minute after the last on a refresh or a usage-limit turn.
  */
-import type { AntigravitySettings, ServerProvider } from "@t3tools/contracts";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";

@@ -4,7 +4,8 @@
  * except by list and cancel, which never repair. A cancel between a judge and its apply wins. A
  * message's id is written before its first send, so a retry after a crash finds it again.
  */
-import type { ForkSupervisorDryRun, ProjectId, ServerSettings, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ForkSupervisorDryRun, ServerSettings } from "@t3tools/contracts/settings";
 import {
   type WaitCancelResult,
   type WaitForInput,

@@ -3,19 +3,16 @@
  * parent instead, and a resume whose account still reads spent waits. A held resume stores nothing,
  * as a refused slot does; upstream asks again next tick. Docs: settings/server.limitResumeChildMaxAge.md.
  */
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   isDelegatedAppThread,
   isProviderNativeSubagentThread,
-  MessageId,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2TurnItem,
-  type RunId,
-  type ServerProvider,
-  type ServerSettingsError,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ServerSettingsError } from "@t3tools/contracts/settings";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

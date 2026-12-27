@@ -4,12 +4,9 @@
  * so it goes when the session ends any other way (docs/fork/playtest.md, "The thread chip").
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import {
-  AuthOrchestrationOperateScope,
-  type PlaytestChipSession,
-  type PlaytestRouteEndAnswer,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
+import { type PlaytestChipSession, type PlaytestRouteEndAnswer } from "@t3tools/contracts/settings";
 import { GamepadIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 

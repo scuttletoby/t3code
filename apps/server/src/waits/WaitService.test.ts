@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { type ForkSupervisorDryRun, ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ForkSupervisorDryRun } from "@t3tools/contracts/settings";
 import type { WaitForInput, WaitRecord } from "@t3tools/contracts/waitFor";
 import { type Judgement, MAX_OPEN_WAITS } from "@t3tools/shared/waitFor";
 import * as Clock from "effect/Clock";

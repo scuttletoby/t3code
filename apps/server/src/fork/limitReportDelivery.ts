@@ -3,14 +3,14 @@
  * result changes. The first stop on an account in a reset window gets the report line, later ones a
  * one-line reference in place of the account's message. A missing service or a fault: upstream's.
  */
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
-  ProviderInstanceId,
-  ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import {
   latestExecutedRun,

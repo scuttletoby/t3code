@@ -4,14 +4,10 @@
 // read and press the same store.
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  NEEDS_YOU_STEP_DONE_PATH,
-  NEEDS_YOU_STEPS_PATH,
-  type OrchestrationV2ThreadShell,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { NEEDS_YOU_STEP_DONE_PATH, NEEDS_YOU_STEPS_PATH } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

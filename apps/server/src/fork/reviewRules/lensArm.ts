@@ -7,7 +7,7 @@ import {
   type EffectiveReviewRules,
   REVIEW_SECOND_LENS,
   reviewSecondRunner,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 import { fold, readFindings, type FindingKind } from "./findings.ts";

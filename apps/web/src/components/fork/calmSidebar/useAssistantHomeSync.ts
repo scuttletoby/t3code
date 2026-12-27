@@ -6,7 +6,7 @@
  */
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import { useEffect } from "react";
 
 import { appAtomRegistry } from "../../../rpc/atomRegistry";

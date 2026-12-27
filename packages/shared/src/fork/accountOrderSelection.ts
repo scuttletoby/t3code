@@ -3,16 +3,15 @@
  * order with room and the same model, in upstream's fallback shape; null leaves it to upstream.
  * Rules: docs/fork/settings/server.accountOrder.md (the whole reserve counts; no reading is no room).
  */
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 import {
-  isProviderAvailable,
-  type ModelSelection,
-  type ProjectId,
-  type ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /** The server's stale floor (UsagePacer STALE_FLOOR_MS). */
 const STALE_MS = 30 * 60_000;

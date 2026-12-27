@@ -3,7 +3,8 @@
  * assistant's) or marks a thread as its sub-orchestrator or gardener. Saves are compare-and-set
  * ({@link threadRolePassSaveProblem}): a person's change made meanwhile wins.
  */
-import type { ProjectId, ServerSettings, ThreadId, ThreadRoles } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings, ThreadRoles } from "@t3tools/contracts/settings";
 import { Context, Effect, Exit, Option } from "effect";
 
 import { ThreadRoleTargets } from "./threadRoleTargets.ts";

@@ -3,7 +3,13 @@
  * (fork/localTaskPrompts.ts), and which tasks are read for it.
  */
 import { assert, describe, it } from "@effect/vitest";
-import { NodeId, RunId, RuntimeRequestId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  NodeId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";

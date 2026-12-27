@@ -3,13 +3,13 @@
  * Decline, over that machine's `fork.ownerRead` / `fork.ownerAct` (fork issue 2269), so each is
  * decided on the machine that keeps it.
  */
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   GuardApproval,
   GuardApprovalDecideAnswer,
   GuardApprovalDecision,
   GuardApprovals,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { actOwnerView, readOwnerView } from "../ownerViews/ownerViewsApi";
 

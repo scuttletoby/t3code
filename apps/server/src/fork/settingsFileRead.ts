@@ -3,7 +3,7 @@
  * unusable interval left out with a warning, so it reads as its default instead of failing the
  * whole file (which resets every setting). The next save removes it from the file.
  */
-import { readRemovedBuiltInProviderInstances } from "@t3tools/contracts";
+import { readRemovedBuiltInProviderInstances } from "@t3tools/contracts/settings";
 import { dropUnusableStoredIntervals } from "@t3tools/shared/forkSettingsPatch";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";

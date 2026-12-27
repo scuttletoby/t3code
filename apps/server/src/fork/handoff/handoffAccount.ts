@@ -3,12 +3,10 @@
  * in the order with room that lists the model; a spent thread account with such a move hands off
  * now (`due`). A thread moves off its account once per reset window (`lastMove`). Pure.
  */
-import type {
-  AccountThreadRule,
-  ModelSelection,
-  ProviderInstanceId,
-  ServerProvider,
-} from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { AccountThreadRule } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 

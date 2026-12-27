@@ -7,19 +7,15 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { EventId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EventId,
   IDLE_COMPACTION_TEXT,
-  MessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   OrchestrationV2RunStatus,
   type OrchestrationV2ThreadShellSnapshot,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeSqlite from "node:sqlite";
 
 import * as DateTime from "effect/DateTime";

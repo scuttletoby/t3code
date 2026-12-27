@@ -1,12 +1,12 @@
 // Fork (placement row P2): saving `placement` and `placementNeeds` through the settings patch, as
 // the server does (apply the patch, check it, then write and read the file again).
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_SERVER_SETTINGS,
-  ProjectId,
   ServerSettings,
   ServerSettingsPatch,
   readPlacementNeeds,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

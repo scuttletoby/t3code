@@ -13,7 +13,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";

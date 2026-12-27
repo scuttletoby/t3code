@@ -1,7 +1,7 @@
 /** Fork (assistant panel): which assistant the corner of a thread shows. */
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import { forkAssistantHomeAtom, forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
 

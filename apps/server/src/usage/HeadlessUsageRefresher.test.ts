@@ -1,18 +1,18 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { type BackgroundScope, type HostPowerSnapshot } from "@t3tools/contracts/background";
+import { AuthSessionId, RpcClientId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthSessionId,
-  type BackgroundScope,
-  DEFAULT_SERVER_SETTINGS,
   defaultInstanceIdForDriver,
-  type HostPowerSnapshot,
   ProviderDriverKind,
   ProviderInstanceId,
-  RpcClientId,
-  type ServerProvider,
+} from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import {
+  DEFAULT_SERVER_SETTINGS,
   ServerSettings,
   ServerSettingsError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";

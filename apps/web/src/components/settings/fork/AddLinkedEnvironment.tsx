@@ -2,7 +2,7 @@
 // link (logic: addLinkedEnvironment.logic.ts). Upstream's files hold only the seam lines that
 // call this (docs/fork/seams/apps/web/src/components/settings/).
 import { connectLinkedEnvironment } from "@t3tools/client-runtime/linked-thread";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react";
 import { PlusIcon } from "lucide-react";
 import { useState } from "react";

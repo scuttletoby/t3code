@@ -2,11 +2,8 @@
 // The handoff closes the WorkAdmission gate and writes a marker; held work starts once the
 // restarted server's update is committed. The gate stays closed until exit or the launcher's
 // record says no restart is coming (AUTO_UPDATE_MAX_HOLD_MS applies only while not pending).
-import {
-  ServerSelfUpdateError,
-  type ServerSelfUpdateOutcome,
-  type ServerSettingsError,
-} from "@t3tools/contracts";
+import { ServerSelfUpdateError, type ServerSelfUpdateOutcome } from "@t3tools/contracts/server";
+import { type ServerSettingsError } from "@t3tools/contracts/settings";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 import {
   derivePendingBackgroundWork,

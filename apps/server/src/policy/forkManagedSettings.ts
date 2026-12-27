@@ -3,7 +3,7 @@
  * refuses a policy path inside such a setting, so a policy manages each only as a whole. A test
  * (managedSettings.forkKeys.test.ts) pins this list to exactly the fork settings that read null.
  */
-import type { ForkServerSettingKey } from "@t3tools/contracts";
+import type { ForkServerSettingKey } from "@t3tools/contracts/settings";
 
 const WHOLE_ONLY = [
   "accountOrder",

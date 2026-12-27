@@ -3,14 +3,14 @@
  * prompt index's cards it reads for (promptIndex.ts). Read where each was asked, kept nowhere, no
  * value passes. Shape shared with the web: packages/contracts/src/forkPromptMirror.ts.
  */
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import {
-  AuthOrchestrationReadScope,
   type MirrorEntry,
-  OrchestrationV2Subagent,
   PROMPT_MIRROR_PATH,
   type PromptMirror,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";

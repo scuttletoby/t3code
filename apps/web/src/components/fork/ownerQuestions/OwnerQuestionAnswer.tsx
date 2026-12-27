@@ -9,7 +9,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
 import { issueWriteAccess } from "@t3tools/client-runtime/issue-presentation";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { OwnerQuestionRule } from "@t3tools/contracts";
+import type { OwnerQuestionRule } from "@t3tools/contracts/settings";
 import type * as Cause from "effect/Cause";
 import { useState } from "react";
 

@@ -3,7 +3,8 @@
  * `fork-kit/review/lib/review_kit.py` (`parse_settings` and `assign_runners`) and held to the shared
  * vectors in `fork-kit/review/review-kit.vectors.json`.
  */
-import { ProviderDriverKind, type ReviewWeight } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { type ReviewWeight } from "@t3tools/contracts/settings";
 
 export const REVIEW_KIT_PATH = ".github/review-kit.json";
 const SETTINGS_VERSION = 1;

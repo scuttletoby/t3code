@@ -1,17 +1,14 @@
 /** Fork (issue 860 S4): a delegated task past its `[run-budget: tokens=N]` is stopped once. */
 import { assert, describe, it } from "@effect/vitest";
+import { NodeId, RunAttemptId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  NodeId,
-  RunAttemptId,
-  RunId,
-  ThreadId,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";

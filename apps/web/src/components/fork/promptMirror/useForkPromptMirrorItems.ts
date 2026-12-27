@@ -6,7 +6,9 @@
  */
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
-import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { MirrorEntry } from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 import { createElement, useEffect, useState } from "react";
 

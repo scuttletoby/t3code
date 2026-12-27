@@ -5,7 +5,7 @@
  * a server without systemd, waits switched off, and one source failing for many threads at once.
  */
 import { assert, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { WaitCheck, WaitRecord } from "@t3tools/contracts/waitFor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { Judgement } from "@t3tools/shared/waitFor";

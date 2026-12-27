@@ -3,7 +3,7 @@
 // and Python `review_kit.py` in lockstep on every config and runner-assignment rule.
 import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
-import type { ReviewWeight } from "@t3tools/contracts";
+import type { ReviewWeight } from "@t3tools/contracts/settings";
 
 import {
   parseReviewKitConfig,

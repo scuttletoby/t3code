@@ -15,7 +15,7 @@ import {
   threadRole,
 } from "@t3tools/client-runtime/state/thread-roles";
 import { resolveThreadListSection } from "@t3tools/client-runtime/state/thread-list";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 export const calmThreadKey = (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
   scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));

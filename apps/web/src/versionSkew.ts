@@ -8,7 +8,7 @@ import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
-import { runsNewestBuild } from "@t3tools/contracts"; // Fork: a machine with nothing newer
+import { runsNewestBuild } from "@t3tools/contracts/rpc"; // Fork: a machine with nothing newer
 
 import { APP_VERSION } from "./branding";
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";

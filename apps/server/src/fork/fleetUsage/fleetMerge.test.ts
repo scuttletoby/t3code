@@ -3,7 +3,8 @@
  * for a duplicate account, an unreachable machine, a stale reading and an old version. A number is
  * shown only from a fresh reading of a machine that answered; otherwise unknown with why.
  */
-import type { EnvironmentId, ForkUsageReading, ForkUsageSnapshot } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ForkUsageReading, ForkUsageSnapshot } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 

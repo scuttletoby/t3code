@@ -3,7 +3,7 @@
  * view, as a side chat is.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import { ComposerHandleContext } from "../../../composerHandleContext";

@@ -1,12 +1,9 @@
 // Fork (fleet usage, fork issues 1146 & 1553): the original UsageLimitsPooled bars with linked
 // machines folded in (one deduped list, no separate fleet card).
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ForkFleetUsageAnswer,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ForkFleetUsageAnswer } from "@t3tools/contracts/settings";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import { Atom } from "effect/reactivity";

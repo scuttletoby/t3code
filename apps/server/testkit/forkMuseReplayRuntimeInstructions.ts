@@ -1,4 +1,4 @@
-import type { ProviderReplayTranscript } from "@t3tools/contracts";
+import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 import { withAgentWorkflowInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
 function isRecord(value: unknown): value is Record<string, unknown> {

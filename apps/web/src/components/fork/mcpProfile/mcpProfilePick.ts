@@ -9,12 +9,9 @@ import {
   createMcpProfilePickAtoms,
   mcpProfilePickReasonFor,
 } from "@t3tools/client-runtime/fork/mcp-profile-pick";
-import type {
-  EnvironmentId,
-  ProviderInstanceId,
-  ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";

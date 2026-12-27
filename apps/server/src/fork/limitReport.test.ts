@@ -1,5 +1,6 @@
 // Fork: a parent is told once per account and reset window that its tasks stop on a limit.
-import { NodeId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 

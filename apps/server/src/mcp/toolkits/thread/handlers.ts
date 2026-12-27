@@ -537,7 +537,8 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       const byOwnAgent = caller?.id === projection.thread.id;
       if (input.action === "settle" || (input.action === "archive" && byOwnAgent)) {
-        if (input.action === "settle") yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar
+        if (input.action === "settle")
+          yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar
         return yield* threads
           .closeThread({ ...common, action: input.action, byOwnAgent })
           .pipe(Effect.mapError(dispatchFailure));

@@ -5,7 +5,7 @@
  */
 import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
-import { effectiveReviewRules, type EffectiveReviewRules } from "@t3tools/contracts";
+import { effectiveReviewRules, type EffectiveReviewRules } from "@t3tools/contracts/settings";
 
 import { readFindings } from "./findings.ts";
 import { lensKey } from "./lensComment.ts";

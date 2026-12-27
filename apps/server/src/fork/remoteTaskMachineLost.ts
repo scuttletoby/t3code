@@ -8,11 +8,11 @@ import {
   type EnvironmentId,
   MessageId,
   type NodeId,
-  type OrchestrationV2Subagent,
   type ProjectId,
-  repositoryGroupingKeyOf,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
+import { type OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

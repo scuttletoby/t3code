@@ -3,16 +3,15 @@
 // reason `person`, and that an ended session or a failed read shows no chip, never a 500.
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   PLAYTEST_END_PATH,
   PLAYTEST_STATE_PATH,
   type PlaytestEndReason,
   type PlaytestSessionView,
   PlaytestFailure,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

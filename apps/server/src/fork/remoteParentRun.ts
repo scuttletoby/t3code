@@ -3,12 +3,9 @@
  * subagent of the caller's instance runs, as a local one does, or, for a slot filler start, under the last ended run
  * (fillerParentRun.ts). Else, and for a record refused under a run that no longer qualifies, `parent_not_active`.
  */
-import {
-  OrchestratorMcpFailure,
-  type OrchestrationV2Run,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";

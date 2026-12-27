@@ -20,7 +20,7 @@ import {
   isBuiltInMcpProfileName,
   isDefinableMcpProfileName,
   readMcpProfileEntry,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { mcpProfileUses } from "@t3tools/shared/forkSettingsPatch";
 
 /** The settings this panel reads: the resolver's keys and the projects' overrides. */

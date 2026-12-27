@@ -3,21 +3,20 @@
  * now on the first account in the order with room that lists its model, not at the reset. Left to
  * upstream: handoff, pinned, paused and delegated threads, no order or no room. Docs: README.md.
  */
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  accountThreadRuleOf,
-  CommandId,
   isDelegatedAppThread,
-  MessageId,
-  type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
-  type ProviderInstanceId,
-  type RunId,
-  type ServerProvider,
+} from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import {
+  accountThreadRuleOf,
   type ServerSettings as ServerSettingsValue,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

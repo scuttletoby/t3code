@@ -6,15 +6,13 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The reminder id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
+import { type EnvironmentId, NodeId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isLiveSubagentShell,
-  type EnvironmentId,
-  NodeId,
   type OrchestrationV2RunStatus,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 /** Where a task's result stands for its parent. `none`: no delivery state (see above). */

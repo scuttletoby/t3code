@@ -6,28 +6,31 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
-  DEFAULT_HANDOFF_SETTINGS,
-  DEFAULT_SERVER_SETTINGS,
   EventId,
-  type HandoffSettings,
   MessageId,
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
-  type ServerProvider,
-  type ScheduledTaskListResult,
-  type ServerSettings as ServerSettingsValue,
   TurnId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ScheduledTaskListResult } from "@t3tools/contracts/scheduledTask";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import {
+  DEFAULT_HANDOFF_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  type HandoffSettings,
+  type ServerSettings as ServerSettingsValue,
+} from "@t3tools/contracts/settings";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

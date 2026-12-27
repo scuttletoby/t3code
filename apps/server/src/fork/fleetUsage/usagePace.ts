@@ -3,7 +3,7 @@
  * account's standing against its pace, written whole again at each new usage read, for the
  * gardener's `usage-pace` check. Ids are hashed as in usageSnapshot.ts: the report may be public.
  */
-import type { ServerProvider } from "@t3tools/contracts";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

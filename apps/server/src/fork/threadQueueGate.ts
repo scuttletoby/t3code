@@ -3,7 +3,8 @@
  * sends start until it lets go; the rest keeps its order. Asked under the thread's lock before any
  * queued run starts. In memory: a restart forgets holds, the first ask decides again.
  */
-import type { OrchestrationV2Run, RunId, ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

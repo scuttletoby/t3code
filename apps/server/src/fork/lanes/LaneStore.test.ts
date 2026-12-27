@@ -1,7 +1,8 @@
 /** Fork (issue 1156, phase 2): the lane store over a real folder, one store per server start. */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { type LaneDefinition, ProjectId, ServerSettingsError, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type LaneDefinition, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -9,7 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import type { ServerSettings } from "@t3tools/contracts";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import * as LaneStore from "./LaneStore.ts";
 import { NOTES_PER_LANE } from "./laneState.ts";

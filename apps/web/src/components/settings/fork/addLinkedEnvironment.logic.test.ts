@@ -6,7 +6,8 @@ import {
   isLinkEdge,
 } from "@t3tools/client-runtime/environments-map";
 import type { LinkedEnvironmentConnection } from "@t3tools/client-runtime/linked-thread";
-import { EnvironmentId, type PeerLinkSummary } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 

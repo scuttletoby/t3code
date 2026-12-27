@@ -3,7 +3,9 @@
  * (Codex shares one app-server) and no SDK hooks: `overseer-threads.json` names their role threads
  * and Codex sessions for agent-guards' overseer-guard, and T3's blocking waits are refused here.
  */
-import { OrchestratorMcpFailure, type ServerSettings, type ThreadId } from "@t3tools/contracts";
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { type ServerSettings } from "@t3tools/contracts/settings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

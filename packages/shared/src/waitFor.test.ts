@@ -1,10 +1,7 @@
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
-  type PullRequestCheck,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type PullRequestCheck } from "@t3tools/contracts/pullRequest";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { WaitChecks, WaitRecord, type WaitForInput } from "@t3tools/contracts/waitFor";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";

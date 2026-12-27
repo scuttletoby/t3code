@@ -3,6 +3,7 @@
  * a time per session, in this service's scope (a caller going away does not stop it). Claim and
  * push run in the worktree; renew and release in T3's own folder (a removed worktree never blocks).
  */
+import { type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type PlaytestAdapter,
   type PlaytestEndReason,
@@ -18,9 +19,7 @@ import {
   type PlaytestSettings,
   type PlaytestStep,
   PlaytestTarget,
-  type ProjectId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";

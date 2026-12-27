@@ -3,11 +3,9 @@
 // steer parked for the turn's next step (upstream's `steerWhenReadyRunId`) is not queued for the
 // turn's end: the server sends it into the next step (server fork/steerIn.ts). A row of a held
 // queue, or of one a usage limit stops, says it is paused, why, and what starts it (issue 1499 S5).
-import type {
-  OrchestrationV2ProviderCapabilities,
-  ProviderInstanceId,
-  RunId,
-} from "@t3tools/contracts";
+import type { RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { deriveResumableRunId } from "@t3tools/client-runtime/state/thread-execution";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { QueuedThreadRun } from "@t3tools/client-runtime/state/thread-workflows";

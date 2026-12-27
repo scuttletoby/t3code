@@ -11,7 +11,7 @@ import {
   FORK_SERVER_SETTING_KEYS,
   forkFeaturesWhere,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Exit from "effect/Exit";

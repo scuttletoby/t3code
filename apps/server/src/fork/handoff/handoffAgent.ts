@@ -4,7 +4,10 @@
  * turn completed, no other message joined it, it starts with the marker line and it is within the
  * command source's cap (docs/fork/handoff.md). Pure.
  */
-import type { OrchestrationV2Run, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 
 import { HANDOFF_COMMAND_MAX_BYTES, type HandoffCommandResult } from "./handoffCommand.ts";
 

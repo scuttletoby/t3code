@@ -4,14 +4,10 @@
  * thread, a link's send naming a sender it does not own, an agent's settle or archive of an
  * orchestrator or a parent of open work, and an agent's model outside the model policy.
  */
-import {
-  CommandId,
-  EMPTY_THREAD_ROLES,
-  type ModelSelection,
-  type OrchestrationV2ServerCommand,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { EMPTY_THREAD_ROLES } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

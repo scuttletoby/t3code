@@ -5,12 +5,12 @@
  * that one thread's key (`replaceEntries` on the server), so saves for different threads keep both.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import {
   ACCOUNT_THREAD_RULES_MAX,
   type AccountThreadRule,
-  isListedThreadLineage,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 
 /** The rules a thread may be given here; `follow` is the default, so it is never stored. */

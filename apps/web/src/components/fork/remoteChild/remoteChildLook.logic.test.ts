@@ -1,7 +1,7 @@
 // Fork (remote child look, fork issue 1599): a lineage row for a task on a linked machine keeps
 // its provider icon and marks the machine offline. Each test names the question it answers.
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import { machineUnreachable, remoteChildDriver } from "./remoteChildLook.logic";

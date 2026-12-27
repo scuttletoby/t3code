@@ -3,15 +3,14 @@
 // per dotted path (a partial object would lock the whole setting); this pins that each is
 // accepted and held.
 
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
   FORK_SERVER_SETTING_KEYS,
   ForkServerSettingsFields,
-  ProjectId,
-  ProviderDriverKind,
   ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

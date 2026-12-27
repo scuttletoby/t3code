@@ -1,4 +1,5 @@
-import { canonicalPlacementLabels, type HostResourcesSnapshot } from "@t3tools/contracts";
+import { type HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
+import { canonicalPlacementLabels } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import { chooseLoadBalancedEnvironment } from "../../client-runtime/src/load-balancing.ts";

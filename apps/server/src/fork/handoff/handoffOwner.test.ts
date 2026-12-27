@@ -6,15 +6,17 @@
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { EventId } from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
-  EventId,
   type HandoffSettings,
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2ThreadProjection,
   type ServerSettings as ServerSettingsValue,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

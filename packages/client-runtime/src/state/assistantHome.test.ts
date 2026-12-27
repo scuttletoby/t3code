@@ -1,5 +1,5 @@
 // Fork (assistant, issue 1598): one assistant shown, and the home named only when it is clear.
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import { type AssistantHomeServer, assistantHomeView } from "./assistantHome.ts";

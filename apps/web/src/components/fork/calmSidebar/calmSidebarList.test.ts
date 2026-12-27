@@ -2,7 +2,7 @@
 // keys, draggable keys), and the order and section each role row is drawn with. Each test names the question it
 // answers.
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { SidebarSection } from "../../Sidebar.logic";

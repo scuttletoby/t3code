@@ -5,19 +5,20 @@
  * `dispatchHandoff`, which drops or cancels a late one.
  */
 import {
-  accountThreadRuleOf,
   CommandId,
-  holdsThreadRole,
   MessageId,
-  type ModelSelection,
-  type OrchestrationV2Run,
-  type OrchestrationV2TurnItem,
   type ProjectId,
-  type ProviderInstanceId,
   type RunId,
   type ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { accountThreadRuleOf, holdsThreadRole } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";

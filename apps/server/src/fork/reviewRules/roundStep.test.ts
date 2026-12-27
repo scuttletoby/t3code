@@ -1,7 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the review round step (roundStep.ts, review rounds run by code, #888 part 1), on the gate's shared config.
 import * as NodeFS from "node:fs";
-import { ProviderDriverKind, effectiveReviewRules } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 
 import type { LensArmBase, LensArmPullRequest } from "./lensArm.ts";

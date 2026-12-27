@@ -4,7 +4,7 @@
  * either switches the account of both. Upstream's ProviderInstanceCard.tsx and
  * AddProviderInstanceDialog.tsx render them with one line each.
  */ import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { useEnvironmentSettings } from "../../../hooks/useSettings";
 import { providersIgnoringCheckedAtAtom } from "../../../state/server";

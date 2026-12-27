@@ -3,7 +3,8 @@
  * `hiddenUsageWindows` and `usagePlanLabels`.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { DEFAULT_SERVER_SETTINGS, type ProviderInstanceId } from "@t3tools/contracts";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { XIcon } from "lucide-react";
 import { useState } from "react";
 

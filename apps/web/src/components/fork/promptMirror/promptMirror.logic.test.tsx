@@ -1,12 +1,8 @@
 // The prompt mirror's cards in a parent thread: what does each card say, when is the
 // route read again, and which answers of the server count as cards (never a failed read)?
-import type {
-  EnvironmentId,
-  MirrorEntry,
-  PromptMirror,
-  ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { MirrorEntry, PromptMirror } from "@t3tools/contracts/settings";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";

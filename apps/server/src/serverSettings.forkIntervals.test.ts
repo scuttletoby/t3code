@@ -10,7 +10,7 @@ import {
   ServerSettings,
   ServerSettingsError,
   ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import {
   findDurationPaths,
   ForkSettingsWriteError,

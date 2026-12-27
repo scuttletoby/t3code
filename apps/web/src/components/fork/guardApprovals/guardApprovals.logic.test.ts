@@ -1,5 +1,5 @@
 // The top orchestrator thread's banner shows the commands its sub-agents' guards refused.
-import type { GuardApproval } from "@t3tools/contracts";
+import type { GuardApproval } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import { approvalsForThread, commandSize, shownParts } from "./guardApprovals.logic";

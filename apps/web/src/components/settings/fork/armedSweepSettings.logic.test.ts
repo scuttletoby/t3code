@@ -2,7 +2,7 @@
  * Fork (issue 880): the armed PR sweep panel's choices. Questions: does each select offer exactly
  * the setting's values, and does a number field never save a value the server refuses?
  */
-import { ArmedSweepMode, ArmedSweepScope } from "@t3tools/contracts";
+import { ArmedSweepMode, ArmedSweepScope } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

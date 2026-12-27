@@ -4,7 +4,7 @@
  * applies from the thread's next turn. Memory only, like the credentials it goes with: after a
  * restart each thread's set is worked out again from the settings (mcpT3ToolRule.ts).
  */
-import type { McpT3ToolGroup } from "@t3tools/contracts";
+import type { McpT3ToolGroup } from "@t3tools/contracts/settings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 

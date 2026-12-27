@@ -14,7 +14,7 @@ import {
   MCP_T3_NARROW_GROUPS,
   MCP_T3_TOOL_GROUPS,
   MCP_T3_UNGROUPED_TOOLS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
 import { beforeAll, describe, expect, it } from "vite-plus/test";

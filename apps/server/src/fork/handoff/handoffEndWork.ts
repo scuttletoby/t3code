@@ -3,7 +3,7 @@
  * wait for that work is over. The handoff's only use of the session manager: it reads a live session
  * (`get`) and releases it (`releaseUnlessBusy`), and never opens one or starts a turn.
  */
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

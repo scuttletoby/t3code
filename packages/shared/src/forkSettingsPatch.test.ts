@@ -1,16 +1,15 @@
 /// <reference types="vite-plus/client" />
 
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_PLAYTEST_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
   MCP_THREAD_PROFILES_MAX,
   PlaytestSettings,
-  ProjectId,
-  ProviderInstanceId,
   ServerSettings,
   ServerSettingsPatch,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { WaitCheck } from "@t3tools/contracts/waitFor";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";

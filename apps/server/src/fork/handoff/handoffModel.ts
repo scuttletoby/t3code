@@ -4,6 +4,8 @@
  * replaces one outside them with the first row on the same instance.
  * Docs: docs/fork/handoff.md ("The new session's model").
  */
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   checkModelPolicyPick,
   type ModelPolicy,
@@ -13,9 +15,7 @@ import {
   type ModelPolicyRow,
   modelPolicyStance,
   modelPolicyUncheckedOptionIds,
-  type ModelSelection,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 import { pickOfSelection } from "../modelPolicyCheck.ts";
 

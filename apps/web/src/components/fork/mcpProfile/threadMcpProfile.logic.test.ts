@@ -1,4 +1,4 @@
-import { ServerSettings, mcpProfilePickReason } from "@t3tools/contracts";
+import { ServerSettings, mcpProfilePickReason } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

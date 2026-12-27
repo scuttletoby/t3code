@@ -3,7 +3,7 @@
  * offer. They read only indexed columns and the payload of the few rows they match, never a
  * parent's whole task list or history.
  */
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

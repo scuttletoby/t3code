@@ -2,7 +2,8 @@
 // show the thread's open question, send the answer once (Enter included, never the composer around
 // it; typed text replaces a single pick), keep the card with a note when the answer could not be
 // sent or came too late, keep it through a failed read, and go on Dismiss? The server calls and the thread's shell are stubbed.
-import type { RoleQuestionCard, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { RoleQuestionCard } from "@t3tools/contracts/rpc";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

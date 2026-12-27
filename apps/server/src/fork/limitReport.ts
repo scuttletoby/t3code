@@ -9,12 +9,9 @@ import * as NodeCrypto from "node:crypto";
 
 import * as DateTime from "effect/DateTime";
 
-import type {
-  NodeId,
-  OrchestrationV2Subagent,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 /** How long a stop with no usable reset time keeps later stops on its account referring to it. */
 export const UNKNOWN_RESET_QUIET_MS = 60 * 60 * 1000;

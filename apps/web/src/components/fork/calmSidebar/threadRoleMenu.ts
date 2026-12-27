@@ -4,7 +4,7 @@
  * the app graph, so upstream's hook and its tests load it as they are; the reads and saves are in
  * threadRoleMenuRuntime.ts, installed when the app loads it. Before that: no Role entry.
  */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import {
   isThreadRoleMenuId,

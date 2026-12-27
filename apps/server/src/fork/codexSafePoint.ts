@@ -6,7 +6,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Codex's trust hash: sha256 of fixed bytes.
 import * as NodeCrypto from "node:crypto";
 
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

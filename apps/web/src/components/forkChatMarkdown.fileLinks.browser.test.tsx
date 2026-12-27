@@ -1,15 +1,10 @@
 // Fork: the fork's chat file link tests (#17: files viewer entries, full size, remote editor, touch
 // long press), kept out of upstream's ChatMarkdown.permissions.browser.test.tsx so upstream's
 // changes to that file arrive without a conflict. The harness is upstream's, with the fork's mocks.
-import {
-  AuthOrchestrationOperateScope,
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  type AuthEnvironmentScope,
-  type EditorId,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type EditorId } from "@t3tools/contracts/editor";
+import { type ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 

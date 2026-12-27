@@ -4,7 +4,8 @@
  * with no message). The card sits inside the composer's form, so nothing here submits that form.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId, RoleQuestionCard } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { RoleQuestionCard } from "@t3tools/contracts/rpc";
 import { type KeyboardEvent, useState } from "react";
 
 import { Button } from "../../ui/button";

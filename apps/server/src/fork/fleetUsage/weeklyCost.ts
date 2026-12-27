@@ -4,7 +4,8 @@
  * 5-hour window. Only what goes out to clients carries it: the registry every server decision
  * reads (usage guard, resume at a reset, the readings themselves) keeps the provider's own numbers.
  */
-import type { ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { findParentWeeklyWindow } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

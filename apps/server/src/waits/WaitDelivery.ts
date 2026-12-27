@@ -3,12 +3,8 @@
  * command's receipt, and only then sends. With the slot gate, a message that would wake a thread
  * showing no run first takes a slot; refused, nothing is sent and it waits for one.
  */
-import {
-  CommandId,
-  MessageId,
-  type OrchestrationV2ThreadShell,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

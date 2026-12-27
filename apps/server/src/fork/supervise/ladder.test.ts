@@ -4,7 +4,7 @@
  * longer gives is handled, and only a tick that read every source can say so. Issue 2683: it goes
  * up only while the tick still gives it, and to the owner only with a person's step, confirmed.
  */
-import type { ForkSupervisorRow } from "@t3tools/contracts";
+import type { ForkSupervisorRow } from "@t3tools/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 
 import {

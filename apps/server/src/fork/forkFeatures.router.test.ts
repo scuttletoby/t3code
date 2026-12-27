@@ -17,7 +17,7 @@ import {
   HttpServerResponse,
 } from "effect/http";
 
-import { ServerSettingsError } from "@t3tools/contracts";
+import { ServerSettingsError } from "@t3tools/contracts/settings";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";

@@ -3,14 +3,13 @@
  * `stopFinishedChildren.graceSeconds` idle, through upstream's idle release. Event-driven, one
  * in-memory timer per thread; a restart ends every session anyway. Docs: docs/fork/README.md.
  */
+import { type ProviderSessionId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isLiveSubagentShell,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
-  type ProviderSessionId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

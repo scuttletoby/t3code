@@ -4,15 +4,15 @@
  * The server checks only picks that agents send; a pick made in the composer never reaches that
  * check, so the composer says it instead.
  */
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   modelPolicyCatalogEffortIds,
   modelPolicyPickEfforts,
   type ModelPolicyMode,
   type ModelPolicyPick,
-  type ModelSelection,
-  type ProjectId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { type UnifiedSettings } from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";

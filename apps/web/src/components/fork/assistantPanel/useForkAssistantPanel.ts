@@ -1,5 +1,5 @@
 /** Fork (assistant panel): what the chat view hands to the fork's lines in it. */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import type { ComposerHandleRef } from "../../../composerHandleContext";
 import { useAssistantPanelStore } from "./assistantPanelStore";

@@ -4,9 +4,9 @@
  * takes is one the server takes; the server checks a `factsCommand` against its own OS again.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
+import { type ExecutionEnvironmentPlatformOs } from "@t3tools/contracts/environment";
 import {
   DEFAULT_PLACEMENT_SETTINGS,
-  type ExecutionEnvironmentPlatformOs,
   PlacementFactsCommand,
   PlacementLabels,
   type PlacementMode,
@@ -16,7 +16,7 @@ import {
   type PlacementSettingsPatch,
   type PlacementWeight,
   placementFactsCommandSaveRefusal,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 export const PLACEMENT_MODE_OPTIONS: ReadonlyArray<{

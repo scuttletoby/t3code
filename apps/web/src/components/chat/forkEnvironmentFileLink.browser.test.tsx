@@ -4,9 +4,8 @@ import {
   type AuthEnvironmentScope,
   AuthFilesystemReadScope,
   AuthStandardClientScopes,
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";

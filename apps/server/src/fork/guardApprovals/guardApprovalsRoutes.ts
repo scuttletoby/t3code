@@ -3,16 +3,15 @@
  * scope). Only a person's session reaches these, no MCP tool; an agent of the same user could still
  * write `decisions/` itself: the guard hook is what is trusted, and T3 relays only its own ledger.
  */
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   GUARD_APPROVAL_CONSUME_PATH,
   GUARD_APPROVAL_DECIDE_PATH,
   GUARD_APPROVALS_PATH,
   GuardApprovalConsumeInput,
   GuardApprovalDecideInput,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

@@ -3,13 +3,9 @@
  * afterCi, registers the CI wait there: narrowed to the config's checks at the head, carrying the lens_start action.
  */
 import { assert, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
-  effectiveReviewRules,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { effectiveReviewRules } from "@t3tools/contracts/settings";
 import { WaitToolFailure } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

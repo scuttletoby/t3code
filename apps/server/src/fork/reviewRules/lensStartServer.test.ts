@@ -8,7 +8,7 @@ import * as NodeOS from "node:os";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { WaitRecord } from "@t3tools/contracts/waitFor";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

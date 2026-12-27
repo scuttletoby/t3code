@@ -3,7 +3,7 @@
  * outside any git checkout. One already stored at the same place is never refused. A guard against
  * mistakes, not attacks: docs/fork/handoff.md lists what it does not catch.
  */
-import { isPlaytestProgramFullyQualified, type ServerSettings } from "@t3tools/contracts";
+import { isPlaytestProgramFullyQualified, type ServerSettings } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";

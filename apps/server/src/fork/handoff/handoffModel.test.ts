@@ -4,14 +4,10 @@
  * as given; a policy that cannot be read never picks a model.
  */
 import { assert, describe, it } from "@effect/vitest";
-import {
-  type ModelPolicy,
-  type ModelPolicyRow,
-  type ModelSelection,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ModelPolicy, type ModelPolicyRow } from "@t3tools/contracts/settings";
 
 import { withUltracodeToggle } from "../../provider/ClaudeModelCatalog.ts";
 import { handoffModelPlan } from "./handoffModel.ts";

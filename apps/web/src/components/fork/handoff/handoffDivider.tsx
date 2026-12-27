@@ -6,7 +6,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { LegendListRef } from "@legendapp/list/react";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
   ChevronDownIcon,

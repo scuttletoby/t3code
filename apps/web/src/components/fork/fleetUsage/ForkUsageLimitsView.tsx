@@ -3,7 +3,7 @@
  * (1 to 32+ plans), weighted splits, 4-color pace pill, 8-column shorthand rail, and reset popovers.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own UI is English only; upstream's translation catalogs hold no fork keys. */
-import type { TimestampFormat, UsagePlanLabels } from "@t3tools/contracts";
+import type { TimestampFormat, UsagePlanLabels } from "@t3tools/contracts/settings";
 import {
   CHATGPT_USAGE_URL,
   collectHttpQuotaSources,

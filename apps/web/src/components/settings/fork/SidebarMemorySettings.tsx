@@ -4,7 +4,7 @@
  * no right-click. Docs: docs/fork/settings/client.sidebarMemoryEnabled.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { Switch } from "../../ui/switch";

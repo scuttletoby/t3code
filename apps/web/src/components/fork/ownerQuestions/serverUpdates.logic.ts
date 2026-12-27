@@ -5,7 +5,9 @@
  * listed somewhere. Pure: the page passes what the app already holds for each machine.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { type EnvironmentId, runsNewestBuild, type ServerConfig } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { runsNewestBuild } from "@t3tools/contracts/rpc";
+import { type ServerConfig } from "@t3tools/contracts/server";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 
 import {

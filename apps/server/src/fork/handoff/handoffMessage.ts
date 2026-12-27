@@ -4,7 +4,8 @@
  * part 3 upstream's transcript selection with a smaller budget; part 4 the rules. Pure, but for
  * part 2's fence token.
  */
-import type { ModelSelection, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import {
   handoffCoverage,
   historicalMessage,

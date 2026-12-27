@@ -1,13 +1,8 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentCatalogState } from "@t3tools/client-runtime/state/connections";
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
-import {
-  EnvironmentId,
-  ProjectId,
-  RunId,
-  type ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 

@@ -3,7 +3,7 @@
  * Claude. It refuses outside `MCP_PROFILE_DRIVERS` when the profile leaves out an outside server, and
  * on every wrapped driver for `builtinTools: "none"` or a profile that cannot be worked out.
  */
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Effect from "effect/Effect";

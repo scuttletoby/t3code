@@ -3,18 +3,17 @@
  * `handoff` and whose handoff can run, decided at the send, so a compaction and a handoff never both
  * act on it. Every other command passes through; `IdleCompactionService.ts` stays upstream's.
  */
+import { type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type HandoffSettings,
-  type ModelSelection,
-  type OrchestrationV2ServerCommand,
-  type ProjectId,
   holdsThreadRole,
-  type ProviderInstanceId,
   resolveHandoffSettings,
   resolveProjectProviderInstanceEnabled,
   type ServerSettings as ServerSettingsValue,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

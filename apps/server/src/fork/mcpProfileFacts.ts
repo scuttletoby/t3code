@@ -3,7 +3,10 @@
  * It reads the starters' picks and the assistant's marks as the resolver's reads do
  * (claudeMcpProfile.ts), each store only if it is there, so ws.ts's requirements do not change.
  */
-import type { ForkMcpProfileFactsAnswer, ForkMcpProfileFactsInput } from "@t3tools/contracts";
+import type {
+  ForkMcpProfileFactsAnswer,
+  ForkMcpProfileFactsInput,
+} from "@t3tools/contracts/settings";
 import { isDelegatedTaskThread } from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 

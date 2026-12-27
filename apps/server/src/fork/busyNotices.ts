@@ -1,5 +1,6 @@
 import { parseHandoffMessageId, parseHandoffWriteMessageId } from "./handoff/handoffFacts.ts";
 import { typed } from "./typedQueue.ts";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import {
   type OrchestrationV2ConversationMessage as Message,
   type OrchestrationV2DomainEvent,
@@ -10,10 +11,9 @@ import {
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  type PullRequestDetail,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { type PullRequestDetail } from "@t3tools/contracts/pullRequest";
+import { type ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import type { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import type * as DateTime from "effect/DateTime";

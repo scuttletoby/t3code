@@ -3,12 +3,10 @@
 // naming an environment previews, opens and downloads there.
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own messages are English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthFilesystemReadScope,
-  type ContextMenuSource,
-  type EnvironmentId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { AuthFilesystemReadScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
+import { type ContextMenuSource } from "@t3tools/contracts/ipc";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {

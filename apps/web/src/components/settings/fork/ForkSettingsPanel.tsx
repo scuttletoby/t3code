@@ -4,7 +4,7 @@
  * screen shows only the settings a project may override.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { ChevronRightIcon, CircleAlertIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 

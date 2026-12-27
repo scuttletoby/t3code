@@ -4,7 +4,7 @@
  * Guide: docs/fork/README.md, "Machine drain route".
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useEffect, useEffectEvent, useState } from "react";
 
 import { pressMachineDrain, readMachineDrain } from "../../fork/machineDrain/machineDrainApi";

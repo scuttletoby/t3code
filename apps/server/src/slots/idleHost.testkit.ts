@@ -2,7 +2,7 @@
  * A host that reads as idle, for tests that build the runtime core (which holds the agent slot
  * gate, and the gate reads host memory) but never start an agent.
  */
-import { CALM_HOST_PRESSURE } from "@t3tools/contracts";
+import { CALM_HOST_PRESSURE } from "@t3tools/contracts/resourceTelemetry";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";

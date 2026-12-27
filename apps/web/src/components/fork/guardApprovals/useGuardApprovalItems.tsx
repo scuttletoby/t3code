@@ -4,7 +4,8 @@
  * Read from the thread's own machine (fork issue 2269); the "Waiting on you" page lists every one.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { ShieldAlertIcon } from "lucide-react";
 import { createElement } from "react";
 

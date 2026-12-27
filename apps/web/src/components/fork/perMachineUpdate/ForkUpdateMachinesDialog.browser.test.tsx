@@ -1,10 +1,7 @@
-import {
-  AuthEnvironmentMaintainScope,
-  EnvironmentId,
-  type DesktopBridge,
-  type DesktopUpdateState,
-  type ServerConfig,
-} from "@t3tools/contracts";
+import { AuthEnvironmentMaintainScope } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type DesktopBridge, type DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { type ServerConfig } from "@t3tools/contracts/server";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";

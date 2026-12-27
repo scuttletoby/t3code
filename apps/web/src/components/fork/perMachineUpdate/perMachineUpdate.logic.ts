@@ -5,7 +5,9 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this fork add-on is English only; upstream's translation catalogs hold no fork keys. */
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
-import { type DesktopUpdateState, type EnvironmentId, runsNewestBuild } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { runsNewestBuild } from "@t3tools/contracts/rpc";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 

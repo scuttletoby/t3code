@@ -2,13 +2,11 @@
 // fixtures/claudeRecordedAsks), through the adapter's presentation, are never an approval an
 // orchestrator may accept: none carries decision_reason_type "mode" or requires_user_interaction,
 // the only signals a mark could read, so Claude approvals stay the owner's.
+import { ProviderSessionId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  ProviderSessionId,
-  RuntimeRequestId,
-  ThreadId,
   type ProviderApprovalDecision,
   type ProviderRequestKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
 import { assert, describe, it } from "@effect/vitest";
 
 import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";

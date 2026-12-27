@@ -10,7 +10,7 @@ import {
   type HandoffMode,
   type HandoffSettings as HandoffValue,
   type HandoffSource,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { useState } from "react";
 
 import { useThreadShells } from "../../fork/forkThreadShells";

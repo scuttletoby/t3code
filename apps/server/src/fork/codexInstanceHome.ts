@@ -3,7 +3,8 @@
  * keeps its own auth.json; the driver and the instance's terminals follow the same rule. Upstream
  * files hold one-line hooks only (seam entries under docs/fork/seams/).
  */
-import { type CodexSettings, ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type CodexSettings } from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

@@ -7,7 +7,7 @@ import {
   type PlacementSettings,
   type ServerSettings,
   placementOnPlatform,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 

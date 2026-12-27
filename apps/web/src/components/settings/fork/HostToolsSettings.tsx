@@ -4,12 +4,12 @@
  * requires; every write is the person's own settings save, agents cannot change it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_HOST_TOOLS_SETTINGS,
-  type EnvironmentId,
   type HostToolsSettings as HostToolsValue,
   type HostToolsSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { useMessages } from "gt-react";
 import { useState } from "react";
 

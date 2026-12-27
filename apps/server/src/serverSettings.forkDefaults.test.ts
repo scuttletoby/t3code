@@ -4,7 +4,7 @@
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { MODEL_POLICY_FAIL_CLOSED } from "@t3tools/contracts";
+import { MODEL_POLICY_FAIL_CLOSED } from "@t3tools/contracts/settings";
 import {
   FORK_SETTING_DEFAULTS,
   forkSettingAsSaved,

@@ -3,7 +3,7 @@
  * graph here, so upstream's hook tests load it; threadAccountRuleMenuRuntime.ts installs the reads
  * and saves when the app loads it. Before that: no entry.
  */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import {
   type AccountRuleMenuId,

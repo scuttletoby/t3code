@@ -4,7 +4,7 @@
  * a waiting send reads the head again about once a minute (and before a relay) and drops itself when the head moved. `resume` sends what a restart left pending.
  * An `arm` step runs lens_arm for the parent first (`arm` in the world), and the parent hears only when nothing was armed.
  */
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 

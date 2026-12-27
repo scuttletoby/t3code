@@ -2,16 +2,13 @@
 // live on disk. Every stop still wakes the parent: only the task's result text changes.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  NodeId,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

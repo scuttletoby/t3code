@@ -6,7 +6,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The notice ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type WaitRecord,
   WaitRecord as WaitRecordSchema,

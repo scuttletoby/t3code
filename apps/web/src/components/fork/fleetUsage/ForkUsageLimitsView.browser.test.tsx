@@ -1,13 +1,10 @@
 // Fork (usage limits redesign, fork issue 2748): browser tests covering 1-plan, 2-plan, 8-plan,
 // and 32-plan cards, 4-color pace pill + Pace popover, silent slice hover + rail spotlight,
 // [+N] more expand/collapse + overflow preview, and hover-bridge Upcoming resets popover.
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import type { LimitPresentations } from "@t3tools/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";

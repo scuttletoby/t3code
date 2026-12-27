@@ -3,20 +3,21 @@
  * (docs/fork/README.md). A requestId is looked up before any refusal, so a retry returns its task. A start on a linked
  * machine wakes nobody (fillerParentRun.ts); a local start holds a run until the child is in.
  */
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   CommandId,
   EnvironmentId,
   MessageId,
   NodeId,
-  type OrchestrationV2ServerCommand,
-  OrchestratorMcpClientRequestId,
-  OrchestratorMcpDelegateTaskInput,
-  ProviderInstanceId,
   type RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpClientRequestId,
+  OrchestratorMcpDelegateTaskInput,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Clock from "effect/Clock";

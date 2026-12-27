@@ -2,7 +2,7 @@
 // still runs, here from a reply that just arrived. Legend List queues the inset settle's instant
 // end pins behind that animation, so without useForkInsetSettlePin the earlier reply the shrink
 // reveals shows and the list slides about 1000 px down to the end over half a second.
-import { EnvironmentId, MessageId, RunId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type { LegendListRef } from "@legendapp/list/react";
 import { createRef, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";

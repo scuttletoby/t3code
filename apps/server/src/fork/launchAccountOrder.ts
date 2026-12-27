@@ -3,14 +3,11 @@
  * spent account, starts on the first account in the order with room that runs the same model,
  * options and started runtime mode (`usage/accountOrder.ts`). Rules: docs/fork/README.md.
  */
-import type {
-  ModelSelection,
-  ProjectId,
-  ProviderInstanceId,
-  RuntimeMode,
-  ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

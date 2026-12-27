@@ -3,12 +3,12 @@
  * hides a T3 tool outside the calling thread's groups from `tools/list`, refuses it on `tools/call`
  * and keeps it out of `tool_search` (through the light filter in mcpT3ToolFilter.ts).
  */
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   MCP_PROFILE_ASSISTANT,
   MCP_T3_UNGROUPED_TOOLS,
   type McpT3ToolGroup,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

@@ -3,7 +3,7 @@
 // back to upstream's pairing-code dialog, saying why.
 import type { LinkedEnvironmentConnection } from "@t3tools/client-runtime/linked-thread";
 import type { FleetGraph, FleetLinkEdge } from "@t3tools/client-runtime/environments-map";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import type { AddEnvironmentPrefill } from "~/state/linkedThreadView";
 

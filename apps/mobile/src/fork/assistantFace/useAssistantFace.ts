@@ -6,7 +6,7 @@ import {
   type AssistantFaceMood,
   unseenReplies,
 } from "@t3tools/client-runtime/state/thread-roles";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 
 import { useQuietThreadShell } from "../../state/entities";

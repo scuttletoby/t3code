@@ -1,5 +1,9 @@
 /** Fork: the pure part of a sub-row's reset on a project screen (handoff and playtest). */
-import { HandoffSettings, PlaytestSettings, type ServerSettings } from "@t3tools/contracts";
+import {
+  HandoffSettings,
+  PlaytestSettings,
+  type ServerSettings,
+} from "@t3tools/contracts/settings";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 

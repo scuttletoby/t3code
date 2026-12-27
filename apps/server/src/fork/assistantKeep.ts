@@ -3,22 +3,19 @@
  * steps over small ports (run by assistantKeeper.ts), and the rules the settings save check and
  * dispatch read. No orchestration imports, so the settings file can use it. Docs: assistant.md.
  */
+import { type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import { type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { threadRoleProblem, type ThreadRoleSubject } from "@t3tools/contracts/rpc";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 import {
   assistantHomeIsElsewhere,
-  DEFAULT_MODEL_BY_PROVIDER,
-  isProviderAvailable,
   MCP_PROFILE_ASSISTANT,
-  type ModelSelection,
-  type OrchestrationV2ServerCommand,
-  type ProjectId,
-  ProviderDriverKind,
-  type ServerProvider,
   type ServerSettings,
   type ServerSettingsPatch,
-  ThreadId,
-  threadRoleProblem,
-  type ThreadRoleSubject,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { createModelSelection } from "@t3tools/shared/model";
 import { Context, Effect } from "effect";
 import * as Schema from "effect/Schema";

@@ -8,7 +8,7 @@ import type {
   GuardApprovalDecideAnswer,
   GuardApprovalDecision,
   GuardApprovals,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /**
  * The banner's requests in this thread: for commands, those whose top orchestrator thread it is;

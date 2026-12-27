@@ -9,7 +9,7 @@ import type {
   HostToolsComputerAvailability,
   HostToolsSettings,
   HostToolsSettingsPatch,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 
 /** What the person picks for one computer. */
 export type HostToolsComputerPick = "on" | "off" | "offUntil";

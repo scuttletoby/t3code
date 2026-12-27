@@ -1,17 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ThreadRoleSubject } from "@t3tools/contracts/rpc";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
-  CommandId,
-  type OrchestrationV2ServerCommand,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
-  ThreadId,
-  type ThreadRoleSubject,
   resolveMcpProfile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";

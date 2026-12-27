@@ -11,14 +11,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import {
-  AuthStandardClientScopes,
-  EnvironmentHttpApi,
-  type OrchestrationV2StoredEvent,
-  OrchestratorMcpFailure,
-  PEER_LINK_THREAD_STREAM_ROUTE,
-  ThreadId,
-} from "@t3tools/contracts";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import { type OrchestrationV2StoredEvent } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { PEER_LINK_THREAD_STREAM_ROUTE } from "@t3tools/contracts/peerLink";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";

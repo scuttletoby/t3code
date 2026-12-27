@@ -2,7 +2,7 @@
  * Fork: enabled Codex providers that sign in to one auth.json switch accounts together, so
  * settings warn about it (CodexSharedSignInNotice.tsx).
  */
-import type { ServerProvider } from "@t3tools/contracts";
+import type { ServerProvider } from "@t3tools/contracts/server";
 
 /** One spelling per folder, so `~/.codex/` and `/home/me/.codex` compare as one sign-in home. */
 function sameCodexHome(left: string, right: string): boolean {
