@@ -43,6 +43,12 @@ export interface CapacityKindSpec {
 
 export type CapacityPerGroup = { readonly agent: number; readonly job: number };
 
+/** `agents` running agents grew `mb` together; both rise from point to point. */
+export interface AgentGrowthPoint {
+  readonly agents: number;
+  readonly mb: number;
+}
+
 export interface CapacityRule {
   readonly format: "capacity-rule/1";
   readonly margin: {
@@ -69,6 +75,12 @@ export interface CapacityRule {
   readonly pressure: PressureRule;
   /** Machine opt-in. Absent on the server observer. */
   readonly growthBlocks?: boolean;
+  /**
+   * What this machine's agents were measured to grow together, by how many ran (the host kit's
+   * `heavy.capacity.mode` `real`): one amount for all of them, in place of `growthRoom` and usual
+   * use (`agentGrowthMb`). Absent: today's rule.
+   */
+  readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
   /** What live agents are still likely to grow, counted in owed (README.md "The rule"). */
   readonly growthRoom: {
     readonly trialCapMb: number;
@@ -186,6 +198,8 @@ interface Readings extends PressureReadings {
   readonly pieces: ReadonlyArray<{
     readonly kind: string;
     readonly demandMb: number;
+    /** No reading that can be trusted (just started): in no measurement of the agents' growth. */
+    readonly unread: boolean;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
   }>;
@@ -220,6 +234,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
       kind: typeof record.kind === "string" ? record.kind : "",
       // An impossible demand (negative, larger than the machine) is not trusted: it owes in full.
       demandMb: measured ? floorMb(demand) : 0,
+      unread: !measured,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
     };
@@ -476,6 +491,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       group: rule.kinds[pieceKind]!.group,
       cost: pieceCost,
       demandMb: piece.demandMb,
+      unread: piece.unread,
     };
   });
   const { owedMb, debts } = owedOf(rule, live);
@@ -539,9 +555,19 @@ function usualMbOf(rule: CapacityRule, kind: string): number {
 }
 
 /**
- * What live pieces may still grow (README.md "The rule"): a job its whole debt; an agent what it
- * lacks to its usual use, plus the largest rests of `max(keptGrowths, ceil(agents / agentsPerKeptGrowth))`
- * agents, as agents hardly ever grow at once. If more do, the pressure level brakes every start.
+ * What `agents` agents grow together: the next measured count's amount; above the highest one in
+ * proportion to the count, the most it can be when each further agent grows like those measured.
+ */
+function agentGrowthMb(points: ReadonlyArray<AgentGrowthPoint>, agents: number): number {
+  const last = points[points.length - 1]!;
+  return agents > last.agents
+    ? ceilDiv(last.mb * agents, last.agents)
+    : points.find((point) => point.agents >= agents)!.mb;
+}
+
+/**
+ * What live pieces may still grow (README.md "The rule"; "One amount for all agents" with
+ * `agentGrowth`, where an agent not read yet still owes its whole debt: starts never share a room).
  */
 function owedOf(
   rule: CapacityRule,
@@ -550,12 +576,20 @@ function owedOf(
     readonly group: CapacityGroup;
     readonly cost: Cost;
     readonly demandMb: number;
+    readonly unread: boolean;
   }>,
 ): { readonly owedMb: number; readonly debts: ReadonlyArray<number> } {
   const room = rule.growthRoom;
   const agents = live.filter((piece) => piece.group === "agent").length;
   const growths = Math.max(room.keptGrowths, ceilDiv(agents, room.agentsPerKeptGrowth));
   const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
+  if (rule.agentGrowth !== undefined && rule.agentGrowth.length > 0) {
+    const pooledMb = sumOf(
+      debts.filter((_, index) => live[index]!.group === "agent" && !live[index]!.unread),
+    );
+    const amountMb = agentGrowthMb(rule.agentGrowth, agents);
+    return { owedMb: sumOf(debts) - pooledMb + Math.min(pooledMb, amountMb), debts };
+  }
   const usual = live.map((piece, index) => {
     if (piece.group === "job") return debts[index]!;
     return Math.min(debts[index]!, Math.max(0, usualMbOf(rule, piece.kind) - piece.demandMb));

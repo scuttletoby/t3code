@@ -118,6 +118,38 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         }),
     );
 
+    it.live("what all agents grow together is read only from a kit that decides by it", () =>
+      Effect.gen(function* () {
+        const dir = scratch();
+        const points = `[{"agents":6,"mb":2100},{"agents":11,"mb":3400}]`;
+        const read: Array<unknown> = [];
+        for (const growth of [
+          `{"mode":"real","byAgents":${points}}`,
+          `{"mode":"shadow","byAgents":${points}}`,
+          `{"mode":"real","byAgents":null}`,
+          `{"mode":"real","byAgents":[{"agents":6,"mb":2100},{"agents":11,"mb":2000}]}`,
+          `{"mode":"real","byAgents":[null]}`,
+          `null`, // as an older kit, which has no such key
+        ]) {
+          const path = kitIn(
+            dir,
+            `printf '{"v":1,"free":true,"at":"%s","tier":"full","agentGrowth":${growth}}' "$now"`,
+          );
+          const reading = yield* KitFacts.readKit(path, UID, ["agent-writer"]).pipe(
+            Effect.provide(realRunner),
+          );
+          read.push(reading.agentGrowth);
+        }
+        assert.deepStrictEqual(read, [
+          [
+            { agents: 6, mb: 2100 },
+            { agents: 11, mb: 3400 },
+          ],
+          ...Array.from({ length: 5 }, () => undefined),
+        ]);
+      }),
+    );
+
     it.live("asks for the start's kind and size, from /, and a free answer is free", () =>
       Effect.gen(function* () {
         const dir = scratch();
