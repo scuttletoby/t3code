@@ -1,20 +1,35 @@
 /**
  * Fork: an agent's tool may not settle or archive a thread that holds the orchestrator role
  * or has open children; the owner's client may (`orchestratorSettleGuard.ts`, through the backstop).
+ * And a settle no person sent waits for the agent's own background command (`ownCommandSettleHold.ts`).
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
+  MessageId,
   NodeId,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -22,12 +37,17 @@ import * as Predicate from "effect/Predicate";
 import * as Stream from "effect/Stream";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as ModelPolicyBackstop from "./modelPolicyBackstop.ts";
 import { orchestratorSettleProblem, type SettleTarget } from "./orchestratorSettleGuard.ts";
 
@@ -298,5 +318,328 @@ describe("an orchestrator settling its own thread mid-turn (#870)", () => {
       };
       assert.strictEqual(yield* settleOwnThreadMidTurn(owner), "dispatched");
     }),
+  );
+});
+
+const DRIVER = ProviderDriverKind.make("codex");
+const INSTANCE = ProviderInstanceId.make("codex");
+const MODEL = { instanceId: INSTANCE, model: "gpt-5.4" };
+const BUILD = { taskId: "build", kind: "command", description: "vp run build" } as const;
+
+/** Upstream's orchestrator and store; a detach shows as an event, as no worker closes a process. */
+const layerRealOrchestrator = ProviderReplayHarness.layerWithRegistry(
+  { name: "own-command-settle-hold" },
+  ProviderAdapterRegistry.layerFromAdapters([
+    {
+      instanceId: INSTANCE,
+      driver: DRIVER,
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("No provider process needed"),
+    } as ProviderAdapter.ProviderAdapter["Service"],
+  ]),
+  { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
+).pipe(Layer.provideMerge(ServerSettings.layerTest({})), Layer.provideMerge(NodeCrypto.layer));
+
+/** A thread whose turn is over while its live session still runs `tasks`. */
+const finishedTurn = Effect.fn(function* (
+  name: string,
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  options: {
+    /** A linked machine's delegate unless `plain`, or a child of `parent` here. */
+    readonly plain?: true;
+    readonly parent?: ThreadId;
+    readonly sessionStatus?: OrchestrationV2ProviderSession["status"];
+    /** The turn still runs until `turnEnds`. */
+    readonly running?: true;
+  } = {},
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSink.EventSinkV2;
+  const now = yield* DateTime.now;
+  const threadId = ThreadId.make(`thread:hold:${name}`);
+  const providerThreadId = ProviderThreadId.make(`provider-thread:hold:${name}`);
+  const providerSessionId = ProviderSessionId.make(`session:hold:${name}`);
+  const runId = RunId.make(`run:hold:${name}`);
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    createdBy: "agent",
+    creationSource: "mcp",
+    ...(options.plain || options.parent
+      ? {}
+      : {
+          linkOrigin: { sessionId: "link", label: "Laptop" },
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("environment:laptop"),
+            threadId: ThreadId.make("thread:waiting"),
+            title: "Parent",
+          },
+        }),
+    commandId: CommandId.make(`command:hold:create:${name}`),
+    threadId,
+    projectId: PROJECT,
+    title: "Worker",
+    modelSelection: MODEL,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+  });
+  const base = { threadId, driver: DRIVER, providerInstanceId: INSTANCE, occurredAt: now };
+  const session: OrchestrationV2ProviderSession = {
+    id: providerSessionId,
+    driver: DRIVER,
+    providerInstanceId: INSTANCE,
+    status: options.sessionStatus ?? "ready",
+    cwd: "/tmp",
+    model: MODEL.model,
+    capabilities: CodexProviderCapabilities,
+    createdAt: now,
+    updatedAt: now,
+    lastError: null,
+  };
+  const providerThread: OrchestrationV2ProviderThread = {
+    id: providerThreadId,
+    driver: DRIVER,
+    providerInstanceId: INSTANCE,
+    providerSessionId,
+    appThreadId: threadId,
+    ownerNodeId: null,
+    nativeThreadRef: { driver: DRIVER, nativeId: `native:${name}`, strength: "strong" },
+    nativeConversationHeadRef: null,
+    status: "idle",
+    firstRunOrdinal: 1,
+    lastRunOrdinal: 1,
+    handoffIds: [],
+    forkedFrom: null,
+    pendingBackgroundTasks: tasks,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const run: OrchestrationV2Run = {
+    id: runId,
+    threadId,
+    ordinal: 1,
+    providerInstanceId: INSTANCE,
+    modelSelection: MODEL,
+    providerThreadId,
+    userMessageId: MessageId.make(`message:hold:${name}`),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "completed",
+    requestedAt: now,
+    startedAt: now,
+    completedAt: now,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  if (options.parent !== undefined) {
+    const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          ...base,
+          id: EventId.make(`event:hold:lineage:${name}`),
+          type: "thread.created",
+          payload: {
+            ...thread,
+            lineage: {
+              parentThreadId: options.parent,
+              relationshipToParent: "subagent",
+              rootThreadId: options.parent,
+            },
+          },
+        },
+      ],
+    });
+  }
+  yield* sink.write({
+    events: [
+      {
+        ...base,
+        id: EventId.make(`event:hold:session:${name}`),
+        type: "provider-session.attached",
+        payload: session,
+      },
+      {
+        ...base,
+        id: EventId.make(`event:hold:provider-thread:${name}`),
+        type: "provider-thread.updated",
+        payload: providerThread,
+      },
+      {
+        ...base,
+        id: EventId.make(`event:hold:run:${name}`),
+        type: "run.created",
+        runId,
+        payload: options.running ? { ...run, status: "running", completedAt: null } : run,
+      },
+    ],
+  });
+  let sweeps = 0;
+  return {
+    threadId,
+    runId,
+    /** One sweep of the settlement service, through the hook server.ts gives it. */
+    sweep: (settledAt?: DateTime.Utc) =>
+      Effect.gen(function* () {
+        const swept = yield* orchestrator.getThreadRecords(threadId, []);
+        const worker = yield* Orchestrator.OrchestratorV2;
+        yield* worker.dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make(`command:hold:sweep:${name}:${++sweeps}`),
+          threadId,
+          snapshotAt: swept.thread.updatedAt,
+          ...(settledAt === undefined ? {} : { settledAt }),
+        });
+      }).pipe(Effect.provide(AssistantKeeper.skipAutoSettleLayer)),
+    turnEnds: sink.write({
+      events: [
+        {
+          ...base,
+          id: EventId.make(`event:hold:turn-ended:${name}`),
+          type: "run.updated",
+          runId,
+          payload: run,
+        },
+      ],
+    }),
+    taskEnds: sink.write({
+      events: [
+        {
+          ...base,
+          id: EventId.make(`event:hold:task-ended:${name}`),
+          type: "provider-thread.updated",
+          payload: { ...providerThread, pendingBackgroundTasks: [] },
+        },
+      ],
+    }),
+    state: Effect.gen(function* () {
+      const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
+      const detached = yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId,
+          afterSequence: 0,
+          throughSequence: yield* orchestrator.getThreadEventSequence(threadId),
+          eventType: "provider-session.detached",
+        })
+        .pipe(Stream.runCount);
+      return { settled: thread.settledOverride === "settled", detached };
+    }),
+  };
+});
+
+const OPEN = { settled: false, detached: 0 };
+const SETTLED = { settled: true, detached: 1 };
+
+describe("a settle no person sent, while the agent's own command runs (#2824)", () => {
+  it.effect("a finished delegate keeps its session until its command ends, then settles", () =>
+    Effect.gen(function* () {
+      const child = yield* finishedTurn("delegate", [BUILD]);
+      yield* child.sweep();
+      assert.deepStrictEqual(yield* child.state, OPEN);
+      yield* child.taskEnds;
+      yield* child.sweep();
+      assert.deepStrictEqual(yield* child.state, SETTLED);
+    }).pipe(Effect.provide(layerRealOrchestrator)),
+  );
+
+  it.effect("a local child is held while its parent is open, a dead session never holds", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* finishedTurn("parent", [], { plain: true });
+      const child = yield* finishedTurn("local", [BUILD], { parent: parent.threadId });
+      yield* child.sweep();
+      assert.deepStrictEqual(yield* child.state, OPEN);
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("command:hold:settle-parent"),
+        threadId: parent.threadId,
+      });
+      yield* child.sweep();
+      assert.deepStrictEqual(yield* child.state, SETTLED);
+
+      const dead = yield* finishedTurn("dead-session", [BUILD], { sessionStatus: "stopped" });
+      yield* dead.sweep();
+      assert.deepStrictEqual(yield* dead.state, { settled: true, detached: 0 });
+    }).pipe(Effect.provide(layerRealOrchestrator)),
+  );
+
+  it.effect("a person's settle, and a merged pull request's, still end a command", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const person = yield* finishedTurn("person", [BUILD]);
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("command:hold:person"),
+        threadId: person.threadId,
+      });
+      assert.deepStrictEqual(yield* person.state, SETTLED);
+      const merged = yield* finishedTurn("merged", [BUILD], { plain: true });
+      yield* merged.sweep(yield* DateTime.now);
+      assert.deepStrictEqual(yield* merged.state, SETTLED);
+    }).pipe(Effect.provide(layerRealOrchestrator)),
+  );
+
+  it.effect("an agent's settle of its own thread waits for its command", () => {
+    const waiting = Deferred.makeUnsafe<"waiting">();
+    // The hold is the one reader here of a thread's events of every type.
+    const layerSeen = Layer.effect(
+      Orchestrator.OrchestratorV2,
+      Effect.map(Orchestrator.OrchestratorV2, (orchestrator) => ({
+        ...orchestrator,
+        streamStoredEventsFrom: (
+          input: Parameters<typeof orchestrator.streamStoredEventsFrom>[0],
+        ) => {
+          if (input?.eventType === undefined) {
+            Deferred.doneUnsafe(waiting, Effect.succeed("waiting"));
+          }
+          return orchestrator.streamStoredEventsFrom(input);
+        },
+      })),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const own = yield* finishedTurn("own", [BUILD], { plain: true, running: true });
+      const settled = yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId: own.threadId,
+          afterSequence: 0,
+          eventType: "thread.settled",
+        })
+        .pipe(Stream.runHead, Effect.as("settled" as const), Effect.forkChild);
+      const answer = yield* threads.settleThread({
+        commandId: CommandId.make("command:hold:own"),
+        threadId: own.threadId,
+        byOwnAgent: true,
+      });
+      assert.deepStrictEqual(answer, { settlesWhenTurnEnds: true });
+      yield* own.turnEnds;
+      const first = yield* Effect.raceFirst(Deferred.await(waiting), Fiber.join(settled));
+      assert.strictEqual(first, "waiting");
+      assert.deepStrictEqual(yield* own.state, OPEN);
+      yield* own.taskEnds;
+      yield* Fiber.join(settled);
+      assert.deepStrictEqual(yield* own.state, SETTLED);
+    }).pipe(
+      Effect.provide(
+        ThreadManagementService.layer.pipe(
+          Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+          Layer.provide(CommandReceiptStore.layer),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(layerSeen),
+          Layer.provideMerge(layerRealOrchestrator),
+        ),
+      ),
+    );
+  });
+
+  it.effect("a finished delegate with nothing running still settles and closes its session", () =>
+    Effect.gen(function* () {
+      const child = yield* finishedTurn("nothing-running", []);
+      yield* child.sweep();
+      assert.deepStrictEqual(yield* child.state, SETTLED);
+    }).pipe(Effect.provide(layerRealOrchestrator)),
   );
 });

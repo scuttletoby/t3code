@@ -27,6 +27,7 @@ import { AssistantKeeperRetire, assistantCommandProblem } from "./assistantKeep.
 import * as LinkedSenderOwner from "./linkedSenderOwner.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as OrchestratorSettleGuard from "./orchestratorSettleGuard.ts";
+import * as OwnCommandSettleHold from "./ownCommandSettleHold.ts";
 
 /** An agent's call: a thread bound to the session, or a linked machine's call naming its thread. */
 const agentCall = (scope: McpInvocationContext.McpInvocationScope): boolean =>
@@ -218,11 +219,12 @@ export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
 
 /**
  * Upstream's settle after a run (`settleThreadIfUnchanged`) no longer goes through dispatch, where
- * `check` runs: the deferred settle of an agent's own thread is judged here as that settle.
+ * `check` runs: the deferred settle of an agent's own thread is judged here as that settle, then
+ * waits for the agent's own background command (ownCommandSettleHold.ts).
  */
 export const settleCheck = (
   settle: { readonly threadId: ThreadId; readonly expectedLatestRunId: RunId },
-  orchestrator: Orchestrator,
+  orchestrator: OrchestratorV2["Service"],
   receipts: Receipts,
   serverSettings: ServerSettings.ServerSettingsService["Service"],
 ) =>
@@ -237,4 +239,4 @@ export const settleCheck = (
     orchestrator,
     receipts,
     serverSettings,
-  );
+  ).pipe(Effect.andThen(OwnCommandSettleHold.awaitOwnCommand(orchestrator, settle.threadId)));

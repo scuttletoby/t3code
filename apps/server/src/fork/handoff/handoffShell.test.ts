@@ -11,8 +11,11 @@ import {
   MessageId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
+  ProviderThreadId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as Effect from "effect/Effect";
@@ -183,6 +186,90 @@ const caseOf = (
     yield* seed(world);
     expectStop(yield* readStop(), stopped, latestRunId, phase);
   }).pipe(Effect.provide(storeLayer));
+
+describe("thread projection updates", () => {
+  it.effect("only a later completed turn moves past a waiting link card", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      yield* seed({ runs: [run()], messages: [userMessage] });
+      const id = TurnItemId.make("waiting-link");
+      yield* store.apply({
+        id: EventId.make("link-card"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: at(),
+        payload: {
+          id,
+          threadId,
+          runId,
+          nodeId: run().rootNodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "link_request",
+          reason: "Connect",
+          linkStatus: "pending",
+          status: "waiting",
+          title: null,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: at(),
+        },
+      });
+      const pending = store
+        .getThreadShell(threadId)
+        .pipe(Effect.map((shell) => shell?.pendingRuntimeRequest?.id));
+      assert.equal(yield* pending, RuntimeRequestId.make(id));
+      for (const status of ["running", "failed", "completed"] as const) {
+        yield* store.apply({
+          id: EventId.make(`later-${status}`),
+          type: "run.updated",
+          threadId,
+          occurredAt: at(MINUTE_MS),
+          payload: handoffRun({ status, completedAt: status === "running" ? null : at(MINUTE_MS) }),
+        });
+        assert.equal(
+          yield* pending,
+          status === "completed" ? undefined : RuntimeRequestId.make(id),
+        );
+      }
+    }).pipe(Effect.provide(storeLayer)),
+  );
+
+  it.effect("a repeated provider only touches activity time and cleanup preserves it", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      yield* seed({ runs: [], messages: [] });
+      const provider = base.providerThreads[0]!;
+      const update = (offset: number, cleanup = false, id = provider.id) =>
+        store.apply({
+          id: EventId.make(`provider-${offset}`),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: at(offset),
+          ...(cleanup ? { cleanup: true as const } : {}),
+          payload: { ...provider, id, updatedAt: at(offset) },
+        });
+      yield* sql`CREATE TEMP TRIGGER reject_redundant_provider
+        BEFORE UPDATE OF active_provider_thread_id ON orchestration_v2_projection_threads
+        WHEN OLD.active_provider_thread_id IS NEW.active_provider_thread_id
+        BEGIN SELECT RAISE(ABORT, 'redundant provider rewrite'); END`;
+      yield* update(1);
+      yield* update(2, true);
+      const current = (yield* store.getThreadRecords(threadId, [])).thread;
+      assert.deepStrictEqual(current.updatedAt, at(1));
+      assert.equal(current.activeProviderThreadId, provider.id);
+      const next = ProviderThreadId.make("provider-next");
+      yield* update(3, true, next);
+      const switched = (yield* store.getThreadRecords(threadId, [])).thread;
+      assert.deepStrictEqual(switched.updatedAt, at(1));
+      assert.equal(switched.activeProviderThreadId, next);
+    }).pipe(Effect.provide(storeLayer)),
+  );
+});
 
 describe("the thread shell of a completed quiet handoff run", () => {
   it.effect("reads as upstream's stopped run, in the JavaScript and the SQL read", () =>

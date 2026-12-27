@@ -45,6 +45,7 @@ import * as HandoffService from "./handoff/HandoffService.ts";
 import * as OwnHandoffRead from "./handoff/ownHandoffRead.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
+import * as McpProfileSwitchCheckLayer from "./mcpProfileSwitchCheckLayer.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
@@ -74,6 +75,7 @@ import * as CacheKeepWarm from "./cacheKeepWarm.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 import * as MachineDrain from "./machineDrain.ts";
+import * as MachineRoom from "./machineRoom.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
@@ -184,9 +186,13 @@ export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
 /**
  * Right below upstream's orchestration layer in server.ts, so every turn reads its adapter from it
  * (fork/mcpProfileTurnCheck.ts): off Claude it refuses a profile that leaves out an outside server
- * and fixes the turn's T3 tool groups. holdWork.boot.test.ts checks the reads go through it.
+ * and fixes the turn's T3 tool groups. holdWork.boot.test.ts checks the reads go through it. The
+ * provider switch plan built there reads the switch check (fork/mcpProfileSwitchCheck.ts) too.
  */
-export const mcpProfileTurnCheck = McpProfileTurnCheck.layer;
+export const mcpProfileTurnCheck = Layer.merge(
+  McpProfileTurnCheck.layer,
+  McpProfileSwitchCheckLayer.layer,
+);
 
 /** In the routes, after upstream's follower of tasks in linked environments. */
 export const layerRoutes = Layer.mergeAll(
@@ -218,6 +224,8 @@ export const layerRoutes = Layer.mergeAll(
     Layer.provide(MachineDrain.layer),
     Layer.provide(ProjectionStore.layer),
   ),
+  // POST /api/fork/machine-room: a linked machine's slot filler makes room here (issue 2855); its token only.
+  MachineRoom.layer.pipe(Layer.provide(ProjectionStore.layer)),
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
   // GET /api/fork/playtest/state and POST /api/fork/playtest/end: the thread's playtest chip and

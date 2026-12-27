@@ -38,6 +38,10 @@ IP_FORWARD = '/proc/sys/net/ipv4/ip_forward'
 T3 = OPT + '/t3'   # T3's runtime, downloaded, checked and unpacked by root (never run by it): the agent cannot change it
 UNIT, WALLS, UPDATE = 't3code-agents.service', 'pc-agents-walls', 'pc-agents-update'
 NETWORK = 'pc-agents-network.service'   # loads the firewall and makes NETNS before T3's unit starts (Wants=)
+# The agents' units' own top-level slice (a "-" in its name would nest it). Before WSL 3.1 all distros share one control
+# group tree: another distro's systemd takes the cpu controller, and every CPU limit with it, from the slices it knows
+# (system.slice). It does not know this one, and the kernel keeps the root's controller while this one hands it on.
+SLICE = 'pcagents.slice'
 UNITS = (UNIT, WALLS + '.service', WALLS + '.timer', UPDATE + '.service', UPDATE + '.timer', NETWORK)
 STATIC = (WALLS + '.service', UPDATE + '.service', NETWORK)   # no [Install]: run by a timer or by T3's unit
 TIMERS = (WALLS + '.timer', UPDATE + '.timer')   # enabled and running with T3 (the update one does nothing when off)
@@ -63,6 +67,7 @@ KEEP_VERSIONS = 3   # T3 version folders kept after an automatic update: the new
 UPDATE_TRIES = 3   # a switch to a new version stopped half-way this often is rolled back, not finished
 SETUP_TRIES = 3   # a release whose switch failed for another reason than T3 itself this often is not tried again
 QUIET_WAIT_DAYS = 7   # an update that waited this long (for a quiet point, or for GitHub's rate limit) is an alert
+ROOM = '/.t3/runtime/machine-drain.json'   # under HOME: who holds T3's new work (apps/server/src/workAdmission.ts)
 DB_DIR = '/.t3/userdata'   # under HOME: T3's state database (T3CODE_HOME=HOME/.t3; apps/server/src/config.ts)
 DB_FILES = ('statev2.sqlite', 'statev2.sqlite-wal', 'statev2.sqlite-shm', 'state.sqlite', 'state.sqlite-wal',
             'state.sqlite-shm')   # the database and its write-ahead log, and the older one a start imports
@@ -530,6 +535,7 @@ def sandbox(c):
         hide = ('InaccessiblePaths=-/mnt -/media -/run/media -/tmp/.X11-unix -/run/tailscale -/run/docker.sock '
                 '-/run/containerd', *(LINUX_GPU if c['gpu'] else ()))
     return [
+        f'Slice={SLICE}',
         'UMask=0077',
         f'MemoryMax={c["memoryMax"]}',
         f'CPUQuota={c["cpuQuota"]}',
@@ -1173,29 +1179,54 @@ def home_problem(c):
 
 
 def give_way(c):
-    """Caps T3's unit and every as-agent unit to giveWay's cpuQuota while the PC's people use it, for the moment after
-    (settling) and while nobody can tell, and gives them the machine file's cpuQuota back when it is free, or when
-    giveWay is off again. The running units' control groups only: systemd's own setting stays the kit's file (a drop-in
-    would fail the walls), and a cap never pauses or stops anything. Returns why it could not, or None."""
+    """Sets the CPU cap of T3's unit and of every as-agent unit: giveWay's cpuQuota while the PC's people use it, for
+    the moment after (settling) and when a reporter that spoke went silent; else the machine file's cpuQuota. No record
+    is no reporter since this distro started: nobody would ever lift a cap, so there is none. It is set each time, also
+    with giveWay off: systemd does not notice when another distro's systemd took its own CPUQuota away (SLICE). In the
+    running units' control groups only: systemd's own setting stays the kit's file (a drop-in would fail the walls),
+    and a cap never pauses or stops anything. Returns why it could not, or None."""
     record, off = ROOT + IN_USE, not c['giveWay']
-    if off and not os.path.exists(record):
-        return None
-    aside = not off and pc_in_use.read(record)[0] != pc_in_use.FREE
+    silent = not os.path.exists(record)
+    aside = not off and not silent and pc_in_use.read(record)[0] != pc_in_use.FREE
     want = f'{int((c["giveWay"] if aside else c)["cpuQuota"][:-1]) * 1000} 100000'
-    slices = ROOT + '/sys/fs/cgroup/system.slice/'
     bad = []
-    for folder in [slices + UNIT, *glob.glob(slices + AS_AGENT + '-*.service')]:
-        try:
-            with open(folder + '/cpu.max', 'r+', encoding='ascii') as f:
-                if f.read().strip() != want:
-                    f.seek(0)
-                    f.write(want + '\n')
-        except (OSError, ValueError) as e:
-            if os.path.isdir(folder):      # else the unit does not run, or just ended
-                bad.append(f'{os.path.basename(folder)}: {e}')
-    if off and not bad:
+    for unit in (UNIT, AS_AGENT + '-*.service'):
+        for folder in glob.glob(f'{ROOT}/sys/fs/cgroup/*.slice/{unit}'):   # system.slice: started by an older kit
+            try:
+                with open(folder + '/cpu.max', 'r+', encoding='ascii') as f:
+                    if f.read().strip() != want:
+                        f.seek(0)
+                        f.write(want + '\n')
+            except (OSError, ValueError) as e:
+                if os.path.isdir(folder):      # else the unit just ended
+                    bad.append(f'{os.path.basename(folder)}: {e}')
+    if off and not bad and not silent:
         os.unlink(record)
-    return 'the CPU cap was not set: ' + '; '.join(bad) if bad else None
+    if bad:
+        return 'the CPU cap was not set: ' + '; '.join(bad)
+    return None if off or not silent else 'giveWay is on, but no reporter has connected since this distro started: ' \
+        'T3 has its full cpuQuota (fork-kit/pc-in-use/README.md, "When WSL is not capped")'
+
+
+def give_cache_back(c):
+    """While the slot filler's make-room holds this T3, drops the distro's file cache, so that WSL gives that memory
+    back to Windows. WSL's own autoMemoryReclaim waits for an idle distro, and one with agents hardly ever is. The
+    agent can write that file: all it could get is this drop. Returns why it could not, or None."""
+    if c['platform'] != 'wsl2':
+        return None
+    try:
+        fd = os.open(ROOT + HOME + ROOM, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, encoding='utf-8') as f:
+            held = json.loads(f.read(4096)).get('by') == 'slot-filler make-room'
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None             # not held, or nothing anyone can read
+    if held:
+        try:
+            with open(ROOT + '/proc/sys/vm/drop_caches', 'w', encoding='ascii') as f:
+                f.write('1\n')
+        except OSError as e:
+            return f'the file cache was not given back to Windows: {e}'
+    return None
 
 
 def gid(group):

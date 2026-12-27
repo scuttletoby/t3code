@@ -29,6 +29,7 @@ KEEP = {
     'measured.jsonl': (60, 256 << 10, 256 * MB),
     'waits.log': (60, 768 << 10, 256 * MB),         # under the 1 MiB at which an older heavy still cuts this file
     'agent-growth.jsonl': (30, 2 * MB, 256 * MB),
+    'capacity-shadow.jsonl': (14, 8 * MB, 512 * MB),
 }
 KEEP_OTHER = (14, 2 * MB, 512 * MB)                 # growth-decisions.jsonl and the trial logs
 STAMP_RE = re.compile(r'^\.[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?\Z')
@@ -247,7 +248,8 @@ def report(folder):
     """What `heavy waits` shows: {'logs': {log: {'keepDays', 'bytes', 'since'}}, 'dropped': [...]}; since: the last row of its
     oldest piece, so rows go back at least that far; dropped: the pieces the disk guard took before their time."""
     logs = {}
-    for name in ('measured.jsonl', 'waits.log', 'agent-growth.jsonl', 'growth-decisions.jsonl'):
+    for name in ('measured.jsonl', 'waits.log', 'agent-growth.jsonl', 'growth-decisions.jsonl',
+                 'capacity-shadow.jsonl'):
         found, path = {}, os.path.join(folder, name)
         for p in [q for q, _ in dated(path)] + [path + '.1', path]:
             try:

@@ -2715,7 +2715,8 @@ describe("SlotGate enforce mode", () => {
       const costs: {
         of: (read: number) => Record<string, number> | null;
         tier: (read: number) => string;
-      } = { of: () => ({}), tier: () => "full" };
+        growth: () => KitFacts.KitReading["agentGrowth"];
+      } = { of: () => ({}), tier: () => "full", growth: () => undefined };
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2729,7 +2730,14 @@ describe("SlotGate enforce mode", () => {
               costsAsked.push(kinds);
               const read = costs.of(costsAsked.length);
               const tier = costs.tier(costsAsked.length);
-              return read === null ? Effect.never : Effect.succeed({ costs: read, tier });
+              const agentGrowth = costs.growth();
+              return read === null
+                ? Effect.never
+                : Effect.succeed({
+                    costs: read,
+                    tier,
+                    ...(agentGrowth === undefined ? {} : { agentGrowth }),
+                  });
             }),
         }),
       );
@@ -2839,6 +2847,45 @@ describe("SlotGate enforce mode", () => {
           );
           // The gate's own count: c1 once, pending before and running after (2 + 1, 2 + 2, 3 + 2).
           assert.deepStrictEqual(pieces, [3, 4, 5]);
+        }),
+    );
+
+    it.effect(
+      "the kit's growth amount for all agents decides in the gate's own rule until the kit stops giving it",
+      () =>
+        Effect.gen(function* () {
+          // Two writers that may each grow to 3072 MB: no room for a third while each is held its
+          // growth, room with 1000 MB for both.
+          const world = enforceWorld(8_500);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying({ type: "free" });
+          let growth: KitFacts.KitReading["agentGrowth"];
+          kit.costs.of = () => ({ [WRITER_KIND]: 3072 });
+          kit.costs.growth = () => growth;
+          const answers = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const next = Effect.gen(function* () {
+                yield* TestClock.adjust(SlotGate.KIT_COSTS_FRESH);
+                yield* gate.kitReading; // stale: a new read behind it
+                yield* settle;
+                const answer = yield* ask();
+                yield* release(answer);
+                return answer.type;
+              });
+              yield* warmUp;
+              const reserve = yield* next;
+              growth = [{ agents: 2, mb: 1000 }];
+              const real = yield* next;
+              growth = undefined; // the mode was set back
+              return [reserve, real, yield* next] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(answers, ["refuse", "allow", "refuse"]);
         }),
     );
 
@@ -3034,7 +3081,10 @@ describe("SlotGate enforce mode", () => {
           assert.deepStrictEqual(first, { costs: {}, tier: "unknown" });
           assert.deepStrictEqual(
             [read, fresh, stale],
-            Array.from({ length: 3 }, () => ({ costs: { [WRITER_KIND]: 2049 }, tier: "full" })),
+            Array.from({ length: 3 }, (): KitFacts.KitReading => ({
+              costs: { [WRITER_KIND]: 2049 },
+              tier: "full",
+            })),
           );
           assert.deepStrictEqual(again, { costs: { [WRITER_KIND]: 2050 }, tier: "full" });
           // Every agent kind of the rule, nothing else.

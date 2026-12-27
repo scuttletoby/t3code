@@ -6,16 +6,22 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Effect from "effect/Effect";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import {
   makeWorkAdmissionGate,
   memoryDrainStore,
   WORK_ADMISSION_CONSUMERS,
+  WorkAdmission,
 } from "../workAdmission.ts";
 import {
   layerRoute,
@@ -26,6 +32,7 @@ import {
   MachineDrainService,
   makeMachineDrain,
 } from "./machineDrain.ts";
+import * as MachineRoom from "./machineRoom.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
@@ -231,5 +238,125 @@ describe("machine drain route", () => {
         ),
       ),
     ),
+  );
+});
+
+/** A running child (or, with `lineage: "root"`, someone's own thread) in a provider session it can resume. */
+const job = (over: { lineage?: string; status?: string; strength?: string; asks?: boolean } = {}) =>
+  ({
+    thread: {
+      title: "Writer",
+      activeProviderThreadId: null,
+      lineage: { relationshipToParent: over.lineage ?? "subagent" },
+    },
+    runs: [
+      {
+        id: "run-1",
+        status: over.status ?? "running",
+        providerThreadId: "session-1",
+        requestedAt: at("2026-12-22T10:00:00Z"),
+      },
+    ],
+    runtimeRequests: over.asks === true ? [{ id: "ask-1", status: "pending" }] : [],
+    providerThreads: [
+      {
+        id: "session-1",
+        driver: "claudeAgent",
+        nativeThreadRef: { nativeId: "native-1", strength: over.strength ?? "strong" },
+      },
+    ],
+    turnItems: [],
+  }) as never;
+
+describe("machine room route", () => {
+  it.effect("over a link: holds and releases its own drain, stops only a job that can go on", () =>
+    Effect.gen(function* () {
+      const gate = yield* drainableGate;
+      const killed: Array<unknown> = [];
+      const threads = yield* Ref.make<Record<string, never>>({
+        child: job(),
+        starting: job({ status: "starting" }),
+        asking: job({ asks: true }),
+        sessionless: job({ strength: "weak" }),
+        own: job({ lineage: "root" }),
+        ended: job({ status: "completed" }),
+      });
+      const services = yield* Layer.build(
+        HttpRouter.serve(MachineRoom.layer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(WorkAdmission, gate),
+              Layer.succeed(ProjectionStore.ProjectionStoreV2, fakeProjections(threads)),
+              Layer.succeed(ThreadManagement.ThreadManagementService, {
+                forceStopThread: (input: unknown) =>
+                  Effect.sync(() => {
+                    killed.push(input);
+                    return { outcome: "killed" };
+                  }),
+              } as never),
+              ServerSettings.ServerSettingsService.layerTest(),
+              Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+                authenticateMcpClient: (request: { headers: Record<string, string | undefined> }) =>
+                  request.headers.authorization === "Bearer link"
+                    ? Effect.succeed({ peerLink: true, access: "full-access" } as never)
+                    : request.headers.authorization === "Bearer limited-link"
+                      ? Effect.succeed({ peerLink: true, access: "read-only" } as never)
+                      : Effect.succeed({ peerLink: false, access: "full-access" } as never),
+              } as never),
+            ),
+          ),
+          Layer.provideMerge(NodeHttpServer.layerTest),
+        ),
+      );
+      const http = Context.get(services, HttpClient.HttpClient);
+      const linked = (token: string, path = "") =>
+        MachineRoom.askLinked(
+          { resolve: () => Effect.succeed({ url: path, token }) as never },
+          http,
+        );
+      const ask = (body: MachineRoom.MachineRoomAsk) =>
+        linked("link")(EnvironmentId.make("env-pc"), body);
+      const stop = (threadId: string) => ask({ action: "stop", threadId: ThreadId.make(threadId) });
+
+      // No link, a link without full access, and a T3 without the route: nothing is held.
+      const hold = { action: "hold" } as const;
+      expect(yield* linked("other")(EnvironmentId.make("env-pc"), hold)).toMatchObject({
+        code: "older",
+      });
+      expect(yield* linked("link", "/old")(EnvironmentId.make("env-pc"), hold)).toMatchObject({
+        code: "older",
+      });
+      expect(yield* linked("limited-link")(EnvironmentId.make("env-pc"), hold)).toMatchObject({
+        state: "refused",
+      });
+      expect(yield* gate.isHeld).toBe(false);
+
+      const held = yield* ask(hold);
+      expect(held).toMatchObject({ state: "held", by: MachineRoom.MACHINE_ROOM_BY });
+      expect(held.running?.map((thread) => thread.threadId)).toEqual([
+        "child",
+        "starting",
+        "asking",
+        "sessionless",
+        "own",
+      ]);
+      expect(yield* ask(hold)).toMatchObject({ state: "held", by: MachineRoom.MACHINE_ROOM_BY });
+
+      for (const kept of ["starting", "asking", "sessionless", "own"]) {
+        expect(yield* stop(kept)).toMatchObject({ state: "kept", why: expect.any(String) });
+      }
+      expect(yield* stop("ended")).toEqual({ state: "not_running" });
+      expect(yield* stop("gone")).toEqual({ state: "not_running" });
+      expect(killed).toEqual([]);
+      expect(yield* stop("child")).toMatchObject({ state: "stopped" });
+      expect(killed).toEqual([{ threadId: "child", runId: "run-1" }]);
+
+      expect(yield* ask({ action: "release" })).toMatchObject({ state: "open" });
+      expect(yield* ask({ action: "release" })).toMatchObject({ state: "open" });
+      // The owner's own drain is neither taken over nor ended.
+      yield* gate.startDrain({ by: "owner", trigger: "owner" } as never);
+      expect(yield* ask(hold)).toMatchObject({ state: "held", by: "owner" });
+      expect(yield* ask({ action: "release" })).toMatchObject({ state: "held", by: "owner" });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

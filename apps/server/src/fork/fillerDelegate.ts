@@ -7,7 +7,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
-  type EnvironmentId,
+  EnvironmentId,
   MessageId,
   NodeId,
   type OrchestrationV2ServerCommand,
@@ -21,6 +21,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -28,7 +29,7 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { McpSchema } from "effect/ai";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../config.ts";
@@ -45,6 +46,7 @@ import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as GuardApprovalsRoutes from "./guardApprovals/guardApprovalsRoutes.ts";
+import * as MachineRoom from "./machineRoom.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
@@ -56,6 +58,9 @@ export const FILLER_NOTIFY_PATH = "/api/fork/delegate/notify";
 export const FILLER_LINKS_PATH = "/api/fork/delegate/links";
 /** GET: each named linked machine's memory now, read over its link, for placing by memory. */
 export const FILLER_MEMORY_PATH = "/api/fork/delegate/memory";
+/** POST: `make-room` and `give-back` (issue 2855): hold or release one machine's new work, stop one child of a parent
+ * so that it can go on later, and let it go on. */
+export const FILLER_ROOM_PATH = "/api/fork/delegate/room";
 /** One machine's read; past it that machine answers an error and the filler skips it for that run. */
 const MEMORY_READ_TIMEOUT = Duration.seconds(3);
 /** At most this many machines in one ask. */
@@ -514,6 +519,8 @@ export interface FillerChild {
   readonly childThreadId: string | null;
   readonly providerInstanceId: string;
   readonly model: string | null;
+  /** `make-room` stops the newest first. */
+  readonly startedAt: string | null;
 }
 
 /** The parent's own (app-owned) children, newest state as the store has it. */
@@ -526,6 +533,7 @@ export const childrenOf = (
     readonly childThreadId: string | null;
     readonly providerInstanceId: string;
     readonly model: string | null;
+    readonly startedAt: DateTime.Utc | null;
     readonly remoteChild?: { readonly environmentId: string } | undefined;
   }>,
 ): ReadonlyArray<FillerChild> =>
@@ -540,6 +548,7 @@ export const childrenOf = (
       childThreadId: task.childThreadId,
       providerInstanceId: task.providerInstanceId,
       model: task.model,
+      startedAt: task.startedAt === null ? null : DateTime.formatIso(task.startedAt),
     }));
 
 const json = (status: number, body: unknown) =>
@@ -848,6 +857,115 @@ const handleMemory = Effect.fn("FillerDelegate.handleMemory")(function* (
   const read = (environment: string) => timedMemoryRead(readMemory)(parent, environment);
   const machines = yield* Effect.forEach(environments, read, { concurrency: "unbounded" });
   return json(200, { machines });
+});
+
+const RoomInput = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literals(["status", "hold", "release"]),
+    /** The linked machine; null: this one. */
+    environmentId: Schema.NullOr(EnvironmentId),
+  }),
+  Schema.Struct({ action: Schema.Literal("stop"), parentThreadId: ThreadId, taskId: NodeId }),
+  Schema.Struct({
+    action: Schema.Literal("continue"),
+    parentThreadId: ThreadId,
+    taskId: NodeId,
+    /** One message per request id, so asking again never sends a second. */
+    requestId: RequestId,
+    message: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(NOTIFY_TEXT_MAX)),
+  }),
+]);
+const decodeRoom = Schema.decodeUnknownOption(Schema.fromJsonString(RoomInput));
+
+/** Asks this machine (null) or a linked one. */
+type AskRoom = (
+  environmentId: EnvironmentId | null,
+  ask: MachineRoom.MachineRoomAsk,
+) => Effect.Effect<MachineRoom.MachineRoomAnswer>;
+
+/**
+ * One message into the stopped child's thread, as its parent: `t3_thread_send` records it as a new task of the parent
+ * (`taskId`), so its result reaches the parent as the first task's would have.
+ */
+const continueChild = Effect.fn("FillerDelegate.continueChild")(function* (
+  parent: FillerParent,
+  child: { readonly environmentId: EnvironmentId | null; readonly threadId: string },
+  input: { readonly requestId: string; readonly message: string },
+) {
+  const mcp = server;
+  if (mcp === undefined) return refused("not_ready", "this server's MCP tools are not ready yet");
+  const scope = yield* parentScope(parent);
+  return yield* mcp
+    .callTool({
+      name: "t3_thread_send",
+      arguments: {
+        ...(child.environmentId === null ? {} : { environmentId: child.environmentId }),
+        threadId: child.threadId,
+        message: input.message,
+        mode: "queue",
+        clientRequestId: input.requestId,
+      },
+    })
+    .pipe(
+      Effect.map(startAnswerOf),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideService(McpSchema.McpServerClient, serverClient),
+      Effect.catchCause(() =>
+        Effect.succeed(refused("orchestration_error", "the message could not be sent")),
+      ),
+    );
+});
+
+const handleRoom = Effect.fn("FillerDelegate.handleRoom")(function* (
+  auth: Auth,
+  world: Pick<FillerWorld, "parent">,
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadRecords">,
+  ask: AskRoom,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const denied = yield* admitCaller(auth, request, AuthOrchestrationOperateScope);
+  if (denied !== null) return denied;
+  const decoded = Option.flatMap(yield* request.text.pipe(Effect.option), decodeRoom);
+  if (Option.isNone(decoded)) {
+    return json(400, {
+      state: "refused",
+      code: "bad_request",
+      message:
+        "body must be { action: status | hold | release, environmentId }, { action: stop, parentThreadId, taskId } or { action: continue, parentThreadId, taskId, requestId, message }",
+    });
+  }
+  const input = decoded.value;
+  if (!("taskId" in input)) {
+    return json(200, yield* ask(input.environmentId, { action: input.action }));
+  }
+  const parent = yield* world.parent(input.parentThreadId);
+  if (parent === null) return json(404, { state: "refused", code: "parent_missing" });
+  const records = yield* threads
+    .getThreadRecords(parent.threadId, ["subagents"], { subagentIds: [input.taskId] })
+    .pipe(Effect.option);
+  if (Option.isNone(records)) return HttpServerResponse.text("Unavailable", { status: 503 });
+  const task = records.value.subagents.find(
+    (candidate) => candidate.id === input.taskId && candidate.origin === "app_owned",
+  );
+  const threadId = task?.remoteChild?.threadId ?? task?.childThreadId;
+  if (task === undefined || threadId == null) {
+    return json(404, { state: "refused", code: "not_found" });
+  }
+  const environment = task.remoteChild?.environmentId ?? null;
+  if (input.action === "stop") {
+    return json(
+      200,
+      task.result === null
+        ? yield* ask(environment, { action: "stop", threadId })
+        : { state: "not_running" },
+    );
+  }
+  // Before its first task has its result the message would run there with no task here following it.
+  if (task.result === null) return json(409, { state: "refused", code: "still_ending" });
+  const answer = yield* continueChild(parent, { environmentId: environment, threadId }, input);
+  return answer.type === "started"
+    ? json(200, { state: "continued", taskId: answer.taskId })
+    : json(409, { state: "refused", code: answer.code, message: answer.message });
 });
 
 const ENDED_RUNS: ReadonlySet<string> = new Set([
@@ -1291,7 +1409,14 @@ export const layerRoutes = Layer.unwrap(
       ),
     });
     const world = makeWorld(threads, receipts, gate, inUse, notifies);
-    const heldFromBoot = (yield* WorkAdmission).heldFromBoot;
+    const admission = yield* WorkAdmission;
+    const heldFromBoot = admission.heldFromBoot;
+    const roomHere = MachineRoom.makeMachineRoom({ gate: admission, projections, threads });
+    const roomThere = MachineRoom.askLinked(links, yield* HttpClient.HttpClient);
+    const askRoom: AskRoom = (environment, ask) =>
+      environment === null || environment === environmentId
+        ? roomHere(ask)
+        : roomThere(environment, ask);
     // Issue 1824: a person's tap on a refused guard command wakes its thread through this notify.
     const guardApprovals = yield* GuardApprovalsRoutes.makeLayer({
       auth,
@@ -1327,6 +1452,7 @@ export const layerRoutes = Layer.unwrap(
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
       HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
       HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory)),
+      HttpRouter.add("POST", FILLER_ROOM_PATH, handleRoom(auth, world, threads, askRoom)),
       guardApprovals,
     );
   }),
