@@ -50,7 +50,7 @@ refuses any job but the run and attempt its runner was made for, or one that bre
 Runner.Worker, so no later step runs, `if: always()` ones included.
 Standard library only: a fleet host copies this file and CONFIG, nothing else.
 """
-import argparse, calendar, hashlib, http.client, json, os, re, secrets, signal, subprocess, sys, tempfile, time
+import argparse, calendar, hashlib, http.client, json, os, re, secrets, signal, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1053,6 +1053,25 @@ class ETagCache:
         return gone
 
 
+def journal_response(status, headers, route):
+    """Fixed labels and numeric counters only. A missing or busy journal cannot block a request."""
+    if not os.environ.get('JOURNAL_STREAM'):
+        return
+    try:
+        row = {'t': time.time(), 'k': 'rest', 'u': 'fleet', 'route': route, 'status': status}
+        if (headers or {}).get('x-ratelimit-resource') == 'core':
+            row['resource'] = 'core'
+        for key in ('limit', 'remaining', 'used', 'reset'):
+            value = (headers or {}).get('x-ratelimit-' + key)
+            if value and str(value).isascii() and str(value).isdigit():
+                row[key] = int(value)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(b'<14>fork-github: ' + json.dumps(row).encode(), '/dev/log')
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
 class Tally:
     """GitHub calls of one dispatcher: `counted` count against the token's hourly limit, `free` were 304s."""
 
@@ -1077,10 +1096,18 @@ class GitHub:
         if stored:
             headers['If-None-Match'] = stored[0]
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        route = next(
+            (name for name in ('actions/runners', 'actions/runs', 'actions/jobs', 'pulls') if path.startswith(name)),
+            'other',
+        )
+        if re.match(r'actions/runs/[^?]+/jobs(?:[?]|$)', path):
+            route = 'actions/jobs'
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
+                journal_response(getattr(r, 'status', 200), r.headers, route)
                 got, etag = r.read(), r.headers.get('ETag')
         except urllib.error.HTTPError as e:
+            journal_response(e.code, e.headers, route)
             if e.code == 304 and stored:
                 if self.tally:
                     self.tally.free += 1

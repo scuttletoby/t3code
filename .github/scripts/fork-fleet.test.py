@@ -14,7 +14,7 @@ fork-fleet.yml and fork-release.yml. Run: python3 <this>. Linux only (the gate a
 # fork-ci: may skip LauncherAsRoot.test_the_walls_hold_in_a_real_systemd_unit
 # fork-ci: may skip LauncherAsRoot.test_the_real_job_unit_writes_its_copy_and_nothing_else
 # fork-ci: run as root with FORK_FLEET_ROOT_TESTS=1 only LauncherAsRoot
-import ast, copy, datetime, glob, grp, http.client, importlib.util, io, json, os, pwd, re, shutil, signal, socket, stat
+import ast, copy, datetime, grp, http.client, importlib.util, io, json, os, pwd, re, shutil, signal, socket, stat
 import posixpath, shlex, subprocess, sys, tempfile, textwrap, time
 import unittest, unittest.mock, urllib.error, urllib.parse
 from contextlib import redirect_stderr, redirect_stdout, suppress
@@ -2133,7 +2133,8 @@ class FakeAPI:
         reply = unittest.mock.MagicMock()
         reply.__enter__.return_value = reply
         reply.read.return_value = json.dumps(body).encode()
-        reply.headers = {'ETag': etag}
+        reply.status = 200
+        reply.headers = {'ETag': etag, 'x-ratelimit-remaining': '4200'}
         return reply
 
 
@@ -2153,6 +2154,25 @@ class GitHubETags(unittest.TestCase):
     def a_dispatcher(self):
         tally = ff.Tally(T0)
         return ff.GitHub('tok', REPO, cache=ff.ETagCache(os.path.join(self.dir, 'github-cache')), tally=tally), tally
+
+    def test_journal_counts_each_reply_without_urls_or_credentials_and_can_be_offline(self):
+        self.api.answers[self.url] = ('W/"private"', {'workflow_runs': []})
+        gh, tally = self.a_dispatcher()
+        with (
+            unittest.mock.patch.dict(os.environ, JOURNAL_STREAM='service'),
+            unittest.mock.patch.object(ff.socket, 'socket') as sock,
+        ):
+            send = sock.return_value.__enter__.return_value.sendto
+            for _ in range(2):
+                gh.call('actions/runs?status=queued')
+            rows = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list]
+            self.assertEqual([r['status'] for r in rows], [200, 304])
+            self.assertEqual(rows[0]['remaining'], 4200)
+            self.assertEqual(set(rows[0]), {'t', 'k', 'u', 'route', 'status', 'remaining'})
+            self.assertEqual(rows[0]['route'], 'actions/runs')
+            send.side_effect = OSError('offline')
+            self.assertEqual(gh.call('actions/runs?status=queued'), {'workflow_runs': []})
+            self.assertEqual((tally.counted, tally.free), (1, 2))
 
     def test_an_unchanged_answer_is_free_for_every_pool_and_a_changed_one_is_read_in_full(self):
         """The vm pool's dispatcher reads the queued runs; the mac pool's (another process, the same cache) and a
