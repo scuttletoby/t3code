@@ -1576,6 +1576,12 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   though the system has one; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its
   kit's tier: ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
   to say (no `capacityTier`) is placed as before. This machine's gate is its `capacity` rule (below).
+- Set `"noKitByDesign": true` only on a linked machine deliberately built without the kit, such as a WSL distro
+  without a user service manager. At tier `none` it then uses the Windows memory checks below. Pending starts, the
+  shared growth allowance, the floor and the surrounding computer's `host` limit still count. Builds run without
+  `heavy` there. The machine's `inlinePreamble` must tell the agent this and how to run its builds and tests.
+  Omit the key elsewhere. It cannot admit `basic` or `unknown`, and a marked machine needs a fresh reading even
+  when an older T3 omits the tier. A local key or any value other than `true` is a configuration error.
 - Windows (tier `windows`): no kit exists for it, by design, so no gate waits there and free memory alone decides, for
   writers too. The check above runs on its reading as on any other (no `memoryFloorMb`: `memory.floorMb`; no
   `capacityMb`: the kind's cost, so no start goes unpriced), then that machine's T3 asks its own slot rule. The reading
