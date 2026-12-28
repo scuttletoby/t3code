@@ -19,7 +19,8 @@ read as a checkout again, and the next run finishes it (or puts it back) from th
 Exit 0 done; 1 something needs a person (a delete that failed, a half-deleted folder with no journal, an answer that
 could not be read); 2 refused, nothing deleted (bad settings, run as root).
 """
-import argparse, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat, subprocess, sys, time
+import argparse, collections, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat
+import subprocess, sys, time  # noqa: E401
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -43,7 +44,13 @@ JOURNAL_VERSION = 1
 GITHUB = re.compile(r'^(?:https://(?:[^@/]*@)?github\.com/|ssh://git@github\.com/|git@github\.com:)'
                     r'([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$', re.I)
 LOG_BYTES = 1 << 20
+LOGGED_PATHS = 20       # the ignored paths a deleted checkout's line in the log names, the largest first
+TEXT_BYTES = 4 << 20    # a larger file is compared whole, never line by line
+BATCH_BYTES = 64 << 20  # how much text of a repository is held at once
+SCAN_SECONDS = 20       # how old a list of processes may be while checkouts are judged; a delete always reads a new one
 OID = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
+REFLOG_LINE = re.compile(rb'([0-9a-f]{40}(?:[0-9a-f]{24})?) ([0-9a-f]{40}(?:[0-9a-f]{24})?) [^\n]*')
+MAPPED = re.compile(rb'^\S+ \S+ \S+ \S+ \d+ +(/.*)$', re.M)        # the file of a line of /proc/<pid>/maps
 # A cache's own .gitignore makes git list individual entries. Only multi-part patterns cover descendants.
 TOOL_CACHES = ('.pytest_cache', '.mypy_cache', '.ruff_cache')
 REGENERABLE = ['node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', 'out', 'target', 'coverage', '.turbo',
@@ -87,6 +94,15 @@ def _repository_paths(value):
     return None
 
 
+def _repository_names(value):
+    for repo, names in value.items():
+        if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', repo):
+            return 'each key must be a lowercase GitHub owner/repository'
+        if not isinstance(names, list) or not names or _strings(names):
+            return f'{repo} must list names of the "regenerable" list'
+    return None
+
+
 def _patterns(value):
     """`match`: names, never paths. An empty list or an empty name is refused, so no slip can widen a root."""
     if not value:
@@ -107,6 +123,7 @@ SPEC = {
     't3Databases': (list, ['~/.t3/userdata/statev2.sqlite'], _strings),
     'regenerable': (list, REGENERABLE, _strings),
     'regenerableByRepository': (dict, {}, _repository_paths),
+    'notRegenerableByRepository': (dict, {}, _repository_names),
     'minFreeGB': ((int, float), 50, lambda v: None if v >= 0 else 'must be 0 or more'),
     'diskPaths': (list, None, _strings),
     'stateDir': (str, '~/.local/state/fork-kit/checkout-cleanup', None),
@@ -199,7 +216,11 @@ class Settings:
                 raise Refused(f'{where}.roots: {path} is on a Windows drive: run this tool on Windows for it')
             self.roots.append((real, root['depth'], root['match']))
         self.regenerable, self.min_free, self.github = values['regenerable'], values['minFreeGB'], values['githubCommand']
-        self.repository_paths = values['regenerableByRepository']
+        self.repository_paths, self.taken_off = values['regenerableByRepository'], values['notRegenerableByRepository']
+        for repo, names in self.taken_off.items():
+            for name in names:                  # a misspelled name would protect nothing
+                if name not in self.regenerable:
+                    raise Refused(f'{where}.notRegenerableByRepository: {repo}: {name!r} is not in "regenerable"')
         self.databases = [expand(p, f'{where}.t3Databases') for p in values['t3Databases']]
         self.state = expand(values['stateDir'], f'{where}.stateDir')
         if values['diskPaths'] is None:
@@ -216,19 +237,20 @@ class Settings:
 
 
 # --- git ------------------------------------------------------------------------------------------------------------
-def run_git(cwd, *args, stdin=None):
+def run_git(cwd, *args, stdin=None, binary=False):
     """Git with no optional lock, no prompt and no search above `cwd`; only ls-remote may reach another machine (a
-    partial clone never fetches what it lacks)."""
+    partial clone never fetches what it lacks). `binary`: bytes in and out."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0',
                GCM_INTERACTIVE='never', LC_ALL='C')
-    options = ['-c', 'core.fsmonitor=false', '-c', 'core.longpaths=true']
+    options = ['--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.longpaths=true', '-c', 'core.quotePath=false',
+               '-c', 'log.showRoot=true', '-c', 'log.showSignature=false']
     if args[0] != 'ls-remote':
         env['GIT_NO_LAZY_FETCH'] = '1'
         options += ['-c', 'protocol.allow=never']
     try:
         return subprocess.run(['git', '--no-pager', *options, *args], cwd=cwd, env=env, capture_output=True,
-                              timeout=GIT_SECONDS, encoding='utf-8', errors='surrogateescape',
+                              timeout=GIT_SECONDS, **({} if binary else {'encoding': 'utf-8', 'errors': 'surrogateescape'}),
                               **({'stdin': subprocess.DEVNULL} if stdin is None else {'input': stdin}))
     except (OSError, subprocess.TimeoutExpired) as ex:
         raise Unreadable(f'git {args[0]}: {ex}') from None
@@ -348,9 +370,179 @@ def linked_worktrees(git_dir, planned):
 
 
 def git_state(path, kind, git_dir):
-    """What the last check before the delete compares: HEAD, and for a clone every ref."""
+    """What the last check before the delete compares: HEAD, for a clone every ref, and the reflogs."""
     head = git(path, 'rev-parse', '--verify', 'HEAD').strip()
-    return head, git(path, 'for-each-ref') if kind == 'clone' else ''
+    logs = hashlib.sha256(b''.join(reflogs(path, kind, git_dir))).hexdigest()
+    return head, git(path, 'for-each-ref') if kind == 'clone' else '', logs
+
+
+def reflogs(path, kind, git_dir):
+    """The bytes of each reflog that goes with the checkout: a worktree's own HEAD, in a clone all of them but the
+    stash's (asked on its own). An empty one is an answer (git let go of what it named); a missing one is not."""
+    def refuse(ex):
+        raise ex
+    git_dir = git_dir if kind == 'worktree' else os.path.join(path, '.git')     # a clone's moves with it
+    if os.path.lexists(os.path.join(git_dir, 'reftable')):
+        raise Keep('its reflogs are in a format this tool does not read (reftable)')
+    top = os.path.join(git_dir, 'logs')
+    names = [os.path.join(top, 'HEAD')]
+    if not os.path.isfile(names[0]):
+        raise Keep('no reflog of HEAD: nothing says which commits were dropped')
+    if kind == 'clone':
+        for folder, folders, files in os.walk(top, onerror=refuse):
+            folders.sort()
+            names += [os.path.join(folder, name) for name in sorted(files)
+                      if (folder, name) not in ((top, 'HEAD'), (os.path.join(top, 'refs'), 'stash'))]
+    found = []
+    for name in names:
+        with open(name, 'rb') as f:
+            found.append(f.read())
+    return found
+
+
+def changed_files(path, *args, stdin):
+    """{commit: [(file, modes before, mode, blobs before, blob)]}, one "before" per parent; with `-c` of a merge
+    the files that differ from every parent. A path is as git quotes it."""
+    out = git(path, 'log', '--stdin', *args, '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none',
+              '--format=@%H', stdin=stdin)
+    found, files = {}, None
+    for line in out.split('\n'):
+        if line.startswith('@'):
+            files = found.setdefault(line[1:], [])
+        elif line.startswith(':'):
+            what, _, name = line.partition('\t')
+            parents = len(what) - len(what.lstrip(':'))
+            what = what[parents:].split(' ')
+            if files is None or not name or len(what) != 2 * parents + 3:
+                raise Unreadable('git log: a line this tool does not read')
+            files.append((name, what[:parents], what[parents], what[parents + 1:2 * parents + 1], what[2 * parents + 1]))
+        elif line:
+            raise Unreadable('git log: a line this tool does not read')
+    return found
+
+
+def lines_of(path, blobs):
+    """{blob: how often each line is in it}; a binary file, one that is not here and all zeros (no file) are left out,
+    but for all zeros as an empty file."""
+    found = {blob: collections.Counter() for blob in blobs if not blob.strip('0')}
+    asked = sorted(set(blobs) - set(found))
+    if not asked:
+        return found
+    done = run_git(path, 'cat-file', '--batch', stdin=''.join(f'{blob}\n' for blob in asked).encode(), binary=True)
+    if done.returncode:
+        raise Unreadable('git cat-file: failed')
+    out, at = done.stdout, 0
+    while at < len(out):
+        end = out.index(b'\n', at)
+        what = out[at:end].split(b' ')
+        at = end + 1
+        if len(what) == 3:
+            text = out[at:at + int(what[2])]
+            at += len(text) + 1
+            if what[1] == b'blob' and b'\0' not in text:
+                found[what[0].decode()] = collections.Counter(text.split(b'\n'))
+    return found
+
+
+def lives_on(change, kept, text):
+    """True when the change of one file is in one of the `kept` commits' changes of that file: the same file as a
+    whole; or, line by line, every line it added is there and every line it removed is gone, in the file itself or in
+    what that commit did to it (a rebase, an amend that added more, a squash). In doubt False."""
+    _, modes, mode, before, blob = change
+    if any((mode, blob) == (other[2], other[4]) for other in kept):
+        return True
+    if len(before) != 1 or before[0] not in text or blob not in text or not blob.strip('0'):
+        return False
+    old, new = text[before[0]], text[blob]
+    added, removed = new - old, old - new
+    if not added and not removed:               # only the order of its lines, or its mode
+        return False
+    for _, _, other_mode, other_before, other_blob in kept:
+        if other_mode != mode or len(other_before) != 1 or other_blob not in text:
+            continue
+        there = text[other_blob]
+        if all(there[line] >= new[line] for line in added) and all(there[line] <= new[line] for line in removed):
+            return True
+        if other_before[0] in text:
+            was = text[other_before[0]]
+            if all(there[line] - was[line] >= count for line, count in added.items()) \
+                    and all(was[line] - there[line] >= count for line, count in removed.items()):
+                return True
+    return False
+
+
+def only_in_a_reflog(path, kind, git_dir, here, local):
+    """Keep for a commit that goes with the checkout's reflogs and whose changes are nowhere else. What stays: every
+    commit in `here` (a remote has it), and for a worktree every branch and tag of its repository. A dropped commit
+    keeps nothing when each file it changed lives on (lives_on) in a commit that stays, made since it was written; so
+    the leftovers of an amend, a rebase, a cherry-pick or a squash go, unless a part of one is only there."""
+    named = set()
+    for log in reflogs(path, kind, git_dir):
+        for line in filter(None, log.split(b'\n')):
+            ids = REFLOG_LINE.fullmatch(line)
+            if not ids:
+                raise Unreadable('a reflog has a line that is none')
+            named.update(oid.decode() for oid in ids.groups() if oid.strip(b'0'))
+    named &= local.with_tips(path, named) if named else named       # one that is gone from here cannot be lost again
+    if not named:
+        return
+    stays = ['--branches', '--tags'] if kind == 'worktree' else []
+    alone = git(path, 'rev-list', '--stdin', *(['--not', *stays] if stays else []),
+                stdin=''.join(f'{oid}\n' for oid in sorted(named)) + ''.join(f'^{oid}\n' for oid in here)).split()
+    if not alone:
+        return
+    tips = ''.join(f'{oid}\n' for oid in alone)
+    dropped = changed_files(path, '--no-walk=unsorted', '-c', stdin=tips)
+    if len(dropped) != len(set(alone)):
+        raise Unreadable('git log: not every dropped commit was listed')
+    files = sorted({change[0] for changes in dropped.values() for change in changes})
+    since = min(map(int, git(path, 'log', '--stdin', '--no-walk=unsorted', '--format=%at',
+                             stdin=tips).split()))
+    # A few files are asked for by name, which is quicker; a name git quotes is not one to ask with.
+    ask = files if len(files) <= 200 and not any(name.startswith('"') for name in files) else []
+    kept = collections.defaultdict(set)
+    if files:
+        wanted = set(files)
+        for changes in changed_files(path, *stays, '--full-history', '--no-merges', f'--since={since - 1}', stdin=''.join(
+                f'{oid}\n' for oid in here) + ''.join(f'{line}\n' for line in (['--', *ask] if ask else []))).values():
+            for name, modes, mode, before, blob in changes:
+                if name in wanted:
+                    kept[name].add((name, tuple(modes), mode, tuple(before), blob))
+    open_ = collections.defaultdict(list)
+    for oid, changes in dropped.items():
+        for change in changes:
+            if not lives_on(change, kept[change[0]], {}):
+                open_[change[0]].append((oid, change))
+    blobs = {name: {blob for change in (*(c for _, c in left), *kept[name]) for blob in (*change[3], change[4])}
+             for name, left in open_.items()}
+    sizes = {}
+    asked = sorted({blob for some in blobs.values() for blob in some if blob.strip('0')})
+    present = set()
+    for at in range(0, len(asked), 400):        # only searches this machine: a partial clone would try to fetch the rest
+        present.update(git(path, 'rev-parse', *(f'--disambiguate={blob}' for blob in asked[at:at + 400])).split())
+    present &= set(asked)
+    if present:
+        for line in git(path, 'cat-file', '--batch-check', stdin=''.join(f'{blob}\n' for blob in sorted(present))).splitlines():
+            what = line.split(' ')
+            if len(what) == 3 and what[1] == 'blob' and int(what[2]) <= TEXT_BYTES:
+                sizes[what[0]] = int(what[2])
+    batch, held = [], 0
+
+    def look():
+        text = lines_of(path, {blob for name in batch for blob in blobs[name] if blob in sizes or not blob.strip('0')})
+        for name in batch:
+            for oid, change in open_[name]:
+                if not lives_on(change, kept[name], text):
+                    subject = git(path, 'log', '-1', '--format=%s', oid).strip()
+                    raise Keep(f'a commit that only a reflog has ({oid[:10]} {subject[:80]}: {name})')
+    for name in open_:
+        size = sum(sizes.get(blob, 0) for blob in blobs[name])
+        if batch and held + size > BATCH_BYTES:
+            look()
+            batch, held = [], 0
+        batch.append(name)
+        held += size
+    look()
 
 
 def only_here(top, name, listed):
@@ -383,8 +575,45 @@ def only_here(top, name, listed):
     return ''
 
 
+def taken_off(top, name, names, listed):
+    """The first file at or below the accepted ignored entry `name` that is, or is in, something the repository took
+    off the list by one of `names`; '' when there is none. Every folder is looked in, listed ones and tools' own too; only
+    a path listed at that very place, or further in, still counts as made again."""
+    todo = [name.rstrip('/')]
+    try:
+        while todo:
+            here = todo.pop()
+            st = os.lstat(os.path.join(top, *here.split('/')))
+            if made_again(here, names) and here not in listed:
+                found = only_here(top, here, [path for path in listed if path.startswith(here + '/')])
+                if found:
+                    return found
+            elif stat.S_ISDIR(st.st_mode) and not is_link(st):
+                with os.scandir(os.path.join(top, *here.split('/'))) as entries:
+                    todo += [f'{here}/{entry.name}' for entry in entries
+                             if entry.is_dir(follow_symlinks=False) or made_again(f'{here}/{entry.name}', names)]
+    except OSError as ex:
+        raise Unreadable(f'ignored {here}: {ex.strerror}') from None
+    return ''
+
+
+def origin(path, cfg):
+    """(the paths its repository adds to `regenerable`, the names it takes off), by its one origin URL. A path is added
+    only for a GitHub URL; a name is taken off for any URL that ends in the repository (an ssh alias, a mirror)."""
+    done = run_git(path, 'config', '--null', '--get-all', 'remote.origin.url')
+    if done.returncode == 1 and not done.stdout:
+        raise Keep('no origin URL says which repository\'s ignored files these are')
+    urls = done.stdout.split('\0')
+    if done.returncode or len(urls) != 2 or urls[1]:
+        raise Unreadable('expected one origin URL')
+    github = GITHUB.fullmatch(urls[0])
+    ends = [part for part in re.split(r'[/:\\]', re.sub(r'(?:\.git)?[/\\]*$', '', urls[0].lower())) if part]
+    return (cfg.repository_paths.get('/'.join(github.groups()).lower(), ()) if github else (),
+            cfg.taken_off.get('/'.join(ends[-2:]), ()))
+
+
 def no_changes(path, cfg):
-    """Keep for an uncommitted, untracked, hidden or precious ignored file."""
+    """Keep for an uncommitted, untracked, hidden or precious ignored file. Returns the ignored entries that may go."""
     changed, ignored = [], []
     fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching',
                  '--ignore-submodules=none').split('\0')
@@ -397,25 +626,58 @@ def no_changes(path, cfg):
     if changed:
         raise Keep(f'uncommitted or untracked changes ({len(changed)}: {changed[0]}, ...)')
     precious = [name for name in ignored if not made_again(name, cfg.regenerable)]
-    listed = ()
-    if precious and cfg.repository_paths:
-        urls = git(path, 'config', '--null', '--get-all', 'remote.origin.url').split('\0')
-        if len(urls) != 2 or urls[1]:
-            raise Unreadable('expected one origin URL')
-        origin = GITHUB.fullmatch(urls[0])
-        if origin:
-            repo = '/'.join(origin.groups()).lower()
-            listed = cfg.repository_paths.get(repo, ())
+    listed, names = origin(path, cfg) if cfg.taken_off or precious and cfg.repository_paths else ((), ())
     precious = [found for found in (only_here(path, name, listed) for name in precious) if found]
+    if names and not precious:
+        precious = [found for found in (taken_off(path, name, names, listed) for name in ignored) if found]
     if precious:
         raise Keep(f'ignored files that are only here ({len(precious)}: {precious[0]}, ...)')
     for field in git(path, 'ls-files', '-v', '-z').split('\0'):
         # Skip-worktree files of a sparse checkout are not there; one that is there may hide a change.
         if field and (field[0].islower() or field[0] == 'S' and os.path.lexists(os.path.join(path, field[2:]))):
             raise Keep(f'a file hidden from git status ({field[2:]})')
+    return ignored
 
 
-def all_pushed(path, kind, remotes, local):
+def size_of(path):
+    """The bytes of the files at or below `path`; a link counts as itself and is never entered."""
+    total, todo = 0, [path]
+    while todo:
+        here = todo.pop()
+        st = os.lstat(here)
+        if stat.S_ISDIR(st.st_mode) and not is_link(st):
+            with os.scandir(here) as entries:
+                todo += [entry.path for entry in entries]
+        else:
+            total += st.st_size
+    return total
+
+
+def amount(size):
+    for unit in ('B', 'KB', 'MB'):
+        if size < 1024:
+            return f'{size:.{0 if unit == "B" else 1}f} {unit}'
+        size /= 1024
+    return f'{size:.1f} GB'
+
+
+def goes_with(top, ignored):
+    """The names and sizes of the ignored entries a delete takes, the largest first; '' for none. Never what is in a
+    file. A size that cannot be read stops nothing."""
+    sizes = []
+    for name in ignored:
+        try:
+            sizes.append((size_of(os.path.join(top, *name.rstrip('/').split('/'))), name))
+        except OSError:
+            sizes.append((0, f'{name} [not all read]'))
+    sizes.sort(key=lambda item: (-item[0], item[1]))
+    shown = [re.sub(r'[\x00-\x1f\x7f]', lambda m: f'\\x{ord(m[0]):02x}', f'{name} ({amount(size)})')
+             for size, name in sizes[:LOGGED_PATHS]]
+    rest = sizes[LOGGED_PATHS:]
+    return ', '.join(shown) + (f', and {len(rest)} more ({amount(sum(size for size, _ in rest))})' if rest else '')
+
+
+def all_pushed(path, kind, git_dir, remotes, local):
     """Keep for a stash entry or a commit that no remote has. A worktree's removal leaves every branch, tag and stash
     in its repository, so only its own HEAD and the stash entries made on its branch count."""
     stash_refs = git(path, 'for-each-ref', '--format=%(refname)', 'refs/stash').splitlines()
@@ -449,6 +711,7 @@ def all_pushed(path, kind, remotes, local):
             oid, what, ref = line.split(' ', 2)
             if what == 'tag' and oid not in pushed:
                 raise Keep(f'a tag that is not pushed ({ref[len("refs/tags/"):]})')
+    only_in_a_reflog(path, kind, git_dir, here, local)
 
 
 # --- who uses it ----------------------------------------------------------------------------------------------------
@@ -647,28 +910,62 @@ def _file_uri(path):
     return pathlib.Path(path).absolute().as_uri()
 
 
-def working_folders():
-    """The working folder of every process this user can see. Windows needs none of it: there the rename before a
-    delete fails while a program has its working folder or an open file in the checkout."""
+def in_use():
+    """{path: the process that has it} for every process this user can see: its working folder, its program, its open
+    files and what it has mapped. A process of another user, or one that ends meanwhile, gives no answer and counts as
+    using nothing. Windows needs none of it: there the rename before a delete fails while a program has its working
+    folder or an open file in the checkout."""
+    found = {}
     if WINDOWS:
-        return []
+        return found
     if sys.platform.startswith('linux'):
-        found = []
         for pid in filter(str.isdigit, os.listdir('/proc')):
+            links = [f'/proc/{pid}/cwd', f'/proc/{pid}/exe']
             try:
-                found.append(os.readlink(f'/proc/{pid}/cwd'))
+                links += [f'/proc/{pid}/fd/{name}' for name in os.listdir(f'/proc/{pid}/fd')]
+            except OSError:
+                pass
+            for link in links:
+                try:
+                    found.setdefault(os.readlink(link), pid)
+                except OSError:
+                    continue
+            try:
+                with open(f'/proc/{pid}/maps', 'rb') as f:
+                    for name in set(MAPPED.findall(f.read())):
+                        found.setdefault(os.fsdecode(name.replace(b'\\012', b'\n')), pid)
             except OSError:
                 continue
         return found
     try:
-        out = subprocess.run(['/usr/sbin/lsof', '-w', '-n', '-P', '-d', 'cwd', '-Fn'], capture_output=True, timeout=60,
-                             encoding='utf-8', errors='surrogateescape', stdin=subprocess.DEVNULL).stdout
+        out = subprocess.run(['/usr/sbin/lsof', '-w', '-n', '-P', '-Fpfn'], capture_output=True, timeout=60,
+                             stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.TimeoutExpired) as ex:
         raise Unreadable(f'lsof: {ex}') from None
-    found = [line[1:] for line in out.splitlines() if line.startswith('n')]
-    if not found:
+    pid, folders, what = '', 0, b''
+    for line in out.split(b'\n'):
+        if line.startswith(b'p'):
+            pid = line[1:].decode('ascii', 'replace')
+        elif line.startswith(b'f'):
+            what = line[1:]
+        elif line.startswith(b'n/'):
+            folders += what == b'cwd'
+            found.setdefault(os.fsdecode(line[1:]), pid)
+            # Outside a UTF-8 locale it writes other bytes as \\xNN.
+            found.setdefault(os.fsdecode(re.sub(rb'\\x([0-9a-f]{2})', lambda m: bytes([int(m[1], 16)]), line[1:])), pid)
+    if not folders:
         raise Unreadable('lsof named no process')
     return found
+
+
+def used_by(real, using):
+    """Keep when a process has something at or below `real` (from same()); `using` is in_use()'s answer. The system
+    names real paths, so they are compared as they are."""
+    for path, pid in using.items():
+        if within(path.lower() if sys.platform == 'darwin' else path, real):
+            inside = os.path.relpath(path, real) if sys.platform != 'darwin' else path[len(real):].lstrip('/')
+            raise Keep(f'a process works in it (pid {pid})' if inside in ('', '.') else
+                       f'a process uses it (pid {pid}: {inside})')
 
 
 # --- one run --------------------------------------------------------------------------------------------------------
@@ -703,6 +1000,7 @@ class Run:
         self.deleted = self.kept = 0
         self.journaled = set()                  # same() of every half-deleted folder a journal names
         self.planned_worktrees = set()          # worktrees a dry run would already have removed
+        self.using, self.used_at = {}, None     # in_use() and when it was read
 
     def checkouts(self):
         """Every folder with a `.git` below the roots, to each root's depth; never through a link. Folders an
@@ -740,9 +1038,20 @@ class Run:
                         todo.append((entry.path, level + 1))
         return [found[key] for key in sorted(found)]
 
-    def guard(self, path):
+    def unused(self, path, now):
+        """Keep while a process uses `path`. Processes are listed once for all checkouts judged in SCAN_SECONDS; `now`,
+        and one that seems to be in use, reads them again."""
+        if not now and self.used_at is not None and time.monotonic() - self.used_at < SCAN_SECONDS:
+            try:
+                return used_by(same(path), self.using)
+            except Keep:
+                pass
+        self.using, self.used_at = in_use(), time.monotonic()
+        used_by(same(path), self.using)
+
+    def guard(self, path, now=False):
         """Keep unless `path` is a real folder of this user's strictly inside a configured root, reached through no
-        link, and holds nothing this tool or T3 runs on. Asked at the check and again right before the rename."""
+        link, and holds nothing this tool or T3 runs on. Asked at the check and again (`now`) right before the rename."""
         real = os.path.realpath(path)
         if os.path.normcase(real) != os.path.normcase(os.path.abspath(path)) or is_link(os.lstat(path)):
             raise Keep('reached through a link')
@@ -759,9 +1068,7 @@ class Run:
         for point, _ in mounts():
             if within(point, real):
                 raise Keep(f'a mount point is in it ({point})')
-        for folder in working_folders():
-            if within(same(folder), same(real)):
-                raise Keep('a process works in it')
+        self.unused(real, now)
 
     def borrowers(self, checkouts):
         """{the object folder another clone borrows (git clone --shared or --reference): that clone}."""
@@ -803,7 +1110,7 @@ class Run:
             raise Keep('HEAD has no commit')
         checkout.state = git_state(path, checkout.kind, git_dir)
         no_changes(path, self.cfg)
-        all_pushed(path, checkout.kind, self.remotes, self.local)
+        all_pushed(path, checkout.kind, git_dir, self.remotes, self.local)
         pull = self.pulls.check(path, checkout.state[0], ended is not None)
         when = 'its threads ended' if ended is not None else f'no thread known, pull request #{pull} ended'
         checkout.why = f'{checkout.kind}, {when}, clean, pushed'
@@ -819,7 +1126,7 @@ class Run:
         common = ''
         if checkout.kind == 'worktree':
             common = os.path.join(checkout.git_dir, first_line(os.path.join(checkout.git_dir, 'commondir')))
-        self.guard(path)
+        self.guard(path, now=True)
         entry = {'version': JOURNAL_VERSION, 'path': path, 'gone': gone, 'root': checkout.root,
                  'kind': checkout.kind, 'gitDir': checkout.git_dir, 'common': common,
                  'state': list(checkout.state), 'checked': False}
@@ -838,17 +1145,16 @@ class Run:
                             .hexdigest()[:32] + '.json')
 
     def look_again(self, entry):
-        """Keep, after the rename, when a commit or ref moved, a file changed, a T3 thread took the folder or a
-        process works in it."""
+        """Keep, after the rename, when a commit, ref or reflog moved, a file changed, a T3 thread took the folder or a
+        process uses it. Returns the ignored entries that go with it."""
         gone = entry['gone']
         if git_state(gone, entry['kind'], entry['gitDir']) != tuple(entry['state']):
             raise Keep('a commit or ref in it changed during the check')
-        no_changes(gone, self.cfg)
+        ignored = no_changes(gone, self.cfg)
         now = Threads(self.cfg.databases)       # read again: a thread may have taken the folder since the first look
         now.ended(same(entry['path']), same(entry['root']))
-        for folder in working_folders():
-            if within(same(folder), same(gone)):
-                raise Keep('a process works in it')
+        self.unused(gone, True)
+        return ignored
 
     def finish_one(self, record, entry):
         """One delete of the journal, from wherever it stopped: before the rename (the journal goes), renamed and not
@@ -861,11 +1167,14 @@ class Run:
             if os.path.lexists(path):
                 raise Keep(f'half deleted: {gone}, and {path} is there again: look at both and delete one by hand')
             try:
-                self.look_again(entry)
+                ignored = self.look_again(entry)
             except BaseException:
                 os.rename(gone, path)
                 os.unlink(record)
                 raise
+            taken = goes_with(gone, ignored)
+            if taken:                           # before the delete: a run that stops in it leaves the names
+                self.say(f'goes with {path}: {taken}')
             entry['checked'] = True
             write_json(record, entry)
         if os.path.lexists(gone):

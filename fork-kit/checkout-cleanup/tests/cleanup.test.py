@@ -88,6 +88,12 @@ class Case(unittest.TestCase):
             f.write(text)
         return path
 
+    def replace(self, path, old, new):
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+        self.assertIn(old, text)
+        self.write(path, text.replace(old, new))
+
     def git(self, cwd, *args):
         return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -158,6 +164,17 @@ class Case(unittest.TestCase):
 
     def kept(self, path, why, code=0, **more):
         got, text = self.run_tool(**more)
+        self.assertTrue(os.path.isdir(path), text)
+        self.assertIn(why, text)
+        self.assertEqual(got, code, text)
+
+    def goes(self, path):
+        code, text = self.event(path=[path])
+        self.assertEqual((code, os.path.exists(path)), (0, False), text)
+
+    def stays(self, path, why, code=0):
+        """kept(), judging only this checkout."""
+        got, text = self.event(path=[path])
         self.assertTrue(os.path.isdir(path), text)
         self.assertIn(why, text)
         self.assertEqual(got, code, text)
@@ -502,11 +519,131 @@ class Deletes(Case):
         self.assertEqual(os.stat(self.root).st_ino, 256)
         self.assertEqual(self.run_tool(), (0, 'total: deleted 0, kept 0'))
 
+    def test_leftovers_whose_changes_live_on_in_a_pushed_commit_keep_nothing(self):
+        """An amend, a rebase onto a moved main, a squash and a picked commit each leave commits only the reflog has."""
+        seed = self.at('seed')
+        self.write(os.path.join(seed, 'long.txt'), ''.join(f'line {n}\n' for n in range(30)))
+        self.commit(seed, 'c.txt')
+        self.git(seed, 'push', '-q', 'origin', 'HEAD:main')
+        for make in (self.clone, self.worktree):
+            kind = make.__name__
+            with self.subTest(kind, leftover='amend'):
+                path = make(f'{kind}-amend', **({'branch': 'amend'} if make == self.worktree else {}))
+                self.commit(path, 'mine.txt')
+                self.write(os.path.join(path, 'mine.txt'), 'mine.txt\nand a line more\n')
+                self.git(path, 'commit', '-q', '-a', '--amend', '-m', 'better words')
+                self.git(path, 'push', '-q', '-f', 'origin', f'HEAD:refs/pull/{kind}1/head')
+                self.goes(path)
+            with self.subTest(kind, leftover='rebase, then merged'):
+                path = make(f'{kind}-rebase', **({'branch': 'rebase'} if make == self.worktree else {}))
+                self.replace(os.path.join(path, 'long.txt'), 'line 25\n', f'line 25\nmine {kind}\n')
+                self.git(path, 'commit', '-q', '-a', '-m', 'one line in a long file')
+                self.git(seed, 'pull', '-q', 'origin', 'main')
+                self.replace(os.path.join(seed, 'long.txt'), f'line {len(kind)}\n', '')      # main moves
+                self.git(seed, 'commit', '-q', '-a', '-m', 'one line less')
+                self.git(seed, 'push', '-q', 'origin', 'HEAD:main')
+                self.git(path, 'fetch', '-q', 'origin')
+                self.git(path, 'rebase', '-q', 'origin/main')
+                self.git(path, 'push', '-q', 'origin', 'HEAD:main')
+                self.goes(path)
+            with self.subTest(kind, leftover='squash and cherry-pick'):
+                path = make(f'{kind}-squash', **({'branch': 'squash'} if make == self.worktree else {}))
+                self.commit(path, f'{kind}-one.txt')
+                self.commit(path, f'{kind}-two.txt')
+                self.git(path, 'reset', '-q', '--soft', 'HEAD~2')
+                self.git(path, 'commit', '-q', '-m', 'both')
+                self.git(path, 'checkout', '-q', '--detach')
+                self.git(path, 'cherry-pick', '--allow-empty', '--keep-redundant-commits', 'HEAD@{2}')
+                self.git(path, 'checkout', '-q', '-')
+                self.git(path, 'push', '-q', '-f', 'origin', f'HEAD:refs/pull/{kind}2/head')
+                self.goes(path)
+
+    def test_a_deleted_checkout_leaves_the_names_and_sizes_of_the_ignored_paths_that_went_with_it(self):
+        path = self.clone()
+        self.write(os.path.join(path, '.git', 'info', 'exclude'), '__pycache__/\ndist/\n*.pyc\n')
+        self.write(os.path.join(path, 'node_modules', 'x', 'index.js'), 'secret' * 1000)
+        self.write(os.path.join(path, 'dist', 'packed\nby hand'), 'x' * 10)
+        for number in range(tool.LOGGED_PATHS + 5):
+            self.write(os.path.join(path, f'p{number:02}', '__pycache__', 'a'), 'x')
+        real = tool.remove_tree
+
+        def power_cut(gone):
+            raise KeyboardInterrupt
+        with mock.patch.object(tool, 'remove_tree', power_cut), self.assertRaises(KeyboardInterrupt):
+            self.run_tool()
+        line, = [line for line in self.lines if line.startswith(f'goes with {path}: ')]     # there before the delete
+        self.assertIn(f'goes with {path}: node_modules/ (5.9 KB), dist/ (10 B), p', line)
+        self.assertRegex(line, r', and 7 more \(7 B\)$')
+        self.assertNotIn('secret', line)
+        self.assertIs(tool.remove_tree, real)
+        self.assertEqual(self.run_tool()[0], 0)
+        self.assertEqual(os.listdir(self.root), [])
+        self.write(os.path.join(self.clone('two'), 'node_modules', 'a\nb'), 'x')
+        self.write(os.path.join(self.root, 'two', '.git', 'info', 'exclude'), 'c*\n')
+        self.section['regenerable'] = ['node_modules', 'c*']
+        self.write(os.path.join(self.root, 'two', 'c\nd'), 'x')
+        self.assertEqual(self.run_tool()[0], 0)
+        self.assertIn('c\\x0ad (1 B)', '\n'.join(self.lines))        # a name never makes a line of its own
+
     def test_an_old_days_setting_is_read_and_waits_no_more(self):
         self.section['days'] = 2
         self.thread(self.clone(), self.now - 60)          # its last thread ended a minute ago
         code, text = self.run_tool()
         self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+
+
+class TakenOff(Case):
+    """notRegenerableByRepository: names one repository takes off the `regenerable` list."""
+
+    def test_the_names_keep_a_checkout_at_any_depth_and_only_in_that_repository(self):
+        path = self.clone()
+        self.github(path, [])
+        self.write(os.path.join(path, '.git', 'info', 'exclude'), 'dist/\nout/\nbuild/\n/listed/\n')
+        for folder in ('build/classes', 'listed'):
+            self.write(os.path.join(path, folder, 'x'), 'x')
+        self.section['regenerableByRepository'] = {'o/r': ['listed']}
+        self.section['notRegenerableByRepository'] = {'o/r': ['dist', 'out']}
+        for name in ('dist/mine', 'pkg/out/mine', 'build/deep/out/mine', 'build/dist', 'listed/deep/dist/mine'):
+            with self.subTest(name):
+                mine = self.write(os.path.join(path, name), 'mine')
+                self.stays(path, f'ignored files that are only here (1: {name}, ...)')
+                os.unlink(mine)                     # the folder it was in holds no file now, and keeps nothing
+        os.symlink(self.at('seed'), os.path.join(path, 'build', 'out'))
+        self.stays(path, '1: build/out, ...')
+        os.unlink(os.path.join(path, 'build', 'out'))
+        # The same words in any URL that ends in the repository; no origin or two of them keep every checkout.
+        shutil.rmtree(os.path.join(path, 'listed'))         # listed paths count for a GitHub URL only
+        self.write(os.path.join(path, 'dist', 'mine'), 'mine')
+        for url in ('https://github.com/O/R', 'git@work-login:o/r.git', '/srv/mirror/o/r'):
+            with self.subTest(url):
+                self.git(path, 'config', 'remote.origin.url', url)
+                self.stays(path, '1: dist/mine, ...')
+        shutil.rmtree(os.path.join(path, 'dist'))
+        self.git(path, 'config', 'remote.origin.url', 'https://github.com/o/r.git')
+        self.git(path, 'config', '--add', 'remote.origin.url', 'https://github.com/other/r.git')
+        self.stays(path, 'expected one origin URL', code=1)
+        self.git(path, 'config', '--unset-all', 'remote.origin.url')
+        self.stays(path, 'no origin URL')
+        self.git(path, 'config', 'remote.origin.url', 'https://github.com/o/r.git')
+        self.goes(path)
+        # Another repository, and no setting: today's answer.
+        for setting in ({'other/r': ['dist']}, None):
+            with self.subTest(setting):
+                self.section.pop('notRegenerableByRepository', None)
+                if setting:
+                    self.section['notRegenerableByRepository'] = setting
+                path = self.clone(f'as-today-{bool(setting)}')
+                self.github(path, [])
+                self.write(os.path.join(path, '.git', 'info', 'exclude'), 'dist/\n')
+                self.write(os.path.join(path, 'dist', 'x'), 'x')
+                self.goes(path)
+
+    def test_a_slip_in_the_setting_is_refused(self):
+        for bad in ({'O/R': ['dist']}, {'r': ['dist']}, {'o/r': 'dist'}, {'o/r': []}, {'o/r': ['']}, {'o/r': ['dits']},
+                    ['dist']):
+            self.section['notRegenerableByRepository'] = bad
+            with self.subTest(bad), self.assertRaises(tool.Refused):
+                self.settings()
 
 
 class Events(Case):
@@ -535,6 +672,60 @@ class Keeps(Case):
         path = self.worktree()
         self.commit(path, 'more.txt')
         self.kept(path, 'unpushed commits')
+
+    def test_a_commit_only_a_reflog_has_and_the_reason_names_it(self):
+        for make in (self.clone, self.worktree):
+            kind = make.__name__
+            more = (lambda name: {'branch': name}) if make == self.worktree else (lambda name: {})
+            with self.subTest(kind, lost='reset'):
+                path = make(f'{kind}-reset', **more('reset'))
+                self.commit(path, 'dropped.txt')
+                lost = self.git(path, 'rev-parse', '--short=10', 'HEAD')
+                self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+                self.stays(path, f'a commit that only a reflog has ({lost} dropped.txt: dropped.txt)')
+            with self.subTest(kind, lost='detached'):
+                path = make(f'{kind}-detached', **more('detached'))
+                self.git(path, 'checkout', '-q', '--detach')
+                self.commit(path, 'aside.txt')
+                self.git(path, 'checkout', '-q', '-')
+                self.stays(path, 'only a reflog has')
+            with self.subTest(kind, lost='part of an amended commit'):
+                path = make(f'{kind}-amend', **more('amend'))
+                self.write(os.path.join(path, 'mine.txt'), 'one\ntwo\n')
+                self.commit(path, 'other.txt')
+                self.write(os.path.join(path, 'mine.txt'), 'one\n')
+                self.git(path, 'commit', '-q', '-a', '--amend', '-m', 'without two')
+                self.git(path, 'push', '-q', '-f', 'origin', f'HEAD:refs/pull/{kind}/head')
+                self.stays(path, 'mine.txt)')
+            with self.subTest(kind, lost='a file made executable, a binary, moved lines'):
+                path = make(f'{kind}-other', **more('other'))
+                self.write(os.path.join(path, 'mine.txt'), 'one\ntwo\n')
+                self.commit(path, 'other.txt')
+                self.git(path, 'push', '-q', '-f', 'origin', f'HEAD:refs/pull/{kind}o/head')
+                for change in (lambda: os.chmod(os.path.join(path, 'mine.txt'), 0o755),
+                               lambda: self.write(os.path.join(path, 'mine.txt'), 'one\0two\n'),
+                               lambda: self.write(os.path.join(path, 'mine.txt'), 'two\none\n'),
+                               lambda: os.unlink(os.path.join(path, 'mine.txt'))):
+                    change()
+                    self.git(path, 'commit', '-q', '-a', '-m', 'dropped')
+                    self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+                    self.stays(path, 'dropped: mine.txt)')
+                    self.git(path, 'reflog', 'expire', '--expire=now', '--all')
+                # An emptied reflog names nothing: git has let go of the commits too. A missing one says nothing.
+                log = self.git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'logs/HEAD')
+                self.assertEqual(os.path.getsize(log), 0)
+                os.unlink(log)
+                self.stays(path, 'no reflog of HEAD')
+                self.write(log, 'no reflog line\n')
+                self.stays(path, 'could not read: a reflog', code=1)
+                self.write(log, '')
+                self.goes(path)
+        path = self.clone('branch-log')                 # in a clone every branch's own reflog counts too
+        self.git(path, 'checkout', '-q', '-b', 'side')
+        self.commit(path, 'aside.txt')
+        self.git(path, 'reset', '-q', '--hard', 'main')
+        self.git(path, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', 'HEAD')
+        self.stays(path, 'only a reflog has')
 
     def test_a_changed_an_untracked_and_a_precious_ignored_file(self):
         for name, why in (('a.txt', 'uncommitted'), ('new.txt', 'uncommitted or untracked'), ('.env', 'only here')):
@@ -707,6 +898,53 @@ class Keeps(Case):
         self.addCleanup(sleeper.kill)
         self.kept(path, 'a process works in it')
 
+    def test_a_checkout_a_process_has_a_file_of_open_mapped_or_running(self):
+        """Its working folder is elsewhere: a virtual machine with its disk image in the checkout, say."""
+        path, program = self.clone(), shutil.which('sleep')
+        self.write(os.path.join(path, '.git', 'info', 'exclude'), 'build/\n')
+        image = self.write(os.path.join(path, 'build', 'disk.img'), 'x' * 5000)
+        shutil.copy(program, os.path.join(path, 'build', 'sleep'))
+        # Mapped with the file closed again: Python's own mmap would keep it open.
+        hold = 'import ctypes, sys, time; f = open(sys.argv[1]); c = ctypes.CDLL(None); c.mmap.restype = ctypes.c_void_p\n' \
+               'c.mmap(None, ctypes.c_size_t(4096), 1, 2, f.fileno(), ctypes.c_long(0)); f.close()\n' \
+               'print("ready", flush=True); time.sleep(60)'
+        for how, argv in (('open', [sys.executable, '-c', 'import sys, time; f = open(sys.argv[1]); print("ready", '
+                                                          'flush=True); time.sleep(60)', image]),
+                          ('mapped', [sys.executable, '-c', hold, image]),
+                          ('running', [os.path.join(path, 'build', 'sleep'), '60'])):
+            with self.subTest(how):
+                process = subprocess.Popen(argv, cwd=self.top, stdout=subprocess.PIPE, text=True)
+                try:
+                    if how != 'running':
+                        self.assertEqual(process.stdout.readline(), 'ready\n')
+                    self.kept(path, f'a process uses it (pid {process.pid}: build/')
+                finally:
+                    process.kill()
+                    process.wait()
+                    process.stdout.close()
+        self.goes(path)
+
+    def test_what_lsof_says_on_macos(self):
+        path, answers = '/Users/me/agents/Caf\u00e9', []
+        real = path.lower()
+
+        def lsof(argv, **more):
+            self.assertEqual(argv, ['/usr/sbin/lsof', '-w', '-n', '-P', '-Fpfn'])     # every file, in one call
+            return subprocess.CompletedProcess(argv, 1, answers.pop().encode(), b'')
+        rest = 'p7\nfcwd\nn/\nftxt\nn/bin/sleep\n'
+        with mock.patch.object(tool.sys, 'platform', 'darwin'), mock.patch.object(tool.subprocess, 'run', lsof):
+            for name, says in ((f'{path}/disk.img', 'uses it (pid 9: disk.img)'), (path, 'works in it (pid 9)'),
+                               ('/Users/me/agents/Caf\\xc3\\xa9/a', 'uses it (pid 9: a)')):       # outside a UTF-8 locale
+                answers.append(f'{rest}p9\nf12u\nn{name}\n')
+                with self.subTest(name), self.assertRaises(tool.Keep) as caught:
+                    tool.used_by(real, tool.in_use())
+                self.assertIn(says, str(caught.exception))
+            answers.append(f'{rest}p9\nf12u\nn{path}-other/a\nf13u\nnlocalhost:80\n')
+            tool.used_by(real, tool.in_use())
+            answers.append('')
+            with self.assertRaisesRegex(tool.Unreadable, 'lsof named no process'):
+                tool.in_use()
+
     def test_everything_when_the_threads_cannot_be_read(self):
         path = self.clone()
         self.write(self.database, 'no database')
@@ -830,6 +1068,42 @@ class Stops(Case):
         with mock.patch.object(tool.Run, 'judge', taken):
             self.kept(path, 'its thread has not ended')
         self.assertEqual(os.listdir(self.root), ['one'])
+
+    def test_a_file_opened_or_a_commit_dropped_during_the_check_puts_the_checkout_back(self):
+        path, look, rename, opened = self.clone(), tool.Run.look_again, os.rename, []
+        self.addCleanup(lambda: [f.close() for f in opened])
+
+        def opens(run, entry):
+            opened.append(open(os.path.join(entry['gone'], 'a.txt'), encoding='utf-8'))
+            return look(run, entry)
+        with mock.patch.object(tool.Run, 'look_again', opens):          # after the last look before the rename
+            self.kept(path, f'a process uses it (pid {os.getpid()}: a.txt)')
+        opened.pop().close()
+
+        def drops(old, new):
+            if new.endswith(tool.DELETING + 'one'):
+                self.commit(path, 'late.txt')
+                self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+            rename(old, new)
+        with mock.patch.object(tool.os, 'rename', drops):
+            self.kept(path, 'a commit or ref in it changed during the check')
+        self.assertEqual(os.listdir(self.root), ['one'])
+        self.kept(path, 'only a reflog has')
+
+    def test_a_journal_of_an_older_version_is_looked_at_as_a_new_checkout(self):
+        path = self.clone()
+        with mock.patch.object(tool.Run, 'finish_one', side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_tool()
+        folder = self.at('home', '.local', 'state', 'fork-kit', 'checkout-cleanup', 'deleting')
+        record = os.path.join(folder, os.listdir(folder)[0])
+        with open(record, encoding='utf-8') as f:
+            entry = json.load(f)
+        entry['state'] = entry['state'][:2]                             # it did not know about reflogs
+        self.write(record, json.dumps(entry))
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+        self.assertIn(f'put back {path}', text)
 
     def test_a_checkout_another_job_removes_during_the_scan_is_no_failure(self):
         judge, away = tool.Run.judge, self.at('away')
