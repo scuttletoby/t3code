@@ -1816,6 +1816,7 @@ jobs:
               list=$(node .github/scripts/fork-server-shards.cjs --readers "$dir" "$CHANGED") || status=1
               if [[ -n "$list" ]]; then
                 mapfile -t readers <<< "$list"
+                echo "Tests in $dir that open a changed file: ${#readers[@]} files"
                 (cd "$dir" && eval "$script $no_tests" '"${readers[@]}"') 2>&1 | ascii || status=1
               fi
             fi
@@ -2007,6 +2008,7 @@ jobs:
             list=$(cd ../.. && node .github/scripts/fork-server-shards.cjs --readers apps/web "$CHANGED")
             if [[ -n "$list" ]]; then
               mapfile -t readers <<< "$list"
+              echo "Tests in apps/web that open a changed file: ${#readers[@]} files"
               eval "$script $no_tests" '"${readers[@]}"'
             fi
           fi
