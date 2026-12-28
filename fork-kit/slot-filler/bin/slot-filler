@@ -6182,7 +6182,9 @@ class Filler:
         hold = self.hold_file(account)
         if hold:
             return hold
-        eff_provider = provider or ('codex' if codex_target is not None else None)
+        # An item named by account only (no `provider`) reads its Codex account's meter too.
+        eff_provider = provider or ('codex' if codex_target is not None
+                                    or self.instance_provider(name, account) == 'codex' else None)
         if eff_provider is None and not account.startswith('claude'):
             if account == 'antigravity' or account.startswith('antigravity_'):
                 u = self.usage_cfg()
@@ -6399,15 +6401,23 @@ class Filler:
     def accounts_on(self, name, it):
         """The item's accounts as they run on that machine, in order, repeats dropped: the machine's `accounts` map
         runs account X there as the account it names, followed to its end, or not at all (null); an account it does
-        not name runs as it is."""
+        not name runs as it is. With a `provider`: the item's own `account` list, less those that are no account of
+        that provider there (its `providers`; for claude without such a list, by id), or, when the item names none
+        (the config's default does not count), the machine's list. Never an account the item did not name."""
         if job_kind_of(it) is not None:
             candidates, _ = self.tier_candidates(it)
             return list(dict.fromkeys(
                 inst for entry in candidates for inst in self.provider_instances_on(name, entry['provider'], entry)))
-        if it.get('provider') in SUPPORTED_PROVIDERS:
-            return self.provider_instances_on(name, it['provider'])
-        amap = self.cfg['machines'][name].get('accounts') or {}
-        return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))
+        m, prov = self.cfg['machines'][name], it.get('provider')
+        there = self.provider_instances_on(name, prov) if prov in SUPPORTED_PROVIDERS else None
+        if there is not None and not it.get('account'):
+            return there
+        named = list(dict.fromkeys(b for b in (run_as(m.get('accounts') or {}, a) for a in self.accounts(it)) if b))
+        if there is None:
+            return named
+        if prov == 'claude' and prov not in (m.get('providers') or {}):
+            return [a for a in named if infer_provider(a) == prov]
+        return [a for a in named if a in there]
 
     def pick_account(self, name, it):
         """(the first of the item's accounts with usage left on that machine, why the ones before it were skipped)
@@ -6420,6 +6430,9 @@ class Filler:
         accounts = self.accounts_on(name, it)
         if prov in SUPPORTED_PROVIDERS and not accounts:
             label = {'codex': 'Codex', 'antigravity': 'Antigravity', 'claude': 'Claude'}[prov]
+            if it.get('account'):
+                return None, (f'none of its accounts ({", ".join(self.accounts(it))}) is a {label} account on {name} '
+                              '(its "providers" and "accounts")')
             return None, f'no {label} provider instance configured on {name}'
         if not accounts:
             return None, f'no account of {it["id"]} runs on {name} (its "accounts" map)'
@@ -7732,7 +7745,7 @@ class Filler:
         return backing
 
     def usage_fallback(self, it):
-        """The item as it starts: itself, or, when it names one account of `usageFallback` (by "account" or
+        """The item as it starts: itself, or, when it names one account of `usageFallback` (by "account", else by
         "provider"), its kind is one of the fallback's, and that account has no usage left on any online machine that
         could run the item (or no machine has the account at all), a copy that runs as the fallback's account, model
         and effort, on the fallback's machines when it lists some, else on the item's own. An offline machine says
@@ -7743,9 +7756,11 @@ class Filler:
         if not fbs or job_kind_of(it) is not None or os.path.exists(self.marker(it['id'])):
             return it
         prov = it.get('provider')
-        accts = [prov] if prov in SUPPORTED_PROVIDERS else (account_list(it['account']) if it.get('account') else [])
+        accts = account_list(it['account']) if it.get('account') else [prov] if prov in SUPPORTED_PROVIDERS else []
         if len(accts or []) != 1 or accts[0] not in fbs or it['kind'] not in fbs[accts[0]]['kinds']:
             return it
+        if prov in SUPPORTED_PROVIDERS and infer_provider(accts[0]) not in (prov, 'other'):
+            return it      # another provider's account: a wrong pairing waits, it is not out of usage
         fb = fbs[accts[0]]
         out_of_usage, no_account, offline = [], [], False
         for name in it.get('machines') or list(self.cfg['machines']):
@@ -9115,6 +9130,8 @@ def add_problem(f, it, backlog):
     if not runs:
         jk = job_kind_of(it)
         what = (f'no model of jobKind "{jk}" it may use has an account there (modelTiers, providers)' if jk is not None
+                else f'none of its accounts ({", ".join(f.accounts(it))}) is a "{it["provider"]}" account there '
+                     '(their "providers" and "accounts")' if it.get('provider') and it.get('account')
                 else f'no "{it["provider"]}" account there (their "providers")' if it.get('provider')
                 else f'none of its accounts runs there (their "accounts")')
         return f'no machine of {", ".join(takers)} can run it: {what}: name other machines or another model'
