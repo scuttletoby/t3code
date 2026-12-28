@@ -152,10 +152,9 @@ check("release-desktop.yml sets up with upstream's action on GitHub-hosted runne
       and copy["with"].get("install-args") == up["with"].get("install-args")
       and copy["with"].get("cache-node-modules") == "false", str(sorted(setups)))
 
-release_steps = [(j, s) for j, s in all_steps() if str(s.get("uses", "")).startswith("softprops/action-gh-release@")]
-check("one release-action step", len(release_steps) == 1)
-check("the release action fails on unmatched files",
-      all((s.get("with") or {}).get("fail_on_unmatched_files") is True for _, s in release_steps))
+# The release's files go up through fork-release.sh draft, which tries again (#3165): no action uploads them.
+check("no release action uploads a file",
+      not [s for _, s in all_steps() if "action-gh-release" in str(s.get("uses", ""))])
 
 # The write token: only the publish job and the macOS follow-up's publish_macos have it, and only
 # their release-writing steps use it.
@@ -204,18 +203,18 @@ check("publish_macos runs for a follow-up only, after a verified build or to fin
 
 for job_id in ["publish"]:
     job_steps = steps(jobs[job_id])
-    token_steps = [s for s in job_steps if "github.token" in yaml.safe_dump(s) or "secrets." in yaml.safe_dump(s)
-                   or str(s.get("uses", "")).startswith("softprops/")]
-    allowed = [s for s in token_steps if str(s.get("uses", "")).startswith("softprops/")
-               or re.fullmatch(r"bash \.github/scripts/fork-release\.sh (on-main|remove-drafts|publish) .*", str(s.get("run", "")).strip())]
-    check(f"{job_id}: the token reaches only the on-main, remove-drafts, create and publish steps",
+    token_steps = [s for s in job_steps if "github.token" in yaml.safe_dump(s) or "secrets." in yaml.safe_dump(s)]
+    allowed = [s for s in token_steps
+               if re.fullmatch(r"bash \.github/scripts/fork-release\.sh (on-main|remove-drafts|draft|publish) .*", str(s.get("run", "")).strip())]
+    check(f"{job_id}: the token reaches only the on-main, remove-drafts, draft and publish steps",
           len(token_steps) == len(allowed) == 4, ", ".join(str(s.get("name")) for s in token_steps))
 
     def index(pred):
         return next((i for i, s in enumerate(job_steps) if pred(s)), -1)
 
     remove = index(lambda s: "fork-release.sh remove-drafts" in str(s.get("run", "")))
-    create = index(lambda s: str(s.get("uses", "")).startswith("softprops/"))
+    create = index(lambda s: str(s.get("run", "")).strip()
+                   == 'bash .github/scripts/fork-release.sh draft "$TAG" "$REF" release-notes.md')
     publish = index(lambda s: "fork-release.sh publish" in str(s.get("run", "")))
     check(f"{job_id}: refuse/remove drafts, then create the draft, then publish it",
           -1 < remove < create < publish)
@@ -301,9 +300,8 @@ check("assemble compares the macOS lines of SHA256SUMS with the verified hashes"
 
 # Every file the publish job uploads for people has a SHA256SUMS line: the check's patterns are the
 # publish list less the files the apps read (*.blockmap, *.yml) and SHA256SUMS itself.
-draft = [s for s in steps(jobs["publish"]) if "action-gh-release" in str(s.get("uses", ""))]
 published = {line.strip().removeprefix("release-assets/")
-             for line in str(draft[0].get("with", {}).get("files", "") if draft else "").splitlines() if line.strip()}
+             for line in str((jobs["publish"].get("env") or {}).get("RELEASE_FILES", "")).splitlines() if line.strip()}
 shipped = published - {"*.blockmap", "*.yml", "SHA256SUMS"}
 covers = [s for s in steps(jobs["assemble"]) if "sha256sum --check" in str(s.get("run", ""))]
 covers_run = str(covers[0].get("run", "")) if len(covers) == 1 else ""
