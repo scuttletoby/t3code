@@ -259,6 +259,28 @@ signal.pause()
             'v1.0 is the edge; upstream (#40000, #3), a number above the newest (#58180) and a draft are no changes')
         self.assertEqual([c[:4] for c in self.calls()], [['api', '-X', 'GET', '--include']] * 2)
 
+    def test_pruned_releases_keep_their_changes_even_when_the_range_edge_moves(self):
+        self.history()
+        self.assertEqual(self.run_main()[0], 0, self.err)
+        before = self.rows('released')
+        path = os.path.join(self.archive, 'releases', 'widgets', 'released.jsonl')
+        with open(path, 'a') as f:
+            f.write(json.dumps(before[0]) + '\n{"event":"released","at":"2026-01-01T00:00:00Z"}\n{"partial":')
+        self.git('tag', '-d', 'v1.1')
+        code, doc = self.run_main()
+        self.assertEqual(code, 3)   # still published, so the missing tag is a fault
+        self.assertIn('tag v1.1 is not in --git', doc['problems'][0])
+        self.assertEqual(self.rows('released'), before)
+        self.serve(releases=[release('v1.0', t(2, 5)), release('v1.2', t(4, 5))])
+        self.assertEqual(self.run_main()[0], 0, self.err)
+        self.assertEqual(self.rows('released'), before)   # 1.2 must not take 1.1's changes
+        # First 1.2 has no preceding tag, then no releases remain.
+        for releases in ([release('v1.2', t(4, 5))], []):
+            self.serve(releases=releases)
+            code, doc = self.run_main()
+            self.assertEqual((code, doc['files']['released']['changed']), (0, False), self.err)
+            self.assertEqual(self.rows('released'), before)
+
     def test_a_rebase_counts_a_pull_request_in_its_first_release_only(self):
         self.history()
         self.git('checkout', '-q', '-b', 'rewritten', 'up-1')   # main rewritten on a new upstream: new copies

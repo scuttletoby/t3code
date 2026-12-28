@@ -9,6 +9,7 @@ half-way changes nothing and a run again gives the same bytes:
 
 - releases/<project>/released.jsonl: one `released` row per release with the changes of its git range: the pull requests whose
   commits the release's tag reaches and no earlier release's tag did (never from the release notes, which GitHub cuts).
+  Keep recorded ranges when the repository prunes old releases.
 - releases/<project>/verified.jsonl: one `verified` row per release, from the records of verified installs (a t3-golive
   journal, --installs) or passed smoke tests (--smoke). A release that was skipped counts at the switch that installed
   a later one. A row once written stays, also when its install record is trimmed. With ciDemand.export.module (one
@@ -226,13 +227,23 @@ class History:
         return out
 
 
-def released_rows(project, rels, history, problems):
-    """One row per release with the changes its tag reaches first. The first release whose tag is in --git is the
-    edge: it reached everything before it, so it gets no row."""
-    rows, seen, done = [], set(), []
+def released_rows(project, rels, history, problems, old):
+    """Rebuild each observable range, including moved tags. The first available tag has no lower bound, so it
+    can keep a recorded row but cannot generate one. Retired and missing tags keep their rows too."""
+    available = [rid for _, tag, rid in rels if tag in history.tags]
+    rebuild = set(available[1:])
+    retained = [r for r in old if r.get('project') == project and isinstance(r.get('release'), str)
+                and r['release'] and r['release'] not in rebuild and isinstance(r.get('changes'), list)
+                and r['changes'] and all(type(n) is int and n > 0 for n in r['changes'])]
+    retained = merge(retained, [], 'release')
+    recorded = {r['release'] for r in retained}
+    # A wider range after pruning must not assign a retired release's changes to a later deployment.
+    seen = {n for row in retained for n in row['changes']}
+    rows, done = [], []
     for at, tag, rid in rels:
         if tag not in history.tags:
-            problems.append(f'tag {shown(tag)} is not in --git (fetch the tags): its changes count in the next release')
+            effect = 'kept its recorded changes' if rid in recorded else 'its changes count in the next release'
+            problems.append(f'tag {shown(tag)} is not in --git (fetch the tags): {effect}')
             continue
         got = history.changes(tag, done)   # a rebase copies a commit: the pull request counts once still
         new, edge = sorted(got - seen), not done
@@ -240,7 +251,7 @@ def released_rows(project, rels, history, problems):
         done.append(tag)
         if new and not edge:
             rows.append({'project': project, 'event': 'released', 'at': iso(at), 'release': rid, 'changes': new})
-    return rows
+    return merge(retained, rows, 'release')
 
 
 # --- verified installs ---
@@ -408,7 +419,7 @@ def merge(old, new, key):
 def write_rows(path, rows):
     """Atomic; True when the file changed."""
     body = ''.join(json.dumps(r, sort_keys=True) + '\n' for r in rows)
-    with contextlib.suppress(OSError), open(path, encoding='utf-8') as f:
+    with contextlib.suppress(OSError, UnicodeDecodeError), open(path, encoding='utf-8') as f:
         if f.read() == body:
             return False
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -446,6 +457,7 @@ def main(argv=None):
     try:
         cfg, tags, not_from, module = read_config(args.config)
         project = cfg['project']
+        paths = {k: os.path.join(args.archive, folder, project, f'{k}.jsonl') for k, folder in FILES.items()}
         for folder, *default in args.launches:     # before any GitHub read: a bad argument costs no request
             if len(default) > 1 or not all(REPO.match(r) for r in default):
                 raise ValueError(f'--launches {shown(" ".join([folder, *default]))}: give a folder and at most one '
@@ -453,7 +465,7 @@ def main(argv=None):
         api = ci_demand.Api(args.cache, args.max_requests, None, max_wait=args.max_wait, share_file=args.share_file)
         rels = releases(api, cfg['repo'], tags, module)
         history = History(args.git, [t for _, t, _ in rels], not_from, newest_number(api, cfg['repo']))
-        released = released_rows(project, rels, history, problems)
+        released = released_rows(project, rels, history, problems, kept(paths['released'], 'released'))
         sources = [install_records(p, problems) for p in args.installs] + [smoke_records(p, problems) for p in args.smoke]
         seen = dict.fromkeys(('counted', 'otherRepository', 'noRepository'), 0)
         launches = []
@@ -466,7 +478,6 @@ def main(argv=None):
         print(f'export: {shown(e)}', file=sys.stderr)
         return 2
     has_row = {r['release'] for r in released}
-    paths = {k: os.path.join(args.archive, folder, project, f'{k}.jsonl') for k, folder in FILES.items()}
     found = verified_at(rels, sources, module_of(module))
     if module:
         found = deploys_verified(rels, found, history.commit, module_of(module))
