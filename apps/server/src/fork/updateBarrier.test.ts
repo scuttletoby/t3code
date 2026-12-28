@@ -18,8 +18,13 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
-import { ThreadId, type UpdatePause } from "@t3tools/contracts";
+import { NodeId, ThreadId, TurnItemId, type UpdatePause } from "@t3tools/contracts";
 
+import type {
+  BuiltProviderEvents,
+  ProviderEventBuilder,
+} from "../../testkit/story/ProviderEvents.ts";
+import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -105,7 +110,118 @@ const fakeOutbox = (continuations: Record<string, string> = {}) =>
     },
   }) as never;
 
+// A native command has its own tool node under the runless child root.
+function nativeCommand(parent: ThreadId, child: ThreadId, leftover: boolean): ProviderEventBuilder {
+  const started = Provider.nativeChild(parent, {
+    child,
+    status: leftover ? "completed" : "running",
+    nativeTaskId: "worker",
+  });
+  return {
+    ...started,
+    build: Effect.fn("nativeCommand")(function* (
+      ...args: Parameters<ProviderEventBuilder["build"]>
+    ) {
+      const [turn, ctx] = args;
+      const { events } = yield* started.build(turn, ctx);
+      const root = events.find((event) => event.type === "node.updated")!.node;
+      const nodeId = NodeId.make("node:build");
+      const id = TurnItemId.make("item:build");
+      return {
+        events: [
+          ...events,
+          {
+            type: "node.updated",
+            driver: turn.driver,
+            node: {
+              ...root,
+              id: nodeId,
+              parentNodeId: root.id,
+              kind: "tool_call",
+              status: "running",
+              completedAt: null,
+            },
+          },
+          {
+            type: "turn_item.updated",
+            driver: turn.driver,
+            turnItem: {
+              id,
+              threadId: child,
+              nodeId,
+              runId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "command_execution",
+              status: "running",
+              input: "npm run build",
+              title: null,
+              startedAt: root.startedAt,
+              updatedAt: yield* DateTime.now,
+              completedAt: null,
+            },
+          },
+        ],
+        ingested: (event) => event.type === "turn-item.updated" && event.payload.id === id,
+      } satisfies BuiltProviderEvents;
+    }),
+  };
+}
+
 describe("whyNotPaused", () => {
+  it.effect.each(["stop", "completion", "restart"] as const)(
+    "releases a native child's unfinished command on %s",
+    (end) => {
+      const story = Story.make({
+        name: "native-command",
+        providers: { claudeAgent: { driver: "claudeAgent" } },
+      });
+      const parent = Thread.ref("parent");
+      const child = Thread.ref("child");
+      return story(
+        Story.runningTurn(parent, "start a build"),
+        Story.emit(nativeCommand(parent, child, end === "restart")),
+        Story.projection(child, (p) => {
+          expect(whyNotPaused(p)?.why).toContain("command execution");
+        }),
+        ...(end === "stop"
+          ? [
+              Story.when(Thread.stopSubagent(parent, child)),
+              Story.call(Provider.stopSubagent, { threadId: parent, nativeTaskId: "worker" }),
+              Story.succeed(Provider.stopSubagent, {
+                status: "cancelled",
+                completedAt: at("2026-12-22T10:02:00Z"),
+                result: "Stopped",
+              }),
+            ]
+          : end === "completion"
+            ? [
+                Story.emit(
+                  Provider.nativeChild(parent, {
+                    child,
+                    status: "completed",
+                    nativeTaskId: "worker",
+                  }),
+                ),
+              ]
+            : [
+                Story.emit(Provider.turnCompleted(parent)),
+                Story.reconcile("startup"),
+                Story.reconcile("startup"),
+              ]),
+        Story.projection(child, (p) => {
+          expect(whyNotPaused(p)).toBeNull();
+          const status = end === "completion" ? "failed" : "cancelled";
+          expect(p.turnItems.find((i) => i.id === "item:build")?.status).toBe(status);
+          expect(p.nodes.find((n) => n.kind === "tool_call")?.status).toBe(status);
+        }),
+      );
+    },
+  );
+
   it("cuts own session work, not a delegated child, a wait or model output", () => {
     // Between model outputs: the restart continues the turn in its session.
     expect(whyNotPaused(projection())).toBeNull();
@@ -137,6 +253,14 @@ describe("whyNotPaused", () => {
     });
     expect(whyNotPaused(projection({ runs: [run("run-1", "starting")] }))?.why).toBe(
       "turn starting",
+    );
+    const ended = [run("run-1", "completed")];
+    const native = item({ type: "subagent", origin: "provider_native", title: "Worker" });
+    expect(whyNotPaused(projection({ runs: ended, turnItems: [native] }))?.why).toBe(
+      "background work running: Worker",
+    );
+    expect(whyNotPaused(projection({ runs: ended, turnItems: [item({})] }))?.why).toBe(
+      "background work running: npm run build",
     );
     // A build an older provider thread still runs after its turn ended.
     const roster = {
