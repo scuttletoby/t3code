@@ -143,6 +143,7 @@ class Server(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(('127.0.0.1', 0), Handler)
         self.release, self.files, self.cut, self.hold, self.redirect = {}, {}, False, None, None
+        self.newest, self.limit = None, None   # /latest sends to that version's page; /release: used up until then
         self.asked, self.downloading = [], threading.Event()
 
     def handle_error(self, request, client_address):
@@ -156,6 +157,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         s = self.server
         s.asked.append(self.path)
+        if self.path == '/latest' and s.newest:
+            self.send_response(302)
+            self.send_header('Location', f'https://{self.headers["Host"]}/tag/v{s.newest}')
+            self.end_headers()
+            return
+        if self.path == '/release' and s.limit:
+            self.send_response(403)
+            self.send_header('X-RateLimit-Remaining', '0')
+            self.send_header('X-RateLimit-Reset', str(s.limit))
+            self.end_headers()
+            return
         if self.path == '/release':
             body = s.release if isinstance(s.release, bytes) else json.dumps(s.release).encode()
         else:
@@ -214,6 +226,7 @@ class Refresh(unittest.TestCase):
         s.asked.clear()
         s.downloading.clear()
         s.cut, s.hold, s.redirect = False, None, None
+        s.newest, s.limit = None, None
         self.d = tempfile.mkdtemp()
         self.addCleanup(remove_tree, self.d)
         os.makedirs(self.path('bin'))
@@ -332,6 +345,18 @@ class Refresh(unittest.TestCase):
         self.assertIn('nothing to do', got.stdout)
         self.assertEqual(self.downloads(), [])
         self.assertEqual(os.stat(self.template).st_ino, ino)
+
+    def test_a_used_up_api_limit_fails_only_a_template_that_needs_the_release(self):
+        """#3076: the API's anonymous limit is shared by every program behind the address."""
+        ino = self.old_template()
+        self.server.limit = 1_000_000
+        self.server.newest = OLD                       # the page says it is the newest: the API is not asked
+        got = self.launch('refresh')
+        self.assertEqual((got.returncode, self.server.asked), (0, ['/latest']), got.stderr)
+        self.assertIn('nothing to do', got.stdout)
+        for newest in (NEW, None):                     # too old, or not known
+            self.server.newest = newest
+            self.assert_kept(self.launch('refresh'), 'is used up until 1970-01-12 13:46:40Z', ino)
 
     def test_a_template_newer_than_the_newest_release_is_rolled_back(self):
         """A release GitHub withdrew (say a compromised v99999.0.0) must not stay, nor make every later one older:

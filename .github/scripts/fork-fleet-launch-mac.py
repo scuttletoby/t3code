@@ -53,6 +53,7 @@ VERSION = re.compile(r'([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})')
 INPUT = ('ACTIONS_RUNNER_INPUT_JITCONFIG', 'FORK_FLEET_RUN', 'FORK_FLEET_ATTEMPT')
 PLATFORM = 'osx-arm64'
 RELEASE_URL = 'https://api.github.com/repos/actions/runner/releases/latest'
+RELEASE_PAGE = 'https://github.com/actions/runner/releases'   # not the API: no hourly limit shared per address
 STOP_WAIT = 15   # seconds a stopped runner has after SIGTERM
 VERBS = {'active', 'fits', 'ready', 'refresh-net', 'start', 'stop', 'prune', 'check', 'refresh'}
 
@@ -346,7 +347,24 @@ def unpack(tarball, into):
         t.extractall(into, members)
 
 
-def refresh(root=ROOT, template=TEMPLATE, lock=LOCK, fetch=None):
+def newest_page():
+    """The newest release's page (its address ends in the version), or '' when GitHub does not say."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                f'{RELEASE_PAGE}/latest', method='HEAD', headers={'User-Agent': 'fork-fleet'}), timeout=60) as r:
+            return r.geturl()
+    except OSError:
+        return ''
+
+
+def refresh(root=ROOT, template=TEMPLATE, lock=LOCK, fetch=None, newest=newest_page):
+    # The page only ever ends the run early; what is installed still comes from the release record.
+    try:
+        have = '.'.join(map(str, template_version(template)))
+        if newest() == f'{RELEASE_PAGE}/tag/v{have}':
+            return f'the template is actions/runner {have} already'
+    except Refused:
+        pass
     fetch = fetch or (lambda url: urllib.request.urlopen(
         urllib.request.Request(url, headers={'User-Agent': 'fork-fleet'}), timeout=120).read())
     v, sha, url = release_of(json.loads(fetch(RELEASE_URL)))

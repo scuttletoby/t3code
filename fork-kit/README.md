@@ -20,7 +20,7 @@ head -n 1 fork-kit/*/README.md
   [`common/bootstrap.sh`](common/bootstrap.sh)):
   - installed only from a commit on the fork's protected release branch (`ci-release`), by a small bootstrap that
     checks this first and prints the sha and hashes. Its GitHub API reads use the gh login of root or of the sudo
-    user when there is one (anonymous calls share 60 an hour per address); a used-up limit exits 75 saying when it
+    user when there is one, else the gh-apps kit's App token (anonymous calls share 60 an hour per address); a used-up limit exits 75 saying when it
     resets. Every bootstrap carries the same copy of that block;
   - code in a root-owned folder, one sub-folder per version with a hash manifest, switched by one link;
   - an install record (`installed.tsv`) and a `--self-check` that reports drift;
