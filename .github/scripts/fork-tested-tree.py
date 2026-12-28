@@ -64,6 +64,9 @@ SHA = re.compile(r'[0-9a-f]{40}')
 VERSION = re.compile(r'\b\d+\.\d+\.\d+\b')
 MAX_BASE_READS = 4                                  # push runs' job lists read to find the newest full one
 VERIFIED_STEP = 'Main verified'                     # fork_ci_result's step that passes in a verified push run
+CACHE_SOURCE_PREFIX = 'Cache source '               # fork_ci_result's step carrying the direct cache-source run id
+CACHE_SOURCE_STEP = re.compile(r'Cache source ([1-9][0-9]{0,18})')
+RUN_ID_RE = re.compile(r'[1-9][0-9]{0,18}')
 TESTED_ON = 'Tested main commit '                   # fork_ci_result's step named after the main commit a run tested
 MAX_RANGE_COMMITS, MAX_RANGE_FILES = 100, 500       # a longer post-merge range runs every job (the test jobs' history)
 CACHE_PAGE = 100                                    # the cache list's largest page
@@ -146,6 +149,105 @@ class Unclear(Exception):
     """An answer the lookup cannot read: no skip, and the message says why."""
 
 
+class _Meter:
+    """Counts real GitHub API calls made through `api.get`."""
+
+    def __init__(self, api):
+        self.api, self.calls = api, 0
+
+    def get(self, path):
+        self.calls += 1
+        return self.api.get(path)
+
+
+def is_full(job):
+    """Whether a green fork-ci-result job has a single passed `Tested tree` full-suite step."""
+    marks = [s for s in (job or {}).get('steps') or [] if isinstance(s, dict) and STEP.fullmatch(s.get('name') or '')]
+    return len(marks) == 1 and marks[0].get('conclusion') == 'success'
+
+
+def cache_source_hint(job):
+    """(run_id_str, status) from a green fork-ci-result job's `Cache source <id>` step.
+    Returns (None, status) when absent, skipped `none`, non-passing, malformed, or ambiguous."""
+    steps = [s for s in (job or {}).get('steps') or []
+             if isinstance(s, dict) and str(s.get('name') or '').startswith(CACHE_SOURCE_PREFIX)]
+    if not steps:
+        return None, 'none'
+    if len(steps) != 1:
+        return None, 'ambiguous'
+    step = steps[0]
+    if step.get('conclusion') != 'success':
+        return None, 'none' if step.get('name') == f'{CACHE_SOURCE_PREFIX}none' else 'bad_marker'
+    m = CACHE_SOURCE_STEP.fullmatch(step.get('name') or '')
+    return (m[1], 'present') if m else (None, 'malformed')
+
+
+def _changed_inputs(rev_parse, sha, candidate):
+    try:
+        rev_parse('cat-file', '-e', f'{candidate}^{{commit}}')
+    except subprocess.CalledProcessError:   # not in the shallow checkout; trees only, as the detector fetches `before`
+        rev_parse('fetch', '--quiet', '--no-tags', '--depth=1', '--filter=blob:none', 'origin', candidate)
+    return [p for p in rev_parse('diff', '--name-only', '--no-renames', candidate, sha).splitlines()
+            if CACHE_INPUT.search(p)]
+
+
+def _current_lookup(previous, sha, full_run, changed_inputs, check_caches):
+    """(run, why, code): today's newest-four lookup."""
+    base = next((run for run in previous[:MAX_BASE_READS] if full_run(run)), None)
+    if base is None:
+        return None, ('no push run among the newest green ones ran every job, so whether main\'s caches hold this '
+                      'push\'s cache inputs is unknown'), 'no_full_in_top4'
+    since = base['head_sha']
+    inputs = changed_inputs(since)
+    if inputs:
+        return None, (f'this push changes a cache input ({", ".join(inputs[:3])}{", …" if len(inputs) > 3 else ""}) '
+                      f'since {since[:12]}, the newest push that ran every job (run {base["id"]}), and only a run '
+                      'that runs its jobs saves the caches for it'), 'changed_input'
+    ok, code, why, _ = check_caches()
+    if not ok:
+        return None, why, code
+    return base, (f'main\'s caches hold every key this push saves, and no cache input changed since '
+                  f'{since[:12]}, the newest push that ran every job'), 'warm'
+
+
+def _validate_find_env(env):
+    """(repo, sha, ref, run_id, prefixes) or (None, why, code) when inputs fail early."""
+    repo, sha, ref = env.get('GITHUB_REPOSITORY', ''), env.get('SHA', ''), env.get('GITHUB_REF', '')
+    try:
+        run_id = int(env.get('RUN_ID', ''))
+    except ValueError:
+        return None, 'this run has no id', 'bad_input'
+    if not SHA.fullmatch(sha):
+        return None, f'the pushed commit is {sha!r}, not a full SHA', 'bad_input'
+    if not ref.startswith('refs/heads/'):
+        return None, f'the ref is {ref!r}, not a branch', 'bad_input'
+    if env.get('RUN_ATTEMPT', '1') != '1':
+        return None, 'this is a re-run of all jobs, and that saves the caches again', 'rerun'
+    prefixes = [p.strip() for p in env.get('CACHE_KEYS', '').splitlines() if p.strip()]
+    if not prefixes:
+        return None, 'no cache key to look for', 'bad_input'
+    return (repo, sha, ref, run_id, prefixes), '', ''
+
+
+def _check_live_caches(api, ref, raw_prefixes, rustc):
+    prefixes = list(raw_prefixes)
+    if any('{rustc}' in p for p in prefixes):
+        version = rustc()
+        if not version:
+            return False, 'rustc_unknown', (
+                'the current stable rustc is unknown (rustup check), so whether the Cargo cache holds it is unknown'
+            ), 'unchecked'
+        prefixes = [p.replace('{rustc}', version) for p in prefixes]
+    keys = main_caches(api, ref)
+    missing = [p for p in prefixes if not any(k.startswith(p) for k in keys)]
+    if missing:
+        return False, 'cache_miss', (
+            f'main\'s caches have no entry for {", ".join(missing)} (evicted, or a new key no file '
+            'shows), and only a run on main that runs its jobs saves it'
+        ), 'missing'
+    return True, 'warm', '', 'present'
+
+
 def find(env, api, rev_parse=git, rustc=stable_rustc):
     """(run, why): the push run whose saved caches already hold every key this push would save, or None and why not."""
     try:
@@ -155,73 +257,157 @@ def find(env, api, rev_parse=git, rustc=stable_rustc):
 
 
 def lookup(env, api, rev_parse, rustc):
-    repo, sha, ref = env.get('GITHUB_REPOSITORY', ''), env.get('SHA', ''), env.get('GITHUB_REF', '')
-    try:
-        run_id = int(env.get('RUN_ID', ''))
-    except ValueError:
-        return None, 'this run has no id'
-    if not SHA.fullmatch(sha):
-        return None, f'the pushed commit is {sha!r}, not a full SHA'
-    if not ref.startswith('refs/heads/'):
-        return None, f'the ref is {ref!r}, not a branch'
-    if env.get('RUN_ATTEMPT', '1') != '1':
-        return None, 'this is a re-run of all jobs, and that saves the caches again'
-    prefixes = [p.strip() for p in env.get('CACHE_KEYS', '').splitlines() if p.strip()]
-    if not prefixes:
-        return None, 'no cache key to look for'
+    parsed, why, _ = _validate_find_env(env)
+    if parsed is None:
+        return None, why
+    repo, sha, ref, run_id, prefixes = parsed
     runs = api.get(f'actions/workflows/{os.path.basename(WORKFLOW)}/runs?'
                    + urllib.parse.urlencode({'status': 'success', 'per_page': 100, 'exclude_pull_requests': 'true'}))
     runs = runs.get('workflow_runs') if isinstance(runs, dict) else None
     if not isinstance(runs, list):
         return None, 'the run list is unreadable'
+    previous = pushes(runs, repo, run_id)
+    run, why, _ = _current_lookup(
+        previous, sha,
+        lambda r: is_full(result_job(api, r)),
+        lambda c: _changed_inputs(rev_parse, sha, c),
+        lambda: _check_live_caches(api, ref, prefixes, rustc),
+    )
+    return run, why
 
-    def full(run):
-        """Whether the run's green fork-ci-result has a passed `Tested tree` step: it ran every job."""
-        jobs = api.get(f'actions/runs/{run["id"]}/jobs?' + urllib.parse.urlencode({'filter': 'latest', 'per_page': 100}))
-        jobs = jobs.get('jobs') if isinstance(jobs, dict) else None
-        if not isinstance(jobs, list):
-            raise Unclear(f'the job list of run {run["id"]} is unreadable')
-        result = [j for j in jobs if isinstance(j, dict) and j.get('name') == RESULT_JOB]
-        if len(result) != 1 or result[0].get('conclusion') != 'success':
-            return False
-        marks = [s for s in result[0].get('steps') or [] if isinstance(s, dict) and STEP.fullmatch(s.get('name') or '')]
-        return len(marks) == 1 and marks[0].get('conclusion') == 'success'
 
-    # The cache inputs, against the newest push run that ran every job and passed: that run saved the caches.
-    base = next((run for run in pushes(runs, repo, run_id)[:MAX_BASE_READS] if full(run)), None)
-    if base is None:
-        return None, ('no push run among the newest green ones ran every job, so whether main\'s caches hold this '
-                      'push\'s cache inputs is unknown')
-    since = base['head_sha']
+def evaluate(env, api, rev_parse=git, rustc=stable_rustc):
+    """Run today's lookup and, in log-only mode, the direct-source-ID shadow lookup beside it.
+    Returns (cur_run, cur_why, shadow). Shadow errors are caught and logged without changing today's answer."""
+    def early(why, code):
+        return None, why, {
+            'current': 'refresh', 'current_run': None, 'current_why': code,
+            'shadow': 'refresh', 'shadow_run': None, 'shadow_why': code,
+            'differ': False, 'hint': None, 'hint_status': 'not_needed',
+            'caches': 'unchecked', 'cur_jobs_api': 0, 'shadow_jobs_api': 0, 'extra_api': 0,
+        }
+
+    parsed, why, code = _validate_find_env(env)
+    if parsed is None:
+        return early(why, code)
+    repo, sha, ref, run_id, prefixes = parsed
+    meter = _Meter(api)
     try:
-        rev_parse('cat-file', '-e', f'{since}^{{commit}}')
-    except subprocess.CalledProcessError:   # not in the shallow checkout; trees only, as the detector fetches `before`
-        rev_parse('fetch', '--quiet', '--no-tags', '--depth=1', '--filter=blob:none', 'origin', since)
-    inputs = [p for p in rev_parse('diff', '--name-only', '--no-renames', since, sha).splitlines()
-              if CACHE_INPUT.search(p)]
-    if inputs:
-        return None, (f'this push changes a cache input ({", ".join(inputs[:3])}{", …" if len(inputs) > 3 else ""}) '
-                      f'since {since[:12]}, the newest push that ran every job (run {base["id"]}), and only a run '
-                      'that runs its jobs saves the caches for it')
-    if any('{rustc}' in p for p in prefixes):
-        version = rustc()
-        if not version:
-            return None, 'the current stable rustc is unknown (rustup check), so whether the Cargo cache holds it is unknown'
-        prefixes = [p.replace('{rustc}', version) for p in prefixes]
-    keys = main_caches(api, ref)
-    missing = [p for p in prefixes if not any(k.startswith(p) for k in keys)]
-    if missing:
-        return None, (f'main\'s caches have no entry for {", ".join(missing)} (evicted, or a new key no file '
-                      'shows), and only a run on main that runs its jobs saves it')
-    return base, (f'main\'s caches hold every key this push saves, and no cache input changed since '
-                  f'{since[:12]}, the newest push that ran every job')
+        runs = meter.get(f'actions/workflows/{os.path.basename(WORKFLOW)}/runs?'
+                         + urllib.parse.urlencode({'status': 'success', 'per_page': 100, 'exclude_pull_requests': 'true'}))
+    except Exception as e:
+        return early(f'the lookup failed ({type(e).__name__}: {e})', 'error')
+    runs = runs.get('workflow_runs') if isinstance(runs, dict) else None
+    if not isinstance(runs, list):
+        return early('the run list is unreadable', 'error')
+
+    previous = pushes(runs, repo, run_id)
+    checked, diffs, cache_box = {}, {}, {}
+
+    def cached_call(store, key, fn):
+        if key not in store:
+            try:
+                store[key] = (True, fn())
+            except Exception as e:
+                store[key] = (False, e)
+        ok, val = store[key]
+        if not ok:
+            raise val
+        return val
+
+    def inspect(run, touched):
+        rid = run['id']
+        touched.add(rid)
+        return cached_call(checked, rid, lambda: result_job(meter, run))
+
+    def changed_inputs(candidate):
+        return cached_call(diffs, candidate, lambda: _changed_inputs(rev_parse, sha, candidate))
+
+    def check_caches():
+        return cached_call(cache_box, 'live', lambda: _check_live_caches(meter, ref, prefixes, rustc))
+
+    cur_touched = set()
+    try:
+        cur_run, cur_why, cur_code = _current_lookup(
+            previous, sha, lambda r: is_full(inspect(r, cur_touched)), changed_inputs, check_caches)
+    except Unclear as e:
+        cur_run, cur_why, cur_code = None, str(e), 'error'
+    except Exception as e:
+        cur_run, cur_why, cur_code = None, f'the lookup failed ({type(e).__name__}: {e})', 'error'
+
+    calls_before_shadow = meter.calls
+    shadow_touched = set()
+    shadow_run, shadow_code, hint_id, hint_status, cache_status = None, 'error', None, 'not_needed', 'unchecked'
+    try:
+        s_base, via_hint = None, False
+        if previous:
+            newest_job = inspect(previous[0], shadow_touched)
+            if is_full(newest_job):
+                s_base = previous[0]
+            else:
+                hint_id, hint_status = cache_source_hint(newest_job)
+                if hint_id is not None:
+                    hinted = [r for r in previous[1:] if str(r['id']) == hint_id]
+                    if len(hinted) != 1:
+                        hint_status = 'ineligible'
+                    elif not is_full(inspect(hinted[0], shadow_touched)):
+                        hint_status = 'not_full'
+                    elif changed_inputs(hinted[0]['head_sha']):
+                        hint_status = 'changed_input'
+                    else:
+                        hint_status = 'valid'
+                        s_base, via_hint = hinted[0], True
+            if s_base is None:
+                s_base = next((run for run in previous[:MAX_BASE_READS] if is_full(inspect(run, shadow_touched))), None)
+
+        if s_base is None:
+            shadow_code = 'no_full_in_top4'
+        elif not via_hint and changed_inputs(s_base['head_sha']):
+            shadow_code = 'changed_input'
+        else:
+            ok, code, _, cache_status = check_caches()
+            if not ok:
+                shadow_code = code
+            else:
+                shadow_run = s_base
+                shadow_code = 'warm_hint' if via_hint else 'warm_top4'
+    except Exception:
+        shadow_run, shadow_code = None, 'error'
+        if hint_status == 'present':
+            hint_status = 'error'
+
+    cur_decision = 'warm' if cur_run else 'refresh'
+    shadow_decision = 'warm' if shadow_run else 'refresh'
+    shadow = {
+        'current': cur_decision,
+        'current_run': cur_run['id'] if cur_run else None,
+        'current_why': cur_code,
+        'shadow': shadow_decision,
+        'shadow_run': shadow_run['id'] if shadow_run else None,
+        'shadow_why': shadow_code,
+        'differ': cur_decision != shadow_decision,
+        'hint': hint_id,
+        'hint_status': hint_status,
+        'caches': cache_status,
+        'cur_jobs_api': len(cur_touched),
+        'shadow_jobs_api': len(shadow_touched),
+        'extra_api': meter.calls - calls_before_shadow,
+    }
+    return cur_run, cur_why, shadow
+
+
+def format_shadow(shadow):
+    """One structured line comparing today's cache lookup with the direct-source-ID shadow lookup."""
+    return (f'Cache source shadow: current={shadow["current"]} current_run={shadow["current_run"] or "none"} '
+            f'current_why={shadow["current_why"]} shadow={shadow["shadow"]} '
+            f'shadow_run={shadow["shadow_run"] or "none"} shadow_why={shadow["shadow_why"]} '
+            f'differ={"yes" if shadow["differ"] else "no"} hint={shadow["hint"] or "none"} '
+            f'hint_status={shadow["hint_status"]} caches={shadow["caches"]} '
+            f'api_jobs={shadow["cur_jobs_api"]}->{shadow["shadow_jobs_api"]} extra_api={shadow["extra_api"]}')
 
 
 def find_main(env, api, **kw):
-    try:
-        run, why = find(env, api, **kw)
-    except Exception as e:   # fail closed on anything: an unproven skip is a full run
-        run, why = None, f'the lookup failed ({type(e).__name__}: {e})'
+    run, why, shadow = evaluate(env, api, **kw)
     sha = env.get('SHA', '')
     if run:
         url = run.get('html_url', '')
@@ -231,10 +417,16 @@ def find_main(env, api, **kw):
                 'jobs" of this run runs every job; "Re-run failed jobs" keeps this answer and skips again.')
         print(f'::notice title=main caches warm::{line}')
     else:
-        output(warm='true')
+        out = {'warm': 'true'}
+        if shadow['shadow_run'] is not None:
+            out['shadow_warmed_by'] = shadow['shadow_run']
+        output(**out)
         line = f'Runs every job, so the caches are saved: {why}.'
         print(line)
     summary(line)
+    shadow_line = format_shadow(shadow)
+    print(shadow_line)
+    summary(shadow_line)
     return 0
 
 
@@ -351,6 +543,18 @@ def verify_main(env, api, **kw):
         line = f'Post-merge check: every job runs ({got["why"]}).'
     print(line)
     summary(line)
+    shadow_by = env.get('SHADOW_WARMED_BY', '')
+    if env.get('CACHE_MISS') == 'true' and RUN_ID_RE.fullmatch(shadow_by):
+        meter = _Meter(api)
+        try:
+            sgot = verify({**env, 'CACHE_MISS': ''}, meter, **kw)
+            smode, swhy = sgot['mode'], sgot['why']
+        except Exception as e:
+            smode, swhy = 'error', f'{type(e).__name__}: {e}'
+        sline = (f'Cache source shadow verify: current_mode={got["mode"]} shadow_mode={smode} '
+                 f'shadow_run={shadow_by} extra_api={meter.calls} why={swhy}')
+        print(sline)
+        summary(sline)
     return 0
 
 

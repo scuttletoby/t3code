@@ -244,6 +244,10 @@ jobs:
       # passes. Empty: the jobs run.
       warmed_by: ${{ steps.verify.outputs.mode == 'nothing' && steps.warm.outputs.warmed_by || '' }}
       warmed_by_url: ${{ steps.verify.outputs.mode == 'nothing' && steps.warm.outputs.warmed_by_url || '' }}
+      # A push to main only: the push run whose saved caches main still held when this push ran (the `warm` step's own
+      # `warmed_by`, including when `verify` ran changed tests, empty when `verify` ran everything). Never skips or
+      # selects jobs; fork_ci_result stamps `Cache source <id>` so the next push's log-only lookup can revalidate it.
+      cache_source: ${{ steps.verify.outputs.mode != 'all' && steps.warm.outputs.warmed_by || '' }}
       # A push to main only: the post-merge check's answer (`since`, `nothing` or `all`; the `verify` step), which
       # fork_ci_result's `Main verified` mark needs.
       main_verify: ${{ steps.verify.outputs.mode }}
@@ -481,6 +485,7 @@ jobs:
           SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           CACHE_MISS: ${{ steps.warm.outputs.warm }}
+          SHADOW_WARMED_BY: ${{ steps.warm.outputs.shadow_warmed_by }}
           PATHS_FILE: ${{ runner.temp }}/main-verify-paths
         run: |
           python3 -I .github/scripts/fork-tested-tree.py verify || echo "mode=all" >> "$GITHUB_OUTPUT"
@@ -2589,7 +2594,8 @@ jobs:
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
               'sha', 'pr_number', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main',
-              'tested_tree', 'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
+              'tested_tree', 'warmed_by', 'warmed_by_url', 'cache_source', 'probe_seconds', 'shards', 'timings',
+              'main_verify', 'split'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -3222,6 +3228,15 @@ jobs:
           MODE: ${{ needs.changes.outputs.main_verify }}
         run: echo "Main verified ($MODE)" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The push run whose saved caches main still held when this push ran (`changes.outputs.cache_source`). Never
+      # selects jobs; the next push's log-only cache lookup revalidates this run directly before falling back to the
+      # newest-four search. Runs only when every check above passed, like `Main verified`.
+      - name: Cache source ${{ needs.changes.outputs.cache_source || 'none' }}
+        if: needs.changes.outputs.cache_source != ''
+        env:
+          CACHE_SOURCE: ${{ needs.changes.outputs.cache_source }}
+        run: echo "Cache source ${CACHE_SOURCE:-none}"
+
       # The same commit in a step name, which the jobs API shows (actions: read): the post-merge check of the push that
       # merges this head reads it (fork-tested-tree.py pr_tested; #862 S5). No `if`, like the steps after it.
       - name: Tested main commit ${{ needs.changes.outputs.tested_main || 'none' }}
@@ -3268,7 +3283,7 @@ jobs:
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
           # scan's own tests run for a scanner change and in Fork tests full only; `light` skips no test job).
           NOT_SCOPE = {'sha', 'pr_number', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
-                       'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url',
+                       'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url', 'cache_source',
                        'secret_tests', 'shards', 'timings', 'light', 'main_verify', 'split'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run and a push skip (Fork secret scan scans a push), the check record, the timing
