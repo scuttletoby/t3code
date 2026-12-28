@@ -7562,9 +7562,10 @@ check("review-kit: every lens of a critical change, its code lens too, runs on O
 # The Test and Test Web steps on a pull request add vitest's --changed and --passWithNoTests to each package's test
 # script. vitest refuses an option given twice ("Expected a single value for option --passWithNoTests"), and some
 # scripts (apps/web, apps/desktop) already pass it: each step's vitest call gets it exactly once. The steps run here
-# as Actions runs them, with jq and vp stubbed (vp records its arguments).
-def vitest_calls(job, scripts, changed):
-    """The argument lists the job's Test step hands vp, for packages with these test scripts ({dir: script})."""
+# as Actions runs them, with jq, node and vp stubbed (vp records its arguments; node is the by-path scan's answer).
+def vitest_calls(job, scripts, changed, readers=""):
+    """The argument lists the job's Test step hands vp, for packages with these test scripts ({dir: script}), with
+    fork-server-shards.cjs --readers printing `readers`."""
     step = next(st for st in fork_tests["jobs"][job]["steps"] if st.get("name") == "Test")
     with tempfile.TemporaryDirectory(prefix="fork-contracts-changed-") as tmp:
         tmp = pathlib.Path(tmp)
@@ -7573,7 +7574,9 @@ def vitest_calls(job, scripts, changed):
         (bin_dir / "jq").write_text("#!/bin/sh\nexec python3 -I -c 'import json, sys; "
                                     "print(json.load(open(sys.argv[1]))[\"scripts\"][\"test\"])' \"$3\"\n")
         (bin_dir / "vp").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n")
-        for tool in ("jq", "vp"):
+        (bin_dir / "node").write_text("#!/bin/sh\ncase \"$*\" in *'fork-server-shards.cjs --readers '*' --changed='*) "
+                                      f"printf '%s' '{readers}';; *) exit 1;; esac\n")
+        for tool in ("jq", "node", "vp"):
             (bin_dir / tool).chmod(0o755)
         for name, script in scripts.items():
             (tmp / name).mkdir(parents=True)
@@ -7581,7 +7584,10 @@ def vitest_calls(job, scripts, changed):
         cwd = tmp / step.get("working-directory", ".")
         env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "SHARD": "1/1", "CHANGED": changed, "WHOLE": "",
                "SPLIT": " ".join(scripts)}
-        subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", step["run"]], cwd=cwd, env=env, check=True,
+        # macOS's bash has no mapfile: one that reads the one list these steps have here.
+        run = ("type mapfile >/dev/null 2>&1 || mapfile() { readers=(); while IFS= read -r x; do readers+=(\"$x\"); "
+               "done; }\n" + step["run"])
+        subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", run], cwd=cwd, env=env, check=True,
                        capture_output=True, text=True, timeout=60)
         return [line.split() for line in calls.read_text().splitlines()]
 
@@ -7629,12 +7635,13 @@ for job, scripts in (("test", {"a": WITH_FLAG, "b": WITHOUT_FLAG}), ("test_web",
                      ("test_web", {"apps/web": WITHOUT_FLAG})):
     pr = changed_env(job)
     try:
-        on_pr, off_pr = vitest_calls(job, scripts, pr or ""), vitest_calls(job, scripts, "")
+        on_pr, off_pr = vitest_calls(job, scripts, pr or ""), vitest_calls(job, scripts, "", "src/a.test.ts")
+        by_path = vitest_calls(job, scripts, pr or "", "src/a.test.ts\nsrc/b.test.ts")
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        on_pr = off_pr = None
+        on_pr = off_pr = by_path = None
         detail = f"{e}: {getattr(e, 'stderr', '')}"
     else:
-        detail = json.dumps({"CHANGED": pr, "pull request": on_pr, "other": off_pr})
+        detail = json.dumps({"CHANGED": pr, "pull request": on_pr, "other": off_pr, "by path": by_path})
     check(f"changed tests: {job} with {sorted(set(scripts.values()))}: on a pull request each vitest call gets "
           "--changed=HEAD^1 and --passWithNoTests once each",
           pr is not None and on_pr is not None and len(on_pr) == len(scripts)
@@ -7643,6 +7650,12 @@ for job, scripts in (("test", {"a": WITH_FLAG, "b": WITHOUT_FLAG}), ("test_web",
           off_pr is not None and len(off_pr) == len(scripts)
           and all("--changed=HEAD^1" not in c and c.count("--passWithNoTests") == ("--passWithNoTests" in s) * 1
                   for c, s in zip(off_pr, scripts.values())), detail)
+    check(f"changed tests: {job} with {sorted(set(scripts.values()))}: on a pull request each package also runs, without "
+          "--changed, the tests that open a changed file by path (#3105)",
+          by_path is not None and by_path[::2] == on_pr
+          and [c[-2:] for c in by_path[1::2]] == [["src/a.test.ts", "src/b.test.ts"]] * len(scripts)
+          and all(not any(w.startswith("--changed") for w in c) and c.count("--passWithNoTests") == 1
+                  for c in by_path[1::2]), detail)
 
 
 

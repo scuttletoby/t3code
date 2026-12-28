@@ -26,6 +26,11 @@ because it opens a changed file by path. The script finds those reads in every c
 - a path the scan cannot tell: the reader counts on every change, unless the script's `DECLARED_READS` names the
   folders it reads.
 
+The Test and Test Web jobs use the same scan. They run `vitest --changed`, then on shard 1 the files
+`--readers <package folder> --changed=<base>` prints: that package's tests that open a changed file by path, so a test
+that reads a whole `src` folder runs for every change in it. There a script a test starts counts only when that script
+itself changes.
+
 `apps/server/src/fork/serverTestReads.test.ts` pins the scan. A read the scan cannot see (a path made from
 `process.cwd()`, or from a value another module hands in) is not followed; Fork tests full runs every file.
 
