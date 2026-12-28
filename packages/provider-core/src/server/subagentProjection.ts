@@ -25,6 +25,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
+import { endRunlessToolCalls } from "./forkRunlessTools.ts";
 import { derive } from "./IdAllocator.ts";
 import { isOrchestrationV2WorkActive, latestProviderTurnForAttempt } from "@t3tools/contracts";
 
@@ -582,6 +583,8 @@ export const endOrphanedNativeSubagent = Effect.fn("subagentProjection.endOrphan
   },
 );
 
+export { endRunlessToolCalls };
+
 export const endRunlessRootTurns = Effect.fn("subagentProjection.endRunlessRootTurns")(function* <
   E,
 >(input: {
@@ -615,6 +618,7 @@ export const endRunlessRootTurns = Effect.fn("subagentProjection.endRunlessRootT
     ) {
       continue;
     }
+    events.push(...(yield* endRunlessToolCalls(input, node.id)));
     if (!endedNodeIds.has(node.id)) {
       events.push({
         ...scope,
