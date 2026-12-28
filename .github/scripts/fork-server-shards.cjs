@@ -1,6 +1,6 @@
-// Fork only: cuts Test Server's file list as upstream's sequencer does, but by .github/fork-server-test-seconds.json
-// (upstream's shardWeights.json lacks most fork files), and prints one shard's files for `vp run test:cached`.
+// Fork only: cuts Test Server's files by measured seconds and prints one shard's for `vp run test:cached`.
 // `--changed=<commit>`: only the files the change reaches, by imports or by a file they open by path (maybe none).
+// `--readers <dir> --changed=<commit>`: only those that open one by path, for Test and Test Web (imports: vitest).
 // Usage and the table: .github/fork-server-test-seconds.md (`--shard i/n`, `--plan n`, `--refresh --logs <dir> [--out <file>]`).
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -373,16 +373,20 @@ function scanFileReads(file, text, parse) {
   return reads;
 }
 
-// Every read of the code files under READ_SCAN, as [{ reader, kind, target, line }].
-function scanReads(parse) {
-  const listed = execFileSync("git", ["ls-files", "-z", "--", ...READ_SCAN], {
+// The code files git lists under the folders.
+const codeFiles = (folders) =>
+  execFileSync("git", ["ls-files", "-z", "--", ...folders], {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
-  });
+  })
+    .split("\0")
+    .filter((file) => CODE.test(file));
+
+// Every read of the code files under the folders, as [{ reader, kind, target, line }].
+function scanReads(parse, folders = READ_SCAN) {
   const reads = [];
-  for (const file of listed.split("\0")) {
-    if (!CODE.test(file)) continue;
+  for (const file of codeFiles(folders)) {
     const text = readOptional(file);
     if (text === undefined) continue;
     for (const read of scanFileReads(file, text, parse)) {
@@ -398,6 +402,7 @@ function scanReads(parse) {
 
 const under = (target, file) => target === "" || file === target || file.startsWith(`${target}/`);
 
+const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 // Test code by the repository's own naming (workAdmission.startPaths.test.ts): tests, testkits, test helpers.
 const TEST_SIDE =
   /\.(?:test|spec)\.[cm]?[jt]sx?$|\.testkit\.|(?:^|\/)(?:testkit|testing|testUtils|testFixtures)\//;
@@ -423,14 +428,28 @@ function changedReaders(reads, changed, reachedCode = new Set()) {
   return { counted, direct };
 }
 
-// The test files whose own imports name one of the files.
+// The test files whose own imports name one of the files (apps/mobile's imports have no extension).
 function importersOf(tests, files, readText = readOptional) {
   const SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["'](\.{1,2}\/[^"']+)["']/g;
   return tests.filter((test) =>
-    [...(readText(test) ?? "").matchAll(SPECIFIER)].some((match) =>
-      files.has(path.join(path.dirname(test), match[1]).replace(/\.js$/, ".ts")),
-    ),
+    [...(readText(test) ?? "").matchAll(SPECIFIER)].some((match) => {
+      const named = path.join(path.dirname(test), match[1]).replace(/\.js$/, ".ts");
+      return ["", ".ts", ".tsx"].some((ending) => files.has(named + ending));
+    }),
   );
+}
+
+// The test files under `dir` that open a changed file by path (a whole folder, a source as text), themselves or in a
+// file they import; not those the change names, which vitest's --changed runs.
+function readerTests(dir, changed, parse) {
+  const { counted } = changedReaders(scanReads(parse, [dir]), changed);
+  const tests = codeFiles([dir]).filter((file) => TEST_FILE.test(file));
+  const found = new Set([
+    ...tests.filter((file) => counted.has(file)),
+    ...importersOf(tests, counted),
+  ]);
+  for (const file of changed) found.delete(file);
+  return [...found].sort();
 }
 
 // The repository files changed since a commit (as vitest's own --changed: since the merge base, plus staged and
@@ -571,6 +590,20 @@ async function main(argv) {
     );
     return;
   }
+  const since = argv.find((word) => word.startsWith("--changed="))?.slice("--changed=".length);
+  if (since === "") throw new Error("--changed= needs a commit");
+  if (argv.includes("--readers")) {
+    const dir = arg("--readers");
+    if (!dir || !since || !fs.existsSync(path.join(root, dir, "package.json")))
+      throw new Error("usage: --readers <package folder> --changed=<commit>");
+    const { parseSync } = await import("vite-plus");
+    const tests = readerTests(dir, gitChanged(since), parseSync);
+    console.error(
+      `fork-server-shards: ${tests.length} test files of ${dir} read a file changed since ${since} by path`,
+    );
+    for (const file of tests) console.log(path.posix.relative(dir, file));
+    return;
+  }
   const shardArg = arg("--shard");
   const planArg = arg("--plan");
   const match = /^(\d+)\/(\d+)$/.exec(shardArg ?? `1/${planArg ?? ""}`);
@@ -593,8 +626,6 @@ async function main(argv) {
   const mine = shards[index - 1].files;
   // An empty list would make test:cached run every server test.
   if (mine.length === 0) throw new Error(`shard ${index}/${count} has no test files`);
-  const since = argv.find((word) => word.startsWith("--changed="))?.slice("--changed=".length);
-  if (since === "") throw new Error("--changed= needs a commit");
   const change = since === undefined ? undefined : await changedFiles(since);
   const run = reached(mine, change?.files ?? null);
   if (change) {
@@ -620,6 +651,7 @@ module.exports = {
   scanReads,
   changedReaders,
   importersOf,
+  readerTests,
   changedFiles,
   readTable,
   weigh,

@@ -1803,6 +1803,15 @@ jobs:
             no_tests=""
             if [[ -n "$CHANGED" && "$script" != *--passWithNoTests* ]]; then no_tests=--passWithNoTests; fi
             (cd "$dir" && eval "$script --shard=$SHARD $CHANGED $no_tests") 2>&1 | ascii || status=1
+            # --changed follows imports only: also the tests that open a changed file by path, as one that reads all of
+            # src (#3105). Few files, so shard 1 runs them all.
+            if [[ -n "$CHANGED" && "$SHARD" == 1/* ]]; then
+              list=$(node .github/scripts/fork-server-shards.cjs --readers "$dir" "$CHANGED") || status=1
+              if [[ -n "$list" ]]; then
+                mapfile -t readers <<< "$list"
+                (cd "$dir" && eval "$script $no_tests" '"${readers[@]}"') 2>&1 | ascii || status=1
+              fi
+            fi
             echo "::endgroup::"
           done
           exit "$status"
@@ -1985,6 +1994,14 @@ jobs:
             mapfile -t files <<< "$list"
             echo "Test Web $SHARD: ${#files[@]} files"
             eval "$script $CHANGED $no_tests" '"${files[@]}"'
+          fi
+          # As the Test job: also the tests that open a changed file by path, all on shard 1.
+          if [[ -n "$CHANGED" && "$SHARD" == 1/* ]]; then
+            list=$(cd ../.. && node .github/scripts/fork-server-shards.cjs --readers apps/web "$CHANGED")
+            if [[ -n "$list" ]]; then
+              mapfile -t readers <<< "$list"
+              eval "$script $no_tests" '"${readers[@]}"'
+            fi
           fi
 
       # A push to main and a pull request (its own) save, as the test job's step says.
@@ -3340,8 +3357,9 @@ jobs:
   # Red main (#862 S6): a push run of main whose post-merge check (`changes`' `verify` step, `main_verify`) left
   # fork-ci-result red. Which merge since L, the newest main commit that passed `Main verified`, made it red, and is it
   # a flake or a clash (.github/scripts/fork-main-red.py)? `find` reads the failing test files (the fork test records
-  # and the failed jobs' failure annotations) and the merges since L; `bisect` runs only those files, on the merges
-  # in between when there are several, then once more on the first red one: red again is a clash, green a flake. No
+  # and the failed jobs' failure annotations) and the merges since L; `bisect` runs only those files: on L first (its
+  # run may not have run them: red there, it goes further back), on the merges in between when there are several, then
+  # once more on the first red one: red again is a clash, green a flake. No
   # failing test file (a build or setup failure) or no L: no merge is named. The tests run the merged code, so this
   # job's token only reads and the bisect step gets none; main_red_issue files the issue. Not needed by
   # fork_ci_result (it comes after it, on main only; fork-contracts.test.py RESULT_OPTIONAL). Never on a release

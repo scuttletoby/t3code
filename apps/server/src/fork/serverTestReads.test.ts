@@ -23,6 +23,11 @@ interface Shards {
     changed: ReadonlyArray<string>,
     reachedCode?: ReadonlySet<string>,
   ): { counted: Set<string>; direct: Set<string> };
+  readerTests(
+    dir: string,
+    changed: ReadonlyArray<string>,
+    parse: typeof parseSync,
+  ): ReadonlyArray<string>;
 }
 
 const shards = NodeModule.createRequire(import.meta.url)(
@@ -105,6 +110,19 @@ describe("server test reads by path", () => {
         reachedRuntime,
       ).counted,
     ).not.toContain("apps/server/src/fork/continuationSlot.test.ts");
+  });
+
+  it("the Test and Test Web jobs add the tests that read a whole folder a change is in", () => {
+    const mobile = (file: string) => shards.readerTests("apps/mobile", [file], parseSync);
+    const graph = "apps/mobile/src/dependency-graph.test.ts";
+    expect(mobile("apps/mobile/src/features/threads/forkTypedSteer.tsx")).toContain(graph);
+    // Named by the change: vitest --changed runs it already.
+    expect(mobile(graph)).not.toContain(graph);
+    const css = "apps/web/src/themeCssHooks.test.ts";
+    expect(shards.readerTests("apps/web", ["apps/web/src/main.tsx"], parseSync)).toContain(css);
+    expect(shards.readerTests("apps/web", ["apps/mobile/src/App.tsx"], parseSync)).not.toContain(
+      css,
+    );
   });
 
   it("follows a path through names, joins, templates and calls", () => {
