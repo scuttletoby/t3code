@@ -1,0 +1,5 @@
+- Change: While T3 pauses the agents of a machine to install an update, that machine's threads show a banner that says so, which threads it still waits for, and that agents go on by themselves. A message sent meanwhile says it goes out after the update; it is kept through the restart and sent once. "Not now" in the banner ends the pause for whoever may update the machine: agents go on, and automatic updates of that machine wait one hour (an update a person starts does not wait). Once every agent is paused T3 is about to stop, and the button is off and says it is too late. Web and desktop; the phone apps do not show it yet.
+- Why: Paused agents looked stuck, and nobody at the screen could put an update off (#886).
+- Setting: none
+- Default: always
+- PR: S14 (this PR)

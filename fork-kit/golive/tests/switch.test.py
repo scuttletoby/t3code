@@ -2660,6 +2660,25 @@ class Barrier(SwitchBase):
             return switch._until_paused(cfg, self.adapter, True, lambda: switch.run_switch(
                 cfg, self.adapter, say=said.append), said.append), said
 
+    def test_only_an_automatic_update_says_so_when_it_raises_the_barrier(self):
+        """T3 refuses that raise for an hour after a person's "Not now", and never one a person asked for."""
+        seen = []
+        for automatic in (False, True):
+            with mock.patch.object(switch, 'run_switch',
+                                   lambda cfg, *a, **k: seen.append(cfg.automatic) or {'verified': 'x'}), \
+                    mock.patch.object(self.adapter, 'own_unit', lambda: 't3-golive-switch-20261228t000000z.service',
+                                      create=True):
+                out = io.StringIO()
+                self.assertEqual(switch.main_switch(config.load(), self.adapter, True, False, out, out,
+                                                    automatic=automatic), 0, out.getvalue())
+        self.assertEqual(seen, [False, True])
+        self.barrier.refuse = 'a person put automatic updates off until 2026-12-28T04:00:00.000Z'
+        with self.assertRaisesRegex(journal.Refused, 'put automatic updates off'):
+            switch.run_switch(config.load().with_automatic(True), self.adapter, say=lambda line: None)
+        self.barrier.refuse = None
+        self.switch()
+        self.assertEqual([body.get('automatic') for body in self.barrier.raised], [True, None])
+
     def test_an_automatic_update_tries_again_when_the_call_it_named_ends(self):
         self.barrier.busy = lambda: self.BUSY
         asked, answers = [], iter([False, False, True])

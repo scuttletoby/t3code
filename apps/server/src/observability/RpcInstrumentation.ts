@@ -297,6 +297,8 @@ const RPC_AGGREGATES = {
   "fork.mcpProfileFacts": "server", // Fork (MCP profile facts)
   "fork.ownerRead": "server", // Fork (owner views)
   "fork.ownerAct": "server", // Fork (owner views)
+  "fork.updatePause": "server", // Fork (update pause)
+  "fork.endUpdatePause": "server", // Fork (update pause)
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

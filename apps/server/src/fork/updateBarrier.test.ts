@@ -14,10 +14,11 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId, type UpdatePause } from "@t3tools/contracts";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -31,6 +32,7 @@ import {
   layerRoute,
   layerSafePoint,
   makeUpdateBarrier,
+  UPDATE_STOP_WINDOW_MS,
   UPDATE_BARRIER_ENDED_PATH,
   UPDATE_BARRIER_LIFT_PATH,
   UPDATE_BARRIER_PATH,
@@ -402,17 +404,122 @@ describe("update barrier service", () => {
       const gate = yield* startedGate;
       const barrier = makeUpdateBarrier({
         gate,
-        projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
+        // A message sent while the barrier is up: its turn cannot begin, so once the gate is idle
+        // it is no reason to wait.
+        projections: fakeProjections(
+          yield* Ref.make<Record<string, never>>({
+            "thread-a": projection({ runs: [run("run-1", "starting")] }),
+          }),
+        ),
         outbox: fakeOutbox(),
         events: noEvents,
       });
       const starting = yield* Effect.forkChild(gate.admit(Effect.never));
       for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
       yield* barrier.raise({ by: "golive", targetVersion: "2" });
-      expect(yield* barrier.status).toMatchObject({ paused: false, startingWork: 1 });
+      expect(yield* barrier.status).toMatchObject({
+        paused: false,
+        startingWork: 1,
+        notPaused: [{ why: "turn starting" }],
+      });
       yield* Fiber.interrupt(starting);
       expect(yield* barrier.status).toMatchObject({ paused: true, startingWork: 0 });
     }),
+  );
+
+  // What the app shows (issue 886 S14): pushed as it changes, and gone with the barrier.
+  it.effect("shows a person what it waits for, and their Not now ends that pause once", () =>
+    Effect.gen(function* () {
+      const gate = yield* startedGate;
+      const barrier = makeUpdateBarrier({
+        gate,
+        projections: fakeProjections(
+          yield* Ref.make<Record<string, never>>({
+            "thread-a": projection({ turnItems: [item({})] }),
+          }),
+        ),
+        outbox: fakeOutbox(),
+        events: noEvents,
+      });
+      const shown: Array<UpdatePause | null> = [];
+      const viewer = yield* Effect.forkChild(
+        Stream.runForEach(barrier.watchPause, (pause) => Effect.sync(() => shown.push(pause))),
+      );
+      yield* TestClock.adjust("1 minute");
+      expect(shown).toEqual([null]);
+      yield* barrier.raise({ by: "golive", targetVersion: "2" });
+      yield* barrier.status;
+      yield* TestClock.adjust("1 second");
+      const raisedAt = (yield* gate.barrier)!.raisedAt;
+      expect(shown.at(-1)).toEqual({
+        raisedAt,
+        phase: "pausing",
+        waitingFor: [{ threadId: "thread-a", title: "Build thread" }],
+      });
+      // Two people press: one ends it, the other's press finds it over.
+      const answers = yield* Effect.all([barrier.endPause(raisedAt), barrier.endPause(raisedAt)], {
+        concurrency: 2,
+      });
+      expect(answers.map((answer) => answer.state).toSorted()).toEqual(["ended", "none"]);
+      expect(yield* gate.isHeld).toBe(false);
+      yield* TestClock.adjust("1 second");
+      expect(shown.at(-1)).toBeNull();
+      // Automatic updates wait an hour; one a person asks for does not, and an old press spares it.
+      const again = { by: "golive", targetVersion: "2" };
+      yield* TestClock.adjust("59 minutes");
+      expect(yield* barrier.raise({ ...again, automatic: true })).toMatchObject({
+        state: "refused",
+        reason: expect.stringContaining("a person put automatic updates off until"),
+      });
+      expect(yield* barrier.raise(again)).toMatchObject({ state: "raised" });
+      expect(yield* barrier.endPause(raisedAt)).toEqual({ state: "none" });
+      yield* barrier.lift;
+      yield* TestClock.adjust("1 minute");
+      expect(yield* barrier.raise({ ...again, automatic: true })).toMatchObject({
+        state: "raised",
+      });
+      yield* Fiber.interrupt(viewer);
+    }),
+  );
+
+  it.effect(
+    "is too late for Not now while T3 is about to stop or being checked, not for good",
+    () =>
+      Effect.gen(function* () {
+        const gate = yield* startedGate;
+        const raised = yield* gate.raiseBarrier({ by: "golive", targetVersion: "2" });
+        const { raisedAt } = raised.barrier;
+        const make = (bootedBehind?: { readonly raisedAt: string; readonly atMs: number }) =>
+          Effect.map(Ref.make<Record<string, never>>({}), (threads) =>
+            makeUpdateBarrier({
+              gate,
+              projections: fakeProjections(threads),
+              outbox: fakeOutbox(),
+              events: noEvents,
+              bootedBehind,
+            }),
+          );
+        const phase = (barrier: typeof UpdateBarrierService.Service) =>
+          Stream.runHead(barrier.watchPause).pipe(
+            Effect.map((pause) => Option.getOrNull(pause)?.phase),
+          );
+        const before = yield* make();
+        expect(yield* phase(before)).toBe("pausing");
+        expect((yield* before.status).paused).toBe(true);
+        expect(yield* phase(before)).toBe("stopping");
+        expect(yield* before.endPause(raisedAt)).toEqual({ state: "tooLate" });
+        // The restart: the program that raised it checks the new T3, and its look changes nothing.
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        const after = yield* make({ raisedAt, atMs: now });
+        yield* after.status;
+        expect(yield* phase(after)).toBe("finishing");
+        expect(yield* after.endPause(raisedAt)).toEqual({ state: "tooLate" });
+        // Whoever was to stop T3 died: people are not locked out until the barrier lifts itself.
+        yield* TestClock.adjust(UPDATE_STOP_WINDOW_MS);
+        expect(yield* phase(before)).toBe("pausing");
+        expect(yield* before.endPause(raisedAt)).toMatchObject({ state: "ended" });
+        expect(yield* gate.isHeld).toBe(false);
+      }),
   );
 
   it.effect("refuses to raise on a gate some work does not go through", () =>

@@ -429,6 +429,7 @@ import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // Fork (playtest)
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
+import { useForkUpdatePauseItems } from "./fork/updatePause/useForkUpdatePauseItems"; // Fork (update pause)
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
 import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
@@ -3187,6 +3188,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
   const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
+  const forkUpdatePauseItems = useForkUpdatePauseItems(routeThreadRef); // Fork (update pause)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -3299,6 +3301,7 @@ export default function ChatView(props: ChatViewProps) {
         ...heldSendItems,
         ...forkPlaytestItems, // Fork (playtest)
         ...forkHandoffWaitingItems, // Fork (HO5)
+        ...forkUpdatePauseItems, // Fork (update pause)
         ...systemComposerBannerItems,
         ...handoffItems,
         ...forkNoEffortItems, // Fork (model policy)
@@ -3316,6 +3319,7 @@ export default function ChatView(props: ChatViewProps) {
       ...heldSendItems,
       ...forkPlaytestItems, // Fork (playtest)
       ...forkHandoffWaitingItems, // Fork (HO5)
+      ...forkUpdatePauseItems, // Fork (update pause)
       ...systemComposerBannerItems,
       ...handoffItems,
       ...forkNoEffortItems, // Fork (model policy)
