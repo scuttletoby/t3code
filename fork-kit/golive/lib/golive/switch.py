@@ -1437,6 +1437,7 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
     space check -> copy + rehearse (only when built-in migrations differ or migrations are pending) -> switch (with
     verify and automatic W1 rollback). Removes its own rehearsal copy and scratch folder if the rollout fails or
     stops before the switch verifies. Holds `<stateDir>/rollout.lock` across all phases."""
+    cfg = cfg.with_automatic(automatic)
     with rollout_lock(cfg.state_dir, owner_label=f'rollout {cfg.target_version}'):
         prune.run_prune(cfg, say=say)
         binary, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
@@ -1762,6 +1763,7 @@ def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stder
               f'`t3-golive switch` starts; this runs in {own or "an unknown unit"}): there a stop gives the run time '
               'to put T3 back. Run `t3-golive switch` without --here.', file=err)
         return 1
+    cfg = cfg.with_automatic(automatic)
     try:
         def attempt():
             return run_switch(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok)
