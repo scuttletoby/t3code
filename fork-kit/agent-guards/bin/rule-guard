@@ -2085,8 +2085,8 @@ def anon_github_reason(name, args):
         return None
     return (f'Refused by {NAME}: this asks GitHub\'s API without a login. Those calls share 60 an hour with every '
             'machine and every update job behind this address, and a loop uses them up for all of them (#3076). You '
-            f'are logged in to gh, which has its own limit: `gh api {shlex.quote(path.replace(HID, "...") or "...")}` gives the same JSON '
-            '(also `--jq`, `--paginate`).')
+            f'are logged in to gh, which has its own limit: `gh api {shlex.quote(path.replace(HID, "...") or "...")}` '
+            'gives the same JSON (also `--jq`, `--paginate`).')
 
 
 def fix_upstream(repo):
