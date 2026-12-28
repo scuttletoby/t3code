@@ -159,6 +159,11 @@ written with an unquoted heredoc each happened once). One pattern each, every re
   wideSearch (#2783) find, bfs, recursive grep, rg, fd or ag starting at a ruleGuard.wideSearchRoots folder
             (/, /home or /Users by default), locally or over ssh. A maximum depth of 0 to 3 passes for find, bfs,
             rg and fd. A timeout or a filesystem boundary still leaves the disk busy.
+  anonGithub (#3076) curl or wget reading api.github.com without a login while this user is logged in to gh. Those
+            calls share 60 an hour with every machine behind the address: one agent's loop over some repositories
+            used them up in three minutes, and the kit updates of two machines failed for the rest of the hour.
+            Passes: a login of any kind (an Authorization header, -u, a netrc or config file), a header or flags in
+            a variable (not known), /rate_limit (not counted), and a user without a gh login.
   dbVolume  (#2646) `docker run|create` (also `docker container run|create`) of a MariaDB or MySQL image (`mariadb`,
             `mysql`, `mysql/mysql-server`, any registry or tag) whose /var/lib/mysql becomes an anonymous volume: no
             mount there, `-v /var/lib/mysql`, or `--mount type=volume` without a source. The image declares the
@@ -230,7 +235,7 @@ NAME = 'rule-guard'
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker', 'anonGithub')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -490,6 +495,9 @@ WORKFLOW_FILE = re.compile(r'(?:[^/]*/)*[^/]+\.ya?ml|\d+')
 MAX_SCRIPT = 5
 WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file', '--method')
 GH_URL = re.compile(r'github\.com(?::\d+)?[:/]+(?:repos/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/?#]|$)', re.I)
+ANON_API = re.compile(r'(?:https?://)?api\.github\.com(?::\d+)?(/.*|$)', re.I | re.S)
+LOGIN_FLAGS = {'curl': ('--user=', '--config', '--netrc', '--oauth2-bearer'),
+               'wget': ('--user=', '--http-user', '--config', '--use-askpass')}
 API_URL = re.compile(r'api\.github\.com/+repos/+([\w.-]+)/([\w.-]+?)(?:[/?#]|$)', re.I)
 GH_ITEM = re.compile(r'(?:https?://)?(?:www\.)?github\.com/[\w.-]+/[\w.-]+(?:[/?#]\S*)?', re.I)
 GH_TEXT = {'-b', '--body', '-t', '--title', '-m', '--message', '-n', '--notes', '--subject', '-f', '-F', '--field',
@@ -2045,6 +2053,42 @@ def net_upstream(name, args):
     return None
 
 
+def gh_login():
+    """Whether this user can ask GitHub through gh."""
+    env = os.environ
+    folder = env.get('GH_CONFIG_DIR') or os.path.join(
+        env.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'gh')
+    return bool(env.get('GH_TOKEN') or env.get('GITHUB_TOKEN') or os.path.isfile(os.path.join(folder, 'hosts.yml')))
+
+
+def anon_github_reason(name, args):
+    """A refusal when curl or wget asks GitHub's API without a login that gh has, else None. args: a variable in
+    them is HID."""
+    path = None
+    for n, a in enumerate(args):
+        m = ANON_API.match(a.partition('=')[2] if a.startswith('--url=') else a)
+        if m and not re.match(r'/*rate_limit(?:[?#]|$)', m.group(1)):
+            path = path or m.group(1).lstrip('/')
+        elif a.startswith(HID) or 'authorization' in a.lower() or a == '--user' or a.startswith(LOGIN_FLAGS[name]):
+            return None
+        elif a.startswith('--'):
+            if a == '--header' and (args[n + 1:] or [''])[0].startswith((HID, '@')):
+                return None
+        elif name == 'curl' and a.startswith('-'):   # one-letter flags, grouped (-sSH "$auth", -su user)
+            for j, ch in enumerate(a[1:], 1):
+                value = a[j + 1:] or (args[n + 1:] or [''])[0]
+                if ch in 'uKn' or (ch == 'H' and value.startswith((HID, '@'))):
+                    return None
+                if ch in CURL_SHORT_VALUES:
+                    break
+    if path is None or not gh_login():
+        return None
+    return (f'Refused by {NAME}: this asks GitHub\'s API without a login. Those calls share 60 an hour with every '
+            'machine and every update job behind this address, and a loop uses them up for all of them (#3076). You '
+            f'are logged in to gh, which has its own limit: `gh api {shlex.quote(path.replace(HID, "...") or "...")}` '
+            'gives the same JSON (also `--jq`, `--paginate`).')
+
+
 def fix_upstream(repo):
     if isinstance(repo, Told):
         return str(repo)
@@ -3393,7 +3437,10 @@ def reasons(cmd, ctx, depth=0):
     if name in ('curl', 'wget'):
         if 'upstream' not in OFF and SETTINGS['upstreamRepos']:
             hit = ctx.run(net_upstream, name, ws[k + 1:])
-            return fix_upstream(hit) if hit else None
+            if hit:
+                return fix_upstream(hit)
+        if 'anonGithub' not in OFF:   # also on another machine: it may share the address, and gh here gives the same
+            return ctx.run(anon_github_reason, name, ws[k + 1:])
         return None
     if name == 'rm' and 'rmVar' not in OFF:
         piped = cmd.pipe_in if any(base(w) == 'xargs' for w in ws[:k]) else None

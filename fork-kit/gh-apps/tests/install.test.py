@@ -635,7 +635,9 @@ class Bootstrap(unittest.TestCase):
         with open(os.path.join(kf.KIT, 'bootstrap.sh')) as f:
             text = f.read()
         for old, new in (('PATH=/usr/sbin:', f'PATH={self.bin}:/usr/sbin:'),
-                         ('mktemp -d /tmp/', f'mktemp -d {self.tmp}/')):
+                         ('mktemp -d /tmp/', f'mktemp -d {self.tmp}/'),
+                         ('/etc/gh-apps/apps/', f'{self.fix}/apps/'),
+                         ('/usr/local/libexec/gh-apps/gh-mint', 'gh-mint')):
             self.assertEqual(text.count(old), 1, old)
             text = text.replace(old, new)
         self.script = os.path.join(self.tmp, 'bootstrap.sh')
@@ -644,6 +646,7 @@ class Bootstrap(unittest.TestCase):
         self.write_bin('id', 'echo 0')
         self.write_bin('gh', '[ "$*" = "auth token --hostname github.com" ] && [ -n "${FAKE_GH_TOKEN:-}" ] && echo "$FAKE_GH_TOKEN"')
         self.write_bin('runuser', '[ "$1 $3" = "-u --" ] || exit 2; u="$2"; shift 3; FAKE_GH_TOKEN="gho_user_$u" exec "$@"')
+        self.write_bin('gh-mint', '[ "$FAKE_GH_TOKEN $*" = "gho_user_ghkeys --app forkapp" ] && echo ghs_1_eyJ-a.b.c')
         # fix/limit: the API's answer is a used-up limit resetting at that time; fix/bad-token: that token gets a 401
         self.write_bin('curl', f'''echo "$@" >> {self.log}
 out='' url='' hdr='' auth=''
@@ -737,11 +740,17 @@ esac''')
                                 ({'SUDO_USER': 'alice'}, None, 'gho_user_alice'),          # else the sudo user's
                                 ({}, None, None),                                          # no login: anonymous
                                 ({'FAKE_GH_TOKEN': 'gho_ok\nurl = "https://x"'}, None, None),  # not one token
+                                ({'APPS': '1'}, None, 'ghs_1_eyJ-a.b.c'),                  # else the App's
+                                ({'APPS': '1', 'FAKE_GH_TOKEN': 'gho_root'}, None, 'gho_root'),
                                 ({'FAKE_GH_TOKEN': 'gho_old'}, 'gho_old', None)):          # a refused login: anonymous
             with self.subTest(env=env, bad=bad):
                 for f in (self.log, self.log + '.auth', os.path.join(self.fix, 'bad-token')):
                     os.path.exists(f) and os.unlink(f)
                 bad and self.put('bad-token', bad)
+                if 'APPS' in env:
+                    os.makedirs(os.path.join(self.fix, 'apps'), exist_ok=True)
+                    self.put('apps/forkapp.json', json.dumps({'app_id': 1, 'repo': 'octo/t3code'}, indent=2))
+                    self.put('apps/other.json', json.dumps({'app_id': 2, 'repo': 'octo/other'}, indent=2))
                 proc = self.run_it(env=env)
                 self.assertIn(f'download sha256 {self.tar_sha}', proc.stdout + proc.stderr)
                 self.assertEqual('GitHub refused the gh login (401)' in proc.stderr, bool(bad))
@@ -750,6 +759,7 @@ esac''')
                 self.assertEqual(calls[-3:], want)                  # a refused login asks its first call again
                 self.assertNotIn(token or bad or 'gho_', kf.read(self.log), 'a token on curl\'s command line')
         os.unlink(os.path.join(self.fix, 'bad-token'))
+        shutil.rmtree(os.path.join(self.fix, 'apps'))
         reset = int(time.time()) + 600
         when = time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(reset))
         self.put('limit', str(reset))
