@@ -52,12 +52,12 @@ export const UPDATE_BARRIER_TOKEN_SECRET = "update-barrier-token";
 
 const MINUTE_MS = 60_000;
 /** How long after a person ended a pause no automatic update raises the barrier again. */
-export const UPDATE_PUT_OFF_MS = 60 * MINUTE_MS;
+const UPDATE_PUT_OFF_MS = 60 * MINUTE_MS;
 /** After "every run is paused" the raiser stops T3 within seconds. One that died in between leaves
  * T3 running: a person can end the pause again after this. */
 export const UPDATE_STOP_WINDOW_MS = 2 * MINUTE_MS;
 /** How long a T3 that booted behind the barrier is still being checked by whoever raised it. */
-export const UPDATE_FINISH_WINDOW_MS = 10 * MINUTE_MS;
+const UPDATE_FINISH_WINDOW_MS = 10 * MINUTE_MS;
 /** A raiser asks every second; what it last heard is not shown once it stopped asking. */
 const HEARD_FOR_MS = 30_000;
 

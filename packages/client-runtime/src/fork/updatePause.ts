@@ -51,7 +51,7 @@ export function createUpdatePauseAtoms<R, E>(
   };
 }
 
-export interface UpdatePauseNotice {
+interface UpdatePauseNotice {
   readonly title: string;
   readonly lines: ReadonlyArray<string>;
   /** Whether "Not now" can still be pressed. */
