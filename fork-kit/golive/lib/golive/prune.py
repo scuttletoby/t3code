@@ -28,7 +28,7 @@ the verified switch (the folder is already `.removing-*`, or still whole).
 """
 import functools, os, shutil, stat, sys
 
-from golive import back as back_mod, coldcopy, journal, live, osadapter, rehearse, stage
+from golive import back as back_mod, coldcopy, journal, live, osadapter, rehearse, stage, webfiles
 from golive.config import EXACT_VERSION
 
 REMOVING = coldcopy.REMOVING
@@ -264,7 +264,7 @@ def _stage_plan(cfg, keep):
     active, pending = live.service_state(cfg.home)
     if pending:
         raise journal.Refused('a service update is pending')
-    pins = {active, cfg.target_version, cfg.pinned_version, _last_stop(runs).get('version')}
+    pins = {active, cfg.target_version, cfg.pinned_version, _last_stop(runs).get('version'), webfiles.linked(cfg.home)}
     for folder, manifest in back_mod.copies(cfg):
         version = manifest.get('liveVersion')
         if not isinstance(version, str) or not EXACT_VERSION.fullmatch(version):
@@ -427,13 +427,18 @@ def after_switch(run, cfg, dest, say, stopped=lambda: False):
             'the next verified switch')
         return removed
     if cfg.keep_staged is not None and not stopped():
-        try:
-            with stage._stage_lock(cfg.state_dir):
-                staged = _stage_plan(cfg, cfg.keep_staged)
-                _execute(run, cfg, staged, say, stopped=stopped, removed=removed)
-        except Exception as e:
-            say(f'old staged releases: pruning stopped ({type(e).__name__}: {e}); the switch is verified')
+        staged_releases(run, cfg, say, stopped=stopped, removed=removed)
     return removed
+
+
+def staged_releases(run, cfg, say, **how):
+    """The staged releases keepStaged does not keep, after a verified switch or a web-only release. Never raises an
+    Exception."""
+    try:
+        with stage._stage_lock(cfg.state_dir):
+            _execute(run, cfg, _stage_plan(cfg, cfg.keep_staged), say, **how)
+    except Exception as e:
+        say(f'old staged releases: pruning stopped ({type(e).__name__}: {e}); what is live is verified')
 
 
 def before_copy(run, cfg, say=print, keep=()):

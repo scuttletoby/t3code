@@ -244,29 +244,47 @@ def _listens(pid, address, port):
     return False
 
 
-def _ask(server, address):
-    """(whether the live server answers HTTP on this address, what happened)."""
+def _get(server, address, path, limit=1 << 16):
+    """((status, body), url) of the live server's answer on this address, or (None, what went wrong)."""
     port = server['port']
     url = f'http://{f"[{address}]" if ":" in address else address}:{port}'
     conn = http.client.HTTPConnection(address, port, timeout=HTTP_TIMEOUT)  # no proxy, and no redirect is followed
     try:
         conn.connect()
         if not _listens(server['pid'], address, port):  # before a request: another program's answer is never read
-            return False, f'{url} is not the live server: pid {server["pid"]} does not listen there'
-        conn.request('GET', ENVIRONMENT)
+            return None, f'{url} is not the live server: pid {server["pid"]} does not listen there'
+        conn.request('GET', path)
         answer = conn.getresponse()
-        body = answer.read(1 << 16)
+        return (answer.status, answer.read(limit)), url
     except (OSError, http.client.HTTPException) as e:
-        return False, f'{url} does not answer: {e or type(e).__name__}'
+        return None, f'{url} does not answer: {e or type(e).__name__}'
     finally:
         conn.close()
+
+
+def _ask(server, address):
+    """(whether the live server answers HTTP on this address, what happened)."""
+    got, said = _get(server, address, ENVIRONMENT)
+    if got is None:
+        return False, said
+    status, body = got
     try:
         version = json.loads(body).get('serverVersion')
     except (ValueError, AttributeError):  # any HTTP answer counts (a login page, say): the process is the right one
         version = None
     if version not in (None, server['version']):
-        return False, f'{url} answers as t3 {version}, not t3 {server["version"]}'
-    return True, f'{url} answers (HTTP {answer.status})'
+        return False, f'{said} answers as t3 {version}, not t3 {server["version"]}'
+    return True, f'{said} answers (HTTP {status})'
+
+
+def page(server, path, limit):
+    """(body, None) of the file the live server serves at `path`, or (None, why). Asked as http_answers asks."""
+    said = 'the server recorded no port to ask'
+    for address in dict.fromkeys([*_own_addresses(server['host']), LOOPBACK]) if type(server['port']) is int else ():
+        got, said = _get(server, address, path, limit)
+        if got is not None:
+            return (got[1], None) if got[0] == 200 else (None, f'{said}{path} answers HTTP {got[0]}')
+    return None, said
 
 
 def http_answers(server):

@@ -7,10 +7,11 @@ const test = require("node:test");
 
 const {
   RUNTIME_FILE,
+  SERVER_FILE,
   STAMP_FILE,
   contractsStamp,
   runtimeStamp,
-  writeRuntimeStamp,
+  writeRuntimeStamps,
   writeStamp,
 } = require("./fork-contracts-stamp.cjs");
 
@@ -88,17 +89,38 @@ test("the runtime stamp follows what the server and the web app run, and nothing
   // The bundler's own source lists: one file the stamp leaves out, or no list, and there is no stamp.
   const web = path.join(root, "apps/server/dist/client");
   const map = (file, ...sources) => put(file, JSON.stringify({ sources }));
-  const written = () => {
-    writeRuntimeStamp(web, root);
-    return fs.readFileSync(path.join(web, RUNTIME_FILE), "utf8");
+  const written = (name = RUNTIME_FILE) => {
+    writeRuntimeStamps(web, root);
+    return fs.readFileSync(path.join(web, name), "utf8");
   };
   put("apps/server/dist/client/index.html", "<html></html>");
   map("apps/server/dist/bin.mjs.map", "../src/bin.ts", "../../../node_modules/x/index.js");
   assert.match(written(), /^none: /);
   map("apps/server/dist/client/assets/main.js.map", "../../src/main.tsx?tsr-split=component");
   assert.equal(written(), `${last}\n`);
+
+  // The server's own stamp: the web app's folders are not in it, but for a file the server bundle takes in.
+  put(".git/info/exclude", "dist\n");
+  const shared = "packages/client-runtime/src/balance.ts";
+  commit(shared, "1");
+  const server = written(SERVER_FILE);
+  assert.match(server, /^[0-9a-f]{64}\n$/);
+  commit("apps/web/src/main.tsx", "web only");
+  commit(shared, "2");
+  assert.equal(written(SERVER_FILE), server);
+  map("apps/server/dist/bin.mjs.map", "../src/bin.ts", `../../../${shared}`);
+  const taken = written(SERVER_FILE);
+  assert.notEqual(taken, server);
+  commit(shared, "3");
+  assert.notEqual(written(SERVER_FILE), taken);
+  map("apps/server/dist/bin.mjs.map", "../src/bin.ts");
+  assert.equal(written(SERVER_FILE), server);
+  commit("packages/shared/src/model.ts", "server too");
+  assert.notEqual(written(SERVER_FILE), server);
+
   map("apps/server/dist/bin.mjs.map", "../src/bin.ts", "../../../docs/fork/go-live.md");
   assert.match(written(), /^none: .*docs\/fork\/go-live\.md/);
+  assert.match(written(SERVER_FILE), /^none: /);
 });
 
 test("the release stamps its web build before it uploads it, under the name the server reads", () => {

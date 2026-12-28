@@ -29,7 +29,7 @@ back` lists the ways by the same rule its `--way` goes by (possible, _follow).
 import functools, json, os, re, sys
 
 from golive import barrier, check as check_mod, coldcopy, handoff, journal, keptruntime, launchers, live, osadapter, \
-    strays
+    strays, webfiles
 from golive.config import EXACT_VERSION
 from golive.keptruntime import installed_t3
 
@@ -564,6 +564,7 @@ def _verify(run, cfg, adapter, version, old_pid, say):
         raise
     say(f't3 {version} runs again (pid {again["pid"]}), verified')
     _relink(run, cfg, version)
+    webfiles.after_move(run, cfg, adapter, say)
     return {'version': version, 'pid': again['pid']}
 
 
@@ -977,6 +978,8 @@ def _status(cfg, adapter, add, notes, seen):
     add('live server', server['version'] == expected, f't3 {server["version"]}, pid {server["pid"]}, port '
         f'{server["port"]}' + (f'; expected t3 {expected}' if server['version'] != expected else ''))
     add('http', *live.http_answers(server))
+    if web := webfiles.told(cfg.home, server):
+        notes.append(web)
     _links(cfg, expected, add, notes)
     _report(cfg, adapter, add, notes, runs)
     return 'up'
