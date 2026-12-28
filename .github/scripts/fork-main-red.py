@@ -8,8 +8,10 @@ Fork tests' `main_red` and `main_red_issue` jobs (.github/workflows/fork-tests.y
            file (Vitest's and the fork test runner's), and the merges since L, the newest main commit whose push run
            passed `Main verified` (fork-tested-tree.py's lookup), on main's first-parent line. Writes PLAN.
   bisect   main_red, with no token (the tests are the merged code): runs only the failing files. One merge in the
-           range: it is the culprit F. Several: bisects them (L is green, this push red) to the first red merge F whose
-           parent is green. Then the failing files run once more on F: red again is a clash, green a flake. A file
+           range: it is the culprit F. Several: bisects them to the first red merge F whose parent is green.
+           L's run may have run no test, or only its change's (#3105), so L counts as green for a file only when
+           that file runs green on it here; red there, the search goes back 1, 2, 4... merges before L to a commit
+           where every failing file is green. Red as far back as the checkout goes: no merge is named. Then the failing files run once more on F: red again is a clash, green a flake. A file
            that does not exist at a commit cannot fail there. Writes the verdict to the step's output.
   issues   main_red_issue (issues: write; checks out this script and the known-flakes list only, runs no test):
            a clash files one issue per failing file, `Main red: <file> since #<PR>`, found again by that exact title;
@@ -172,7 +174,8 @@ def merge_of(sha, subject):
 
 
 def find(env, api, records, rev_parse=git, ftt=None):
-    """The plan: {'files': {file: [names]}, 'since', 'since_run', 'merges' (oldest first), 'why'}."""
+    """The plan: {'files': {file: [names]}, 'since', 'since_run', 'merges' (oldest first), 'earlier' (`since` and the
+    merges before it, newest first, as far as the checkout goes), 'why'}."""
     ftt = ftt or tested_tree()
     run_id, attempt, sha = int(env['RUN_ID']), int(env.get('RUN_ATTEMPT') or 1), env['SHA']
     files = annotation_failures(api, run_id, attempt)
@@ -195,7 +198,9 @@ def find(env, api, records, rev_parse=git, ftt=None):
     merges = []
     for c in reversed(line[:line.index(since)]):
         merges.append(merge_of(c, rev_parse('log', '-1', '--format=%s', c)))
-    plan.update(since=since, since_run=run.get('html_url', ''), merges=merges,
+    log = rev_parse('log', '--first-parent', f'--max-count={ftt.MAX_RANGE_COMMITS + 1}', '--format=%H%x09%s', since)
+    earlier = [merge_of(*row.split('\t', 1)) for row in log.splitlines() if '\t' in row]
+    plan.update(since=since, since_run=run.get('html_url', ''), merges=merges, earlier=earlier,
                 why=f'{len(merges)} merges since {since[:12]}')
     return plan
 
@@ -286,10 +291,22 @@ def bisect(plan, run):
     files = list(plan['files'])[:MAX_FILES]
     merges = plan.get('merges') or []
     base = {'since': plan.get('since'), 'since_run': plan.get('since_run'), 'steps': []}
-    if not files or not merges:
+    earlier = plan.get('earlier') or []
+    if not files or not merges or not earlier:
         return {**base, 'kind': 'none', 'why': plan.get('why') or 'nothing to bisect'}
     steps = base['steps']
-    lo, hi = -1, len(merges) - 1   # merges[lo] green (L when -1), merges[hi] red (this push, by its run)
+    since = len(earlier) - 1
+    merges = earlier[::-1] + merges   # oldest first; merges[since] is L
+    lo, hi, back = since, len(merges) - 1, 1   # merges[hi] red (this push, by its run); lo: green only once it ran so
+    while True:
+        red = red_of(run(merges[lo]['sha'], files))
+        steps.append({'sha': merges[lo]['sha'], 'red': red})
+        if not red:
+            break
+        if lo == 0:
+            return {**base, 'kind': 'none', 'why': f'{", ".join(red)} is red as far back as {merges[0]["sha"][:12]}, '
+                                                   'the oldest commit read, so no merge is named'}
+        lo, hi, back = max(lo - back, 0), lo, back * 2
     while hi - lo > 1:
         mid = (lo + hi) // 2
         red = red_of(run(merges[mid]['sha'], files))
@@ -304,7 +321,7 @@ def bisect(plan, run):
     steps.append({'sha': culprit['sha'], 'red': red, 'again': True})
     kind = 'clash' if red else 'flake'
     keep = red if red else files
-    return {**base, 'kind': kind, 'culprit': culprit, 'files': keep,
+    return {**base, 'kind': kind, 'culprit': culprit, 'files': keep, 'before_since': hi <= since,
             'names': {f: plan['files'].get(f, []) for f in keep},
             'logs': {f: tail(again[f][1]) for f in keep if f in again},
             'why': (f'red again on {culprit["sha"][:12]}, whose parent is green: a clash' if red else
@@ -405,7 +422,8 @@ def red_body(verdict, file):
         + (f'#{c["pr"]} ({code(c["title"])})' if c.get('pr') else code(c['title']))
         + f', merged as {c["sha"]}.', '',
         f'- Red run: {verdict.get("run_url") or "unknown"}, on {verdict.get("sha", "")}.',
-        f'- Last verified main commit: {verdict.get("since")} ({verdict.get("since_run") or "its run"}).',
+        f'- Last verified main commit: {verdict.get("since")} ({verdict.get("since_run") or "its run"})'
+        + ('; it did not run this file, which is red there too.' if verdict.get('before_since') else '.'),
         '- Failing: ' + (', '.join(code(n) for n in names) if names else 'the whole file') + '.',
         f'- Bisect: {len([s for s in verdict.get("steps", []) if not s.get("again")])} steps; the merge before it is '
         'green, and the file ran red again on it, so this is a clash, not a flake.',

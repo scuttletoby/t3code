@@ -180,6 +180,17 @@ test("Test Server runs this script's files, not upstream's --shard cut", () => {
   );
 });
 
+test("the Test and Test Web jobs also run the tests that read a changed file by path", () => {
+  const workflow = fs.readFileSync(path.join(root, ".github/workflows/fork-tests.yml"), "utf8");
+  for (const [from, to] of [
+    ["\n  test:", "\n  test_web:"],
+    ["\n  test_web:", "\n  test_server:"],
+  ]) {
+    const job = workflow.slice(workflow.indexOf(from), workflow.indexOf(to));
+    assert.match(job, /fork-server-shards\.cjs --readers \S+ "\$CHANGED"/, from.trim());
+  }
+});
+
 test("a reader counts as changed when a file it reads by path changes", () => {
   const reads = [
     { reader: "s/fixture.test.ts", kind: "file", target: "s/fixtures/a/t.ndjson" },

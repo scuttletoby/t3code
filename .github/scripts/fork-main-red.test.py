@@ -151,6 +151,22 @@ class Range(unittest.TestCase):
         self.assertIn(f'<!-- fork-main-red culprit={self.m2} pr=12 -->', body)
         self.assertIn("`feat: two @someone 'x'`", body)   # a title is data: in a code span, no mention, no break-out
 
+    def test_a_break_the_verified_commit_never_ran_names_the_merge_before_it(self):
+        # The verified run ran only its own change's tests (#3105): a break older than it is still found, by running.
+        m4 = self.repo.commit('feat: four (#14)', {'a.txt': '4'})
+        self.api.runs = [run(802, self.m3)]
+        self.api.jobs[802] = [verified_job()]
+        plan = mr.find({**self.env, 'SHA': m4}, self.api, '', rev_parse=self.repo.rev_parse)
+        self.assertEqual([m['sha'] for m in plan['merges']], [m4])
+        verdict = mr.bisect(plan, self.checkout().run)
+        self.assertEqual((verdict['kind'], verdict['culprit']['sha']), ('clash', self.m2))
+        self.assertIn('did not run', mr.red_body(verdict, TEST))
+
+    def test_a_file_red_on_every_commit_read_names_no_culprit(self):
+        verdict = mr.bisect(self.plan(), lambda sha, files: {f: (1, '') for f in files})
+        self.assertEqual(verdict['kind'], 'none')
+        self.assertIsNone(mr.valid_verdict(verdict))
+
     def test_a_file_that_passes_on_the_second_try_is_a_flake_with_no_culprit_issue(self):
         plan = {**self.plan(), 'merges': [{'sha': self.m1, 'pr': 11, 'title': 'feat: one'}]}
         verdict = mr.bisect(plan, self.checkout().run)
