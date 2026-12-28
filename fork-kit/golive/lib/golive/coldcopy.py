@@ -228,6 +228,28 @@ def supports_reflink(src_dir, dst_dir):
                     pass
 
 
+def _restores_by_reflink(copy_dir, userdata):
+    """Whether a restore's files, from the copy and from the home itself, will be reflinks. Tried beside the copy, never
+    in the home (a refused restore changes nothing there): its files and the copy's both reflink there, and on btrfs a
+    new file in the home gets the same CoW flag as one there (each takes its folder's)."""
+    beside = os.path.dirname(os.path.normpath(copy_dir))
+    if not (supports_reflink(userdata, beside) and supports_reflink(os.path.join(copy_dir, 'userdata'), beside)):
+        return False
+    try:
+        if not isinstance(_device(userdata), tuple):  # not btrfs
+            return True
+        flags = []
+        for folder in (userdata, beside):
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                flags.append(_nocow(fd))
+            finally:
+                os.close(fd)
+        return flags[0] == flags[1]
+    except OSError:
+        return False
+
+
 def reflink_overhead(total_bytes):
     """Conservative metadata/extent overhead for a reflinked copy (proportional to size, capped at 64 MB)."""
     return min(64 * MB, max(0, total_bytes // 100))
@@ -1273,7 +1295,7 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     that differs from the manifest), ValueError (a name that is not a top-level userdata file), RuntimeError (the
     record of a restore stopped half-way cannot be read or was put back only in part, see stopped_restore) or
     OSError (not enough free disk: the copy's files plus a kept copy of each home file restore() will keep (see
-    _to_keep) plus the floor; the temp files of a restore stopped half-way count as free, since restore() removes
+    _to_keep), or only their reflink overhead where both can be reflinks, plus the floor; the temp files of a restore stopped half-way count as free, since restore() removes
     them first; the refusal names the files earlier restores kept that may be removed, and apart from them the
     kept files the record of a restore stopped half-way names, which must stay). A caller runs it as a
     pre-check before its restore step, so a refusal changes nothing and needs no settling; restore() runs it
@@ -1296,7 +1318,10 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     keep = _to_keep(userdata, names, prior, files, want)[0]
     kept = sum(os.lstat(os.path.join(userdata, n)).st_size for n in keep)
     leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
-    need = sum(files[n]['bytes'] for n in want) + kept + floor_bytes
+    put = sum(files[n]['bytes'] for n in want)
+    if _restores_by_reflink(copy_dir, userdata):  # all share blocks, the leftovers too: no room to win from them
+        put, kept, leftover = reflink_overhead(put), reflink_overhead(kept), 0
+    need = put + kept + floor_bytes
     if _free_bytes(userdata) + leftover < need:
         named = [os.path.join(userdata, n) for n in _record_names(prior)]
         note = _room_note((), [(p, b) for p, b in kept_files(home) if p not in named])

@@ -188,14 +188,14 @@ def _checks(cfg, adapter, result, add, info, own_id, ssh_clients_ok=False):
             return 1, result
         add('target is newer', order > 0, f'{server["version"]} -> {cfg.target_version}')
 
-    binary = None
+    binary = sha = None
     try:
-        binary = live.staged_runtime(cfg.stage_dir, cfg.target_version)
+        binary, sha = live.staged_build(cfg.stage_dir, cfg.target_version)
         add('target staged', True, f'{binary} matches the release checksums')
     except live.NotLive as e:
         add('target staged', False, str(e))
 
-    _disk(cfg, db_bytes, add)
+    _disk(cfg, db_bytes, add, server and server['version'], sha)
 
     if binary is not None:
         # Fork #180: the report reads the home only beside a T3 every check above found running steadily. A reader
@@ -275,8 +275,8 @@ def server_changed(cfg, adapter, server):
     return f'markers appeared: {", ".join(found)}' if found else None
 
 
-def _disk(cfg, db_bytes, add):
-    from golive import coldcopy  # it uses this module
+def _disk(cfg, db_bytes, add, live_version, target_sha):
+    from golive import coldcopy, space  # they use this module
     backup_parent = cfg.backup_dir
     while not os.path.isdir(backup_parent) and os.path.dirname(backup_parent) != backup_parent:
         backup_parent = os.path.dirname(backup_parent)
@@ -296,10 +296,10 @@ def _disk(cfg, db_bytes, add):
             return
         reflink = coldcopy.supports_reflink(data, backup_parent)
         if reflink:
-            overhead = coldcopy.reflink_overhead(db_bytes)
-            need, have = db_bytes + overhead + floor, free(data)
+            writes, why = space.for_check(cfg, live_version, target_sha, db_bytes)  # as rehearse and switch count
+            need, have = writes + coldcopy.reflink_overhead(db_bytes) + floor, free(data)
             add('free disk', have >= need,
-                f'{have // MB} MB free, need {need // MB} MB (reflink copy + database growth + {floor_why})')
+                f'{have // MB} MB free, need {need // MB} MB (reflink copy + {why} + {floor_why})')
         else:
             need, have = 2 * db_bytes + floor, free(data)
             add('free disk', have >= need, f'{have // MB} MB free, need {need // MB} MB (2 x database + {floor_why})')

@@ -9,7 +9,7 @@ next run still knows as its own.
 import contextlib, ctypes, errno, json, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 import urllib.parse
 
-from golive import coldcopy, journal, live, osadapter
+from golive import coldcopy, journal, live, osadapter, space
 
 REHEARSAL, MARK = 't3-rehearsal', '.golive-rehearsal'
 # Left out of the clone, on top of what a copy never holds (coldcopy.SKIP): secrets, and the live machine's process
@@ -106,12 +106,12 @@ def _die_with_parent():
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)
 
 
-def _t3(argv, timeout=T3_TIMEOUT):
-    """Run a t3 build with an empty HOME and a bare PATH, nothing else from this environment."""
+def _t3(argv, timeout=T3_TIMEOUT, run=subprocess.run):
+    """Run a t3 build with an empty HOME and a bare PATH, nothing else from this environment. run: or Watch.run."""
     with tempfile.TemporaryDirectory(prefix='golive-rehearse-') as empty:
         try:
-            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                                  cwd=empty, env=_env(empty), preexec_fn=_die_with_parent)
+            return run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                       cwd=empty, env=_env(empty), preexec_fn=_die_with_parent)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Failed(f'{" ".join(argv[:3])} failed: {e}') from None
 
@@ -431,10 +431,17 @@ def _prechecks(cfg, copy_dir, port, held):
     backup_parent = coldcopy._existing(cfg.backup_dir)
     floor, floor_why = coldcopy.floor_bytes(cfg, backup_parent)
     reflink = coldcopy.supports_reflink(os.path.join(copy_dir, 'userdata'), backup_parent)
-    if reflink:
+    keep = None
+    if reflink:  # it shares the clone's and the restore's blocks; only what the migration and the server write is new
         overhead = coldcopy.reflink_overhead(clone_bytes)
-        need = db_bytes + overhead + floor  # reflink shares clone/restore blocks; only migration/serve writes allocate
-        why_need = f'migration/serve writes {db_bytes // MB} MB + reflink overhead {overhead // MB} MB + {floor_why}'
+        if space.written() is None:  # nothing to watch by
+            writes = db_bytes
+            why = f'migration writes {db_bytes // MB} MB (the full database size: not measurable here)'
+        else:
+            writes, why = space.start(db_bytes)
+            keep = floor + writes // 2  # Watch stops above the floor: a look may come a little late
+        need = writes + overhead + floor
+        why_need = f'{why} + reflink overhead {overhead // MB} MB + {floor_why}'
     else:
         need = clone_bytes + 2 * db_bytes + floor  # clone + migration growth + restore's temp/kept database
         why_need = f'clone {clone_bytes // MB} MB + migration/restore {2 * db_bytes // MB} MB + {floor_why}'
@@ -445,7 +452,7 @@ def _prechecks(cfg, copy_dir, port, held):
     hold = held.enter_context(_choose_port(cfg, port))
     return {'copy': copy_dir, 'manifest': m, 'from': old_version, 'protocol': protocol, 'old': old, 'fork': fork,
             'targetSha256': target_sha, 'root': root, 'home': os.path.join(root, 'home'),
-            'port': hold.getsockname()[1], 'hold': hold}
+            'port': hold.getsockname()[1], 'hold': hold, 'keep': keep, 'keepWhy': f'{floor_why} and a margin'}
 
 
 def _guard_old(cfg, root):
@@ -606,9 +613,9 @@ def _links_out_of(userdata):
     return out
 
 
-def _report(p):
+def _report(p, run=subprocess.run):
     try:
-        return live.fork_report(p['fork'], p['home'])
+        return live.fork_report(p['fork'], p['home'], run)
     except live.NotLive as e:
         raise Failed(str(e)) from None
 
@@ -878,10 +885,11 @@ def _serve(p, empty):
         log.close()
 
 
-def _wait_ready(p, server):
+def _wait_ready(p, server, watch):
     """The server wrote its runtime record in the clone: its own pid, the port asked for, work held."""
     end, path = time.monotonic() + READY_WAIT, os.path.join(p['home'], 'userdata', 'server-runtime.json')
     while time.monotonic() < end:
+        watch.look()
         if server.poll() is not None:
             raise Failed(f'the rehearsal server exited before it was ready (exit {server.returncode}; its port taken '
                          f'right before the start?): see {os.path.join(p["root"], "server.log")}')
@@ -909,12 +917,25 @@ def _stop(server):
     return server.wait()
 
 
+def _drop_low(cfg, error):
+    """A rehearsal the space watch stopped gives its space back at once: its folder is no use to anyone."""
+    if not isinstance(error, space.Low):
+        return
+    root = os.path.join(cfg.backup_dir, REHEARSAL)
+    try:
+        _remove(root, _guard_old(cfg, root))
+        error.add_note(f'its folder {root} was removed; T3 was not touched')
+    except (journal.Refused, Failed, OSError) as e:
+        error.add_note(f'its folder {root} still holds that space: {e}')
+
+
 def run_rehearse(cfg, copy_dir=None, port=None, say=print):
     """The rehearsal, in this process. Returns the result (also the journal's "result" step); raises
     journal.Refused (nothing changed), journal.Busy / Unfinished, or Failed (only the clone changed)."""
     began = time.monotonic()
     with journal.run(cfg.state_dir, 'rehearse', scratch=True) as run, contextlib.ExitStack() as held:
         p = _prechecks(cfg, copy_dir, port, held)
+        held.push(lambda _type, error, _trace: _drop_low(cfg, error))
         result = {'copy': p['copy'], 'copySha256': coldcopy._hash(os.path.join(p['copy'], coldcopy.MANIFEST)),
                   'fromVersion': p['from'], 'targetVersion': cfg.target_version, 'targetSha256': p['targetSha256'],
                   'port': p['port']}
@@ -941,15 +962,16 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                 f'{os.path.join(p["root"], OUTSIDE)} in the clone only')
         settings = coldcopy._file_sum(os.path.join(p['home'], 'userdata', 'settings.json'))
         result['migrations'] = list(_db(before).get('pendingMigrations') or [])
+        watch = space.Watch(cfg.backup_dir, p['keep'], p['keepWhy'])
         with run.step('migrate') as facts:
             size, t0 = live.database_bytes(p['home']), time.monotonic()
-            done = _t3([p['fork'], *MIGRATE, '--base-dir', p['home']], MIGRATE_TIMEOUT)
+            done = _t3([p['fork'], *MIGRATE, '--base-dir', p['home']], MIGRATE_TIMEOUT, watch.run)
             result['migrateSeconds'] = round(time.monotonic() - t0, 3)
             result['bytesGrown'] = live.database_bytes(p['home']) - size
             facts.update(seconds=result['migrateSeconds'], bytesGrown=result['bytesGrown'], exit=done.returncode)
             if done.returncode != 0:
                 raise Failed(f'R2: {" ".join(MIGRATE)} exited {done.returncode}: {done.stderr.strip()[-300:]}')
-            migrated = _db(_report(p))  # R2 must have migrated: R3's server would else migrate unmeasured
+            migrated = _db(_report(p, watch.run))  # R2 must have migrated: R3's server would else migrate unmeasured
             facts['pendingAfter'] = migrated.get('pendingMigrations')
             if (_applied(migrated) != _applied(_db(before)) + result['migrations']
                     or migrated.get('pendingMigrations') != [] or migrated.get('unknownMigrations')):
@@ -965,10 +987,11 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                 with run.step('serve', port=p['port']) as facts:
                     t0, server = time.monotonic(), _serve(p, empty)
                     facts['pid'] = server.pid
-                    _wait_ready(p, server)
+                    watch.children.append(server)
+                    _wait_ready(p, server, watch)
                     result['readySeconds'] = facts['seconds'] = round(time.monotonic() - t0, 3)
                 with run.step('checks') as facts:
-                    problems = _r4(cfg, before, _report(p))
+                    problems = _r4(cfg, before, _report(p, watch.run))
                     if server.poll() is not None:
                         problems.append(f'the rehearsal server died during the checks (exit {server.returncode})')
                     facts['problems'] = problems
@@ -976,6 +999,9 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                 if server is not None:
                     with run.step('stop-server') as facts:
                         facts['exit'] = _stop(server)
+        wrote = watch.total()  # the switch reserves by these two (space.measured); growth: a disk that counts no writes
+        result['bytesWritten'] = None if wrote is None else max(wrote, result['bytesGrown'])
+        result['databaseBytes'] = size
         if problems:
             raise Failed('R4: ' + '; '.join(problems))
         with run.step('old-build-blocked') as facts:
@@ -1012,8 +1038,8 @@ def main(cfg, copy_dir, port, as_json, out, err):
     except journal.Refused as e:
         print(f'Refused: {e}', file=err)
         return 1
-    except (journal.Busy, journal.Unfinished, journal.Damaged, Failed) as e:
-        print(f't3-golive: rehearse: {e}', file=err)
+    except (journal.Busy, journal.Unfinished, journal.Damaged, Failed, space.Low) as e:
+        print(f't3-golive: rehearse: {e}' + ''.join(f'; {n}' for n in getattr(e, '__notes__', ())), file=err)
         return 1
     print(json.dumps(result, indent=2) if as_json else
           f'rehearsal passed: t3 {result["fromVersion"]} -> {result["targetVersion"]} on a clone of {result["copy"]}; '

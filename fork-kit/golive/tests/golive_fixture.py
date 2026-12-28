@@ -316,7 +316,7 @@ class Machine:
         else:
             self.write('stub-live-report.txt', json.dumps(value, indent=2) if isinstance(value, dict) else value)
 
-    def _fork_report(self, binary, home):
+    def _fork_report(self, binary, home, run=None):
         real = self._saved[-1]
         runtimes = os.path.join(self.home, 'runtime', 'versions') + os.sep
         if os.path.realpath(binary).startswith(runtimes) and os.path.exists(self.path('stub-live-report.txt')):
