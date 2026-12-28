@@ -162,6 +162,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Location', f'https://{self.headers["Host"]}/tag/v{s.newest}')
             self.end_headers()
             return
+        if self.path == '/moved':
+            self.send_response(302)
+            self.send_header('Location', f'https://{self.headers["Host"]}/release')
+            self.end_headers()
+            return
         if self.path == '/release' and s.limit:
             self.send_response(403)
             self.send_header('X-RateLimit-Remaining', '0')
@@ -492,6 +497,12 @@ class Refresh(unittest.TestCase):
         ino = self.old_template()
         self.conf(RUNNER_RELEASE=f'{self.base}/nothing-here')
         self.assert_kept(self.launch('refresh'), 'could not read the newest release', ino)
+
+    def test_a_moved_release_record_is_followed(self):
+        """Each answer's headers come before the record on one output: a redirect puts a second block there."""
+        self.conf(RUNNER_RELEASE=f'{self.base}/moved')
+        got = self.launch('refresh')
+        self.assertEqual((got.returncode, self.version()), (0, f'{NEW}\n'), got.stderr)
 
     def test_a_tarball_that_is_no_runner_is_refused(self):
         no_runner = 'has no run.sh or bin/Runner.Listener'

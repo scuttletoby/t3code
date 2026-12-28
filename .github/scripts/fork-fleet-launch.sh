@@ -626,7 +626,7 @@ runner_platform() {
 # leftover of a run that was killed goes with the next one. Two refreshes run one after the other (a lock on TEMPLATE's
 # folder). It writes nothing else: RUN_DIR's launch lock is only opened read-only.
 refresh() {
-  local base parent platform meta out newest sum have='' floor='' lowest tmp url f bad page hdr reset
+  local base parent platform meta out newest sum have='' floor='' lowest tmp url f bad page reset
   base=${TEMPLATE##*/} parent=${TEMPLATE%/*}
   [[ $TEMPLATE =~ ^/[A-Za-z0-9._/-]+$ && $base =~ ^[A-Za-z0-9._-]+$ && $base != . && $base != .. && -n $parent ]] ||
     die "$conf: TEMPLATE is not a plain absolute path in a folder: $TEMPLATE"
@@ -686,19 +686,19 @@ refresh() {
       return 0
     fi
   fi
-  hdr=$(mktemp)
-  if ! meta=$(curl -q -fsSL --proto =https --proto-redir =https --max-time 120 --max-filesize 10485760 -D "$hdr" \
+  # The headers come first on the same output (-D -): the sandboxed service has no place for a temporary file. A refused
+  # answer (-f) is headers only.
+  if ! meta=$(curl -q -fsSL --proto =https --proto-redir =https --max-time 120 --max-filesize 10485760 -D - \
     -H 'Accept: application/vnd.github+json' -- "$RUNNER_RELEASE"); then
-    reset=$(tr -d '\r' <"$hdr" | awk -F': *' 'tolower($1) == "x-ratelimit-remaining" { r = $2 }
+    reset=$(printf '%s\n' "$meta" | tr -d '\r' | awk -F': *' 'tolower($1) == "x-ratelimit-remaining" { r = $2 }
       tolower($1) == "x-ratelimit-reset" { t = $2 } END { if (r == "0" && t ~ /^[0-9]+$/) print t }')
-    rm -f -- "$hdr"
     [[ -z $reset ]] ||
       die "refresh: GitHub's anonymous API limit (60 an hour for this address) is used up until" \
         "$(date -u -d "@$reset" '+%Y-%m-%d %H:%M:%SZ'), and the template (${have:-none}) needs the newest release's" \
         "record${newest:+ (${newest##*/})}: the template stays as it is"
     die "refresh: could not read the newest release ($RUNNER_RELEASE): the template stays as it is"
   fi
-  rm -f -- "$hdr"
+  while [[ $meta == HTTP/*$'\r\n\r\n'* ]]; do meta=${meta#*$'\r\n\r\n'}; done # one block for each redirect, too
   out=$(python3 -I -c "$RELEASE_PY" "$platform" <<<"$meta") || die "refresh: the template stays as it is"
   read -r newest sum <<<"$out"
   [[ $newest =~ $VERSION && $sum =~ ^[0-9a-f]{64}$ ]] || die "refresh: an unexpected release record: $out"
