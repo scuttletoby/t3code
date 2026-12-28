@@ -490,6 +490,30 @@ class Rules(unittest.TestCase):
                 self.assertTrue(why.startswith('Refused by rule-guard: '), why)
                 self.assertIn(words[rule], why)
 
+    def test_github_is_asked_with_the_login_gh_has(self):
+        """#3076: a loop of anonymous reads used up the 60 an hour that the update jobs behind the address share."""
+        api = 'https://api.github.com'
+        refused = (f'for r in a/b c/d; do curl -s -m 20 {api}/repos/$r | jq .name; done',
+                   f'f(){{ curl -s "{api}/repos/x/$1"; }}; f y',
+                   f'curl -sH "Accept: application/json" --user-agent me {api}/search/issues?q=x',
+                   f"ssh host 'curl -s {api}/repos/a/b'", 'wget -qO- api.github.com/repos/a/b')
+        passed = (f'curl -s {api}/rate_limit', f'curl -s -H "Authorization: Bearer $T" {api}/user',
+                  f'curl -sH "$AUTH" {api}/user', f'curl $OPTS {api}/user', f'curl -su me:x {api}/user',
+                  f'printf x | curl -K - {api}/user', 'curl -s https://raw.githubusercontent.com/a/b/main/x',
+                  'gh api repos/a/b', f"grep -n '{api}/repos' x.py")
+        with tempfile.TemporaryDirectory() as d:
+            env = {'HOME': d, 'PATH': os.environ['PATH']}
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertIsNone(G.decide(refused[0], '/tmp'))        # no gh login: nothing better to offer
+                os.makedirs(os.path.join(d, '.config/gh'))
+                open(os.path.join(d, '.config/gh/hosts.yml'), 'w').close()
+                for cmd in refused:
+                    with self.subTest(cmd=cmd):
+                        self.assertIn('`gh api ', G.decide(cmd, '/tmp') or '')
+                for cmd in passed:
+                    with self.subTest(cmd=cmd):
+                        self.assertIsNone(G.decide(cmd, '/tmp'))
+
     def test_text_that_only_mentions_a_command_passes(self):
         for cmd in PASSED:
             with self.subTest(cmd=cmd):

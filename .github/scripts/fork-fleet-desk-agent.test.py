@@ -661,7 +661,11 @@ class MacLauncher(unittest.TestCase):
                                            assets=[dict(rec['assets'][0], **broken)]))
         with self.assertRaises(self.L.Refused):   # a download that is not the release's
             self.L.refresh(self.tmp, self.template, os.path.join(self.tmp, 'lock'),
-                           fetch=lambda url: json.dumps(rec).encode() if 'api.github' in url else b'other')
+                           fetch=lambda url: json.dumps(rec).encode() if 'api.github' in url else b'other',
+                           newest=lambda: '')
+        self.assertIn('2.330.0 already', self.L.refresh(   # the page says it is the newest: the API is not asked
+            self.tmp, self.template, os.path.join(self.tmp, 'lock'), fetch=self.fail,
+            newest=lambda: 'https://github.com/actions/runner/releases/tag/v2.330.0'))
         self.assertEqual(self.L.template_version(self.template), (2, 330, 0))   # the template stays
 
     def test_refresh_unpacks_links_that_stay_inside_and_refuses_the_rest(self):

@@ -708,6 +708,12 @@ or the release changed.
   into the existing root-only `mirror.git` beside `kitsState` and extracts one archive into a private
   `releases/` folder. A failed read or broken archive stops the round before any install. The next run
   discards leftover files and tries again.
+  Root asks GitHub for the branch itself, with a token of the [gh-apps](../gh-apps/README.md) kit's App for the
+  repository where the machine has one: a login changes whose limit pays for the call, not the answer. Without one
+  it asks anonymously, from the 60 calls an hour that every program behind the address shares. When those are used
+  up, the run changes nothing, says until when, waits for that time without holding the lock and starts the round
+  again from the beginning. Used up again right after the reset, or a reset more than an hour away, is an error, as
+  is every other refusal.
   Each kit uses its own installer from that tree. GitHub Apps goes first because its token test can need
   GitHub before switching. Gardener goes last. The run records the old `current` before each upgrade and keeps
   it through interrupted installs and later checks. If installation or `selfCheck` fails, the run verifies the
