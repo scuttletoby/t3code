@@ -1,7 +1,7 @@
 # weakened-tests
 
-Which **existing** tests does this pull request delete, skip or weaken? The action lists them in the job summary and
-in one pull request comment, and checks the pull request body for a "why" line for each one. It only reports: the
+Which **existing** tests does this pull request delete, skip or weaken? The action lists them in the job summary,
+checks the pull request body for a "why" line for each one and comments if any are missing. It only reports: the
 step never fails, whatever it finds or whatever goes wrong. Making it a gate later is the owner's decision.
 
 Agents write most of the code here, and they can change existing tests in the same pull request as the code, so a
@@ -47,6 +47,10 @@ still has the report.
 
 ## What it lists
 
+Files with zero deleted lines get no rows, even if an insertion adds a skip decorator. The action checks whether
+every original line still occurs in order, including duplicates. New tests can still be destinations for moves.
+If a test moves to a file with only additions and loses an assertion, the row names the source file.
+
 For each test that exists on the base side of a test file the pull request changes (a new test is never listed):
 
 - **deleted**: gone from its file, and no test of the same name was added in another file the change touches (a
@@ -56,15 +60,22 @@ For each test that exists on the base side of a test file the pull request chang
 - **focused**: a `focus` pattern matches more often (`it.only`): the other tests in the file stop running;
 - **assertion removed or changed**: a line that matches an `assert` pattern is gone or different (whitespace aside;
   the old line is shown);
-- for the file itself (test name `(file)`): a skip or focus added outside any test (`pytestmark`, a class-level
-  `@Disabled`, `describe.skip`), or a side that is not UTF-8 (**could not read this file**).
+- for the file itself (test name `(file)`), a skip or focus added outside any test (`pytestmark`, a class-level
+  `@Disabled`, `describe.skip`), an assertion lost from a helper or module code, or a side that is not UTF-8
+  (**could not read this file**).
 
-A test's lines run from its first line (with the decorator or annotation lines just above it) to the next test's
-first line, so a decorator is counted for the test below it. Renamed files are paired by git's rename detection and
-compared with their old selves: a rename is never a deletion.
+A test includes the decorators or annotations immediately above it. All lines outside tests are compared together
+as the file's own lines, including helpers before, between and after tests. Git pairs renamed files for comparison.
 
-A body line that names a listed test (the name as a whole word, or for `(file)` the file's path or name) counts as its
-"why"; the comment marks each row `yes` or `no` and says how many have none.
+- Python stops at the next statement at the same or a smaller indentation. Python's tokenizer keeps multiline
+  strings and continued lines together, including multiline decorators.
+- Java stops at the matching method brace. Node stops at the matching parenthesis of the test call, including
+  callbacks with expression bodies. Both ignore delimiters in quoted strings and comments.
+- Other configured languages use matching braces. If no pair is found or Python cannot tokenize the file, the
+  fallback uses physical indentation. A test never extends into the next recognized test.
+
+A body line that names a listed test as a whole word counts as its "why". Write quotes as they appear in the
+test name, for example `reads "x"` for `it("reads \"x\"", ...)`. For `(file)`, use the file's path or name.
 
 ## Config
 
@@ -114,8 +125,9 @@ for js, jsx, ts, tsx, mjs, cjs, mts, cts; `it(` and `test(` with a string name).
   comment; its warning names why.
 - The change is computed afresh on every run from the base and the head, so a force push is compared with the base
   again; a test that a later push restores drops off the list and the comment says none are left.
-- Nothing to list and no comment yet: no comment (the job summary still says none). A run that stops before it
-  posts leaves the comment as it was; the next run writes it.
+- If all rows have reasons or there are no rows, the action writes the summary and outputs without creating a
+  comment. It still updates an existing report, including one from an older version whose rows have all gone.
+  Stopping before the write leaves the previous comment intact. The next run reads what was actually posted.
 - **Could not read** (a commit missing from the checkout, no merge base, a git error, a bad config, test files over
   `max_bytes`, an unexpected error) is said in the comment and the summary, never shown as an empty list. A failure to
   read the body, list the comments or post is a warning; the step still passes.
@@ -133,16 +145,9 @@ action, a `pull_request` run uses the workflow file from the pull request, so pi
 
 ## Limits
 
-Line-based, not a parser: a test is found by its first line, an assertion by the line it starts on (a change on a
-continuation line of a multi-line assertion is not seen), a decorator between two tests that belongs to a class is
-counted for the test above it, and a test named in a way the patterns do not match is not seen on either side. Add
-patterns in the config for a project's own spellings.
-
-Assertions in the lines above a file's first test (a helper such as `def check(x): assert x`) are not compared, so
-weakening such a helper is not listed; the same helper below a test is compared as part of that test.
-
-A decorator that spans several lines (`@pytest.mark.skipif(` with its arguments on the next lines) is counted for the
-test above it, so its skip is listed under the wrong test name.
+Detection is line-based. A change only on a continuation line of an assertion can be missed. Tests sharing a
+line cannot be separated, and language-specific syntax such as JavaScript regular expression literals can confuse
+delimiter matching. Add patterns in the config for test names the defaults miss.
 
 A Java test is found through at most 20 annotations between `@Test` and the method, with string arguments on one line
 and one level of nested parentheses, so a PR's own file cannot make the patterns backtrack for minutes.
