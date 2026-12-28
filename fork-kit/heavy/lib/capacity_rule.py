@@ -313,7 +313,7 @@ def _read_facts(rule, facts):
         owes = rec.get('owesMb')
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(demand), 'unread': not (is_num(demand) and 0 <= demand <= total_raw),
-                       'declaredMb': rec.get('declaredMb'),
+                       'agentStage': rec.get('agentStage'), 'declaredMb': rec.get('declaredMb'),
                        'unlearned': rec.get('unlearned') is True,
                        'owesMb': math.ceil(owes) if is_num(owes) and 0 <= owes <= total_raw else None})
     reservations = facts.get('reservations')
@@ -460,14 +460,21 @@ def owed_of(rule, live):
              for p, debt in zip(live, debts)]
     if rule.get('agentGrowth'):
         amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
-        pooled = sum(debt for p, debt in zip(live, debts) if p['group'] == 'agent' and not p['unread'])
-        return sum(debts) - pooled + min(pooled, amount), debts
+        # Young agents still owe cost less actual use. Within the pool keep at least the
+        # combined debts of synchronized waves, whose peaks need not be independent.
+        pooled = wave = 0
+        for p, debt in zip(live, debts):
+            if p['group'] == 'agent' and not p['unread'] and p.get('agentStage') != 'starting':
+                pooled += debt
+                if p.get('agentStage') == 'wave':
+                    wave += debt
+        return sum(debts) - pooled + min(pooled, max(amount, wave)), debts
     room = rule['growthRoom']
     agents = sum(p['group'] == 'agent' for p in live)
     growths = max(room['keptGrowths'], _ceil_div(agents, room['agentsPerKeptGrowth']))
 
     def usual_of(p, debt):
-        if p['group'] == 'job':
+        if p['group'] == 'job' or p.get('agentStage') in ('starting', 'wave'):
             return debt
         return min(debt, max(0, usual_mb(rule, p['kind']) - p['demandMb']))
     usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
@@ -494,7 +501,8 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb'], 'unread': p['unread'], 'owesMb': p['owesMb']})
+                     'agentStage': p['agentStage'], 'demandMb': p['demandMb'],
+                     'unread': p['unread'], 'owesMb': p['owesMb']})
     owed, debts = owed_of(rule, live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure, _ = _pressure_of(rule, r, margin, previous, now_ms)
