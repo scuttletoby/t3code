@@ -12,22 +12,22 @@ The core, its rules (six that delete, `compress-cold`, `dedupe` and `pack-backup
 to replace still delete on a host, the timer runs in compare mode: it plans, reports and compares what it would
 delete with what they would, and deletes nothing.
 
-| Part         | File                                    | What it does                                                          |
-| ------------ | --------------------------------------- | --------------------------------------------------------------------- |
-| config       | `lib/cleaner/config.py`                 | reads the `cleaner` section of the machine file                       |
-| facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker         |
-| guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice                      |
-| rules        | `lib/cleaner/rules.py`                  | `worktrees`, `clones`, `docker`, `tmp`, `agent-scratch`: what and why |
-| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in              |
-| compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy           |
-| dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link            |
-| pack         | `lib/cleaner/pack.py`                   | `pack-backups`: old backup folders packed, read back, then removed    |
-| checkpoints  | `lib/cleaner/checkpoints.py`            | `checkpoints`: prune old T3 checkpoint refs while keeping live ones   |
-| `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                                |
-| `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                           |
-| `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces                |
-| `daily`      | `lib/cleaner/daily.py`                  | what the timer runs: compare mode or run mode                         |
-| installer    | `sbin/fork-cleaner-install`, `systemd/` | the version folder, the links, the timer                              |
+| Part         | File                                    | What it does                                                                          |
+| ------------ | --------------------------------------- | ------------------------------------------------------------------------------------- |
+| config       | `lib/cleaner/config.py`                 | reads the `cleaner` section of the machine file                                       |
+| facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker                         |
+| guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice                                      |
+| rules        | `lib/cleaner/rules.py`                  | `worktrees`, `clones`, `work-folders`, `docker`, `tmp`, `agent-scratch`: what and why |
+| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in                              |
+| compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy                           |
+| dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link                            |
+| pack         | `lib/cleaner/pack.py`                   | `pack-backups`: old backup folders packed, read back, then removed                    |
+| checkpoints  | `lib/cleaner/checkpoints.py`            | `checkpoints`: prune old T3 checkpoint refs while keeping live ones                   |
+| `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                                                |
+| `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                                           |
+| `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces                                |
+| `daily`      | `lib/cleaner/daily.py`                  | what the timer runs: compare mode or run mode                                         |
+| installer    | `sbin/fork-cleaner-install`, `systemd/` | the version folder, the links, the timer                                              |
 
 ## Commands
 
