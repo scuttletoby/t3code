@@ -66,7 +66,8 @@ config cannot be read (no test list: the job goes red).
 Checks that the config's tests are exactly the files the full run runs (this script's matching, each tracked file
 once, also with an unmerged index): exit 0 when they are, 1 naming each file when not.
 """
-import argparse, ast, json, os, posixpath, re, shlex, subprocess, sys
+import argparse, ast, bisect, json, os, posixpath, re, shlex, subprocess, sys
+from functools import cached_property
 
 sys.dont_write_bytecode = True   # leave no __pycache__ in the action folder
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1705,11 +1706,12 @@ def load_config(root, path, tracked=None):
     if include:
         if tracked is None:
             tracked = tracked_files(root)
+        elif not isinstance(tracked, TrackedFiles):
+            tracked = TrackedFiles(tracked)
         frag_paths = []
         for g in include:
-            rx = docs_scope.glob_re(g)
-            for f in sorted(tracked):
-                if rx.match(f) and f not in frag_paths:
+            for f in tracked.named_by(g):
+                if f not in frag_paths:
                     if f == path:
                         raise SystemExit(f'test-select: {path}: "include" glob {g!r} matches the config itself')
                     frag_paths.append(f)
@@ -1743,9 +1745,7 @@ def load_config(root, path, tracked=None):
         if frag_paths:
             owner = {}
             for src, g in test_sources:
-                hits = ([g] if g in tracked else []) if not re.search(r'[*?\[]', g) else [
-                    f for f in sorted(tracked) if docs_scope.glob_re(g).match(f)]
-                for h in hits:
+                for h in tracked.named_by(g):
                     if h in owner and owner[h] != src:
                         raise SystemExit(f'test-select: {src}: test file {h} is already listed by {owner[h]}')
                     owner.setdefault(h, src)
@@ -1753,18 +1753,47 @@ def load_config(root, path, tracked=None):
             {'mode': mode, 'no_test_reads': pairs['no_test_reads'], 'include': include})
 
 
+class TrackedFiles(frozenset):
+    """One checkout snapshot. Exact paths use set lookup; only the first wildcard sorts it once."""
+
+    @cached_property
+    def ordered(self):
+        return sorted(self)
+
+    def named_by(self, glob):
+        """Yield matches in path order. Only `*` and `?` start wildcards in docs_scope.glob_re."""
+        if '*' not in glob and '?' not in glob:
+            if glob in self:
+                yield glob
+            return
+        prefix = re.split(r'[*?]', glob, 1)[0]
+        match = docs_scope.glob_re(glob).match
+        names = self.ordered
+        for i in range(bisect.bisect_left(names, prefix), len(names)):
+            name = names[i]
+            if not name.startswith(prefix):
+                break
+            if match(name):
+                yield name
+
+
 def named_by(glob, tracked):
-    """An iterator of the files of the set `tracked` that a glob names, in no order. One without a wildcard is a path:
-    a look in the set, not a match against every file (most of the config's reads are paths)."""
+    """Yield the files of `tracked` that a glob names, in path order. One without a wildcard is a path: a look in the
+    set, not a match against every file (most of the config's reads are paths). A TrackedFiles reuses one sorted
+    inventory for wildcards."""
+    if isinstance(tracked, TrackedFiles):
+        return tracked.named_by(glob)
     if '*' not in glob and '?' not in glob:   # the only wildcards of docs_scope.glob_re
         return iter([glob] if glob in tracked else [])
-    return filter(docs_scope.glob_re(glob).match, tracked)
+    return iter(sorted(filter(docs_scope.glob_re(glob).match, tracked)))
 
 
 def declared_gaps(every, declared, no_test_reads, tracked):
     """Declared mode: what the config misses, one line each (empty: none). Every test needs an inputs entry (a new test
     file without one is a gap, not a test that never runs), and every read or no_test_reads glob must name a file of
     the repository (a renamed file must be renamed there too, or its readers would stop being picked)."""
+    if not isinstance(tracked, TrackedFiles):
+        tracked = TrackedFiles(tracked)
     lines = [f'{t}: no "inputs" entry says what it reads (declared mode: every test needs one)'
              for t in every if t not in declared]
     seen = set()
@@ -1772,10 +1801,10 @@ def declared_gaps(every, declared, no_test_reads, tracked):
         for g in declared.get(t, ((), ''))[0]:
             if g not in seen:
                 seen.add(g)
-                if not any(named_by(g, tracked)):
+                if not any(tracked.named_by(g)):
                     lines.append(f'the read {g!r} (inputs) names no file of the repository')
     for g, _ in no_test_reads:
-        if not any(named_by(g, tracked)):
+        if not any(tracked.named_by(g)):
             lines.append(f'the no_test_reads {g!r} names no file of the repository')
     return lines
 
@@ -1786,8 +1815,7 @@ def follow_of(follow_calls, tracked, path=DEFAULT_CONFIG):
     renamed there too)."""
     out = {}
     for g, why in follow_calls:
-        rx = docs_scope.glob_re(g)
-        hits = sorted(f for f in tracked if f.endswith('.py') and rx.match(f))
+        hits = [f for f in named_by(g, tracked) if f.endswith('.py')]
         if not hits:
             raise SystemExit(f'test-select: {path}: follow_calls {g!r} names no Python file of the repository')
         for f in hits:
@@ -1799,7 +1827,7 @@ def tracked_files(root):
     """The repository's files, each once: `git ls-files` lists an unmerged file once per stage (three times during a
     conflict). A file in the index but gone from disk is still one (a test input that cannot be read then runs every
     test)."""
-    return set(git('ls-files', '-z', cwd=root).split('\0')) - {''}
+    return TrackedFiles(filter(None, git('ls-files', '-z', cwd=root).split('\0')))
 
 
 def changed_list(path, tracked):
@@ -1828,7 +1856,7 @@ def check_config(root, config_path, runs):
     if extra['mode'] == 'declared':
         lines += declared_gaps(every, declared, extra['no_test_reads'], tracked)
     for g in runs:
-        hits = sorted(named_by(g, tracked))
+        hits = list(tracked.named_by(g))
         if not hits:
             lines.append(f'the full run\'s {g!r} matches no file of the repository')
         full += [h for h in hits if h not in full]
@@ -1884,8 +1912,7 @@ def universe(tests, tracked):
                 raise SystemExit(f'test-select: test file {g} (named in the config) is not in the repository')
             hits = [g]
         else:
-            rx = docs_scope.glob_re(g)
-            hits = sorted(f for f in tracked if rx.match(f))
+            hits = list(named_by(g, tracked))
             if not hits:
                 raise SystemExit(f'test-select: the config\'s tests glob {g!r} matches no file of the repository')
         for h in hits:
