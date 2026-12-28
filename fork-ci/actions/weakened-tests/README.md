@@ -47,9 +47,9 @@ still has the report.
 
 ## What it lists
 
-Files with zero deleted lines get no rows, even if an insertion adds a skip decorator. The action checks whether
-every original line still occurs in order, including duplicates. New tests can still be destinations for moves.
-If a test moves to a file with only additions and loses an assertion, the row names the source file.
+If every original line still occurs in order, including duplicates, the file gets no assertion-loss rows.
+Inserted skips and focus markers still count, both on existing tests and at file level. If a test moves to a
+file with only additions and loses an assertion, the assertion row names the source file.
 
 For each test that exists on the base side of a test file the pull request changes (a new test is never listed):
 
