@@ -886,7 +886,10 @@ class W2W3(BackBase):
 
     def test_w2_runs_the_base_nightly_on_the_data_as_it_is(self):
         self.m.stage_release(bx.BASE)
+        link = self.m.path('home/runtime/web-live')
+        os.symlink('versions/0.1.99/client', link)  # web files live beside the build gone back from (#3042)
         self.back('w2')
+        self.assertFalse(os.path.lexists(link))
         self.assertEqual(self.db(), self.migrated)  # loses nothing
         self.assertEqual(self.kept(), set())
         self.assertEqual(self.live_version(), bx.BASE)

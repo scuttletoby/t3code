@@ -27,7 +27,7 @@ import contextlib, datetime, errno, fcntl, hashlib, http.client, json, math, os,
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune, rehearse as rehearse_mod, space, stage as stage_mod
-from golive import barrier, launchers, pause, strays
+from golive import barrier, launchers, pause, strays, webfiles
 from golive.config import EXACT_VERSION
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
@@ -371,9 +371,12 @@ def _install_target(run, cfg, archive, sha):
         raise RuntimeError(f'{archive} changed since the rehearsal (sha256 {got}, rehearsed {sha}): not installed')
     facts = {'runtime': target, 'installed': True}
     if os.path.lexists(target):
-        aside = os.path.join(versions, f'.golive-aside-{v}-{keptruntime._stamp()}')
-        os.rename(target, aside)
-        facts['setAside'] = aside
+        if webfiles.ours(target):  # this release's web files, live before the whole of it: no runtime to keep
+            webfiles.aside(run, cfg.home, v)
+        else:
+            aside = os.path.join(versions, f'.golive-aside-{v}-{keptruntime._stamp()}')
+            os.rename(target, aside)
+            facts['setAside'] = aside
     os.rename(staging, target)
     keptruntime._fsync_dir(versions)
     facts['runtimeSha256'] = _runtime_sum(target)
@@ -881,6 +884,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     if stops.got:  # a stop was asked: the switch finished, and nothing more is done
         say('old copies: not pruned, as a stop was asked')
         return {'verified': cfg.target_version, 'copy': dest, 'pruned': []}
+    webfiles.after_move(run, cfg, adapter, say)
     pruned = prune.after_switch(run, cfg, dest, say, stopped=lambda: bool(stops.got))  # the last steps (#1628)
     return {'verified': cfg.target_version, 'copy': dest, 'pruned': pruned}
 
@@ -1035,7 +1039,7 @@ def _said_to(out):
 
 UPDATE_ORIGINS = ('manual', 'automatic')
 _PID_RE = re.compile(r'\(pid (\d+)\)$')
-_UPDATE_COMMANDS = frozenset({'switch', 'copy', 'rehearse', 'prune'})
+_UPDATE_COMMANDS = frozenset({'switch', 'copy', 'rehearse', 'prune', 'web-live'})
 TAKEOVER_WAIT = 15.0  # seconds manual update-request waits for a superseded quiet-wait run to release its locks
 TAKEOVER_LOOK = 1.0  # seconds between looks for a manual takeover while waiting for busy calls to end
 TAKEOVER_POLL = 0.05  # seconds between lock polls while waiting for a superseded quiet-wait run
@@ -1428,13 +1432,16 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
 
 
 def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, automatic=False):
-    """Full safe rollout for `cfg.target_version`: prune old copies -> stage (if not staged) -> check -> upfront
+    """Full safe rollout for `cfg.target_version`: prune old copies -> stage (if not staged) -> done without a restart
+    when only web files changed and the running T3 serves them (webfiles.go_live), else -> check -> upfront
     space check -> copy + rehearse (only when built-in migrations differ or migrations are pending) -> switch (with
     verify and automatic W1 rollback). Removes its own rehearsal copy and scratch folder if the rollout fails or
     stops before the switch verifies. Holds `<stateDir>/rollout.lock` across all phases."""
     with rollout_lock(cfg.state_dir, owner_label=f'rollout {cfg.target_version}'):
         prune.run_prune(cfg, say=say)
         binary, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
+        if web := webfiles.go_live(cfg, adapter, say):
+            return {'webFiles': web}
         code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=ssh_clients_ok)
         if code == 0 and result.get('nothing') == 'already-on-target':
             return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
@@ -1580,12 +1587,21 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
             gone_back = None
         if gone_back is not None:
             return refuse(gone_back)
+    try:
+        server = live.live_server(cfg.home, adapter.service()['mainPid'])
+    except (osadapter.AdapterError, live.NotLive):  # the checks below say why
+        server = None
+    web = webfiles.already_live(cfg.home, server, asked) if server is not None else None
+    if web is not None:
+        return refuse(f'the web files of t3 {web} are live here already: web files only, no restart')
     # Fast path: if already staged and either rehearsed or migrations are identical, launch switch directly.
     try:
         binary, sha = live.staged_build(target_cfg.stage_dir, asked)
     except live.NotLive:
         binary, sha = None, None
-    if sha is not None:
+    if sha is not None and webfiles.fits(target_cfg, adapter, asked) is not None:
+        print(f'golive: t3 {asked}: web files only, no restart', file=out)  # the rollout below does it
+    elif sha is not None:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
             return refuse(f't3 {asked} already runs here')
@@ -1643,13 +1659,14 @@ def _went_back(runs, version):
     return None
 
 
-RUNTIME_STAMP = 'runtime.sha256'  # written into every release by .github/scripts/fork-contracts-stamp.cjs
+RUNTIME_STAMP = webfiles.RUNTIME_STAMP  # written into every release by .github/scripts/fork-contracts-stamp.cjs
 
 
 def _runs_the_same(cfg, running, version):
-    """Whether release `version` runs the same code as the running build: the stamp file in the running build's own
-    folder is the file the release's SHA256SUMS lists. False for no stamp, an unreadable one or any doubt."""
-    path = os.path.join(os.path.dirname(running['binary']), 'client', RUNTIME_STAMP)
+    """Whether release `version` runs the same code as what is live: the stamp file in the web folder in use (the
+    running build's own, or that of a web-only release, which has the running build's server) is the file the
+    release's SHA256SUMS lists. False for no stamp, an unreadable one or any doubt."""
+    path = os.path.join(webfiles.client(cfg.home, running), RUNTIME_STAMP)
     try:
         with open(path, 'rb') as f:
             stamp = f.read(1024)
@@ -1665,10 +1682,10 @@ def _runs_the_same(cfg, running, version):
 
 def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
     """`t3-golive follow --target <tag>`: what a wake on "release published" runs (the caretaker's onRelease) until it
-    exits 0. 0: this build or a newer one is live, or it runs the same code as the live one (_runs_the_same: skipped,
-    no restart). 75: a golive run is going, or this call started the rollout (as an
-    automatic update: it waits for the quiet point); ask again later. 1: refused (the first line says why), e.g. a run
-    needs settling, or a switch to this build went back here before (the next release is followed; by hand:
+    exits 0. 0: this build or a newer one is live (its web files only, when nothing else changed), or it runs the same
+    code as the live one (_runs_the_same: skipped, no restart). 75: a golive run is going, or this call started the
+    rollout (as an automatic update: it waits for the quiet point); ask again later. 1: refused (the first line says
+    why), e.g. a run needs settling, or a switch to this build went back here before (the next release is followed; by hand:
     `t3-golive rollout --target <version>`)."""
     def say(code, line):
         print(f'golive: {line}', file=out)
@@ -1698,6 +1715,10 @@ def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
         running = None
     if running is not None and live.compare_versions(running['version'], version) >= 0:
         return say(0, f't3 {running["version"]} runs here: {version} or newer is live')
+    web = webfiles.already_live(cfg.home, running, version) if running is not None else None
+    if web is not None:
+        return say(0, f'the web files of t3 {web} are live beside the server t3 {running["version"]}: web files only, '
+                      'no restart')
     gone_back = _went_back(runs, version)
     if gone_back is not None:
         return say(1, gone_back)

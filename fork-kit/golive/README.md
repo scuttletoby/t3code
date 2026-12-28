@@ -557,6 +557,29 @@ The stamp is always the running build's, never that of a skipped release, so aft
 and changes add up over skipped releases. Packages the archive installs without the lockfile are not in it: a newer
 one of those comes with the next release that restarts.
 
+#### Web files only, no restart (`lib/golive/webfiles.py`)
+
+A release in which only the web app changed goes live beside the running server: no pause, no restart, no copy.
+Each release also carries `client/server.sha256`, the hash above without the web app's own folders (`apps/web`, and the
+files of `packages/client-runtime` the server bundle does not take in, as its source maps say). The rollout stages the
+release as always. When its `server.sha256` and `contracts.sha256` are those of the build that **runs** (never those of
+the version linked now), it copies the staged `client/`, checked file by file, to `runtime/versions/<version>/`, points
+the link `runtime/web-live` at it in one step, and asks the running server for its page and `runtime.sha256`. Both must
+be the new build's. If not, it removes the link, says why, and goes on with the normal switch. A stamp that is
+missing or says `none`, on either side: the normal switch.
+
+The button takes the same way, and so does `t3-golive rollout`; `t3-golive switch` always moves the whole build.
+`check` and `status` name the live web version beside the server version. That folder holds web files only and no
+`.install-complete`, so the server's own prune passes it by and the link still holds after a T3 restart. Staged-release
+cleanup keeps the linked version. The folder linked before stays for pages still open; older ones go. A switch or a way
+back removes a link that does not fit the server that runs then. To take web files back by hand, remove the link
+`runtime/web-live` in the T3 home: the next page load gets the server's own (the next release that asks sets it again).
+
+_It runs again:_ that version is live already, nothing to do. _Killed at any step:_ the link changes in one step and
+the server ignores one that does not fit, so nothing needs settling, and the next run does it again. _An old link, one
+to a version that is gone, or one set by hand:_ `check` and `status` say it is not in use, and the next web-only release
+replaces it.
+
 The state question. _A release lands while a golive run is going:_ the wake gets 75 and asks again; the newest tag
 then is what it asks for, so a burst of releases is one move, to the newest. _golive stops half-way:_ in its copy or
 switch, that run's guard puts T3 back as the journal says and the run needs settling, so `follow` refuses until the
@@ -619,9 +642,9 @@ to protect an upcoming target too. Without `--keep` it uses the machine setting.
 To opt in, install the updated kit first, then set `"keepStaged": 2` in the machine file's `golive` section.
 Any whole number at least zero is valid. Zero keeps only the protected releases. Remove the key to turn it off.
 
-Only a verified switch that took a copy runs this cleanup, after the post hooks and backup cleanup. It protects
-the live version, the machine pin, the requested target, the version switched from and each remaining backup's
-version (W1). It also keeps their upstream base nightlies (W2) and every stable release (W3). Of the remaining
+Only a verified switch that took a copy runs this cleanup, after the post hooks and backup cleanup, and a web-only
+release once it is live. It protects the live version, the version whose web files are live, the machine pin, the
+requested target, the version switched from and each remaining backup's version (W1). It also keeps their upstream base nightlies (W2) and every stable release (W3). Of the remaining
 pairs it keeps the newest `keepStaged` by version order. Each pair is a version folder containing `t3` and
 the matching archive for this platform. An empty or missing stage needs no work. Unknown names, old unpaired
 files, checksum lists, links and mount points stay in place. This setting never removes kept runtimes.
