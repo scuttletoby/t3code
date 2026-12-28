@@ -749,6 +749,37 @@ class Refusals(SwitchBase):
         # With reflink and no migrations, copy shares blocks so only overhead + runtimes + floor counts.
         switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
 
+    def test_migrations_reserve_what_their_rehearsal_wrote_or_the_full_database(self):
+        # Catch-up 6872 with its real sizes: 16 migrations that write 0.12 GB on a 20.3 GB copy, 23.6 GB by now, on a
+        # disk of which 12% stay free. The kit asked for the whole database twice and refused it.
+        with open(self.m.path('etc/machine.json')) as f:
+            doc = json.load(f)
+        doc['disk'] = {'minFreePct': 12, 'minFreeGb': 5}
+        self.m.write('etc/machine.json', json.dumps(doc))
+        size, copied, wrote, disk = 23_599_225_248, 20_273_692_672, 120_000_000, 999_128_301_568
+        room, real = [disk * 12 // 100 + 3 * 1024 ** 3], os.statvfs
+
+        def statvfs(path):
+            return os.statvfs_result((1, 1, disk, room[0], room[0]) + tuple(real(path))[5:])
+        with mock.patch.object(os, 'statvfs', statvfs), \
+                mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
+                mock.patch.object(live, 'database_bytes', return_value=size), \
+                mock.patch.object(coldcopy, '_plan_total', return_value=size):
+            # Before the rehearsal: the starting reserve, once, for the rehearsal and the switch after it.
+            switch._rollout_space_check(config.load(), fx.LIVE, True, has_migrations=True)
+            self.rehearsed()  # an older kit's record: no figure
+            self.refused('full database size', 'no measured figure')
+            self.rehearsed(bytesWritten=wrote, databaseBytes=size // 2)
+            self.refused('full database size', 'grew')
+            self.rehearsed(bytesWritten=2 * copied, databaseBytes=copied)  # it rewrites the database
+            self.refused('measured: the rehearsal wrote 38669 MB')
+            self.rehearsed(bytesWritten=wrote, databaseBytes=copied)
+            room[0] = disk * 12 // 100 + 512 * coldcopy.MB  # the machine's own reserve still counts on top
+            self.refused('machine disk reserve 12%', 'measured: the rehearsal wrote 114 MB')
+            room[0] = disk * 12 // 100 + 3 * 1024 ** 3
+            self.switch(owner_says_go=True)
+        self.assertEqual(self.last_run()['end']['result'], 'ok')
+
     def test_no_whole_old_runtime_to_keep_refuses_before_any_step(self):
         self.rehearsed()
         with mock.patch.object(keptruntime, 'plan_keep', side_effect=ValueError('nothing to keep')):

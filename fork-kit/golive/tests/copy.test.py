@@ -1202,6 +1202,7 @@ class Restore(CopyBase):
         coldcopy.verify_copy(self.dest)
         self.assertEqual(journal.read(self.m.state)[0][-1]['end']['result'], 'ok')
 
+    @mock.patch.object(coldcopy, 'supports_reflink', lambda *_: False)
     def test_a_stopped_restore_s_temp_files_are_removed_and_count_as_free(self):
         # r1 correctness nit 5: they stayed forever and were not counted in the free-space check.
         leftover = ('.statev2.sqlite.golive-restore-20260101T000000Z',
@@ -1226,6 +1227,18 @@ class Restore(CopyBase):
         with mock.patch.object(coldcopy, '_free_bytes', return_value=need - 1), self.assertRaises(OSError) as e:
             coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE)
         self.assertIn('kept copy of each file it replaces', str(e.exception))
+
+    def test_a_restore_with_reflinks_needs_their_overhead_not_two_databases(self):
+        # The way back after a failed switch: the switch no longer keeps room for whole databases.
+        files, want = coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE)
+        put = sum(files[n]['bytes'] for n in want)
+        with mock.patch.object(coldcopy, '_free_bytes', return_value=10 * coldcopy.MB + put), \
+                mock.patch.object(coldcopy, 'supports_reflink', return_value=True):
+            coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE,
+                                  floor_bytes=10 * coldcopy.MB)
+            with self.assertRaises(OSError):
+                coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE,
+                                      floor_bytes=11 * coldcopy.MB)
 
     def test_a_restore_reads_its_temp_files_back_from_disk(self):
         # r2 nit: the temps were hashed only as written, not read back from disk like the kept files.
@@ -2561,6 +2574,7 @@ class RealSqlite(CopyBase):
         self.assertIn('staleRecord', result)
         self.assertEqual(self.open_rows(self.userdata), ('ok', 80))
 
+    @mock.patch.object(coldcopy, 'supports_reflink', lambda *_: False)
     def test_a_rerun_after_a_stop_fits_on_the_disk_the_first_run_fit(self):
         # r3 data 1: the rerun counted a kept copy of every home file again, though the record holds the old home.
         dest = self.copy(owner_says_go=True)['copy']

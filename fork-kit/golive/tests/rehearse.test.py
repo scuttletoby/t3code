@@ -7,7 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import check, coldcopy, config, journal, live, rehearse  # noqa: E402
+from golive import check, coldcopy, config, journal, live, rehearse, space  # noqa: E402
 
 OLD_HEAD, NEW_HEAD = 81, 83
 CODEX_LINKS = ['sessions', 'archived_sessions', 'sqlite', 'skills', 'cache']  # some of KNOWN_SHARED_DIRECTORIES
@@ -62,6 +62,10 @@ elif a[:3] == ['auth', 'session', 'list']:
     c.execute('CREATE TABLE IF NOT EXISTS grown (x)')
     c.execute('INSERT INTO grown VALUES (zeroblob(65536))')
     c.commit()
+    if M.get('rewrites'):
+        c.execute('INSERT INTO grown VALUES (zeroblob(8388608))')
+        c.commit()
+        time.sleep(5)
     c.close()
     print(json.dumps([]))
 elif a[0] == '__fork-report':
@@ -484,6 +488,10 @@ class Rehearse(Base):
         self.assertEqual(result['copySha256'], sha(os.path.join(self.copy_dir, coldcopy.MANIFEST)))
         self.assertEqual(result['copy'], self.copy_dir)
         self.assertGreater(result['bytesGrown'], 0)
+        # What the switch reserves by: all that was written, never less than the growth.
+        self.assertGreaterEqual(result['bytesWritten'], result['bytesGrown'])
+        self.assertEqual(result['databaseBytes'],
+                         os.path.getsize(os.path.join(self.copy_dir, 'userdata', 'statev2.sqlite')))
         for key in ('migrateSeconds', 'readySeconds', 'totalSeconds'):
             self.assertIsInstance(result[key], float)
         # Every t3 ran on the rehearsal home only, with an empty HOME, a bare PATH and nothing else from this env.
@@ -795,8 +803,8 @@ class Rehearse(Base):
             with self.subTest(change.__name__):
                 calls = []
 
-                def after_r2(p):
-                    got = real(p)
+                def after_r2(p, *run):
+                    got = real(p, *run)
                     calls.append(got)
                     if len(calls) == 3:  # R1's report, the one after the features-off write, then R2's
                         self.assertEqual(got['database']['pendingMigrations'], [], 'the stub migrated')
@@ -1491,6 +1499,25 @@ class Links(Base):
         with mock.patch.object(coldcopy, 'supports_reflink', return_value=False), \
                 mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # below clone + 2*db + floor
             self.refused('needs', copy_dir=dest)
+
+    def test_a_migration_that_would_eat_the_disk_reserve_is_stopped_and_gives_its_space_back(self):
+        self.mode(fx.TARGET, rewrites=True)
+        size, clone = live.database_bytes(self.copy_dir), os.path.join(self.root(), 'home')
+        floor = coldcopy.floor_bytes(config.load(), self.m.backups)[0]
+        room = floor + size + coldcopy.reflink_overhead(size) + coldcopy.MB  # enough to start with
+
+        def free(_path):
+            return room - max(0, (live.database_bytes(clone) or 0) - size)
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
+                mock.patch.object(coldcopy, '_free_bytes', free):
+            with self.assertRaises(space.Low) as e:
+                self.rehearse()
+            self.assertIn('would be left free', str(e.exception))
+            self.assertFalse(os.path.lexists(self.root()), 'the stopped clone gives its space back')
+            self.assertEqual(self.runs()[-1]['end']['result'], 'failed')
+            self.assertNotIn('serve', [s for s, _ in self.steps()])
+            self.mode(fx.TARGET, rewrites=False)
+            self.assertEqual(self.rehearse()['migrations'], [82, 83], 'and it can run again')
 
     def test_a_copy_whose_settings_or_database_is_a_link_out_is_refused_before_any_step(self):
         # a left-out WAL or journal would quietly rehearse an older database; a copy folder that ignores case reads
