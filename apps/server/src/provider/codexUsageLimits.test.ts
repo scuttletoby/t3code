@@ -1,5 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -127,6 +128,21 @@ describe("codexRateLimitsToUpdate", () => {
     });
     expect(codexRateLimitsToUpdate({ planType: "plus" })).toBeUndefined();
   });
+
+  it("restores both windows after a probe when only session usage changes", () => {
+    const weekly = { usedPercent: 1, resetsAt: 1_784_500_000 };
+    const first = { primary: { usedPercent: 4 }, secondary: weekly };
+    const oldWeekly = { usedPercent: 79, resetsAt: 1_784_000_000 };
+    const older = { primary: { usedPercent: 90 }, secondary: oldWeekly };
+    const probeTime = "2026-07-18T09:59:00.000Z";
+    const probe = codexRateLimitsToLimits({ checkedAt: probeTime, snapshot: older });
+    expect(codexRateLimitsToUpdate(first, first)).toBeUndefined();
+
+    const next = { ...first, primary: { usedPercent: 5 } };
+    const update = codexRateLimitsToUpdate(next, first);
+    const merged = applyUsageLimitsUpdate({ previous: probe, update: update!, checkedAt });
+    expect(merged).toEqual(codexRateLimitsToLimits({ snapshot: next, checkedAt }));
+  }); // The weekly reset must match the session's answer too.
 
   it("ignores Spark notifications so they cannot overwrite the main allowance", () => {
     expect(
