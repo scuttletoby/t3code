@@ -203,6 +203,12 @@ def measure(cfg, sizer, name, source, docker):
                     continue
                 if kind is not None:
                     sized.add(sizer.size(path))
+    elif source == 'rule:work-folders':
+        for work in cfg.work_roots:
+            for entry in _names(work.root, sized):
+                path = os.path.join(work.root, entry)
+                if not os.path.islink(path) and os.path.isdir(path) and not guard.foreign(path):
+                    sized.add(sizer.size(path))
     elif source == 'rule:clones':
         for croot in cfg.clone_roots:       # without roots the rule looks at nothing
             for entry in _names(croot.root, sized):

@@ -876,7 +876,7 @@ class Command(Case):
               'tmp': bool(cfg.tmp_patterns), 'agent-scratch': cfg.scratch_enabled,
               'compress-cold': bool(cfg.cold_folders), 'dedupe': bool(cfg.dedupe_folders),
               'idle': bool(cfg.idle_folders), 'clones': bool(cfg.clone_roots), 'pack-backups': bool(cfg.backup_folder),
-              'checkpoints': bool(cfg.checkpoint_repos)}
+              'checkpoints': bool(cfg.checkpoint_repos), 'work-folders': bool(cfg.work_roots)}
         self.assertEqual(set(on), set(self.c.rules.RULES), 'a new rule: add it to the example machine file and here')
         self.assertEqual([rule for rule, yes in on.items() if not yes], [])
 
