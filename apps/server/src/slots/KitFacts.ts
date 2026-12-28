@@ -370,7 +370,7 @@ const growthPoints = (value: unknown): ReadonlyArray<AgentGrowthPoint> | null =>
   return points;
 };
 
-const factsOf = (stdout: string): KindFacts => {
+const factsOf = (stdout: string, kind: string): KindFacts => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -383,13 +383,20 @@ const factsOf = (stdout: string): KindFacts => {
       : {};
   const said = objectAt(answer, "agentGrowth");
   const growth = said?.mode === "real" ? growthPoints(said.byAgents) : null;
-  const memory = answer.memory;
-  const mb =
-    typeof memory === "object" && memory !== null && !Array.isArray(memory)
-      ? (memory as Record<string, unknown>).costMb
-      : undefined;
+  const memory = objectAt(answer, "memory");
+  const mb = memory?.costMb;
+  const costLearned = memory?.costLearned;
+  const startMb = Object.hasOwn(CAPACITY_RULE.kinds, kind)
+    ? CAPACITY_RULE.kinds[kind]?.startMb
+    : undefined;
+  // A cold start price from the kit must not replace a cost T3 has learned: trust `costLearned`
+  // when the kit reports it, and for older kits without it only accept a cost that moved off startMb.
+  const learned =
+    typeof costLearned === "boolean"
+      ? costLearned
+      : typeof mb === "number" && startMb !== undefined && mb !== startMb;
   return {
-    ...(typeof mb === "number" && Number.isInteger(mb) && mb > 0 ? { cost: mb } : {}),
+    ...(typeof mb === "number" && Number.isInteger(mb) && mb > 0 && learned ? { cost: mb } : {}),
     ...(typeof answer.tier === "string" && /^[a-z]{1,16}$/u.test(answer.tier)
       ? { tier: answer.tier }
       : {}),
@@ -401,8 +408,8 @@ const factsOf = (stdout: string): KindFacts => {
 /**
  * Fork: the kit's learned cost per start of each kind, from `heavy facts --kind K` (the
  * slot filler reads this machine's the same way), and the tier those answers name, so a filler on
- * another machine can place by them. A kind whose answer is missing, slow, cut or not a whole cost
- * is left out; never fails.
+ * another machine can place by them. A kind whose answer is missing, slow, cut, unlearned or not a
+ * whole cost is left out; never fails.
  */
 export const readKit = Effect.fn("KitFacts.readKit")(function* (
   heavyPath: string,
@@ -427,7 +434,9 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
       })
       .pipe(
         Effect.map((out): KindFacts =>
-          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8 ? {} : factsOf(out.stdout),
+          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8
+            ? {}
+            : factsOf(out.stdout, kind),
         ),
         Effect.orElseSucceed((): KindFacts => ({})),
         Effect.map((facts) => [kind, facts] as const),

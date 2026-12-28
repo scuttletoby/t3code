@@ -118,6 +118,44 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         }),
     );
 
+    it.live(
+      "a cold start price from the kit is omitted so it never replaces a cost T3 has learned",
+      () =>
+        Effect.gen(function* () {
+          const dir = scratch();
+          // New kit with costLearned: false is omitted; costLearned: true is kept even at startMb.
+          const newKit = kitIn(
+            dir,
+            [
+              `case "$3" in`,
+              `  agent-writer) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":768,"costLearned":false}}' "$now" ;;`,
+              `  agent-light) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":384,"costLearned":true}}' "$now" ;;`,
+              `esac`,
+            ].join("\n"),
+          );
+          const fromNew = yield* KitFacts.readKit(newKit, UID, [
+            "agent-writer",
+            "agent-light",
+          ]).pipe(Effect.provide(realRunner));
+          assert.deepStrictEqual(fromNew, { costs: { "agent-light": 384 }, tier: "full" });
+          // Old kit without costLearned: startMb (cold start) is omitted, a different learned cost is kept.
+          const oldKit = kitIn(
+            dir,
+            [
+              `case "$3" in`,
+              `  agent-writer) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":768}}' "$now" ;;`,
+              `  agent-light) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":256}}' "$now" ;;`,
+              `esac`,
+            ].join("\n"),
+          );
+          const fromOld = yield* KitFacts.readKit(oldKit, UID, [
+            "agent-writer",
+            "agent-light",
+          ]).pipe(Effect.provide(realRunner));
+          assert.deepStrictEqual(fromOld, { costs: { "agent-light": 256 }, tier: "full" });
+        }),
+    );
+
     it.live("what all agents grow together is read only from a kit that decides by it", () =>
       Effect.gen(function* () {
         const dir = scratch();
