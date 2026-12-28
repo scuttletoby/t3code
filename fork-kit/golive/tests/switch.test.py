@@ -1526,6 +1526,8 @@ class WebOnly(Published, SwitchBase):
         self.assertEqual(self.rollout(fx.TARGET)['verified'], fx.TARGET)
         self.assertTrue(any('they are not live: the server serves another index.html' in line for line in self.said),
                         self.said)
+        web = [run for run in journal.read(self.m.state)[0] if run['command'] == 'web-live'][-1]
+        self.assertIn('web-unlink', self.names(run=web))  # at once: the switch that follows can still be refused
         self.assertIn('stop', self.calls())
         self.assertFalse(os.path.lexists(self.m.path('home/runtime/web-live')))
         self.assertEqual(self.web_folders(), [])  # the whole build took the place of its web files
