@@ -2765,31 +2765,148 @@ class AgentCosts(Case):
 
     def test_pending_starts_each_cost_their_own_kinds_price_and_mb_alone_stays_a_floor(self):
         # #2523: T3 passed its pending starts as one --mb, which is the asked piece's floor: max(1664, sum), so three
-        # pending writers cost one. With --pending each costs its own kind's learned price.
+        # pending writers cost one. With --pending each enters the rule as an unmeasured piece (demandMb None) at its
+        # own kind's learned price, so owedMb, group_live, ceiling and floor all see them while costMb stays the ask's.
         for i in range(RUNS_TO_LOWER):
             self.finish(i, 1500)
         writer, light, job = learned_mb([1504] * RUNS_TO_LOWER, WRITER), self.cost(self.LIGHT), \
             self.cost(RULE['unknownKinds']['job'])
-        alone = self.facts('--kind', WRITER, '--fresh')[1]
+        calm = LATER + datetime.timedelta(seconds=65)
+        alone = self.facts('--kind', WRITER, '--fresh', now=calm)[1]
         self.assertEqual((alone['memory']['costMb'], alone['accepts']), (writer, ['pending']))
         self.assertNotIn('pendingMb', alone['memory'])
-        code, d = self.facts('--kind', WRITER, '--pending', f'{WRITER}=3,{self.LIGHT}=1')
+        code, d = self.facts('--kind', WRITER, '--pending', f'{WRITER}=3,{self.LIGHT}=1', now=calm)
         self.assertEqual(code, 0, d)
-        self.assertEqual((d['memory']['costMb'], d['memory']['pendingMb']), (4 * writer + light, 3 * writer + light))
-        self.assertEqual(d['memory']['freeMb'], alone['memory']['freeMb'], 'pending starts are no live pieces')
+        self.assertEqual((d['memory']['costMb'], d['memory']['pendingMb']), (writer, 3 * writer + light))
+        self.assertGreater(d['memory']['owedMb'], alone['memory']['owedMb'], 'pending starts owe memory as pieces')
+        self.assertEqual(d['memory']['freeMb'], alone['memory']['freeMb'] - (d['memory']['owedMb'] - alone['memory']['owedMb']))
         # --mb with it is the asked piece's own floor; a kind the rule does not know is a job of its unknown kind
-        d = self.facts('--kind', WRITER, '--mb', str(writer + 100), '--pending', f'{WRITER}=1,someday=2')[1]
-        self.assertEqual(d['memory']['costMb'], writer + 100 + writer + 2 * job)
+        d = self.facts('--kind', WRITER, '--mb', str(writer + 100), '--pending', f'{WRITER}=1,someday=2', now=calm)[1]
+        self.assertEqual(d['memory']['costMb'], writer + 100)
+        self.assertEqual(d['memory']['pendingMb'], writer + 2 * job)
+        self.assertEqual(d['memory']['owedMb'] - alone['memory']['owedMb'], writer + 2 * job)
         # an old T3's form is read as before: one sum, a floor of the piece's cost (an ask below it costs the learned)
         for mb, cost in ((4 * writer, 4 * writer), (100, writer)):
-            self.assertEqual(self.facts('--kind', WRITER, '--mb', str(mb))[1]['memory']['costMb'], cost)
-        # a sum past the largest machine is held there, never dropped as a unit slip: busy
+            self.assertEqual(self.facts('--kind', WRITER, '--mb', str(mb), now=calm)[1]['memory']['costMb'], cost)
+        # many pending jobs owe far past available memory: busy (never dropped as a unit slip)
         many = ','.join(f'job-k{i}=999' for i in range(hf.PENDING_KINDS))
-        code, d = self.facts('--kind', WRITER, '--pending', many)
-        self.assertEqual((code, d['memory']['costMb']), (hf.EXIT_BUSY, RULE['readingBounds']['maxTotalMb']))
-        # a heavy job of a kind that adds a declared size still costs its own plus the pending ones
-        d = self.facts('--kind', 'job-server', '--mb', '1000', '--pending', f'{WRITER}=1')[1]
-        self.assertEqual(d['memory']['costMb'], self.cost('job-server') + 1000 + writer)
+        code, d = self.facts('--kind', WRITER, '--pending', many, now=calm)
+        self.assertEqual((code, d['memory']['costMb']), (hf.EXIT_BUSY, writer))
+        self.assertLess(d['memory']['freeMb'], 0)
+        # a heavy job of a kind that adds a declared size still keeps its own cost while pending agents owe beside it
+        d = self.facts('--kind', 'job-server', '--mb', '1000', '--pending', f'{WRITER}=1', now=calm)[1]
+        self.assertEqual(d['memory']['costMb'], self.cost('job-server') + 1000)
+        self.assertEqual(d['memory']['pendingMb'], writer)
+        self.assertEqual(d['memory']['owedMb'] - alone['memory']['owedMb'], writer)
+
+    def test_pending_starts_count_as_unread_pieces_for_ceiling_floor_and_agent_growth(self):
+        # #2523 point 5: --pending starts count as unmeasured pieces (demandMb None), so group_live,
+        # ceilings, floors and agentGrowth all see them, not only MB.
+        ceiling = RULE['ceilings']['agent']
+        self.m.write('/proc/meminfo', self.m.meminfo(65536, 50000))
+        for i in range(ceiling - 2):
+            self.m.agent(f'a{i}', 100)
+        # 22 live + 1 pending = 23 < 24 ceiling: fits.
+        code, d = self.facts('--kind', WRITER, '--pending', f'{WRITER}=1', '--fresh')
+        self.assertEqual(code, 0, d)
+        # 22 live + 2 pending = 24 >= 24 ceiling: refused by ceiling (not budget!).
+        code, d = self.facts('--kind', WRITER, '--pending', f'{WRITER}=2')
+        self.assertEqual(code, hf.EXIT_BUSY, d)
+        self.assertIn('ceiling', d['reason'])
+        # Floor: 0 live + 2 pending fills the agent floor (2), so elevated refuses the 3rd.
+        for i in range(ceiling - 2):
+            shutil.rmtree(self.m.root + f'{AGENTS}/t3code-a{i}-0a1b2c3d.scope')
+        self.m.write('/proc/pressure/memory', psi(some=12.0))
+        self.facts('--kind', WRITER, '--fresh', now=NOW)
+        elevated_at = NOW + datetime.timedelta(seconds=30)
+        code, d = self.facts('--kind', WRITER, '--fresh', now=elevated_at)
+        self.assertEqual(code, 0, f'floor admits with 0 live: {d}')
+        code, d = self.facts('--kind', WRITER, '--pending', f'{WRITER}=2', now=elevated_at)
+        self.assertEqual(code, hf.EXIT_BUSY, f'2 pending fill the floor: {d}')
+        self.assertIn('elevated', d['reason'])
+        # Under agentGrowth (mode real), pending starts owe their full cost outside the pool.
+        self.m.write('/proc/pressure/memory', CALM)
+        calm_at = elevated_at + datetime.timedelta(seconds=120)
+        self.facts('--kind', WRITER, '--fresh', now=elevated_at + datetime.timedelta(seconds=10))
+        with mock.patch.object(hf, 'ROOT', self.m.root):
+            readings = hf.read_machine(RULE, {'slice': 'heavy.slice', 'queueDir': os.path.join(self.m.queue, 'heavy.slice'),
+                                              'reserveDir': self.m.reserve, 'learned': lambda _n: {},
+                                              'holds': (), 'reserveDirs': (), 'user': hf.user_name(), 'key': 'k'},
+                                       None, calm_at)
+        _, real_d = hf.answer(RULE, readings, kind=WRITER, pending=((WRITER, 3),),
+                              mode='real', points=[{'agents': 1, 'mb': 0}])
+        self.assertEqual(real_d['memory']['owedMb'], 3 * self.cost(WRITER))
+        self.assertEqual(real_d['memory']['costMb'], self.cost(WRITER))
+
+    def test_read_only_gate_matches_t3_for_agent_light(self):
+        # #2523 point 6: agent-light uses the same read-only gate as T3's readOnlyGate.
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000, swap_total=4096, swap_free=2048))
+        for i in range(RULE['floors']['agent']):
+            self.m.agent(f'a{i}', 200)
+        self.m.write('/proc/pressure/memory', psi(some=12.0))
+        self.facts('--kind', WRITER, '--fresh', now=NOW)
+        t2 = NOW + datetime.timedelta(seconds=30)
+        # Elevated with swap >= 1024 and available >= 1024 and budget fitting: writer refused, light free.
+        code_w, dw = self.facts('--kind', WRITER, '--fresh', now=t2)
+        self.assertEqual(code_w, hf.EXIT_BUSY, dw)
+        self.assertEqual(dw['level'], 'elevated')
+        code_l, dl = self.facts('--kind', self.LIGHT, now=t2)
+        self.assertEqual(code_l, 0, dl)
+        self.assertTrue(dl['free'])
+        # Elevated with swap < 1024: light stays refused for elevated.
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000, swap_total=4096, swap_free=512))
+        code_ns, dns = self.facts('--kind', self.LIGHT, '--fresh', now=t2 + datetime.timedelta(seconds=1))
+        self.assertEqual(code_ns, hf.EXIT_BUSY, dns)
+        self.assertIn('elevated', dns['reason'])
+        # Elevated with enough swap but budget tight: light refused for budget (not elevated).
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 2000, swap_total=4096, swap_free=2048))
+        code_b, db = self.facts('--kind', self.LIGHT, '--fresh', now=t2 + datetime.timedelta(seconds=2))
+        self.assertEqual(code_b, hf.EXIT_BUSY, db)
+        self.assertIn('budget', db['reason'])
+        # Severe: light stays refused for severe even with free swap and budget.
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000, swap_total=4096, swap_free=2048))
+        self.m.write('/proc/pressure/memory', psi(some=15.0, full=15.0))
+        code_s, ds = self.facts('--kind', self.LIGHT, '--fresh', now=t2 + datetime.timedelta(seconds=3))
+        self.assertEqual(code_s, hf.EXIT_BUSY, ds)
+        self.assertIn('severe', ds['reason'])
+
+    def test_cost_learned_flag_distinguishes_cold_start_from_learned_costs(self):
+        # #2523 point 7: output memory.costLearned so T3 does not let cold start prices replace learned costs.
+        cold = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertIs(cold['memory'].get('costLearned'), False)
+        # 1 run is not enough to learn.
+        self.finish(0, 1500)
+        one = self.facts('--kind', WRITER, '--fresh', now=LATER + datetime.timedelta(seconds=1))[1]
+        self.assertIs(one['memory'].get('costLearned'), False)
+        # 2 big runs raise above startMb: learned!
+        self.finish(1, 1500)
+        raised = self.facts('--kind', WRITER, '--fresh', now=LATER + datetime.timedelta(seconds=2))[1]
+        self.assertIs(raised['memory'].get('costLearned'), True)
+        self.assertGreater(raised['memory']['costMb'], self.cost(WRITER))
+        # Light kind: 9 small runs (below RUNS_TO_LOWER) stay at startMb and not learned; 10th learns and lowers.
+        for i in range(RUNS_TO_LOWER - 1):
+            self.finish(10 + i, 150, tag='light')
+        nine = self.facts('--kind', self.LIGHT, '--fresh', now=LATER + datetime.timedelta(seconds=3))[1]
+        self.assertIs(nine['memory'].get('costLearned'), False)
+        self.finish(10 + RUNS_TO_LOWER - 1, 150, tag='light')
+        ten = self.facts('--kind', self.LIGHT, '--fresh', now=LATER + datetime.timedelta(seconds=4))[1]
+        self.assertIs(ten['memory'].get('costLearned'), True)
+        self.assertLess(ten['memory']['costMb'], self.cost(self.LIGHT))
+        # Learned cost that happens to equal startMb (224 MB step * 1.15 -> 384 MB) still reports costLearned: True.
+        for i in range(RUNS_TO_LOWER):
+            self.finish(30 + i, 200, tag='light')
+        at_start = self.facts('--kind', self.LIGHT, '--fresh', now=LATER + datetime.timedelta(seconds=5))[1]
+        self.assertEqual(at_start['memory']['costMb'], self.cost(self.LIGHT))
+        self.assertIs(at_start['memory'].get('costLearned'), True)
+        # Older cache without 'learned' key (kit upgraded mid-cache): handles both startMb and moved cost.
+        with mock.patch.object(hf, 'ROOT', self.m.root):
+            readings = hf.read_machine(RULE, {'slice': 'heavy.slice', 'queueDir': os.path.join(self.m.queue, 'heavy.slice'),
+                                              'reserveDir': self.m.reserve, 'learned': lambda _n: {},
+                                              'holds': (), 'reserveDirs': (), 'user': hf.user_name(), 'key': 'k'},
+                                       None, LATER)
+        readings['learned'] = {WRITER: {'mb': self.cost(WRITER)}, self.LIGHT: {'mb': 256}}
+        self.assertIs(hf.answer(RULE, readings, kind=WRITER)[1]['memory']['costLearned'], False)
+        self.assertIs(hf.answer(RULE, readings, kind=self.LIGHT)[1]['memory']['costLearned'], True)
 
     def test_memory_peak_is_never_learned_only_anon_shmem_and_swap(self):
         # memory.peak counts page cache: an agent that used 300 MB but read 1.5 GB of files is a 320 MB run, and a
