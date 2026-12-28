@@ -124,7 +124,8 @@ found in `PATH`. It writes only the kit's own lock file. It refuses, with every 
 - the target version is newer than the live one;
 - the target release is staged: `SHA256SUMS` lists the archive, the archive matches, and the extracted
   runtime holds exactly the archive's files;
-- free disk is at least 2 x database + floor (database + floor on each disk when backups are on another one);
+- free disk is at least 2 x database + floor (database + floor on each disk when backups are on another one; with
+  reflinks the migration writes + floor, see [Disk space with reflinks](#disk-space-with-reflinks));
 - the staged build's read-only report (`t3 __fork-report --base-dir <home>`, run with an empty HOME and a bare
   PATH) is ok, is of the target version, and says what the fork features are: each one's value (`fork.features`),
   those switched on (`featuresOn`) and where (`featuresWhere`); a report without the list or the values refuses.
@@ -384,7 +385,8 @@ this target **and** the live build and ended less than `rehearsalMaxAgeHours` ag
 ended after the clock's now refuses); the target would run exactly the migrations the rehearsal ran; the home has
 no kit leftovers; the old runtime can be kept (`keptruntime.plan_keep`); every disk keeps `freeFloorMb` free after
 what lands on it (the copy on `backupDir`, the kept runtime on `stateDir`, the installed target in the home,
-summed when they share a disk); and (without `--owner-says-go`) the machine is quiet. `switch.passed_rehearsal`
+summed when they share a disk; with reflinks also the way back and the migration writes, see
+[Disk space with reflinks](#disk-space-with-reflinks)); and (without `--owner-says-go`) the machine is quiet. `switch.passed_rehearsal`
 reads the record `rehearse` writes: a `rehearse` run that ended "ok" whose step `result` is done with
 `{fromVersion, targetVersion, targetSha256, migrations, migrateSeconds, readySeconds}`; the rehearsal's time is
 migrate plus ready, rounded up. Then, each a journalled step (first the `pre-copy` into the new copy folder, as
@@ -841,7 +843,7 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   point at or under it in the system's mount list (`/proc/self/mountinfo`: a bind mount of the same filesystem keeps
   its device id), and no link to another home's ownership lock; no server holds it; the copy is not inside it (nor
   a link into it); the port is free and is neither the live port nor 3773; `backupDir` holds 3 x the copy plus the
-  floor; the copy's `settings.json` and database (with its `-wal` and `-journal`) are not links out of the copy
+  floor (with reflinks: the starting reserve plus the floor, see [Disk space with reflinks](#disk-space-with-reflinks)); the copy's `settings.json` and database (with its `-wal` and `-journal`) are not links out of the copy
   (below). Where the mount list cannot be read or is empty (any OS but Linux, no `/proc`), every run is refused before
   any step: rehearse cannot run on that system at all (it cannot tell a bind mount), and removing an old rehearsal
   folder by hand does not change that. Where reading it failed this time (too many open files, say), the refusal
@@ -950,7 +952,8 @@ Apart from its fork features, what is always off and the moved paths, the clone 
 checks it is unchanged from then on), so the R3 server still reads any trace address and sends traces to the same
 collector.
 
-The result (from and target version, copy, SHA256 of its manifest, migrations, seconds, growth, port) is the
+The result (from and target version, copy, SHA256 of its manifest, migrations, seconds, growth, bytes written,
+database size, port) is the
 journal's last step, `result`, of a run that ended `ok`. A rehearsal is a **scratch run**
 (`journal.run(..., scratch=True)`): its steps change only `<backupDir>/t3-rehearsal/`, so a run that fails or is
 stopped needs no `settle` (`check` notes it); the next run throws the old clone away and makes a new one, never
@@ -999,6 +1002,26 @@ reusing one half-migrated. A run that needs settling still blocks it.
 | A program binds that very port just before the start      | The server exits; R3 fails, the rerun passes once the port is free            |
 | Server never ready, or not saying work is held            | Stopped; the run fails                                                        |
 | Server dies during R4, or any R4 check fails              | The run fails naming every problem; the server is stopped                     |
+
+## Disk space with reflinks
+
+On a disk where copies are reflinks (btrfs, XFS), a copy shares its blocks with the database, so what takes space is
+what the migrations write. `check`, `rehearse`, `rollout` and `switch` count that by one rule (`lib/golive/space.py`),
+always on top of the machine's reserve (`disk`, `freeFloorMb`, `freeFloorPct`, `diskReserveConfigs`):
+
+- **Before a rehearsal** the figure is unknown: 1 GiB (the database's size where that is smaller) is kept.
+- **During the rehearsal** the kit looks every 0.25 s at what its processes wrote (`/proc/<pid>/io`) and at the free
+  disk. It stops them while half of that 1 GiB is still left above the reserve, and removes the clone at once. Where the
+  kernel does not give the count, the database's full size is asked for before the start instead.
+- **The switch** reserves 1.5 x what the passed rehearsal wrote (`bytesWritten`: database, WAL and temporary files,
+  every rewrite counted), scaled up to today's database size, at least the starting reserve. A record without the
+  figure (an older kit's), or a database more than 25% larger than the rehearsed one, reserves the database's full size.
+- **The way back** (W1) needs only the reflinks' overhead, and the switch keeps that free too.
+
+The rehearsal and the switch never hold their space at the same time: a disk needs the larger of the two. If the
+rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal
+names the figure and whether it is measured, the starting reserve or the full size. Disks without reflinks keep the
+older sums.
 
 ## `t3-golive back [--way w1|w2|w3] [--lose-work-since <time>] [--here]`
 
