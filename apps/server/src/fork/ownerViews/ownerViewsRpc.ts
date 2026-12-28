@@ -4,6 +4,7 @@
  * store and lock, so an HTTP press and an RPC press share them. A view not registered is `unavailable`.
  */
 import type {
+  EndUpdatePauseAnswer,
   ForkOwnerActAnswer,
   ForkOwnerActInput,
   ForkOwnerReadAnswer,
@@ -23,12 +24,14 @@ import type {
   RoleQuestionAnswerBody,
   RoleQuestionsRead,
   ThreadId,
+  UpdatePause,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 
 /**
  * What a view's layer gives. A read that fails (`"failed"`), or a mirror read of a thread that is
@@ -52,6 +55,8 @@ export interface OwnerViewParts {
   readonly drain: Effect.Effect<MachineDrainAnswer>;
   readonly undrain: Effect.Effect<MachineUndrainAnswer>;
   readonly newestBuild: Effect.Effect<NewestBuildRead>;
+  readonly updatePause: Stream.Stream<UpdatePause | null>;
+  readonly endUpdatePause: (raisedAt: string) => Effect.Effect<EndUpdatePauseAnswer>;
 }
 
 export class OwnerViews extends Context.Service<
@@ -215,3 +220,18 @@ export const act = (input: ForkOwnerActInput): Effect.Effect<ForkOwnerActAnswer>
           : Effect.map(parts.undrain, (answer) => ({ act: "undrain", answer }));
     }
   });
+
+/** The handler upstream's ws.ts calls for `fork.updatePause`. */
+export const watchUpdatePause: Stream.Stream<UpdatePause | null> = Stream.unwrap(
+  Effect.map(partsNow, (parts) => parts.updatePause ?? Stream.succeed(null)),
+);
+
+/** The handler upstream's ws.ts calls for `fork.endUpdatePause`. */
+export const endUpdatePause = (input: {
+  readonly raisedAt: string;
+}): Effect.Effect<EndUpdatePauseAnswer> =>
+  Effect.flatMap(
+    partsNow,
+    (parts): Effect.Effect<EndUpdatePauseAnswer> =>
+      parts.endUpdatePause?.(input.raisedAt) ?? Effect.succeed({ state: "none" }),
+  );

@@ -227,6 +227,10 @@ terminal included; `--here` runs it in the calling process and is refused inside
    names the run). A W1 that stopped T3 and did not end ok keeps it up, and the `back` that ends ok lifts it. A lift
    that fails ends the run "failed" and names it; the guard tries again, and T3 lifts it itself after two hours. A
    barrier a dead run left up is replaced; one somebody else raised is never touched, and the run refuses.
+   **"Not now".** A person can end the pause in T3's banner until every run is paused. The run then stops waiting and
+   refuses: T3 was not stopped. T3 also refuses the barrier to automatic updates for the next hour. A run with
+   `--automatic` therefore marks its raise (`"automatic": true`); a run a person starts has no mark and may raise it
+   at once. A T3 too old to know the mark ignores it.
 5. **Stop** the boot service; wait until it is inactive and its server is gone; take upstream's ownership lock
    of the home (`userdata/server-owner.sqlite`), so no server can start on it during the copy; the service
    state must still name the same build, with no update pending. This state check is what keeps a copy from

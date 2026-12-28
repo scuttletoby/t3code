@@ -151,6 +151,7 @@ class Config:
         self.home = os.path.normpath(values['home'])
         self.pinned_version = self.target_version = values['targetVersion']
         self.target_asked = False  # True once a command named its target (with_target)
+        self.automatic = False  # True for an update no person asked for just now (with_automatic)
         self.release_base_url = values['releaseBaseUrl']
         self.stage_dir = os.path.normpath(values['stageDir'])
         self.backup_dir = os.path.normpath(values['backupDir'])
@@ -182,6 +183,12 @@ class Config:
         cloned = copy.copy(self)
         cloned.target_version = version
         cloned.target_asked = True
+        return cloned
+
+    def with_automatic(self, automatic):
+        """A copy of this config for an automatic update (or not), keeping every other setting."""
+        cloned = copy.copy(self)
+        cloned.automatic = automatic
         return cloned
 
     def names_no_move(self, live_version):

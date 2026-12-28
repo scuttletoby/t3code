@@ -522,6 +522,8 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     const preferences = yield* deps.preferences.pipe(Effect.orElseSucceed(() => null));
     if (preferences === null) return "settings could not be read";
     if (!preferences.automaticUpdates) return "automatic server updates were turned off";
+    const putOff = yield* deps.barrier.putOff;
+    if (putOff !== null) return putOff;
     const hook = yield* deps.askHook(preferences.automaticUpdatesQuietCommand, targetVersion);
     if (hook !== null) return hook;
     // The update command judges the terminals and the runs itself.
@@ -736,6 +738,8 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
   ) {
     const heldMs = nowMs - current.since;
     const pastCap = heldMs >= AUTO_UPDATE_MAX_HOLD_MS;
+    // Too late for a person's "Not now" for as long as this keeps the barrier up.
+    yield* deps.barrier.stopIsComing;
     const record = yield* deps.launcherRecord;
     if (
       record.type === "update" &&

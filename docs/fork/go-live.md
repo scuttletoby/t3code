@@ -69,7 +69,7 @@ yourself for a longer window (`t3-golive pause --reason "<why>"`), no run inside
    stops, its data is copied to a new `t3-switch-*` folder, the rehearsed build is installed
    from `stageDir` (upstream's `update` downloads nothing) and T3 is updated to it. The runs go on where they were
    once the new build is verified. A run that is still busy after 10 minutes is named, nothing is cut off and T3 is
-   not stopped; `--owner-says-go` stops it anyway. If the new build does not
+   not stopped; `--owner-says-go` stops it anyway. "Not now" in T3's banner ends the pause the same way. If the new build does not
    come up, the switch takes the way back W1 on its own, once. If that W1 fails after it stopped T3, T3 stays
    down and disabled:
    follow **A killed or failed W1 leaves T3 down** below. Before its update, the switch keeps the old

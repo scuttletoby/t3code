@@ -3066,4 +3066,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)
   ForkOwnerViews.WsForkOwnerReadRpc, // Fork (owner views)
   ForkOwnerViews.WsForkOwnerActRpc, // Fork (owner views)
+  ForkOwnerViews.WsForkUpdatePauseRpc, // Fork (update pause)
+  ForkOwnerViews.WsForkEndUpdatePauseRpc, // Fork (update pause)
 ).middleware(RpcScopeAuthorization);

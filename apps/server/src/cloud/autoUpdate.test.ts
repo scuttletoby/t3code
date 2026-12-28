@@ -775,6 +775,34 @@ describe("auto-update loop", () => {
     }),
   );
 
+  it.effect("a person's Not now stops it, and it does not pause the runs again for an hour", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld();
+      yield* world.threadChanged("thread-a", [toolCall("long build", DUE)]);
+      yield* world.at(DUE);
+      const updating = yield* Effect.forkChild(world.at(DUE + 1));
+      yield* settle;
+      const { raisedAt } = (yield* world.gate.barrier)!;
+      expect(yield* world.barrier.endPause(raisedAt)).toMatchObject({ state: "ended" });
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(updating);
+      yield* world.threadChanged("thread-a", []);
+      yield* world.clearCalls;
+      for (const minutes of [1, 2, 58]) {
+        yield* world.at(DUE + minutes * 60_000);
+        expect(yield* world.gate.isHeld).toBe(false);
+      }
+      // Not even staged again meanwhile.
+      expect(yield* world.calls).toEqual([]);
+      yield* world.at(DUE + 61 * 60_000);
+      expect((yield* world.state).phase).toBe("handed-off");
+      // Handed over: too late, for as long as the launcher keeps the restart pending.
+      yield* world.at(DUE + 90 * 60_000);
+      const next = (yield* world.gate.barrier)!;
+      expect(yield* world.barrier.endPause(next.raisedAt)).toEqual({ state: "tooLate" });
+    }),
+  );
+
   it.effect(
     "the start after its update lifts its barrier and starts held work; another's stays",
     () =>

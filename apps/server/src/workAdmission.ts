@@ -357,6 +357,8 @@ export interface WorkAdmissionGate {
   /** Waits while the barrier is up: until it lifts, or at most until it would lift itself, so it
    * never waits for good. `true` when a barrier was up. */
   readonly waitForBarrierLift: Effect.Effect<boolean>;
+  /** Waits until a barrier is up; returns at once when one is. */
+  readonly waitForBarrierRaise: Effect.Effect<void>;
   /** The machine drain, while it is on. */
   readonly drain: Effect.Effect<MachineDrain | undefined>;
   /**
@@ -508,6 +510,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
   );
   // Open while no barrier is up: Claude tool calls wait on it (cleanPauseGate.ts).
   const barrierDown = yield* Latch.make(bootBarrier === undefined);
+  const barrierUp = yield* Latch.make(bootBarrier !== undefined);
   const runHeldWorkStarter = Ref.get(heldWorkStarter).pipe(
     Effect.flatMap((start) => start ?? Effect.void),
   );
@@ -538,6 +541,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
           yield* marker.clear;
         }
         yield* Ref.update(state, (next) => ({ ...next, barrier: undefined }));
+        yield* barrierUp.close;
         yield* barrierDown.open;
         const drained = current.drain !== undefined;
         if (!current.held && !drained) yield* open.open;
@@ -772,6 +776,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
               }),
             ),
           );
+          yield* barrierUp.open;
           yield* Effect.forkDetach(expireBarrier(barrier));
           return { raised: true, barrier, inFlight };
         }),
@@ -806,6 +811,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
       if (leftMs > 0) yield* barrierDown.await.pipe(Effect.timeoutOption(Duration.millis(leftMs)));
       return true;
     }),
+    waitForBarrierRaise: Effect.asVoid(barrierUp.await),
     drain: Ref.get(state).pipe(Effect.map((current) => current.drain)),
     startDrain: (input) =>
       serially(
@@ -884,6 +890,7 @@ const passThrough: WorkAdmissionGate = {
   noteBarrierRuns: () => Effect.void,
   liftBarrier: Effect.succeed({ lifted: false }),
   waitForBarrierLift: Effect.succeed(false),
+  waitForBarrierRaise: Effect.never,
   drain: Effect.undefined,
   startDrain: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate holds nothing" })),
   endDrain: () => Effect.succeed({ ended: false, drain: undefined }),
