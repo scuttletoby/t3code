@@ -32,7 +32,7 @@ plain command (plain(): no cd, subshell, bash -c, git remote/config change, GH_R
 anywhere in it; checkout_repo(): one remote whose fetch, push and rewritten URLs agree, no gh-resolved naming another
 repo). Anything else is not known. A push goes to its remote's URLs, as git rewrites them, in a plain command. The
 fork's MCP post tools (leak.POST_TOOLS, a settings entry of their own): every text of the call's input, for the
-repos of its `repository`, `scope`, `url` and `key` (a `projectId` is not known).
+repos its fields name, else the one T3 itself takes for the thread, from T3's own records (tool_targets()).
 A match with any line of the pattern file refuses the whole command. The answer names the line number only, never
 the pattern or the text: the refusal itself must not leak.
 
@@ -48,7 +48,7 @@ guards it stops mistakes, not a hostile agent (text built at run time, a program
 nothing. Tests: fork-kit/agent-guards/tests/leak-guard.test.py
 """
 import fnmatch, json, os, re, shlex, subprocess, sys, time
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 NAME = 'leak-guard'
 START = time.monotonic()
@@ -95,6 +95,7 @@ WRAPPERS = {
     'chronic': set(), 'command': set(), 'nohup': set(), 'setsid': set(), 'builtin': set(), 'caffeinate': set(),
 }
 POSITIONAL = {'timeout': 1, 'flock': 1}
+LOOKUP = re.compile(r'-[pvV]*[vV][pvV]*')   # `command -v NAME...` (-V, -pv): looks the names up, runs nothing
 # shell words before a command (`if gh ...`, `if ! gh ...`, `do gh ...`): the command is the word after them
 KEYWORDS = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', 'fi', 'done', 'esac', '{', '}'}
 SSH_VALUE = set('-b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w -B'.split())
@@ -466,7 +467,8 @@ def inner(seg, depth):
 
 
 def command_word(seg):
-    """(index of the command word, its name) after NAME=value words and wrappers with their options, or (None, '')."""
+    """(index of the command word, its name) after NAME=value words and wrappers with their options, or (None, '').
+    `command` itself is the command only as a lookup (`command -v`); else it is a wrapper like the others."""
     i = 0
     while i < len(seg):
         w = seg[i]
@@ -476,9 +478,11 @@ def command_word(seg):
         base = os.path.basename(w)
         if base not in WRAPPERS:
             return i, base
-        takes, i = WRAPPERS[base], i + 1
+        at, takes, i = i, WRAPPERS[base], i + 1
         while i < len(seg) and seg[i].startswith('-') and len(seg[i]) > 1:
             o = seg[i]
+            if base == 'command' and LOOKUP.fullmatch(o):
+                return at, base   # the words after it are names, not a command
             if o == '--':
                 i += 1
                 break
@@ -790,7 +794,7 @@ STEERS = re.compile(r'(?<![\w])(?:GH_REPO|GH_HOST|GH_CONFIG_DIR|GIT_DIR|GIT_WORK
 # other commands of the same Bash call that leave gh's and git's view of the repo alone; anything else (git remote,
 # git config, gh repo set-default, cd, source, export, read, a write to .git or a config file) makes it not known
 QUIET = set('''echo printf true false : test [ ls cat head tail grep egrep fgrep rg wc sleep date pwd mkdir jq sort
-    uniq tr cut diff basename dirname realpath readlink which sed tee stat'''.split())
+    uniq tr cut diff basename dirname realpath readlink which type command sed tee stat'''.split())
 GIT_QUIET = set('''status log diff show add commit fetch push pull rev-parse branch checkout switch stash rm mv restore
     reset tag ls-files merge-base describe shortlog blame grep merge rebase cherry-pick revert'''.split())
 GH_QUIET = {'pr', 'issue', 'run', 'release', 'label', 'api', 'workflow', 'search', 'status', 'browse', 'cache',
@@ -1669,7 +1673,7 @@ def decide(cmd, cwd, pats):
                             if f_seg.words[i - 1] not in REDIRECT_OUT and (existing(w, here) or fname == 'cat'
                                                                            and not w.startswith('-')):
                                 take(kk, i, w, here, fname == 'cat')
-        elif s.sub:   # a command inside $(...) that posts nothing: the files it reads are text of the command
+        elif s.sub and name != 'command':   # in $(...), posting nothing: the files it reads are text (a lookup's not)
             for i, w in enumerate(seg[h + 1:], h + 1):
                 if seg[i - 1] not in REDIRECT_OUT and (existing(w, here) or name == 'cat' and not w.startswith('-')):
                     take(k, i, w, here, name == 'cat')
@@ -1807,32 +1811,109 @@ def texts(value):
             yield from texts(v)
 
 
-def decide_tool(tool, data, pats):
+# T3's own server (t3-code; t3-code-direct in Codex) and the fields its post tools take (apps/server/src/mcp/toolkits/
+# {issues,pullRequests}/tools.ts). A field not listed here may name a target the guard does not know: not sure.
+T3_TOOL = re.compile(r'^mcp__t3-code(?:-direct)?__(\w+)$')
+T3_FIELDS = set('''url key projectId scope title body labels assignees audience head base draft private stack number
+    repository ready state addLabels removeLabels requestReviewers reviewThreadId resolved verdict expectedHeadSha
+    comments method auto'''.split())
+T3_STEERS = ('GH_REPO', 'GH_HOST', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')
+T3_ASK = 5.0   # at most this many seconds for T3's records (an index answers in ms)
+
+
+def t3_projects(cwd, project=None):
+    """[(project folder, the thread's worktree or None, whether an issue tracker is bound to it)] for the thread this
+    call runs in (or for `project`), from T3's own database, opened read-only. Claude Code's hooks have the thread's
+    id. Another provider's (PROVIDER_HOOKS) have only its folder, `cwd`: every thread and project there counts.
+    Raises, or [], when the records do not say."""
+    import sqlite3
+    db = os.path.join(os.environ.get('T3CODE_HOME') or os.path.expanduser('~/.t3'), 'userdata', 'statev2.sqlite')
+    con = sqlite3.connect('file:' + quote(os.path.abspath(db)) + '?mode=ro', uri=True, timeout=1)
+    try:
+        end = time.monotonic() + min(T3_ASK, left())
+        con.set_progress_handler(lambda: time.monotonic() > end, 10_000)
+        # written as T3's own index on it is, so SQLite uses that index
+        tree = "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END"
+        threads = f'SELECT project_id, {tree} FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND '
+        if project is not None:
+            found = [(project, None)]
+        elif not os.environ.get('PROVIDER_HOOKS'):
+            found = con.execute(threads + 'thread_id = ?', (os.environ.get('T3CODE_THREAD_ID') or '',)).fetchall()
+        else:
+            found = con.execute(threads + f'{tree} = ?', (cwd,)).fetchall()
+            found += [(p, None) for p, in con.execute(
+                'SELECT project_id FROM projection_projects WHERE deleted_at IS NULL AND workspace_root = ?', (cwd,))]
+        out = []
+        for pid, worktree in sorted(set(found), key=str):
+            root, = con.execute('SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL AND '
+                                'project_id = ?', (pid,)).fetchone()   # none: raises, not known
+            bound = con.execute('SELECT 1 FROM issue_tracker_bindings WHERE project_id = ?', (pid,)).fetchone()
+            out.append((root, worktree, bool(bound)))
+        return out
+    finally:
+        con.close()
+
+
+def t3_targets(name, data, cwd):
+    """The repos T3 may send a call of its tool `name` to when the call's fields do not decide it; None in the list:
+    not known. As T3 resolves it: an issue goes to the project's tracker (one bound to it in Settings first, else its
+    folder's repo), a new PR to the repo of the thread's worktree, else of the project's folder, a PR by `number`
+    to the project's repo, and with no number to the branch's PR (of either). See checkout_repo() for "the repo"."""
+    if 'environmentId' in data or any(os.environ.get(k) for k in T3_STEERS):   # another machine's records; steered
+        return [None]
+    try:
+        rows = t3_projects(cwd, data.get('projectId'))
+    except Exception:   # noqa: BLE001 - no T3 here, an older or newer database, no answer in time: not known
+        return [None]
+    out = []
+    for root, worktree, bound in rows:
+        if name in ('create_issue', 'comment_on_issue'):
+            out += [None if bound else checkout_repo(root)]
+        elif name == 'pull_request_create':
+            out += [checkout_repo(worktree or root)]
+        else:
+            out += [checkout_repo(d) for d in ([root] if data.get('number') is not None else [root, worktree or root])]
+    return out or [None]
+
+
+def tool_targets(tool, data, cwd):
+    """The repos a post tool's call may go to; None in the list: not known. Each of `repository` and `scope`
+    (OWNER/NAME), `url` (a GitHub item or repo URL) and `key` (OWNER/NAME#N) it is given counts; one that does not
+    parse is not known. For T3's own tools these decide alone only where T3 takes the target from them (an issue's
+    `url`, a new issue's `scope`, a PR's `repository` with its `number`); else what T3 uses counts too. For another
+    server's tool a `projectId`, or none of the fields, is not known."""
+    m = T3_TOOL.match(tool)
+    name, targets = m and m.group(1), []
+    for field, parse in (('repository', repo_arg), ('scope', repo_arg),
+                         ('url', lambda v: item_repo(v) or remote_repo(v)),
+                         ('key', lambda v: (lambda m: m and norm(m.group(1), m.group(2)))(
+                             re.fullmatch(r'([^/#\s]+)/([^/#\s]+)#\d+', v.strip())))):
+        v = data.get(field)
+        if field in data and not (m and field == 'key' and isinstance(v, str) and re.fullmatch(r'\s*\d+\s*', v)):
+            targets.append(parse(v) if isinstance(v, str) else None)
+    if not m:
+        return targets + [None] * ('projectId' in data) or [None]
+    if set(data) - T3_FIELDS - {'environmentId'}:
+        return [None]
+    alone = ('scope' in data if name == 'create_issue' else 'url' in data if name == 'comment_on_issue'
+             else name != 'pull_request_create' and 'repository' in data and data.get('number') is not None)
+    if (alone and 'projectId' not in data) or any(guarded(t) for t in targets) or not private_repos():
+        return targets or [None]
+    return targets + t3_targets(name, data, cwd)
+
+
+def decide_tool(tool, data, pats, cwd=None):
     """None to let a call of one of the fork's GitHub post tools (leak.POST_TOOLS) run, else the reason: every text
-    of its input is read. Its repos: each of `repository` and `scope` (OWNER/NAME), `url` (a GitHub item or repo
-    URL) and `key` (OWNER/NAME#N) it is given; one that does not parse, a `projectId` (the tool picks the tracker),
-    or none of them: not known. Read when any of them is not one of leakGuard.privateRepos."""
+    of its input is read, unless every repo it may go to (tool_targets) is one of leakGuard.privateRepos."""
     if pats.problem:
         return (f'{pats.problem} ({pats.path}), so no post can be checked; it is refused until the owner fixes the '
                 'file.')
     if not pats.rows:
         return None
     data = data if isinstance(data, dict) else {}
-    targets = []
-    for field, parse in (('repository', repo_arg), ('scope', repo_arg),
-                         ('url', lambda v: item_repo(v) or remote_repo(v)),
-                         ('key', lambda v: (lambda m: m and norm(m.group(1), m.group(2)))(
-                             re.fullmatch(r'([^/#\s]+)/([^/#\s]+)#\d+', v.strip()))),
-                         ('projectId', lambda v: None)):
-        if field in data:
-            v = data[field]
-            targets.append(parse(v) if isinstance(v, str) else None)
-    targets = targets or [None]
-    if not any(guarded(t) for t in targets):
-        return None
     text = '\n'.join(texts(data))
     n = pats.first(text) or ('%' in text and pats.first(unquote(text)))
-    if n:
+    if n and any(guarded(t) for t in tool_targets(tool, data, cwd)):   # only a match asks where it goes
         short = tool.rsplit('__', 1)[-1]
         return f'the {short} call\'s text matches line {n} of the pattern file ({pats.path}).'
     return None
@@ -1898,7 +1979,7 @@ def main(argv=None):
         elif isinstance(tool, str) and tool.startswith('mcp__'):   # no lib: a post tool's call is refused
             from agent_guards import leak
             if leak.POST_TOOLS.match(tool):
-                why = decide_tool(tool, event.get('tool_input'), leak.load(SETTINGS['patternsFile']))
+                why = decide_tool(tool, event.get('tool_input'), leak.load(SETTINGS['patternsFile']), event.get('cwd'))
     except BaseException as e:   # noqa: BLE001 - closed: the entry turns this exit into a refusal
         sys.stderr.write(f'{PREFIX}the guard failed ({type(e).__name__}); the command is refused.\n')
         return 2

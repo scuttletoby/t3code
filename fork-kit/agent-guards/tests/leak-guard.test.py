@@ -5,7 +5,7 @@ bin/leak-scan (report old GitHub text that does) and lib/agent_guards/leak.py (t
 Every pattern here is made up (FAKE_NAME, FAKE_HOST); no test reads the machine's own pattern file. Each refusal
 and report is also checked for never holding the pattern or the text it matched. No root, no network: git runs on
 temporary repos with a bare remote, leak-scan on a stand-in gh."""
-import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest, unittest.mock
+import contextlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -209,6 +209,22 @@ class PostTest(Case):
                      f"git -C {place}/r commit -m 'see {place}/r/notes'",
                      f'git commit -m "$(cat {FAKE_PLACE}/bad)"',
                      f"gh pr comment 1 --body 'log: {place}/c.log' | tee {place}/c.log")
+
+    def test_a_lookup_of_a_command_name_is_no_call_of_it(self):
+        """`command -v gh X` was read as `gh X`, a post (#3129): a lookup runs nothing. The forms that run gh, and a
+        post or a substitution next to a lookup, are still read."""
+        self.passes(*(f'{look} gh jq heavy; ls /srv/{FAKE_PLACE}' for look in (
+            'command -v', 'command -V', 'command -pv', 'command -p -v', 'command -v --', 'env command -v', 'type',
+            'type -a', 'which', 'hash')),
+            f'x=$(command -v gh jq) && ls /srv/{FAKE_PLACE}', f'if ! command -v gh jq; then ls /srv/{FAKE_PLACE}; fi')
+        post = f"gh pr comment 1 --body '{FAKE_NAME}'"
+        self.refused(f'command {post}', f'command -p {post}', f'command -- {post}', f'command -p -- {post}',
+                     f'command -v gh jq; {post}', f'command -v gh && {post}', f'command -v "$({post})"',
+                     f'command -v `{post}`', f'command -v gh | command {post}', f'type gh; {post}')
+        self.private('o/private')
+        here = self.checkout('looked')
+        self.passes(*(f'{look} gh jq && {post}' for look in ('command -v', 'type', 'which')), cwd=here)
+        self.refused(f'hash -p /tmp/x gh; {post}', cwd=here)   # changes what gh is
 
     def test_gh_event_listen_posts_nothing_but_an_unknown_event_flag_is_read(self):
         """`gh event listen` (gh's own advice to wait instead of polling) and `gh event subscription` send GitHub only a
@@ -1065,10 +1081,14 @@ class PostToolTest(Case):
         tool, body = 'mcp__t3-code__pull_request_update', {'title': 't', 'body': f'by {FAKE_NAME}'}
         self.private('o/private')
         pats = leak.load(self.pfile)
-        for data in (dict(body, repository='o/private'), dict(body, url='https://github.com/o/private/pull/2'),
-                     dict(body, repository='o/private.git'), dict(body, key='o/private#3'),
-                     dict(body, scope='o/private', url='https://github.com/o/private')):
-            self.assertIsNone(self.g.decide_tool(tool, data, pats), data)
+        for name, data in ((tool, dict(body, repository='o/private', number=2)),
+                           (tool, dict(body, repository='o/private.git', number=2)),
+                           ('mcp__t3-code__create_issue', dict(body, scope='o/private')),
+                           ('mcp__t3-code__comment_on_issue', dict(body, url='https://github.com/o/private/issues/2')),
+                           ('mcp__x__pull_request_update', dict(body, key='o/private#3')),
+                           ('mcp__x__pull_request_update', dict(body, scope='o/private',
+                                                                url='https://github.com/o/private'))):
+            self.assertIsNone(self.g.decide_tool(name, data, pats), data)
         for data in (dict(body, repository='o/public'), dict(body, url='https://github.com/O/public/pull/2'), body,
                      dict(body, repository='o/public.git'),   # was taken for a private repo
                      dict(body, repository='o/private', url='https://github.com/o/public/pull/2'),
@@ -1084,6 +1104,89 @@ class PostToolTest(Case):
         self.assertIsNone(self.g.decide_tool(tool, {'repository': 'o/public', 'body': 'ok'}, pats))
         broken = leak.load(self.write('private/broken', 're:(\n'))
         self.assertIn('refused', self.g.decide_tool(tool, {'body': 'ok'}, broken) or '')
+
+    def t3(self, threads=(), projects=(), bound=()):
+        """A T3 home with these threads (id, project id, worktree or None) and projects (id, folder)."""
+        home = os.path.join(self.dir, f't3-{len(os.listdir(self.dir))}')
+        os.makedirs(os.path.join(home, 'userdata'))
+        with contextlib.closing(sqlite3.connect(os.path.join(home, 'userdata', 'statev2.sqlite'))) as db, db:
+            db.execute('CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, '
+                       'deleted_at TEXT)')
+            db.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, '
+                       'project_id TEXT, deleted_at TEXT, payload_json TEXT)')
+            db.execute('CREATE TABLE issue_tracker_bindings (project_id TEXT PRIMARY KEY)')
+            db.executemany('INSERT INTO projection_projects VALUES (?, ?, NULL)', projects)
+            db.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, ?)',
+                           [(t, p, json.dumps({'worktreePath': w})) for t, p, w in threads])
+            db.executemany('INSERT INTO issue_tracker_bindings VALUES (?)', [(b,) for b in bound])
+        return home
+
+    def test_a_call_that_names_no_repo_goes_where_t3_sends_it(self):
+        """T3 posts to the repo of the thread's checkout (a PR) or of its project's folder (an issue, a PR by number):
+        such a call to a listed private repo was refused (#3129). Read when T3's own records do not make it sure."""
+        self.private('o/private')
+        pats = leak.load(self.pfile)
+        private, tree = self.checkout('private'), self.checkout('tree')
+        public = self.checkout('public', remotes=(('origin', 'git@github.com:o/public.git'),))
+        two = self.checkout('two', remotes=(('origin', 'git@github.com:o/private.git'),
+                                            ('upstream', 'git@github.com:o/public.git')))
+        home = self.t3([('mine', 'p', None), ('tree', 'p', tree), ('fork', 'f', None), ('mixed', 'f', private),
+                        ('out', 'p', public), ('two', 't', None), ('none', 'n', None), ('jira', 'j', None)],
+                       [('p', private), ('f', public), ('t', two), ('n', self.dir), ('j', tree)], bound=['j'])
+        text = {'title': 't', 'body': f'by {FAKE_NAME}'}
+        pr, update, issue, comment = ('pull_request_create', text), ('pull_request_update', dict(text, number=2)), (
+            'create_issue', text), ('comment_on_issue', {'key': '12', 'body': FAKE_NAME})
+        every = (pr, update, ('pull_request_update', text), issue, comment)
+
+        def why(call, thread=None, cwd=private, server='t3-code', **env):
+            env = {'T3CODE_HOME': home, fx.guard_env.MACHINE_VAR: self.machine,
+                   **({'T3CODE_THREAD_ID': thread} if thread else {}), **env}
+            with unittest.mock.patch.dict(os.environ, env):
+                return self.g.decide_tool(f'mcp__{server}__{call[0]}', call[1], pats, cwd)
+
+        codex = {'PROVIDER_HOOKS': 'codex'}   # no thread id of its own: every thread and project of the folder counts
+        by_project = ('create_issue', dict(text, projectId='p'))
+        passes = [(c, dict(thread=t, cwd=public)) for c in every for t in ('mine', 'tree')]
+        passes += [(c, dict(cwd=tree, server='t3-code-direct', **codex)) for c in (pr, update)]
+        passes += [(by_project, dict(thread='fork')), (pr, dict(thread='jira')), (pr, dict(thread='mixed'))]
+        for call, at in passes:
+            with self.subTest(call=call, at=at):
+                self.assertIsNone(why(call, **at))
+        refused = [(c, dict(thread=t)) for c in every for t in ('fork', 'two', 'none', 'gone', None)]
+        refused += [(c, dict(thread='mixed')) for c in every[1:]]   # a private checkout in the public fork's project
+        refused += [(pr, dict(thread='out')), (issue, dict(thread='jira')), (comment, dict(thread='jira'))]
+        refused += [(c, dict(thread='mine', **codex)) for c in every[1:]]   # `mixed` works in that folder too
+        refused += [(c, dict(cwd=public, thread='mine', **codex)) for c in every]
+        refused += [(c, dict(thread='mine', **{k: v})) for c in (pr, issue)
+                    for k, v in (('GH_REPO', 'o/public'), ('GIT_DIR', public), ('T3CODE_HOME', self.dir))]
+        refused += [(c, dict(thread='mine', server='other')) for c in every]   # not T3's tools
+        refused += [((n, dict(d, **more)), dict(thread='mine')) for n, d, more in (
+            (*pr, {'environmentId': 'e'}), (*pr, {'repository': 'o/public'}), (*issue, {'scope': 'o/public'}),
+            (*comment, {'url': 'https://github.com/o/public/issues/1'}), (*comment, {'key': 'ABC-12'}),
+            (*issue, {'projectId': 'f'}), (*issue, {'projectId': 'gone'}), (*issue, {'newField': 'x'}))]
+        # T3 reads `repository` only next to `number`, and never for a new PR
+        refused += [((n, dict(text, repository='o/private')), dict(thread='fork'))
+                    for n in ('pull_request_create', 'pull_request_update')]
+        for call, at in refused:
+            with self.subTest(call=call, at=at):
+                self.assertIn('matches line 3', why(call, **at) or '')
+        self.private()   # an old or missing list: every post is read
+        self.assertIn('matches line 3', why(pr, 'mine') or '')
+
+    def test_the_hook_asks_t3_for_the_thread_it_runs_in(self):
+        """The whole hook: T3's records are found through the environment T3 gives a thread, and only read."""
+        private = self.checkout('private')
+        home = self.t3([('mine', 'p', None)], [('p', private)])
+        with open(os.path.join(home, 'userdata', 'statev2.sqlite'), 'rb') as f:
+            before = f.read()
+        machine = fx.machine_file(self.dir, {'leakGuard': {'patternsFile': self.pfile, 'privateRepos': ['o/private']}})
+        event = self.event('mcp__t3-code__pull_request_create', {'title': 't', 'body': FAKE_NAME})
+        for thread, code in (('mine', 0), ('gone', 2)):
+            r = fx.run_hook('leak-guard', event, machine, env=dict(self.env, T3CODE_HOME=home, T3CODE_THREAD_ID=thread))
+            self.assertEqual(r.returncode, code, r.stderr)
+        self.assertEqual(os.listdir(os.path.join(home, 'userdata')), ['statev2.sqlite'])
+        with open(os.path.join(home, 'userdata', 'statev2.sqlite'), 'rb') as f:
+            self.assertEqual(f.read(), before)
 
     def test_the_settings_entry_takes_the_post_tools_only(self):
         from agent_guards import wiring
