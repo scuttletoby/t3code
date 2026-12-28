@@ -251,6 +251,13 @@ export async function hostReadSetup(
     return { off: `its read policy ${machine.policyPath} cannot be read (${String(error)})` };
   }
   if (text === undefined) {
+    if (!machine.readFs.confirmsHandles) {
+      const system =
+        platform === "win32" ? "Windows" : platform === "darwin" ? "macOS" : "this Linux system";
+      return {
+        off: `T3 cannot yet verify which file it opens on ${system}. Adding a read policy will not enable host reads`,
+      };
+    }
     return {
       off: `this computer has no read policy (${machine.policyPath}); a person at the computer writes it`,
     };

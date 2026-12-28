@@ -17,6 +17,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
@@ -180,12 +181,19 @@ describe("host read tools: the agent machine forwards only as hostTools allows",
 });
 
 describe("host read tools: the computer reads a linked call under its own read policy", () => {
-  it.effect("no policy file: off, whatever the agent machine allowed", () =>
+  it.effect.each([
+    { platform: "linux", reason: "this computer has no read policy" },
+    { platform: "win32", reason: "cannot yet verify which file it opens on Windows" },
+    { platform: "darwin", reason: "cannot yet verify which file it opens on macOS" },
+  ] as const)("no policy file on $platform: $reason", ({ platform, reason }) =>
     Effect.gen(function* () {
       const result = yield* callTool(linkedScope, "host_stat", { path: "/tmp" });
       expect(result.isError).toBe(true);
-      expect(text(result)).toContain("this computer has no read policy");
-    }).pipe(Effect.provide(toolsLayer({}, []))),
+      expect(text(result)).toContain(reason);
+    }).pipe(
+      Effect.provide(toolsLayer({}, [])),
+      Effect.provideService(HostProcess.Platform, platform),
+    ),
   );
 
   it.effect(
