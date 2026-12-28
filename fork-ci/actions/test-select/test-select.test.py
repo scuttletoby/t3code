@@ -163,7 +163,7 @@ class Repo(CleanEnv):
         return out
 
     def every(self):
-        tracked = set(self.git('ls-files').splitlines())
+        tracked = TS.tracked_files(self.d)
         return TS.universe(self.config['tests'], tracked)
 
     def always(self, code, why, base=None, test='tests/test_named.py', change='tools/alone.py'):
@@ -1081,6 +1081,43 @@ class CheckConfig(Repo):
                            cwd=self.d, capture_output=True, env={**os.environ, **ENV})
         return r.returncode, r.stdout.decode() + r.stderr.decode()
 
+    def test_full_run_matches_exhaustive_globs(self):
+        files = {'test/a.py', 'test/a.pyx', 'test/a/x', 'test/a0', 'test0/a.py', 'test/[a].py', 'test/雪.py',
+                 'test/sub/雪.py', 'test/sub/a.py', 'test/sub/', 'test/a\nb.py', 'test/', 'test/a.py/child',
+                 'test/a', 'test/b.py', 'test.py'}
+        runs = ['test/a*', 'test/a.py', 'test/a/**', 'test/*', 'test/**/a.py', 'test/**/?.py', '**/test.py',
+                '**/*.py', '*', '**', '?est.py', 'test/[a]*', 'test/[a].py', 'test/', 'test/*/', 'test/?.py',
+                'test/???.py', 'test/雪*', 'test/**/雪*', 'test/a\n*', 'test/a.py?', 'test/gone*', 'test/**']
+        for paths in (files, files - {'test/a.py', 'test/a'}, set()):
+            tracked = TS.TrackedFiles(paths)
+            # Exact lookups do not sort the inventory; the first wildcard builds it once.
+            self.assertEqual(list(tracked.named_by('test/a.py')), ['test/a.py'] if 'test/a.py' in paths else [])
+            self.assertNotIn('ordered', tracked.__dict__)
+            for g in runs:
+                with self.subTest(glob=g, count=len(paths)):
+                    match = TS.docs_scope.glob_re(g).match
+                    want = sorted(filter(match, paths))
+                    self.assertEqual(list(tracked.named_by(g)), want)
+                    self.assertEqual(list(TS.named_by(g, paths)), want)
+            self.assertIn('ordered', tracked.__dict__)
+        # Empty inventory keeps the original declared_gaps diagnostics and order.
+        empty = TS.TrackedFiles()
+        gaps = TS.declared_gaps(['t.py'], {'t.py': (('a.py', 'dir/**'), 'why')}, [('README.md', 'docs')], empty)
+        self.assertEqual(gaps, ["the read 'a.py' (inputs) names no file of the repository",
+                                "the read 'dir/**' (inputs) names no file of the repository",
+                                "the no_test_reads 'README.md' names no file of the repository"])
+        # Adding or removing tracked files and re-reading rebuilds the snapshot without stale entries.
+        self.base({})
+        first = TS.tracked_files(self.d)
+        self.assertEqual(list(first.named_by('tests/test_*.py')), ['tests/test_plain.py'])
+        self.commit('add a test', {'tests/test_added.py': 'import unittest\n'})
+        second = TS.tracked_files(self.d)
+        self.assertEqual(list(second.named_by('tests/test_*.py')), ['tests/test_added.py', 'tests/test_plain.py'])
+        self.git('rm', '-q', 'tests/test_added.py')
+        self.git('commit', '-q', '-m', 'remove a test')
+        third = TS.tracked_files(self.d)
+        self.assertEqual(list(third.named_by('tests/test_*.py')), ['tests/test_plain.py'])
+
     def test_a_config_that_matches(self):
         self.base({})
         rc, out = self.check(self.runs)
@@ -1267,7 +1304,7 @@ class DeclaredMode(Repo):
         self.write({CONFIG_PATH: json.dumps(self.config), 'shared/hosts.json': '{}\n'})
 
     def every(self):
-        tracked = set(self.git('ls-files').splitlines())
+        tracked = TS.tracked_files(self.d)
         return TS.universe(TS.load_config(self.d, CONFIG_PATH, tracked)[0], tracked)
 
     def test_a_read_in_another_folder_picks_its_test(self):   # the catch a folder rule misses
@@ -1371,7 +1408,7 @@ class IncludeFragments(Repo):
         self.write({CONFIG_PATH: json.dumps(self.config), 'shared/hosts.json': '{}\n'})
 
     def every(self):
-        tracked = set(self.git('ls-files').splitlines())
+        tracked = TS.tracked_files(self.d)
         return TS.universe(TS.load_config(self.d, CONFIG_PATH, tracked)[0], tracked)
 
     def test_fragments_merge_and_select_identically_and_changes_fail_closed(self):
