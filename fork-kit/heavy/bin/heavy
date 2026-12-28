@@ -15,7 +15,7 @@
                                   than AGE (seconds, 30m, 2h, 1d), each with its owner and age; needs no settings
   heavy docker-label [--value]    the owner label for a container a test starts, so heavy (when its command ends)
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
-  heavy [--first | --restartable] [--hold] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
+  heavy [--first | --next | --restartable] [--hold] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   wait in the memory queue until the job's memory fits and
                                   the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds
                                   when given, or after --stall seconds without progress in position or room, with the
@@ -26,6 +26,9 @@
                                   kind starts from its capacity rule start cost (test, test.unit: job-test's 768 MB),
                                   else 3072 MB. --first reserves at once ahead of CI when a person is waiting.
                                   Only exact kinds listed in heavy.queue.firstKinds (default none) may use it.
+                                  --next is for a deploy's jobs: reserved at once, after every --first job and ahead
+                                  of CI. It counts for exact kinds in heavy.queue.nextKinds (default none); any other
+                                  kind waits as an ordinary job, and heavy says so.
                                   --hold reserves --mb for work elsewhere until the command exits, without learning
                                   --restartable lets a listed disposable job give way to --first and run again
                                   from the beginning (heavy.queue.restartableKinds, default none).
@@ -1639,6 +1642,14 @@ def run_once(argv, cfg, job, attempt=0, call=None):
         child_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])     # the mask now: the command's, as without a queue
         capacity = None
         settings = settings or hq.settings()
+        origin = 'first' if first else ci_origin()
+        if job.get('next'):
+            # #3132: a missing or older setting must not fail a deploy, and without the rank the job gains nothing
+            if job['kind'] in settings['nextKinds']:
+                origin = 'next'
+            else:
+                say(f'--next does not count for --kind {job["kind"]!r} (see heavy.queue.nextKinds): '
+                    'it waits as an ordinary job')
         if settings['capacityCheck']:
             capacity = checker(argv, cfg['slice'])
             if capacity is None:
@@ -1661,7 +1672,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
-                                 step=step, stall_s=job.get('stall'), origin='first' if first else ci_origin(),
+                                 step=step, stall_s=job.get('stall'), origin=origin,
                                  restart=restart, hold=hold)
             hq.stopped_already()
         except OSError as e:
@@ -2031,10 +2042,10 @@ def kit_module(name):
 
 def job_options(argv):
     """(job options as a dict, or None without them, or 'usage'; the rest of argv).
-    --first, --restartable, --mb, --stall and --step need --kind. --measure also works alone (no queue).
+    --first, --next, --restartable, --mb, --stall and --step need --kind. --measure also works alone (no queue).
     --wait alone is how long a job without --kind waits for capacity."""
     opts, rest = {}, list(argv)
-    flags = ('--first', '--restartable', '--hold')
+    flags = ('--first', '--next', '--restartable', '--hold')
     options = flags + ('--kind', '--mb', '--wait', '--stall', '--measure', '--step')
     while rest and rest[0].split('=', 1)[0] in options:
         key, eq, value = rest.pop(0).partition('=')
@@ -2062,7 +2073,7 @@ def job_options(argv):
             or (stall is not None and not 0 < stall <= 7 * 86400)):
         return 'usage', argv
     job = {'kind': opts.get('--kind'), 'mb': mb, 'wait': wait}
-    if '--first' in opts and '--restartable' in opts:
+    if len({'--first', '--next', '--restartable'} & opts.keys()) > 1:
         return 'usage', argv
     if '--hold' in opts and (mb is None or {'--restartable', '--measure', '--step'} & opts.keys()):
         return 'usage', argv
@@ -2208,7 +2219,7 @@ def main(argv):
         return hm.capacity_main(argv[1:])
     job, argv = job_options(argv)
     if job == 'usage':
-        print('usage: heavy --kind <name> [--first | --restartable] [--hold] [--mb N] [--wait SECONDS] [--stall SECONDS] '
+        print('usage: heavy --kind <name> [--first | --next | --restartable] [--hold] [--mb N] [--wait SECONDS] [--stall SECONDS] '
               '[--measure <kind>] [--step KEY] [--] <command> [args...]\n'
               '       heavy --measure <kind> [--] <command> [args...]', file=sys.stderr)
         return 2
