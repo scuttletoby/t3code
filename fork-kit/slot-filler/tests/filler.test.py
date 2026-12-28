@@ -1336,6 +1336,58 @@ class Usage(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['codex-item'])
 
+    def codex_accounts(self, first, second):
+        """Only `local` runs items; it has two Codex accounts, used this much."""
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local'].update(maxAgents=9, maxWriters=9, providers={'codex': ['codex_a', 'codex_b']})
+        self.codex_cache('.', 'codex_a', first, email='a@example.com')
+        self.codex_cache('.', 'codex_b', second, email='b@example.com')
+
+    def started_as(self):
+        return {b['task']['title'].split()[-1]: b['task']['target']['providerInstanceId'] for b in self.w.api.starts}
+
+    def test_a_provider_item_runs_only_as_the_accounts_it_names(self):
+        # Q: does a full named account wait, a list go on to its next one, and an item naming none use the machine's list?
+        self.codex_accounts(1, 100)
+        self.item('named', provider='codex', account='codex_b')
+        self.item('listed', provider='codex', account=['codex_b', 'codex_a'])
+        self.item('open', provider='codex')         # the config's default account is not the item's own
+        self.run_filler()
+        self.assertEqual(self.started_as(), {'listed': 'codex_a', 'open': 'codex_a'})
+        line = [l for l in self.log_lines() if 'waiting named' in l][0]
+        self.assertIn('codex_b is full (Weekly 100%)', line)
+        self.assertNotIn('codex_a', line)
+        before = self.log_lines()
+        self.run_filler()                           # runs again: still waits, nothing new to say
+        self.assertEqual(self.log_lines(), before)
+        self.codex_accounts(1, 5)
+        self.run_filler()
+        self.assertEqual(self.started_as()['named'], 'codex_b')
+
+    def test_a_provider_items_accounts_go_through_the_machines_map_and_stay_with_the_provider(self):
+        # Q: is a mapped name run as its account there, and one that is null, absent or another provider's never started?
+        self.codex_accounts(1, 1)
+        self.cfg['machines']['local']['accounts'] = {'codex_far': 'codex_b', 'codex_off': None}
+        self.item('mapped', provider='codex', account='codex_far')
+        for iid, prov, acct in (('null', 'codex', 'codex_off'), ('absent', 'codex', 'codex_c'),
+                                ('claude', 'codex', 'claudeAgent'), ('codex', 'claude', 'codex_a')):
+            self.item(iid, provider=prov, account=acct)
+        self.item('neon', kind='lens', provider='codex', account='antigravity')     # nor its usageFallback
+        self.run_filler()
+        self.assertEqual(self.started_as(), {'mapped': 'codex_b'})
+        for iid, acct, label in (('null', 'codex_off', 'Codex'), ('absent', 'codex_c', 'Codex'),
+                                 ('claude', 'claudeAgent', 'Codex'), ('codex', 'codex_a', 'Claude'),
+                                 ('neon', 'antigravity', 'Codex')):
+            self.assertTrue(any(f'waiting {iid}:' in l and f'none of its accounts ({acct}) is a {label} account on local'
+                                in l for l in self.log_lines()), iid)
+
+    def test_a_codex_account_named_without_a_provider_reads_its_meter(self):
+        self.codex_accounts(1, 100)
+        self.item('w1', account='codex_b', model='test-model')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting w1' in l and 'codex_b is full (Weekly 100%)' in l for l in self.log_lines()))
+
     def test_codex_readings_not_shown_to_be_one_account_stay_per_machine(self):
         self.codex_cache('.', 'codex', 97, age_min=60)
         for label, login in (('another workspace', {'workspace': 'ws-2'}), ('no workspace', {'workspace': None}),
@@ -1568,6 +1620,7 @@ class EffortOptionIds(Base):
 
     def test_no_map_sends_the_providers_own_id(self):
         # #2062: an item named by account only (no `provider`) sends the id its instance's provider reads
+        self.meter('codex', 40)
         self.item('c1', account='codex', model='gpt-test-codex', effort='high')
         self.run_filler()
         self.assertEqual(self.w.api.starts[0]['task']['target']['options'],
@@ -3930,6 +3983,9 @@ class AddItem(Base):
         self.assertEqual(self.add(self.spec('p2', provider='codex'))[0], 0)
         rc, _, err = self.add(self.spec('p3', provider='codex', machines=['local']))
         self.assertIn('no machine of local can run it', err)
+        rc, _, err = self.add(self.spec('p4', provider='codex', account='claudeAgent'))
+        self.assertEqual(rc, 3)
+        self.assertIn('none of its accounts (claudeAgent) is a "codex" account there', err)
         self.cfg['modelTiers'] = {'cx': [{'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high',
                                           'family': 'openai'}]}
         rc, _, err = self.add(self.spec('j1', jobKind='cx', machines=['local']))
@@ -8024,9 +8080,12 @@ MUTATIONS = {
         "            if free_a == 0:\n                continue\n", "",
         'IdleAlarm.test_never_when_the_slots_are_full'),
     'a machine runs an account as its own': (
-        "        return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))\n",
-        "        return self.accounts(it)\n",
+        "        named = list(dict.fromkeys(b for b in (run_as(m.get('accounts') or {}, a) for a in self.accounts(it)) if b))\n",
+        "        named = self.accounts(it)\n",
         'AnyMachine.test_a_server_only_account_runs_as_the_machine_account_there'),
+    'a provider item keeps to the accounts it names': (
+        "        if there is not None and not it.get('account'):\n", "        if there is not None:\n",
+        'Usage.test_a_provider_item_runs_only_as_the_accounts_it_names'),
     'a machine takes only its kinds': (
         "        return kinds is None or kind in kinds\n", "        return True\n",
         'AnyMachine.test_a_machine_takes_only_its_kinds'),

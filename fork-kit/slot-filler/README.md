@@ -131,6 +131,7 @@ without printing it).
   used is in the started record (`account`) and the log line ("started `<id>` on `<machine>` as `<account>`").
   On a machine with an `accounts` map (Config), each account is first replaced by the account it runs as there,
   so an item that names an account only the server has still runs on the other machines, as their account.
+  With a `provider` too, the item's own list still decides ([Codex queue items](#codex-queue-items)).
 - `capacityMb` (optional, a whole number above 0): the memory this item needs, when it is more than its kind's rule
   asks for (a writer that runs a browser test or Gradle: 3072 where writers are checked at 1536). On each machine the
   filler asks that machine's capacity rule for the item's kind (`capacity.<kind>`, Config) with this number in
@@ -1089,7 +1090,7 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
 - `usageFallback` (optional): `{account: {"account", "model", "effort", "kinds", "machines"?}}`. An item of one of
-  those `kinds` that names only that account (by `account` or `provider`) and finds no usage left for it on any
+  those `kinds` that names only that account (by `account`, or by `provider` without an `account`) and finds no usage left for it on any
   online machine that could run it starts as the fallback's account, model and effort instead of waiting, on the
   fallback's `machines` when it lists some, else on the item's own; the log says so once ("`<id>` runs as ...").
   No usage left is what stops a start by usage everywhere else: meter full, hold file, a missing or stale reading, the
@@ -1156,7 +1157,15 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
 Set `"provider": "codex"` on a queue or backlog item to use that machine's
 `machines.<name>.providers.codex` instance. Supply `model` and `effort` to choose a model and reasoning
 effort, or omit either to let T3 select it. A machine without a Codex mapping is skipped for that item.
-Items with no `provider` use the existing account selection.
+Items with no `provider` use the existing account selection; one that names a Codex account there reads that
+account's meter as well.
+
+An item with a `provider` (any of them) and its own `account` runs only as the accounts it names, in that order,
+each through the machine's `accounts` map. A named account counts on a machine only when the machine's `providers`
+list for that provider has it (without a `claude` list: when its id starts with `claude`), so another provider's
+account never starts. When every named account is full or not there, the item waits and the log says why; it never
+moves to an account it did not name. Without an `account` of its own it uses the machine's list: `defaults.account`
+does not count.
 
 ```json
 {
@@ -1377,6 +1386,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   A marker from before account lists holds the item with its string and is asked again as it was. A request file
   without `accounts` has no held account. A lens-watch `account` is checked like an item's: a bad one refuses
   the watch file (logged once, kept).
+- **Items with a `provider` and an `account` from before the filler kept to that account:** a queued, held or
+  put-back file is read again on each pass, so it follows its own list from the first run after the update. A left-over
+  marker keeps the account it asked with, named or not (it may have started there); a started record stays as it is.
 - **An item's own capacity (`capacityMb`):** the check runs on every run before anything is written for the item
   (no marker, no request file), so a run that stops half-way leaves nothing behind, and a run that finds the same
   answer logs nothing new. Once the start is asked, the item's start goes on as any other (a retry from a
