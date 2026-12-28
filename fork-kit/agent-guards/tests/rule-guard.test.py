@@ -1533,6 +1533,84 @@ class TypecheckJobs(unittest.TestCase):
         fx.use_machine(fx.NO_MACHINE)
 
 
+class RenderJobs(unittest.TestCase):
+    """#3131: where the machine file says heavy works for the agents (ruleGuard.renderJobs), a render in the background
+    runs only as a heavy job. Seen: a 5.2 GB render started by the agent's own script (`./render desk 1`), which heavy
+    never saw, so the parts of a script are judged too."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='rule-guard-tests-')
+        os.makedirs(os.path.join(cls.tmp, 'tools'))
+        run = 'exec nice -n 19 "$B/blender" -b --python-exit-code 3 -P room.py -- view=$1 scale=$2\n'
+        for name, text in (('render', f'#!/bin/bash\n# render view scale\n{run}'),
+                           ('fn.sh', 'room() { "$B/blender" --background -P room.py -- "$@"; }\nroom a\n'),
+                           ('queued.sh', '#!/bin/sh\nheavy --kind render --mb 900 -- blender -b a.blend -a\n'),
+                           ('version.sh', '#!/bin/sh\nblender --version\nssh host "blender -b a.blend -a"\n'),
+                           ('tests.sh', '#!/bin/sh\nvitest run\n')):
+            with open(os.path.join(cls.tmp, 'tools', name), 'w') as f:
+                f.write(text)
+            os.chmod(f.name, 0o755)
+        with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
+            json.dump({'scripts': {'render': 'blender -b a.blend -a'}}, f)
+        cls.machine = fx.machine_file(cls.tmp, {'ruleGuard': {'renderJobs': True, 'renderMb': 4096, 'testJobs': True}})
+        with heavy_on_path(cls.tmp):
+            cls.g = fx.load_hook('rule-guard', cls.machine)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        fx.use_machine(fx.NO_MACHINE)
+
+    def assert_refused(self, cases):
+        for cmd, run in cases:
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('a render job', why)
+                self.assertIn(f'`heavy --kind render --mb 4096 -- {run}`', why)
+
+    def test_a_bare_render_is_refused_with_the_heavy_command_to_run(self):
+        self.assert_refused([(c, c) for c in (
+            'blender -b a.blend -a', '/opt/b-4.5/blender --background -P room.py', 'blender a.blend -b -f 1',
+            'nice -n 19 blender -noaudio -b a.blend -a', 'pnpm render',
+            'blender -b -P room.py -- --help')] + [   # behind `--`: the scene script's own argument
+            ('X=1 blender -b a.blend -a', 'blender -b a.blend -a'),
+            ('heavy --mb 900 -- blender -b a.blend -a', 'blender -b a.blend -a')])
+
+    def test_a_render_a_script_starts_is_refused_with_the_script_as_the_job(self):
+        self.assert_refused([
+            ('cd tools && ./render desk 1 > a.log 2>&1 && ./render phone 1 > b.log 2>&1; tail -2 a.log', './render desk 1'),
+            ("nohup setsid bash -c './tools/render desk 1 > a.log 2>&1' >/dev/null 2>&1 &", './tools/render desk 1'),
+            ('timeout 100 bash tools/fn.sh', 'timeout 100 bash tools/fn.sh'), ('heavy tools/fn.sh', 'tools/fn.sh'),
+            ('. tools/render desk', 'bash tools/render desk'), ('sh < tools/fn.sh', 'bash tools/fn.sh'),
+            # written by the same call: not on disk yet, or an older text there
+            ("cat > new.sh <<'E'\nblender -b a.blend -a\nE\nchmod +x new.sh; ./new.sh x", './new.sh x')])
+        self.assertIn('script ./tools/render', self.g.decide('./tools/render desk 1', self.tmp))
+        self.assertIsNone(self.g.decide("cat > tools/fn.sh <<'E'\necho no\nE\nbash tools/fn.sh", self.tmp))
+
+    def test_short_calls_a_window_a_heavy_job_and_other_machines_pass(self):
+        for cmd in ('blender --version', 'blender -b --version', 'blender -v', 'blender --help', 'blender -b -h',
+                    'blender a.blend', 'which blender', 'echo blender -b', 'cat tools/render', 'bash -n tools/render',
+                    "ssh host 'blender -b a.blend -a'", 'heavy --kind render --mb 900 -- blender -b a.blend -a',
+                    'heavy --kind=render ./tools/render desk 1', "heavy --kind render -- bash -c './tools/render desk'",
+                    './tools/queued.sh', './tools/version.sh',
+                    './tools/tests.sh'):   # a script's tests stay the project's business, also with testJobs on
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+
+    def test_off_by_default_without_heavy_and_with_an_older_config_code(self):
+        self.assertFalse(fx.config.defaults('ruleGuard')['renderJobs'])
+        with mock.patch.dict(os.environ, {'PATH': '/nonexistent'}):
+            g = fx.load_hook('rule-guard', self.machine)
+        self.assertIn('ruleGuard.renderJobs', g.SETTINGS_PROBLEM)
+        older = {k: v for k, v in self.g.SETTINGS.items() if not k.startswith('render')}
+        with mock.patch.object(self.g, 'SETTINGS', older):
+            for g in (g, self.g, G):
+                self.assertIsNone(g.decide('blender -b a.blend -a', self.tmp))
+                self.assertIsNone(g.decide('./tools/render desk 1', self.tmp))
+
+
 class IssueLabels(unittest.TestCase):
     """#1255: `gh issue create` for a repo of ruleGuard.issueLabels needs a label of each prefix. gh is a stand-in on
     PATH that lists the labels in labels.json (no file: it fails) and writes down its calls."""
