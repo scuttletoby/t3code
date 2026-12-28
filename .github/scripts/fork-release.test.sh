@@ -41,13 +41,34 @@ if [[ -s "$api/stop_at" ]]; then
       sed -i "2s/.*/$((skip - 1))/" "$api/stop_at"
     else
       rm "$api/stop_at"
-      echo "HTTP 502: Bad Gateway (a stop)" >&2
+      echo "gh: a stop (HTTP 403)" >&2 # no error that is tried again
       exit 1
     fi
   fi
 fi
+# A passing fault: $api/faults holds lines "KIND PATTERN"; a call takes the first line when it matches.
+# half and lost (uploads) leave the file half stored, or whole with the answer lost.
+fault=""
+if [[ -s "$api/faults" ]]; then
+  read -r kind pattern < "$api/faults"
+  # shellcheck disable=SC2053
+  if [[ "$method $path" == $pattern ]]; then fault="$kind"; sed -i 1d "$api/faults"; fi
+fi
+# GitHub's HTML error page, in the words of the real gh with --jq (whatever the status).
+unicorn() { echo "invalid character '<' looking for beginning of value" >&2; exit 1; }
+case "$fault" in
+  502) echo "gh: Server Error (HTTP 502)" >&2; exit 1 ;;
+  reset) echo 'Post "https://uploads.github.com": read: connection reset by peer' >&2; exit 1 ;;
+  html) unicorn ;;
+  401) echo "gh: Bad credentials (HTTP 401)" >&2; exit 1 ;;
+esac
 # Release assets: $api/asset/<id>.{tag,name,state,body}; $api/rel/<tag> holds the release's id.
 asset() { cat "$api/asset/$1.$2"; }
+record() { # record ID: the asset as GitHub describes it
+  jq -n --argjson id "$1" --arg name "$(asset "$1" name)" --arg state "$(asset "$1" state)" \
+    --argjson size "$(wc -c < "$api/asset/$1.body")" --arg sum "$(sha256sum < "$api/asset/$1.body" | cut -d' ' -f1)" \
+    '{id: $id, name: $name, state: $state, size: $size, digest: (if $state == "uploaded" then "sha256:" + $sum else null end)}'
+}
 case "$method $path" in
   "GET repos/me/t3code/releases/latest")
     [[ -s "$api/latest" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
@@ -60,8 +81,22 @@ case "$method $path" in
     body="$(for f in "$api"/asset/*.tag; do
       [[ -e "$f" && "$(cat "$f")" == "$tag" ]] || continue
       id="$(basename "$f" .tag)"
-      jq -n --argjson id "$id" --arg name "$(asset "$id" name)" --arg state "$(asset "$id" state)" '{id: $id, name: $name, state: $state}'
+      record "$id"
     done | jq -s --argjson id "$(cat "$api/rel/$tag")" '{id: $id, assets: .}')" ;;
+  "GET repos/me/t3code/releases/"*"/assets?per_page=100")
+    rid="${path#*/releases/}" tag="$(grep -lx "${rid%%/*}" "$api"/rel/*)"
+    body="$(for f in "$api"/asset/*.tag; do
+      [[ ! -e "$f" || "$(cat "$f")" != "${tag##*/}" ]] || record "$(basename "$f" .tag)"
+    done | jq -s .)" ;;
+  "POST repos/me/t3code/releases") # a new draft, id 50, 51, ...
+    tag="${fields[0]#tag_name=}" id=$((50 + $(cat "$api/drafts" 2> /dev/null || echo 0)))
+    echo $((id - 49)) > "$api/drafts"
+    for f in "${fields[@]}"; do [[ "$f" != body=@* ]] || cp "${f#body=@}" "$api/notes"; done
+    jq --argjson id "$id" --arg tag "$tag" '. + [{id: $id, draft: true, tag_name: $tag}]' "$api/releases.json" > "$api/r.tmp"
+    mv "$api/r.tmp" "$api/releases.json"
+    echo "$id" > "$api/rel/$tag"
+    [[ "$fault" != lost ]] || unicorn
+    body="{\"id\":$id}" ;;
   "GET repos/me/t3code/releases/assets/"*)
     cat "$api/asset/${path##*/}.body"; exit 0 ;;
   "DELETE repos/me/t3code/releases/assets/"*)
@@ -75,14 +110,22 @@ case "$method $path" in
   "POST https://uploads.github.com/repos/me/t3code/releases/"*)
     rid="${path#*/releases/}" rid="${rid%%/*}" name="${path##*name=}"
     tag="$(grep -lx "$rid" "$api"/rel/*)"
+    for f in $(grep -lx "$name" "$api"/asset/*.name 2> /dev/null || true); do
+      [[ "$(cat "${f%.name}.tag")" == "${tag##*/}" ]] || continue
+      echo '{"message":"Validation Failed","errors":[{"code":"already_exists"}]}'
+      echo "gh: Validation Failed (HTTP 422)" >&2
+      exit 1
+    done
     id="$(cat "$api/next_asset")"
     echo $((id + 1)) > "$api/next_asset"
     printf '%s' "${tag##*/}" > "$api/asset/$id.tag"
     printf '%s' "$name" > "$api/asset/$id.name"
     echo uploaded > "$api/asset/$id.state"
     cp "$input" "$api/asset/$id.body"
+    if [[ "$fault" == half ]]; then echo starter > "$api/asset/$id.state"; unicorn; fi
     echo "uploaded $name" >> "$api/writes"
-    body="{\"id\":$id}" ;;
+    [[ "$fault" != lost ]] || unicorn
+    body="$(record "$id")" ;;
   "GET repos/me/t3code/actions/runs/"*"/jobs?filter=latest") body="$(cat "$api/jobs.json")" ;;
   "GET repos/me/t3code") body='{"parent":{"full_name":"up/t3code"}}' ;;
   "GET repos/up/t3code/releases/latest") body="{\"tag_name\":\"$(cat "$api/upstream_latest")\"}" ;;
@@ -141,6 +184,8 @@ unset GITHUB_OUTPUT GITHUB_STEP_SUMMARY UPSTREAM UPSTREAM_URL ORIGIN WORKFLOW_RE
 export FORK_FOLLOW_CHANNEL=stable
 
 export FAKE_API="$root/api"
+# Failed calls are tried again without the waits.
+export GH_RETRY_WAITS="0 0 0"
 # The script makes its temporary files in a folder of this test: a leftover is seen at the end of
 # this file and goes with $root (fork-temp-files.test.sh has the cases, one by one).
 export TMPDIR="$root/tmp"
@@ -160,8 +205,35 @@ fail() {
 }
 run() { (cd "$1" && shift && "$script" "$@") > "$root/out" 2>&1; }
 
+# The release's files as the publish job has them (RELEASE_FILES), and draft 9 holding them whole.
+mkdir -p "$root/files"
+echo zip > "$root/files/a-arm64.zip"
+echo exe > "$root/files/a-x64.exe"
+echo sums > "$root/files/SHA256SUMS"
+export RELEASE_FILES="$root/files/*.zip
+$root/files/*.exe
+$root/files/SHA256SUMS
+"
+mk_asset() { # mk_asset TAG NAME BODY [STATE]
+  local id
+  id="$(cat "$root/api/next_asset")"
+  echo $((id + 1)) > "$root/api/next_asset"
+  printf '%s' "$1" > "$root/api/asset/$id.tag"
+  printf '%s' "$2" > "$root/api/asset/$id.name"
+  printf '%s\n' "$3" > "$root/api/asset/$id.body"
+  echo "${4:-uploaded}" > "$root/api/asset/$id.state"
+}
+draft_9() { # draft_9 TAG
+  mkdir -p "$root/api/asset" "$root/api/rel"
+  echo 100 > "$root/api/next_asset"
+  echo 9 > "$root/api/rel/$1"
+  mk_asset "$1" a-arm64.zip zip
+  mk_asset "$1" a-x64.exe exe
+  mk_asset "$1" SHA256SUMS sums
+}
+
 reset_api() {
-  rm -f "$root/api"/*
+  rm -rf "$root/api"/*
   echo '[]' > "$root/api/releases.json"
   echo "${1:-v0.1.9}" > "$root/api/upstream_latest"
 }
@@ -460,6 +532,7 @@ expect_refused "nightly: publish refuses a nightly whose upstream release went b
 [[ ! -e "$root/api/writes" ]] || fail "nightly: nothing written for a nightly back in draft"
 rm -f "$root/api/writes"
 up_released "$same_n"
+draft_9 "$same_n.fork.1"
 if run "$root/work" publish 9 "$same_n.fork.1" "${same_n#v}.fork.1" \
   && grep -qx "patched 9 draft=false make_latest=true" "$root/api/writes"; then
   pass "nightly: publish goes ahead while upstream's release of the nightly is published"
@@ -504,15 +577,6 @@ mac_reset() {
   reset_api
   mkdir -p "$root/api/asset" "$root/api/rel"
   echo 100 > "$root/api/next_asset"
-}
-mk_asset() { # mk_asset TAG NAME BODY [STATE]
-  local id
-  id="$(cat "$root/api/next_asset")"
-  echo $((id + 1)) > "$root/api/next_asset"
-  printf '%s' "$1" > "$root/api/asset/$id.tag"
-  printf '%s' "$2" > "$root/api/asset/$id.name"
-  printf '%s\n' "$3" > "$root/api/asset/$id.body"
-  echo "${4:-uploaded}" > "$root/api/asset/$id.state"
 }
 feed() { # feed VERSION: a latest-mac.yml for macOS VERSION
   printf 'version: %s\nfiles:\n  - url: T3-Code-%s-arm64.zip\n    sha512: x\n  - url: T3-Code-%s-arm64.dmg\n    sha512: y\npath: T3-Code-%s-arm64.zip\n' "$1" "$1" "$1" "$1"
@@ -657,6 +721,15 @@ else
   fail "mac-add: runs again: nothing is written, and the state reads done"
 fi
 
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+echo "half POST https://uploads.github.com/*arm64.zip" > "$root/api/faults"
+if mac_follow "$new" "$root/mac/b1" && mac_whole "$new" 0.1.9-fork.2 && [[ ! -s "$root/api/faults" ]]; then
+  pass "mac-add: a half-uploaded file is deleted and sent again"
+else
+  fail "mac-add: a half-uploaded file is deleted and sent again"
+fi
+
 # Stops half-way (before the feed's swap): Mac apps keep the carried feed, whose files are all there;
 # the next follow-up (another build) finishes with its own files.
 carried_release
@@ -749,6 +822,7 @@ expect_refused "remove-drafts: refuses a version with a published release" "publ
 reset_api
 echo '[{"id":5,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.1"},
        {"id":9,"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"}]' > "$root/api/releases.json"
+draft_9 v0.1.9-fork.2
 if run "$root/work" publish 9 v0.1.9-fork.2 0.1.9-fork.2 && grep -qx "patched 9 draft=false make_latest=true" "$root/api/writes" \
   && grep -qx "published=true" "$root/out"; then
   pass "publish: a version above every release is marked latest"
@@ -773,6 +847,7 @@ reset_api
 echo '[{"id":4,"draft":false,"prerelease":false,"tag_name":"v0.2.0-nightly.20261101.3"},
        {"id":6,"draft":false,"prerelease":false,"tag_name":"notes"},
        {"id":9,"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"}]' > "$root/api/releases.json"
+draft_9 v0.1.9-fork.2
 if run "$root/work" publish 9 v0.1.9-fork.2 0.1.9-fork.2 && grep -qx "patched 9 draft=false make_latest=true" "$root/api/writes"; then
   pass "publish: nightly and non-version tags are other channels and do not block"
 else
@@ -793,6 +868,73 @@ reset_api
 touch "$root/api/fail_list"
 expect_refused "publish: a failed release listing fails the step" "Could not list the releases" "$root/work" publish 9 v0.1.9-fork.2 0.1.9-fork.2
 [[ ! -e "$root/api/writes" ]] || fail "publish: nothing written after a failed listing"
+
+# A draft that lacks a file, or holds other bytes or half of one, stays a draft.
+not_whole() { # not_whole NAME PATTERN FILE: after the commands on stdin, publish refuses over FILE
+  reset_api
+  draft_9 v0.1.9-fork.2
+  . /dev/stdin
+  if ! run "$root/work" publish 9 v0.1.9-fork.2 0.1.9-fork.2 && grep -q "::error::$2 in the draft" "$root/out" \
+    && grep -q "stays a draft" "$root/out" && [[ ! -e "$root/api/writes" ]]; then pass "$1"; else fail "$1"; fi
+}
+not_whole "publish: a draft without one of the files stays a draft" a-arm64.zip <<< 'rm "$root"/api/asset/100.*'
+not_whole "publish: a half-uploaded file keeps it a draft" a-x64.exe <<< 'echo starter > "$root/api/asset/101.state"'
+not_whole "publish: a file of the same size with another digest keeps it a draft" a-x64.exe <<< 'echo exo > "$root/api/asset/101.body"'
+
+# --- draft -------------------------------------------------------------------------------------
+echo "- a change" > "$root/notes.md"
+new_draft() { # new_draft FAULT...: runs draft for v0.1.9-fork.2 with these faults
+  reset_api
+  mkdir -p "$root/api/asset" "$root/api/rel"
+  echo 100 > "$root/api/next_asset"
+  printf '%s\n' "$@" > "$root/api/faults"
+  run "$root/work" draft v0.1.9-fork.2 "$(git -C "$root/work" rev-parse HEAD)" "$root/notes.md"
+}
+draft_whole() { # the one draft of the tag is ID, holds the three files whole, and publishes
+  [[ "$(jq -c '[.[].id]' "$root/api/releases.json")" == "[$1]" ]] && grep -qx "id=$1" "$root/out" \
+    && [[ "$(assets_of v0.1.9-fork.2 | LC_ALL=C sort | xargs)" == "SHA256SUMS a-arm64.zip a-x64.exe" ]] \
+    && run "$root/work" publish "$1" v0.1.9-fork.2 0.1.9-fork.2 && grep -qx "patched $1 draft=false make_latest=true" "$root/api/writes"
+}
+drafts() { # drafts NAME ID FAULT...
+  local name="$1" id="$2"
+  shift 2
+  if new_draft "$@" && draft_whole "$id"; then pass "$name"; else fail "$name"; fi
+}
+zip='POST https://uploads.github.com/*name=a-arm64.zip'
+drafts "draft: creates one draft with every file of RELEASE_FILES" 50
+drafts "draft: an upload answered with a 5xx, an HTML page and a reset connection is sent again" 50 "502 $zip" "html $zip" "reset $zip"
+drafts "draft: a half-uploaded file is deleted and sent again" 50 "half $zip"
+drafts "draft: a whole file whose answer was lost is kept" 50 "lost $zip"
+[[ "$(grep -c "^uploaded a-arm64.zip" "$root/api/writes")" == 1 ]] || fail "draft: a whole file is not sent twice"
+drafts "draft: a create whose answer was lost leaves no second draft" 51 "lost POST repos/me/t3code/releases"
+
+uploads() { grep -c "name=a-arm64.zip" "$root/api/calls"; }
+if ! new_draft "401 $zip" && [[ "$(uploads)" == 1 ]] && grep -q "::error::Could not upload a-arm64.zip.*HTTP 401" "$root/out"; then
+  pass "draft: a 4xx that will not change fails at once"
+else
+  fail "draft: a 4xx that will not change fails at once"
+fi
+if ! new_draft "502 $zip" "502 $zip" "502 $zip" "502 $zip" && [[ "$(uploads)" == 4 ]] && [[ ! -e "$root/api/writes" ]]; then
+  pass "draft: an upload that keeps failing ends after 4 tries, still a draft"
+else
+  fail "draft: an upload that keeps failing ends after 4 tries, still a draft"
+fi
+if ! GH_RETRY_TOTAL=0 new_draft && grep -q "no time left" "$root/out" && [[ ! -e "$root/api/calls" ]]; then
+  pass "draft: no call starts once the total time is spent"
+else
+  fail "draft: no call starts once the total time is spent"
+fi
+if ! RELEASE_FILES="$RELEASE_FILES$root/files/*.dmg" new_draft && grep -q "no file matches '.*\*.dmg'" "$root/out" && [[ ! -e "$root/api/calls" ]]; then
+  pass "draft: a pattern that matches no file fails before anything is written"
+else
+  fail "draft: a pattern that matches no file fails before anything is written"
+fi
+for _ in {1..3000}; do echo "- one of many changes, long enough to pass the limit"; done > "$root/notes.md"
+if new_draft && (($(wc -c < "$root/api/notes") < 125000)) && [[ "$(tail -n 2 "$root/api/notes")" == "- one of many changes, long enough to pass the limit"$'\n'"(The list is cut"* ]]; then
+  pass "draft: notes over GitHub's limit are cut at a whole line"
+else
+  fail "draft: notes over GitHub's limit are cut at a whole line"
+fi
 
 # --- on-main -----------------------------------------------------------------------------------
 # The fork's main (pushed by new_fork) and a side commit main does not have, also pushed (as the

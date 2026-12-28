@@ -1176,6 +1176,19 @@ jobs:
   # commit (a caller's commit for workflow_call), and runs no package code.
   publish:
     name: Publish release
+    # What a release holds: every pattern has to match a file, and the draft is published only once it
+    # holds each file whole (fork-release.sh draft and publish).
+    env:
+      RELEASE_FILES: |
+        release-assets/*.dmg
+        release-assets/*.zip
+        release-assets/*.AppImage
+        release-assets/*.exe
+        release-assets/*.blockmap
+        release-assets/*.yml
+        release-assets/*.tar.gz
+        release-assets/runtime.sha256
+        release-assets/SHA256SUMS
     needs: [preflight, assemble]
     # Implicit success() is false whenever any transitive ancestor (here `tests` on push) was
     # skipped, so check repository_id, !cancelled() and direct needs explicitly (matching `assemble`).
@@ -1317,27 +1330,15 @@ jobs:
 
       - name: Create the release as a draft
         id: draft
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ needs.preflight.outputs.tag }}
-          target_commitish: ${{ needs.preflight.outputs.ref }}
-          name: T3 Code ${{ needs.preflight.outputs.tag }}
-          body_path: release-notes.md
-          draft: true
-          prerelease: false
-          fail_on_unmatched_files: true
-          files: |
-            release-assets/*.dmg
-            release-assets/*.zip
-            release-assets/*.AppImage
-            release-assets/*.exe
-            release-assets/*.blockmap
-            release-assets/*.yml
-            release-assets/*.tar.gz
-            release-assets/runtime.sha256
-            release-assets/SHA256SUMS
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          REF: ${{ needs.preflight.outputs.ref }}
+        run: bash .github/scripts/fork-release.sh draft "$TAG" "$REF" release-notes.md
 
-      # Updaters skip drafts, so nobody sees a release until every file above is uploaded. The tag,
+      # Updaters skip drafts, so nobody sees a release until the draft holds every file of
+      # RELEASE_FILES with the size and digest it has here, which this checks first. The tag,
       # "nothing published is as high" and "upstream still has the base released" checks run again
       # right before; it is then made latest.
       - name: Publish the draft
