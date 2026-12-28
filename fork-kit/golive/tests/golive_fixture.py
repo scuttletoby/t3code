@@ -416,11 +416,12 @@ class FakeAdapter(osadapter.SystemdUser):
 
 
 class FakeBarrier:
-    """The update barrier of the live T3 (barrier.py): what its three routes answer, and the calls in the adapter's
+    """The update barrier of the live T3 (barrier.py): what its routes answer, and the calls in the adapter's
     log. It outlives the fake server, as the real one's marker does. busy(): the runs not paused, asked while it is up."""
 
     def __init__(self, machine):
         self.machine, self.barrier, self.busy, self.refuse = machine, None, lambda: [], None
+        self.ended = None  # (body) -> whether that work ended; None: a build older than the question
         self.token = b'\xfb\xff token'
         machine.write('home/userdata/secrets/update-barrier-token.bin', self.token)
         machine.barrier = self
@@ -436,7 +437,11 @@ class FakeBarrier:
             busy = self.busy() if self.barrier else []
             return 200, {'raised': self.barrier is not None, 'barrier': self.barrier, 'startingWork': 0,
                          'paused': self.barrier is not None and not busy, 'notPaused': busy}
+        if path == '/ended' and self.ended is None:
+            return 404, None
         self._log(path[1:])
+        if path == '/ended':
+            return 200, {'ended': self.ended(body)}
         if self.refuse:
             return 409, {'state': 'refused', 'reason': self.refuse}
         was = self.barrier

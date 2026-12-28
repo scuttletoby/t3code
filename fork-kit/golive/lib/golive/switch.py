@@ -22,7 +22,8 @@ which gives a stop time to put T3 back; the `t3` children die with the run (live
 
 Every change is made inside a journalled step (journal.py); the refusals all come first.
 """
-import contextlib, datetime, errno, fcntl, hashlib, http.client, json, math, os, re, shutil, signal, sys, time
+import contextlib, datetime, errno, fcntl, hashlib, http.client, json, math, os, queue, re, shutil, signal, sys, \
+    threading, time
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune, rehearse as rehearse_mod, stage as stage_mod
@@ -1035,6 +1036,7 @@ UPDATE_ORIGINS = ('manual', 'automatic')
 _PID_RE = re.compile(r'\(pid (\d+)\)$')
 _UPDATE_COMMANDS = frozenset({'switch', 'copy', 'rehearse', 'prune'})
 TAKEOVER_WAIT = 15.0  # seconds manual update-request waits for a superseded quiet-wait run to release its locks
+TAKEOVER_LOOK = 1.0  # seconds between looks for a manual takeover while waiting for busy calls to end
 TAKEOVER_POLL = 0.05  # seconds between lock polls while waiting for a superseded quiet-wait run
 
 
@@ -1227,6 +1229,50 @@ def _takeover_quiet_wait(cfg, adapter, asked):
         time.sleep(min(TAKEOVER_POLL, max(0.0, deadline - time.monotonic())))
 
 
+def _until_paused(cfg, adapter, automatic, attempt, say):
+    """attempt(), a run that stops T3 once every run is paused. When an automatic update's wait runs out, it waits
+    until the calls it named end and tries again: T3 says so by its own events, so nobody is paused for a call that
+    still runs. A manual request takes over that wait, as a quiet wait's. The caller holds rollout.lock."""
+    while True:
+        try:
+            return attempt()
+        except barrier.StillBusy as e:
+            if not automatic:
+                raise
+            say(f'{e}. Trying again when that work ends')
+            _wait_ended(cfg, adapter, e)
+            say('that work ended')
+
+
+def _wait_ended(cfg, adapter, still):
+    superseded = 'superseded by a manual update request; nothing was changed'
+    asked = queue.SimpleQueue()
+
+    def ask():
+        try:
+            server = live.live_server(cfg.home, adapter.service()['mainPid'])
+            while not barrier.ended(cfg, server, still.timed_out):
+                pass
+            asked.put(None)
+        except Exception as e:  # raised below, in the thread that waits
+            asked.put(e)
+    with coldcopy._QuietWait(cfg.state_dir, cfg.target_version) as waiting:
+        threading.Thread(target=ask, daemon=True).start()
+        while True:
+            try:
+                why = asked.get(timeout=TAKEOVER_LOOK)
+                break
+            except queue.Empty:
+                if waiting.is_superseded():
+                    raise coldcopy.QuietSuperseded(superseded) from None
+        if waiting.commit_or_abort():
+            raise coldcopy.QuietSuperseded(superseded)
+    if isinstance(why, barrier.Missing):  # a live build older than the question
+        raise still
+    if why is not None:
+        raise journal.Refused(f'{still}; then T3 could not say when that work ends: {why}')
+
+
 def _find_live_copy(cfg, live_version):
     """Newest complete, verified copy in `cfg.backup_dir` of `cfg.home` taken under `live_version`, or None."""
     if not os.path.isdir(cfg.backup_dir):
@@ -1364,7 +1410,7 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
                 f'({", ".join(what)}, {fl_why}); nothing was changed')
 
 
-def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
+def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, automatic=False):
     """Full safe rollout for `cfg.target_version`: prune old copies -> stage (if not staged) -> check -> upfront
     space check -> copy + rehearse (only when built-in migrations differ or migrations are pending) -> switch (with
     verify and automatic W1 rollback). Removes its own rehearsal copy and scratch folder if the rollout fails or
@@ -1401,8 +1447,9 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
             if need_rehearsal:
                 if copy_dir is None:
                     say(f'no copy of t3 {live_version} yet: taking a cold copy first')
-                    copied = coldcopy.run_copy(cfg, adapter, owner_says_go=owner_says_go, say=say,
-                                               ssh_clients_ok=ssh_clients_ok, rollout_copy=True)
+                    copied = _until_paused(cfg, adapter, automatic, lambda: coldcopy.run_copy(
+                        cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok,
+                        rollout_copy=True), say)
                     copy_dir = created_copy = copied['copy']
                 else:
                     say(f'reusing existing copy of t3 {live_version}: {copy_dir}')
@@ -1410,7 +1457,8 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
                 rehearse_mod.run_rehearse(cfg, copy_dir, None, say=say)
                 prune.remove_rehearsal(cfg, say=say)
             say(f'switching t3 {live_version} -> {cfg.target_version}')
-            res = run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
+            res = _until_paused(cfg, adapter, automatic, lambda: run_switch(
+                cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok), say)
             switched = bool(res)
             return res
         finally:
@@ -1420,7 +1468,8 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
                     prune.drop_rollout_copy(cfg, created_copy, say=say)
 
 
-def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
+def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None,
+                 automatic=False):
     if target is not None:
         try:
             cfg = cfg.with_target(target)
@@ -1432,7 +1481,8 @@ def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stde
         try:
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here', '--target', cfg.target_version]
                                  + (['--owner-says-go'] if owner_says_go else [])
-                                 + (['--ssh-clients-ok'] if ssh_clients_ok else []),
+                                 + (['--ssh-clients-ok'] if ssh_clients_ok else [])
+                                 + (['--automatic'] if automatic else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
         except osadapter.AdapterError as e:
             print(f't3-golive: {e}', file=err)
@@ -1450,7 +1500,8 @@ def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stde
               'to put T3 back. Run `t3-golive rollout` without --here.', file=err)
         return 1
     try:
-        result = run_rollout(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok)
+        result = run_rollout(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok,
+                             automatic=automatic)
     except (journal.Refused, journal.Busy, journal.Unfinished, journal.Damaged, rehearse_mod.Failed) as e:
         print(f't3-golive: {e}', file=err)
         return 1
@@ -1504,6 +1555,13 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
                 return refuse(why)
         else:
             return refuse(_busy_refusal(locks, manual=False))
+    if not manual:
+        try:
+            gone_back = _went_back(journal.read(target_cfg.state_dir)[0], asked)
+        except journal.Damaged:  # the check below names it
+            gone_back = None
+        if gone_back is not None:
+            return refuse(gone_back)
     # Fast path: if already staged and either rehearsed or migrations are identical, launch switch directly.
     try:
         binary, sha = live.staged_build(target_cfg.stage_dir, asked)
@@ -1530,7 +1588,7 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
                 return refuse(failed or str(e))
         if can_switch:
             return main_switch(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual,
-                               target=(asked if asked != cfg.target_version else None))
+                               target=(asked if asked != cfg.target_version else None), automatic=not manual)
     elif not target_cfg.release_base_url:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
@@ -1540,7 +1598,8 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     _, why = _rollout_precheck(target_cfg, adapter, asked, manual)
     if why is not None:
         return refuse(why)
-    return main_rollout(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual, target=asked)
+    return main_rollout(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual, target=asked,
+                        automatic=not manual)
 
 
 def _has_barrier(cfg, adapter):
@@ -1554,13 +1613,15 @@ def _has_barrier(cfg, adapter):
 FOLLOW_LATER = 75  # EX_TEMPFAIL: a run is going or was just started; ask again on the next wake
 
 
-def _went_back_from(runs, version):
-    """The switch run that began installing `version` here and did not end ok (it went back, or stopped), or None."""
+def _went_back(runs, version):
+    """Why `version` is not tried again on its own: the switch run that began installing it here did not end ok (it
+    went back, or stopped). None: no such run."""
     for run in reversed(runs):
         if run['command'] == 'switch' and (run['end'] or {}).get('result') != 'ok' and any(
                 s['step'] in ('install-target', 'update') and (s['data'] or {}).get('version') == version
                 for s in run['steps']):
-            return run
+            return (f'a switch to t3 {version} went back here ({journal.describe(run)}): not tried again on its own; '
+                    f'the next release is, or `t3-golive rollout --target {version}` by hand')
     return None
 
 
@@ -1619,10 +1680,9 @@ def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
         running = None
     if running is not None and live.compare_versions(running['version'], version) >= 0:
         return say(0, f't3 {running["version"]} runs here: {version} or newer is live')
-    gone_back = _went_back_from(runs, version)
+    gone_back = _went_back(runs, version)
     if gone_back is not None:
-        return say(1, f'a switch to t3 {version} went back here ({journal.describe(gone_back)}): not tried again on '
-                      f'its own; the next release is, or `t3-golive rollout --target {version}` by hand')
+        return say(1, gone_back)
     if running is not None and _runs_the_same(cfg, running, version):
         return say(0, f't3 {version} runs the same code as t3 {running["version"]}, which runs here: skipped, no restart')
     asked = {'T3CODE_UPDATE_TARGET_VERSION': version, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
@@ -1631,7 +1691,8 @@ def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
     return say(FOLLOW_LATER, f'started the move to t3 {version}; ask again later')
 
 
-def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
+def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None,
+                automatic=False):
     if target is not None:
         try:
             cfg = cfg.with_target(target)
@@ -1644,7 +1705,8 @@ def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stder
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'switch', '--here']
                                  + (['--target', target] if target is not None else [])
                                  + (['--owner-says-go'] if owner_says_go else [])
-                                 + (['--ssh-clients-ok'] if ssh_clients_ok else []),
+                                 + (['--ssh-clients-ok'] if ssh_clients_ok else [])
+                                 + (['--automatic'] if automatic else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
         except osadapter.AdapterError as e:
             print(f't3-golive: {e}', file=err)
@@ -1662,7 +1724,13 @@ def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stder
               'to put T3 back. Run `t3-golive switch` without --here.', file=err)
         return 1
     try:
-        result = run_switch(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok)
+        def attempt():
+            return run_switch(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok)
+        if automatic:  # rollout.lock: no other update starts between two tries
+            with rollout_lock(cfg.state_dir, owner_label=f'switch {cfg.target_version}'):
+                result = _until_paused(cfg, adapter, True, attempt, _said_to(out))
+        else:
+            result = attempt()
     except (journal.Refused, journal.Busy, journal.Unfinished, journal.Damaged) as e:
         print(f't3-golive: {e}', file=err)
         return 1

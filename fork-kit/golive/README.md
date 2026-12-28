@@ -507,17 +507,21 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
   (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
   live build, `update-request` starts `t3-golive switch` detached (both: once every run is paused at the
   update barrier; manual: SSH clients included, as `--ssh-clients-ok`. A live build without the barrier: manual goes
-  now, as `--owner-says-go`; automatic waits for the quiet point, which needs `quietCommand`). Otherwise, once
+  now, as `--owner-says-go`; automatic waits for the quiet point, which needs `quietCommand`). An automatic one runs
+  with `--automatic`: when runs are still busy after `pauseWaitSeconds`, it lifts the barrier, waits until the calls it
+  named end (T3 says so from its own events, `POST /api/fork/update-barrier/ended`; no timer, and nobody is paused
+  meanwhile) and starts the switch again. A live build without that question: it refuses, naming them. Otherwise, once
   the release's `SHA256SUMS` at `releaseBaseUrl` lists this machine's archive (else it refuses, so T3 shows why), it
   starts `t3-golive rollout --here --target <version>` detached (exiting 0 to T3 at once), which holds
   `<stateDir>/rollout.lock` across the whole pipeline: downloads and checksum-verifies the release into `stageDir`
   (`t3-golive stage`), takes a cold copy if no complete copy of the live build exists yet, rehearses on a clone
   (`t3-golive rehearse`), and then runs the switch with verify and automatic W1 rollback. A concurrent automatic
   request while a rollout or switch is active is refused immediately. A manual request (`T3CODE_UPDATE_ORIGIN=manual`)
-  takes over an active run that is **only waiting for a quiet point** (signalling it atomically via
+  takes over an active run that is **only waiting for a quiet point, or for a busy call to end** (signalling it atomically via
   `<stateDir>/quiet-wait.lock` + `quiet-wait.active`, waiting until it ends cleanly and releases its locks, and then
   starting the requested manual switch or rollout so one run at a time stays true); once an active run has moved past
   the quiet wait, the manual click is refused without disturbing it (`an update is already happening (...)`).
+  An automatic request for a build whose switch went back here is refused, as `follow` does.
 - **Pinned mode (`golive.releaseBaseUrl` unset):** refuses unless the asked build is `targetVersion`, `check`
   passes and the last rehearsal passed for the staged build from the live one; then starts `t3-golive switch`
   detached.
