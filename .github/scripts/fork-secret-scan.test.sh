@@ -2041,7 +2041,7 @@ remove temp.txt "PR: remove the file"
 git checkout -q -b harmless "$sparse_base"
 commit clean.txt "nothing secret here" "PR: harmless"
 git push -q origin main in-history in-tip add-remove harmless
-sparse_pattern="$(sed -n "s/^ *sparse-checkout: '\(.*\)'\$/\1/p" "$here/../workflows/fork-secret-scan.yml")"
+sparse_pattern="$(sed -nE "s/^ *sparse-checkout: [\"'](.*)[\"']\$/\1/p" "$here/../workflows/fork-secret-scan.yml")"
 
 sparse_checkout() { # sparse_checkout BRANCH: a new $clone with that branch's head checked out
   clone="$root/clone-sparse-$1"
