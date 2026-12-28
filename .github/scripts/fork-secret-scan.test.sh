@@ -2045,6 +2045,7 @@ sparse_pattern="$(sed -nE "s/^ *sparse-checkout: [\"'](.*)[\"']\$/\1/p" "$here/.
 
 sparse_checkout() { # sparse_checkout BRANCH: a new $clone with that branch's head checked out
   clone="$root/clone-sparse-$1"
+  rm -rf "${clone:?}" # a second call starts without the contents the first one's scan fetched
   git init -q "$clone"
   git -C "$clone" remote add origin "file://$root/sparse.git"
   git -C "$clone" fetch -q --filter=blob:none origin "+refs/heads/*:refs/remotes/origin/*"
