@@ -2024,6 +2024,66 @@ else
 fi
 gitleaks="$real_gitleaks"
 
+# The scan job's checkout writes no tracked file: full history, no contents, and the workflow's own
+# sparse pattern (read from it, so this fails if the workflow drops or changes it), set up as
+# actions/checkout sets up a non-cone one. The scan must read everything from git all the same.
+new_origin sparse
+commit app.txt "app v1" "main 1"
+sparse_base=$(git rev-parse HEAD)
+git checkout -q -b in-history
+commit hist.txt "aws_access_key_id=$key" "PR: a key"
+commit hist.txt "aws_access_key_id=clean" "PR: overwrite it"
+git checkout -q -b in-tip "$sparse_base"
+commit tip.txt "aws_access_key_id=$key" "PR: a key in the tip"
+git checkout -q -b add-remove "$sparse_base"
+commit temp.txt "aws_access_key_id=$key" "PR: a file with a key"
+remove temp.txt "PR: remove the file"
+git checkout -q -b harmless "$sparse_base"
+commit clean.txt "nothing secret here" "PR: harmless"
+git push -q origin main in-history in-tip add-remove harmless
+sparse_pattern="$(sed -nE "s/^ *sparse-checkout: [\"'](.*)[\"']\$/\1/p" "$here/../workflows/fork-secret-scan.yml")"
+
+sparse_checkout() { # sparse_checkout BRANCH: a new $clone with that branch's head checked out
+  clone="$root/clone-sparse-$1"
+  rm -rf "${clone:?}" # a second call starts without the contents the first one's scan fetched
+  git init -q "$clone"
+  git -C "$clone" remote add origin "file://$root/sparse.git"
+  git -C "$clone" fetch -q --filter=blob:none origin "+refs/heads/*:refs/remotes/origin/*"
+  git -C "$clone" config core.sparseCheckout true
+  mkdir -p "$clone/.git/info"
+  printf '\n%s\n' "$sparse_pattern" > "$clone/.git/info/sparse-checkout"
+  git -C "$clone" checkout -q --force "origin/$1"
+  HEAD_SHA="$(git -C "$clone" rev-parse HEAD)"
+}
+
+export EVENT_NAME=pull_request BASE_SHA="$sparse_base" BEFORE="" AFTER="" HEAD_SHA
+sparse_checkout in-tip
+if [[ -n "$sparse_pattern" && "$(ls -A "$clone")" == .git ]]; then
+  echo "ok   no working tree: the workflow's checkout writes no tracked file"
+else
+  echo "FAIL no working tree: pattern '$sparse_pattern' wrote: $(ls -A "$clone" | tr '\n' ' ')"
+  failures=$((failures + 1))
+fi
+check "no working tree: a key in the tip is found" 1 "in tip.txt:1"
+sparse_checkout in-history
+check "no working tree: a key a later commit overwrote is found" 1 "in hist.txt:1"
+sparse_checkout add-remove
+check "no working tree: a key in a file added and removed again is found" 1 "in temp.txt:1"
+sparse_checkout harmless
+check "no working tree: a harmless branch passes" 0
+
+# Contents that cannot be fetched after the checkout, then an origin that serves nothing at all.
+sparse_checkout in-tip
+git clone -q --bare --filter=blob:none "file://$root/sparse.git" "$root/sparse-commits.git"
+git -C "$root/sparse-commits.git" config remote.origin.url "$root/no-such-origin.git"
+git -C "$root/sparse-commits.git" config uploadpack.allowFilter true
+git -C "$root/sparse-commits.git" config uploadpack.allowAnySHA1InWant true
+git -C "$clone" remote set-url origin "file://$root/sparse-commits.git"
+check "no working tree: contents that cannot be fetched fail" 2 "cannot read the commits"
+git init -q --bare "$root/sparse-nothing.git"
+git -C "$clone" remote set-url origin "file://$root/sparse-nothing.git"
+check "no working tree: an origin that serves nothing fails" 2 "cannot fetch"
+
 if [[ "$failures" -ne 0 ]]; then
   echo "$failures check(s) failed"
   exit 1
