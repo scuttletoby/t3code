@@ -524,14 +524,15 @@ def features_on(fork):
                      else str(name) for name in on)
 
 
-def fork_report(binary, home):
+def fork_report(binary, home, run=subprocess.run):
     """Run `<binary> __fork-report --base-dir <home>` (fork PR "read-only report command": it writes nothing,
-    takes no lock and is safe beside a running server) with an empty HOME and a bare PATH. Returns the report."""
+    takes no lock and is safe beside a running server) with an empty HOME and a bare PATH. Returns the report.
+    run: what starts it (the rehearsal's space.Watch.run)"""
     with tempfile.TemporaryDirectory(prefix='golive-report-') as empty_home:
         try:
-            p = subprocess.run([binary, '__fork-report', '--base-dir', home], capture_output=True, text=True,
-                               timeout=REPORT_TIMEOUT, stdin=subprocess.DEVNULL, cwd=empty_home,
-                               env={'HOME': empty_home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+            p = run([binary, '__fork-report', '--base-dir', home], capture_output=True, text=True,
+                    timeout=REPORT_TIMEOUT, stdin=subprocess.DEVNULL, cwd=empty_home,
+                    env={'HOME': empty_home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
         except (OSError, subprocess.TimeoutExpired) as e:
             raise NotLive(f'the report command failed: {e}') from None
     out = p.stdout
