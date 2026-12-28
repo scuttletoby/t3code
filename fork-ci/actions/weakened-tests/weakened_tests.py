@@ -14,7 +14,7 @@ Listed, for each existing test (a test of the base side; new tests are never lis
   - focused: a `focus` pattern matches more often (it.only): the file's other tests stop running;
   - assertion: a line matching an `assert` pattern is gone or changed (whitespace aside);
   - and for the file itself (name "(file)"): the same skip, focus and assertion checks outside all tests, or a side
-    that is not UTF-8. Files with no lines removed produce no rows.
+    that is not UTF-8. Files with no lines removed still report skips and focus, but cannot lose assertions.
 
 The patterns are config: Java, Python and Node defaults below, and a project's config (read from the BASE commit, so
 a pull request cannot change what judges it) adds patterns to a language or adds a language. Unknown keys and wrong
@@ -255,8 +255,8 @@ def norm(line):
     return ' '.join(line.split())
 
 
-def compare(path, name, old, new, lang):
-    """The items for one existing test (or the file's own lines): skips and focus added, assertions gone."""
+def compare(path, name, old, new, lang, *, assertion_path):
+    """Always check skips and focus. Only a file that lost lines can be the source of a lost assertion."""
     items, old_set = [], {norm(x) for x in old}
     for kind in ('skip', 'focus'):
         for p in lang[kind]:
@@ -266,11 +266,15 @@ def compare(path, name, old, new, lang):
                                   next((h for h in hits if h not in old_set), hits[0])))
                 break
 
+    if assertion_path is None:
+        return items
+
     def asserts(lines):
         return collections.Counter(norm(x) for x in lines if any(p.search(x) for p in lang['assert']))
     gone = list((asserts(old) - asserts(new)).elements())
     if gone:
-        items.append(Item(path, name, 'assertion', gone[0] + (f' (+{len(gone) - 1} more)' if len(gone) > 1 else '')))
+        detail = gone[0] + (f' (+{len(gone) - 1} more)' if len(gone) > 1 else '')
+        items.append(Item(assertion_path, name, 'assertion', detail))
     return items
 
 
@@ -341,34 +345,35 @@ def find(base, head, config_path, git):
         new = git('cat-file', 'blob', new_sha) if new_sha else b''
         if old is None or new is None:
             raise Unclear('git could not read a test file')
-        # A single forward scan preserves order, duplicates and the final newline. Still pair moves into these files.
-        remaining = io.BytesIO(new)
-        only_added = all(line in remaining for line in io.BytesIO(old))
         try:
             old_tests, old_own = parse(old.decode('utf-8'), old_lang) if old_lang else ([], [])
             new_tests, new_own = parse(new.decode('utf-8'), new_lang) if new_lang else ([], [])
         except UnicodeDecodeError:
-            if not only_added:
-                items.append(Item(new_path or old_path, FILE, 'unreadable', 'not UTF-8'))
+            items.append(Item(new_path or old_path, FILE, 'unreadable', 'not UTF-8'))
             continue
-        if not only_added:
-            items += compare(new_path or old_path, FILE, old_own, new_own, new_lang or old_lang)
+        # A single forward scan preserves order, duplicates and the final newline.
+        remaining = io.BytesIO(new)
+        only_added = all(line in remaining for line in io.BytesIO(old))
+        path = new_path or old_path
+        assertion_path = None if only_added else path
+        if old_lang:
+            items += compare(path, FILE, old_own, new_own, new_lang or old_lang, assertion_path=assertion_path)
         mine = collections.defaultdict(list)
         for t in new_tests:
             mine[t.name].append(t)
         for t in old_tests:
             if mine.get(t.name):
                 other = mine[t.name].pop(0)
-                if not only_added:
-                    items += compare(new_path, t.name, t.lines, other.lines, new_lang)
-            elif not only_added:
+                items += compare(new_path, t.name, t.lines, other.lines, new_lang, assertion_path=assertion_path)
+            else:
                 gone.append((old_path, t, old_lang))
-        added += [(None if only_added else new_path, t, new_lang) for ts in mine.values() for t in ts]
+        added += [(new_path, t, new_lang, assertion_path) for ts in mine.values() for t in ts]
     for old_path, t, old_lang in gone:   # moved to another file the change touches: compared there
         hit = next((a for a in added if a[1].name == t.name), None)
         if hit:
             added.remove(hit)
-            items += compare(hit[0] or old_path, t.name, t.lines, hit[1].lines, hit[2])
+            destination, moved, lang, assertion_path = hit
+            items += compare(destination, t.name, t.lines, moved.lines, lang, assertion_path=assertion_path or old_path)
         else:
             items.append(Item(old_path, t.name, 'deleted', ''))
     return Found(sorted(set(items)), mb)
