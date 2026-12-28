@@ -97,8 +97,11 @@ These routes start a new agent run and go through the same gate, with the same c
   (late, never over the limit). A receiver found stopped frees its held slot at once.
   A slot sweep defers a timed reservation when the count shows the receiver still running.
   The wait keeps its place. An immediate answer to the current run needs no wake and can still
-  grant a slot. The stored hold runs from acceptance of the wake message, including any time it
-  spends queued if another turn wins the race. Starting an agent consumes the hold once.
+  grant a slot. If the wake is delayed past the hold (or a restart drops the in-memory hold
+  before delivery), the delivered wake says the hold ended and writes no `reservedUntil`. While
+  the hold is live, the holder's next `delegate_task` or `t3_thread_send` honors that hold past
+  fixed count limits (still bounded by `minFreeMemoryMb`, the `enforce` capacity rule, the host
+  kit, and any account limit the hold does not cover), and consumes the hold once.
 - The fork's delegated-result reminder and its orphan scan (a parent that is idle and still owed a
   child's result is sent one reminder) take a slot the same way. Refused, nothing is sent: the
   reminder is asked again every 5 s, however long it takes, and a refusal is not counted as a
@@ -175,8 +178,9 @@ These are not gated, on purpose:
 - `t3_thread_transfer`: a fork copies context into a new thread and runs no turn; merge_back
   leaves the context for the target's next run. The first message into the fork is a
   `t3_thread_send`, gated as above.
-- A delegated task's result usually takes the slot the finished child gives back. A slot filler
-  child on another machine frees no slot here, so its result waits as described below.
+- A delegated task's result into an idle parent goes through the same continuation slot gate
+  (below), so it waits in line when full instead of starting past the limit or another thread's
+  held slot. If the finished local child freed a slot and nobody older waits, it starts at once.
 - Restart recovery resumes runs that were running when the server stopped.
   `t3_worktree_handoff` continues the same agent's work after its own turn.
 
@@ -202,8 +206,9 @@ only queues: no slot.
   earlier dispatch), then counts until its run shows, for the start grace at most; a request
   upstream never dispatches holds it 10 minutes at most. The provider continuation waits in memory.
   A restart loses it because the provider session ends and takes its buffered output with it.
-- A remote slot filler result uses the same line and retry interval. The continuation worker
-  checks the task ids just before dispatch and holds the slot through dispatch. The existing
+- A delegated task result into an idle parent uses the same line and retry interval. The
+  continuation worker acquires a slot just before dispatch (after coalescing and retry delays)
+  and holds the slot through dispatch; into a running parent it only queues. The existing
   delegated completion record survives a restart.
 - A delegated task's question to its idle parent (upstream's question reactor;
   `apps/server/src/fork/workerWakeSlots.ts`). Refused, nothing is sent: the wake is kept in
@@ -226,11 +231,13 @@ only queues: no slot.
   check that cannot be read skips it too, logged with its cause. A newer completed run replaces it, as upstream's timer does; a
   restart drops it (upstream).
 
-The calling thread is left out of the count (it waits on its child). A start no thread on this
-machine asks for (a scheduled run, the owner's client, a call from another machine) has no caller, so
-nothing is left out. An allowed start counts at once: until its run shows, for at most
-`startGraceSeconds` (default 30 s) once its thread is known. A start that fails before its thread
-is known gives its slot back at once; one that never ends holds it 10 minutes at most.
+The calling thread is left out of fixed count limits when it delegates (`delegate_task`, waiting
+on its child); `t3_thread_send` into another idle thread counts the running sender, and `enforce`
+mode always counts every running agent on the machine in its memory budget and ceiling. A start no
+thread on this machine asks for (a scheduled run, the owner's client, a call from another machine)
+has no caller, so nothing is left out. An allowed start counts at once: until its run shows, for at
+most `startGraceSeconds` (default 30 s) once its thread is known. A start that fails before its
+thread is known gives its slot back at once; one that never ends holds it 10 minutes at most.
 
 A running agent is a thread whose shell shows an active run (settled or archived threads too), as
 upstream's own shell read decides (`apps/server/src/slots/ActiveRunShells.ts`); a test checks that

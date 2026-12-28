@@ -373,6 +373,50 @@ describe("provider continuations take an agent slot", () => {
     }),
   );
 
+  it.effect(
+    "local and agent-delegated remote results also wait for a slot when full instead of bypassing the gate (#3057)",
+    () =>
+      Effect.gen(function* () {
+        for (const taskId of [
+          "node:delegated-task:command%3Amcp%3Asession-1%3Adelegate-task%3Alocal-job-1",
+          "node:delegated-task:command%3Amcp%3Asession-1%3Aremote-delegate%3Aremote-job-1",
+        ]) {
+          const world = newWorld(0);
+          const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+          const completion = {
+            parentRunId: RunId.make("run:earlier"),
+            generation: 1,
+            messageId: MessageId.make("message:result"),
+          };
+          world.result = {
+            ...projection,
+            runs: [
+              {
+                id: completion.parentRunId,
+                delegatedCompletion: {
+                  disposition: "open",
+                  delivery: { ...completion, taskIds: [taskId] },
+                },
+              },
+            ],
+          } as unknown as OrchestrationV2ThreadProjection;
+          yield* Effect.gen(function* () {
+            yield* offer(request(A, { delegatedCompletion: completion }));
+            yield* TestClock.adjust("6 seconds");
+            assert.strictEqual(yield* Queue.size(dispatched), 0, taskId);
+            assert.isDefined(world.asks[0]?.place, taskId);
+            world.free = 1;
+            yield* TestClock.adjust("5 seconds");
+            assert.strictEqual(yield* Queue.size(dispatched), 1, taskId);
+            assert.include(yield* Queue.take(dispatched), {
+              type: "message.dispatch",
+              threadId: A,
+            });
+          }).pipe(Effect.provide(server(world, dispatched)), Effect.scoped);
+        }
+      }),
+  );
+
   it.effect("a delegated result is upstream's at once: no slot asked, even with none free", () =>
     Effect.gen(function* () {
       const world = newWorld(0);

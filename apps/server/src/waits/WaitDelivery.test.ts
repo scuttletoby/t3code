@@ -261,7 +261,10 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
       );
       if (green) assert.notMatch(messages[0]!.text, /Conflicts|Checks failed/);
     }
-    assert.deepEqual(yield* (yield* WaitDelivery.make()).deliver(wait), { type: "delivered" });
+    assert.deepEqual(yield* (yield* WaitDelivery.make()).deliver(wait), {
+      type: "delivered",
+      alreadySent: true,
+    });
     const lines = (yield* queued())[0]!.text.split("\n");
     assert.lengthOf(lines, 2);
     // One line each: the notice's paragraphs are joined.
@@ -320,9 +323,13 @@ it.effect("U2: the same message sent twice, or with a new command id, is one mes
     assert.deepStrictEqual(yield* delivery.receiver(threadId), { type: "ok" });
     const message = wake(threadId, "wait:w_aaaaaaaaaa");
     assert.deepStrictEqual(yield* delivery.deliver(message), { type: "delivered" });
-    assert.deepStrictEqual(yield* delivery.deliver(message), { type: "delivered" });
+    assert.deepStrictEqual(yield* delivery.deliver(message), {
+      type: "delivered",
+      alreadySent: true,
+    });
     assert.deepStrictEqual(yield* delivery.deliver(wake(threadId, "wait:w_aaaaaaaaaa", 1)), {
       type: "delivered",
+      alreadySent: true,
     });
     assert.strictEqual(yield* copies(threadId, "wait:w_aaaaaaaaaa"), 1);
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -358,6 +365,7 @@ it.effect(
       yield* dispatch(threadId, "wait:w_bbbbbbbbbb:0", "wait:w_bbbbbbbbbb");
       assert.deepStrictEqual(yield* delivery.deliver(wake(threadId, "wait:w_bbbbbbbbbb")), {
         type: "delivered",
+        alreadySent: true,
       });
       assert.strictEqual(yield* copies(threadId, "wait:w_bbbbbbbbbb"), 1);
 
@@ -365,6 +373,7 @@ it.effect(
       yield* dispatch(threadId, "wait:w_cccccccccc:0", "message:elsewhere");
       assert.deepStrictEqual(yield* delivery.deliver(wake(threadId, "wait:w_cccccccccc")), {
         type: "delivered",
+        alreadySent: true,
       });
       assert.strictEqual(yield* copies(threadId, "wait:w_cccccccccc"), 0);
 
@@ -402,6 +411,7 @@ it.effect(
       );
       assert.deepStrictEqual(yield* delivery.deliver(wake(childThreadId, "wait:w_eeeeeeeeee")), {
         type: "delivered",
+        alreadySent: true,
       });
       assert.strictEqual(yield* copies(childThreadId, "wait:w_ffffffffff"), 0);
 
@@ -485,6 +495,7 @@ it.effect(
       yield* archive(childThreadId);
       assert.deepStrictEqual(yield* delivery.deliver(wake(childThreadId, "wait:w_kkkkkkkkkk")), {
         type: "delivered",
+        alreadySent: true,
       });
     }).pipe(Effect.provide(layerTest)),
 );
@@ -639,7 +650,10 @@ it.effect(
       assert.deepStrictEqual(yield* delivery.deliver(message), { type: "delivered" });
       // The slot is taken by the run it starts; a retry finds the message, never sends twice.
       world.running = [BUSY];
-      assert.deepStrictEqual(yield* delivery.deliver(message), { type: "delivered" });
+      assert.deepStrictEqual(yield* delivery.deliver(message), {
+        type: "delivered",
+        alreadySent: true,
+      });
       assert.strictEqual(yield* copies(threadId, "wait:w_slotfullaa"), 1);
     }).pipe(Effect.provide(layerOneSlot())),
 );

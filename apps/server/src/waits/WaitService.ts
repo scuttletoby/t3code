@@ -266,10 +266,10 @@ const slotJudgement = (
         outcome: "free",
         detail:
           seconds === 0
-            ? "Call delegate_task now."
+            ? "Call delegate_task or t3_thread_send now."
             : atRegister
-              ? `A slot is free and held for this thread for ${seconds} s: call delegate_task now.`
-              : `Try delegate_task or t3_thread_send now. The ${seconds} s hold starts at message dispatch and may have expired in the queue.`,
+              ? `A slot is free and held for this thread for ${seconds} s: call delegate_task or t3_thread_send now.`
+              : `Call delegate_task or t3_thread_send within ${seconds} s; the slot is held for this thread.`,
       };
     case "full":
       return { type: "notYet", detail: `No free slot yet: ${slotRefusalReason(grant.decision)}.` };
@@ -1940,9 +1940,16 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           : slotJudgement(grant, settings, false),
       ] as const;
     });
-    const freed = answers.flatMap(([id, judgement]) =>
-      judgement.type === "met" ? [[id, judgement.detail] as const] : [],
-    );
+    const freed = waiting.flatMap((wait, index) => {
+      const grant = grants[index];
+      const judgement = answers[index]?.[1];
+      if (judgement?.type !== "met") return [];
+      const reservedUntil =
+        grant?.type === "granted" && settings.agentSlots.reserveSeconds > 0
+          ? iso(grant.untilMs)
+          : undefined;
+      return [[wait.id, { detail: judgement.detail, reservedUntil }] as const];
+    });
     // Switched off meanwhile: nothing is written, and nothing stays held.
     if (!(yield* stillOn)) {
       yield* gate.drop(freed.map(([id]) => id));
@@ -1966,7 +1973,13 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
    * Writes the slots granted and returns the ids written; a grant not kept (cancelled meanwhile,
    * or not written) holds nothing, and a slot its thread held before counts again.
    */
-  const applyGrants = (granted: ReadonlyMap<string, string>, settings: ServerSettings) =>
+  const applyGrants = (
+    granted: ReadonlyMap<
+      string,
+      { readonly detail: string; readonly reservedUntil: string | undefined }
+    >,
+    settings: ServerSettings,
+  ) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
         if (granted.size === 0) return [];
@@ -1974,11 +1987,15 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
         const now = yield* Clock.currentTimeMillis;
         const changes = new Map<string, WaitTransition>();
         for (const wait of loaded.ok ? loaded.contents.waits : []) {
-          const detail = granted.get(wait.id);
-          if (detail === undefined) continue;
+          const entry = granted.get(wait.id);
+          if (entry === undefined) continue;
           const transition = nextWaitState(
             wait,
-            { type: "slotGranted", detail },
+            {
+              type: "slotGranted",
+              detail: entry.detail,
+              ...(entry.reservedUntil === undefined ? {} : { reservedUntil: entry.reservedUntil }),
+            },
             now,
             stateSettings(settings),
           );
@@ -2059,16 +2076,47 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     slotWaitLogged.delete(messageId);
   };
 
+  type DeliveryHoldOutcome = {
+    readonly reservedUntil?: string;
+    readonly holdEnded?: true;
+  };
+
   /** The events one send's answer makes for each wait of its message. */
   const eventsFor = (
     result: WaitDeliveryResult,
     wait: WaitRecord,
     now: number,
     settings: ServerSettings,
+    holdOutcome?: DeliveryHoldOutcome,
   ): ReadonlyArray<WaitEvent> => {
     switch (result.type) {
-      case "delivered":
-        return [{ type: "threadRunning" }, { type: "delivered" }];
+      case "delivered": {
+        if (result.alreadySent === true) {
+          // Sent before a crash/restart: keep any still-live stored hold without minting a new one.
+          const isGrantedSlot =
+            wait.kind === "slot" &&
+            wait.result?.outcome === "free" &&
+            wait.handedOverBecause === undefined;
+          const storedUntilMs =
+            wait.reservedUntil === undefined ? Number.NaN : Date.parse(wait.reservedUntil);
+          const deliveredEvent: WaitEvent = !isGrantedSlot
+            ? { type: "delivered" }
+            : Number.isFinite(storedUntilMs) && storedUntilMs > now
+              ? { type: "delivered", reservedUntil: wait.reservedUntil! }
+              : { type: "delivered", holdEnded: true };
+          return [{ type: "threadRunning" }, deliveredEvent];
+        }
+        return [
+          { type: "threadRunning" },
+          {
+            type: "delivered",
+            ...(holdOutcome?.reservedUntil === undefined
+              ? {}
+              : { reservedUntil: holdOutcome.reservedUntil }),
+            ...(holdOutcome?.holdEnded === true ? { holdEnded: true } : {}),
+          },
+        ];
+      }
       case "rejected":
         return [{ type: "threadRunning" }, { type: "rejected" }];
       case "retry": {
@@ -2237,16 +2285,71 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
             return [
               group,
               { type: "retry", detail: "Its action cannot run yet (the server is starting)." },
+              new Map<string, DeliveryHoldOutcome>(),
             ] as const;
+          }
+          const sendNow = yield* Clock.currentTimeMillis;
+          const holdOutcomes = new Map<string, DeliveryHoldOutcome>();
+          const waitsForMessage: Array<WaitRecord> = [];
+          const effectiveReserveSeconds = stateSettings(settings).reserveSeconds;
+          for (const wait of group.waits) {
+            const isHeldSlotWake =
+              wait.kind === "slot" &&
+              wait.result?.outcome === "free" &&
+              wait.handedOverBecause === undefined &&
+              !wait.result.detail.startsWith("Agent slots are off") &&
+              (wait.reservedUntil !== undefined ||
+                (effectiveReserveSeconds > 0 && /\bheld\b|\bhold\b/iu.test(wait.result.detail)));
+            if (!isHeldSlotWake) {
+              waitsForMessage.push(wait);
+              continue;
+            }
+            const liveUntilMs =
+              input.slots === undefined || usedBeforeDelivery.has(wait.id)
+                ? null
+                : yield* input.slots.heldUntil(wait.id);
+            const storedUntilMs =
+              wait.reservedUntil === undefined ? null : Date.parse(wait.reservedUntil);
+            const effectiveUntilMs =
+              liveUntilMs === null
+                ? null
+                : storedUntilMs !== null && Number.isFinite(storedUntilMs)
+                  ? Math.min(liveUntilMs, storedUntilMs)
+                  : liveUntilMs;
+            if (
+              effectiveUntilMs !== null &&
+              effectiveUntilMs > sendNow &&
+              effectiveReserveSeconds > 0
+            ) {
+              const remainingSeconds = Math.max(1, Math.ceil((effectiveUntilMs - sendNow) / 1000));
+              holdOutcomes.set(wait.id, { reservedUntil: iso(effectiveUntilMs) });
+              waitsForMessage.push({
+                ...wait,
+                result: {
+                  ...wait.result!,
+                  detail: `Call delegate_task or t3_thread_send within ${remainingSeconds} s; the slot is held for this thread.`,
+                },
+              });
+            } else {
+              holdOutcomes.set(wait.id, { holdEnded: true });
+              waitsForMessage.push({
+                ...wait,
+                result: {
+                  ...wait.result!,
+                  detail:
+                    'The held slot ended before this wake was delivered; call delegate_task or t3_thread_send now (or wait_for {"kind":"slot"} if full).',
+                },
+              });
+            }
           }
           const result = yield* send({
             threadId: group.threadId,
             messageId: group.messageId,
             commandId: deliveryCommandId(group),
-            text: joinedWakeMessage(group.waits),
+            text: joinedWakeMessage(waitsForMessage),
           });
           if (result.type !== "delivered" || input.action === undefined)
-            return [group, result] as const;
+            return [group, result, holdOutcomes] as const;
           // In the thread: run each action before the delivery is written (a restart runs it again).
           for (const wait of actions) {
             const ran = yield* input.action.run(wait).pipe(Effect.timeoutOption(WAIT_ACTION_LIMIT));
@@ -2257,6 +2360,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
                   type: "retry",
                   detail: `Its action did not finish in ${Duration.toSeconds(WAIT_ACTION_LIMIT)} s; it runs again later.`,
                 },
+                holdOutcomes,
               ] as const;
             }
             const problem = ran.value;
@@ -2268,9 +2372,9 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
               text: `[wait ${wait.id}] ${messageText(problem, 1000)}`,
             });
             // Not told yet: the whole delivery is tried again (the wake is found, the run repeats).
-            if (told.type !== "delivered") return [group, told] as const;
+            if (told.type !== "delivered") return [group, told, holdOutcomes] as const;
           }
-          return [group, result] as const;
+          return [group, result, holdOutcomes] as const;
         }).pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
@@ -2282,6 +2386,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
                 Effect.as([
                   group,
                   { type: "retry", detail: `It cannot be built: ${causeText(cause)}` },
+                  new Map<string, DeliveryHoldOutcome>(),
                 ] as const),
               ),
           ),
@@ -2299,8 +2404,13 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
         const now = yield* Clock.currentTimeMillis;
         const monoNow = yield* monotonicMillis;
         const answers = new Map<string, WaitDeliveryResult>();
-        for (const [group, result] of results) {
-          for (const wait of group.waits) answers.set(wait.id, result);
+        const deliveredHolds = new Map<string, DeliveryHoldOutcome>();
+        for (const [group, result, holdOutcomes] of results) {
+          for (const wait of group.waits) {
+            answers.set(wait.id, result);
+            const holdOutcome = holdOutcomes.get(wait.id);
+            if (holdOutcome !== undefined) deliveredHolds.set(wait.id, holdOutcome);
+          }
           if (result.type === "retry") {
             yield* Effect.logWarning(
               `waits: message ${group.messageId} to thread ${group.threadId} not sent yet: ${result.detail}`,
@@ -2325,7 +2435,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           if (result === undefined || wait.state !== "delivering") return wait;
           const group = planned.find((candidate) => candidate.waits.some((w) => w.id === wait.id));
           if (group === undefined || wait.messageId !== group.messageId) return wait;
-          const events = eventsFor(result, wait, now, settings);
+          const events = eventsFor(result, wait, now, settings, deliveredHolds.get(wait.id));
           // Its slot was used before this delivery: the delivered wait holds none.
           return applyEvents(
             wait,

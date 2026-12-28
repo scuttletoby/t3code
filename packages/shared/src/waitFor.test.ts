@@ -848,6 +848,49 @@ describe("nextWaitState: judging", () => {
     expect(handedSent.state).toBe("delivered");
     expect(handedSent.reservedUntil).toBeUndefined();
   });
+
+  it("keeps slotGranted reservedUntil, never extends past it, and drops it on holdEnded or hand-over (#3057)", () => {
+    const slot = makeWait({ kind: "slot", spec: {} });
+    const granted = nextWaitState(
+      slot,
+      { type: "slotGranted", detail: "held", reservedUntil: iso(T0 + 60 * SECOND) },
+      T0,
+      stateSettings,
+    )!.record;
+    expect(granted.reservedUntil).toBe(iso(T0 + 60 * SECOND));
+    // Delivered 20 s later: keeps the original end instead of extending by another 120 s.
+    const sent = nextWaitState(
+      granted,
+      { type: "delivered", reservedUntil: iso(T0 + 60 * SECOND) },
+      T0 + 20 * SECOND,
+      stateSettings,
+    )!.record;
+    expect(sent.reservedUntil).toBe(iso(T0 + 60 * SECOND));
+    // Delivered after the hold ended (or restart lost it): writes no reservedUntil.
+    const ended = nextWaitState(
+      granted,
+      { type: "delivered", holdEnded: true },
+      T0 + 10 * SECOND,
+      stateSettings,
+    )!.record;
+    expect(ended.state).toBe("delivered");
+    expect(ended.reservedUntil).toBeUndefined();
+    const expired = nextWaitState(
+      granted,
+      { type: "delivered" },
+      T0 + 70 * SECOND,
+      stateSettings,
+    )!.record;
+    expect(expired.reservedUntil).toBeUndefined();
+    // Hand-over clears any reservedUntil stored on a delivering slot wait.
+    const handed = nextWaitState(
+      { ...granted, parentThreadId: ThreadId.make("thread:parent") },
+      { type: "threadGone", parentThreadId: null },
+      T0 + 5 * SECOND,
+      stateSettings,
+    )!.record;
+    expect(handed.reservedUntil).toBeUndefined();
+  });
 });
 
 describe("nextWaitState: delivery", () => {

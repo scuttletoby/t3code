@@ -3181,5 +3181,117 @@ describe("SlotGate enforce mode", () => {
         }
       }),
     );
+
+    it.effect(
+      "enforce mode with fixed limit: a live hold honors the start when memory fits, never when the memory rule refuses (#3057)",
+      () =>
+        Effect.gen(function* () {
+          const holder = ThreadId.make("thread:enforce-holder");
+          const idleTarget = ThreadId.make("thread:enforce-target");
+          for (const mode of ["delegate", "send"] as const) {
+            const world = enforceWorld(12_000);
+            world.threads = [];
+            yield* run(
+              world,
+              {
+                agentSlots: {
+                  enabled: true,
+                  mode: "enforce",
+                  maxPerMachine: 2,
+                  reserveSeconds: 180,
+                },
+                waitFor: { enabled: true },
+              },
+              Effect.gen(function* () {
+                const gate = yield* SlotGate.SlotGate;
+                yield* warmUp;
+                const [granted] = yield* gate.grant([{ key: "w1", threadId: holder }]);
+                assert.strictEqual(granted?.type, "granted");
+                yield* gate.keep(["w1"]);
+                // Over the fixed machine limit (3 running vs 2), but memory rule fits.
+                world.threads = [{ id: "busy-1" }, { id: "busy-2" }, { id: holder }];
+                const act = () =>
+                  mode === "delegate"
+                    ? gate.acquire({ callerThreadId: holder, targetInstanceId: MAIN })
+                    : gate.acquire({
+                        callerThreadId: holder,
+                        targetInstanceId: MAIN,
+                        intoThreadId: idleTarget,
+                      });
+                // Tight memory (3800 MB > 1.5x margin so level stays ok, but 3800 - 2458 - 3*384 = 190 MB < 768 MB):
+                // memory rule refuses with budget even while a live hold exists.
+                world.files.set(
+                  "/proc/meminfo",
+                  "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    3891200 kB\nSwapCached:            0 kB\nSwapTotal:       4194304 kB\nSwapFree:        4194304 kB\n",
+                );
+                assert.strictEqual((yield* act()).type, "refuse", `${mode} memory refuses`);
+                // Once memory fits: the live hold gets its one start past maxPerMachine, and uses it up.
+                world.files.set(
+                  "/proc/meminfo",
+                  "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:   12288000 kB\nSwapCached:            0 kB\nSwapTotal:       4194304 kB\nSwapFree:        4194304 kB\n",
+                );
+                assert.strictEqual((yield* act()).type, "allow", `${mode} memory allows`);
+                assert.strictEqual((yield* act()).type, "refuse", `${mode} hold spent`);
+              }),
+            );
+          }
+        }),
+    );
+
+    it.effect(
+      "enforce mode without fixed limit: running callers count in memory/ceiling, and idle slot waits fit wake-up plus agent (#3057)",
+      () =>
+        Effect.gen(function* () {
+          // Margin 2458 MB; 2 running agents (including caller) owe 2 x 384 = 768 MB;
+          // at 3700 MB available -> freeMb = 3700 - 2458 - 768 = 474 MB (< 768 MB writer cost).
+          // Excluding caller would compute freeMb = 858 MB (false allow!).
+          const world = enforceWorld(3_700);
+          world.threads = [{ id: "busy-1" }, { id: caller }];
+          yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              // Both delegate_task and t3_thread_send count the running caller in enforce mode.
+              assert.strictEqual(
+                (yield* gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })).type,
+                "refuse",
+              );
+              assert.strictEqual(
+                (yield* gate.acquire({
+                  callerThreadId: caller,
+                  targetInstanceId: MAIN,
+                  intoThreadId: ThreadId.make("thread:idle-target"),
+                })).type,
+                "refuse",
+              );
+              // Idle waiter: 3900 MB available, 1 running agent (owes 384) -> freeMb = 1058 MB:
+              // fits 1 writer (768 MB), NOT wake-up + held agent (1536 MB). Must not grant yet.
+              world.threads = [{ id: "busy-1" }];
+              world.files.set(
+                "/proc/meminfo",
+                "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    3993600 kB\nSwapCached:            0 kB\nSwapTotal:       4194304 kB\nSwapFree:        4194304 kB\n",
+              );
+              const waiter = ThreadId.make("thread:enforce-waiter");
+              const [tight] = yield* gate.grant([{ key: "w-tight", threadId: waiter }]);
+              assert.strictEqual(tight?.type, "full");
+              // Once memory fits both wake-up and agent, grant succeeds and the woken thread starts.
+              world.files.set(
+                "/proc/meminfo",
+                "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    6144000 kB\nSwapCached:            0 kB\nSwapTotal:       4194304 kB\nSwapFree:        4194304 kB\n",
+              );
+              const [fits] = yield* gate.grant([{ key: "w-fits", threadId: waiter }]);
+              assert.strictEqual(fits?.type, "granted");
+              yield* gate.keep(["w-fits"]);
+              world.threads = [{ id: "busy-1" }, { id: waiter }];
+              assert.strictEqual(
+                (yield* gate.acquire({ callerThreadId: waiter, targetInstanceId: MAIN })).type,
+                "allow",
+              );
+            }),
+          );
+        }),
+    );
   });
 });

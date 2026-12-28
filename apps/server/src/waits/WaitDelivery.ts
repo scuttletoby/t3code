@@ -31,8 +31,12 @@ export type WaitReceiver =
     };
 
 export type WaitDeliveryResult =
-  /** The message is in the thread: sent now, sent before, or replayed from its receipt. */
-  | { readonly type: "delivered" }
+  /**
+   * The message is in the thread: sent now, sent before, or replayed from its receipt.
+   * `alreadySent`: the message was already in the thread or accepted in an earlier attempt (e.g.
+   * before a crash), not freshly dispatched now.
+   */
+  | { readonly type: "delivered"; readonly alreadySent?: true }
   /** This command id was refused and stays refused; the next try needs a new one. */
   | { readonly type: "rejected"; readonly detail: string }
   /** Nothing was recorded for this command id; the same id is tried again later. */
@@ -129,7 +133,7 @@ export const make = Effect.fn("WaitDelivery.make")(function* (
               ? { type: "rejected", detail: stored.error ?? "Refused." }
               : // A receipt held by another thread is a refusal for this one.
                 stored.threadId === message.threadId
-                ? { type: "delivered" }
+                ? { type: "delivered", alreadySent: true }
                 : {
                     type: "rejected",
                     detail: `Command ${message.commandId} belongs to thread ${stored.threadId}.`,
@@ -141,7 +145,7 @@ export const make = Effect.fn("WaitDelivery.make")(function* (
 
   /** Looks for the message, then the receipt; the send's own error decides only when both are silent. */
   const settle = Effect.fnUntraced(function* (message: WaitMessage, error: unknown) {
-    if ((yield* found(message)) === true) return { type: "delivered" } as const;
+    if ((yield* found(message)) === true) return { type: "delivered", alreadySent: true } as const;
     const receipt = yield* receiptOf(message);
     if (receipt === null) return { type: "retry", detail: describe(error) } as const;
     if (receipt !== "none") return receipt;
@@ -157,7 +161,7 @@ export const make = Effect.fn("WaitDelivery.make")(function* (
     // A message sent before the thread was archived or stopped stays delivered.
     const already = yield* found(message);
     if (already === null) return { type: "retry", detail: "The thread's messages cannot be read." };
-    if (already) return { type: "delivered" };
+    if (already) return { type: "delivered", alreadySent: true };
     // Replays of an accepted command answer from the receipt; a refused one stays refused. Read
     // before the receiver's state, so a message accepted just before the thread was archived,
     // deleted or stopped counts as delivered (also if its message rows were removed).

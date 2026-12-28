@@ -17,7 +17,6 @@ import type * as Scope from "effect/Scope";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "./agentSlotRoutes.ts";
-import { fillerCommands } from "./fillerDelegate.ts";
 
 type Request = ProviderContinuationRequests.ProviderContinuationRequest;
 type Tracked = ProviderContinuationRequests.TrackedProviderContinuationRequest;
@@ -111,10 +110,9 @@ const waitForSlot = <E>(
 };
 
 /**
- * `take` hands out a request into an idle thread only with a slot. Upstream's at once: a delegated
- * result (docs/fork/README.md) and a gone thread (upstream drops it and clears the adapter's latch).
- * An unreadable thread waits, as a refused one does. No ask ever holds up upstream's queue: each
- * request asks in its own fiber, so a slow count delays only that request.
+ * `take` hands out a request into an idle thread only with a slot; delegated results are gated in
+ * `ContinuationSlot.dispatch` after coalescing, and gone threads pass straight to upstream. Each
+ * ask runs in its own fiber so a slow count never blocks upstream's queue.
  */
 export const gateContinuations = <E>(
   requests: Requests,
@@ -172,8 +170,9 @@ export const layerOver = Layer.effectContext(
           ),
         );
     const queue = yield* gateContinuations(requests, gate, threadOf, yield* Effect.scope);
-    // Only the worker sees this dispatch wrapper. Delegated results skip dispatchIfCurrent,
-    // and only here (after coalescing and retry delays) does the worker know the task ids.
+    // Only the worker sees this dispatch wrapper. Delegated results skip dispatchIfCurrent and
+    // wake an idle parent here (after coalescing and retry delays), so they take a slot through
+    // the same gate instead of starting past the limit or another thread's held slot.
     const untilSlot = waitForSlot(gate, threadOf);
     const worker = ThreadManagement.ThreadManagementService.of({
       ...threads,
@@ -183,10 +182,6 @@ export const layerOver = Layer.effectContext(
           command.type !== "message.dispatch" ||
           !command.delegatedCompletion
         )
-          return threads.dispatch(command);
-        // A remote child freed no slot here. Its stable id also identifies pre-upgrade results.
-        const prefix = fillerCommands(command.threadId, "")[1]!.taskId;
-        if (!command.delegatedCompletion.taskIds.some((id) => id.startsWith(prefix)))
           return threads.dispatch(command);
         return Effect.acquireUseRelease(
           Effect.interruptible(untilSlot(command, { key: `continuation:${command.commandId}` })),

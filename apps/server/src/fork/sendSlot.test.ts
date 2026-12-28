@@ -290,6 +290,17 @@ describe.each(TOOLS)("%s through the agent slot gate (#711)", (tool) => {
     }),
   );
 
+  it.effect("a running caller sending to another idle thread counts itself (#3057)", () =>
+    Effect.gen(function* () {
+      const world = slotWorld([CALLER]);
+      const { sent, send } = harness({ slots: world });
+      expect(refusal(yield* send(tool))).toMatch(
+        /^slots_full: This call sent nothing to thread thread:receiver\. No free agent slot: 1 agent is running on this machine, and the limit is 1\./,
+      );
+      expect(sent).toEqual([]);
+    }),
+  );
+
   it.effect("a retrying external wake gets the next free slot before a newer send", () =>
     Effect.gen(function* () {
       const world = slotWorld([BUSY]);

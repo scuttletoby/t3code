@@ -1998,6 +1998,133 @@ describe("a message into an existing thread (`intoThreadId`, #711)", () => {
       );
     }),
   );
+
+  it.effect(
+    "t3_thread_send from a running thread to another idle thread counts the running sender (#3057)",
+    () =>
+      Effect.gen(function* () {
+        const world = newWorld();
+        const busy = ThreadId.make("thread:busy");
+        world.threads = [
+          { id: busy, instanceId: MAIN },
+          { id: caller, instanceId: MAIN },
+        ];
+        yield* run(
+          world,
+          on({ maxPerMachine: 2 }),
+          Effect.gen(function* () {
+            assert.strictEqual(yield* send(bound, { callerThreadId: caller }), "refuse");
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "a live held slot lets its holder start delegate_task or t3_thread_send past the fixed count limit once, but never past the memory floor (#3057)",
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ["delegate", "send"] as const) {
+          const world = newWorld();
+          yield* run(
+            world,
+            {
+              ...on({
+                mode: "observe",
+                maxPerMachine: 2,
+                minFreeMemoryMb: 1000,
+                reserveSeconds: 60,
+              }),
+              waitFor: { enabled: true },
+            },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const grants = yield* gate.grant([{ key: "w1", threadId: holder }]);
+              assert.strictEqual(grants[0]?.type, "granted");
+              yield* gate.keep(["w1"]);
+              // Another start (e.g. a person's message) pushed the machine over its fixed limit.
+              world.threads = [
+                { id: "busy-1", instanceId: MAIN },
+                { id: "busy-2", instanceId: MAIN },
+                { id: holder, instanceId: MAIN },
+              ];
+              const act = () =>
+                mode === "delegate"
+                  ? gate.acquire({ callerThreadId: holder, targetInstanceId: MAIN })
+                  : gate.acquire({
+                      callerThreadId: holder,
+                      targetInstanceId: MAIN,
+                      intoThreadId: bound,
+                    });
+              // Memory floor still holds even with a live held slot.
+              world.freeMemoryBytes = 500 * MB;
+              assert.strictEqual((yield* act()).type, "refuse", `${mode} memory floor`);
+              // Memory fits: the live hold gives its holder one start past the fixed limit.
+              world.freeMemoryBytes = 16_000 * MB;
+              assert.strictEqual((yield* act()).type, "allow", `${mode} with live hold`);
+              // Consumed once: a second start is refused.
+              assert.strictEqual((yield* act()).type, "refuse", `${mode} second start`);
+            }),
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "a machine-wide hold does not bypass a full account limit, while an account hold covers its account (#3057)",
+    () =>
+      Effect.gen(function* () {
+        const world = newWorld();
+        yield* run(
+          world,
+          {
+            ...on({ maxPerMachine: 2, maxPerAccount: { [SECOND]: 1 }, reserveSeconds: 60 }),
+            waitFor: { enabled: true },
+          },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            assert.strictEqual(
+              (yield* gate.grant([{ key: "w-machine", threadId: holder }]))[0]?.type,
+              "granted",
+            );
+            yield* gate.keep(["w-machine"]);
+            world.threads = [
+              { id: "busy-1", instanceId: SECOND },
+              { id: "busy-2", instanceId: MAIN },
+              { id: holder, instanceId: MAIN },
+            ];
+            assert.strictEqual(
+              (yield* gate.acquire({ callerThreadId: holder, targetInstanceId: SECOND })).type,
+              "refuse",
+            );
+          }),
+        );
+        const worldAccount = newWorld();
+        yield* run(
+          worldAccount,
+          {
+            ...on({ maxPerMachine: 2, maxPerAccount: { [SECOND]: 1 }, reserveSeconds: 60 }),
+            waitFor: { enabled: true },
+          },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            assert.strictEqual(
+              (yield* gate.grant([{ key: "w-acct", threadId: holder, account: SECOND }]))[0]?.type,
+              "granted",
+            );
+            yield* gate.keep(["w-acct"]);
+            worldAccount.threads = [
+              { id: "busy-1", instanceId: SECOND },
+              { id: "busy-2", instanceId: MAIN },
+              { id: holder, instanceId: MAIN },
+            ];
+            assert.strictEqual(
+              (yield* gate.acquire({ callerThreadId: holder, targetInstanceId: SECOND })).type,
+              "allow",
+            );
+          }),
+        );
+      }),
+  );
 });
 
 /** An idle waiter's wake-up is a run too, so a grant counts it for the others. */

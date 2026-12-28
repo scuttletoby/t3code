@@ -1028,5 +1028,100 @@ describe("WaitService slot waits", () => {
         }).pipe(Effect.provide(serverLayer(world, slotsOn(1))));
       }),
     );
+
+    it.effect(
+      "a late wake delivered after the hold ended does not claim the slot is held and writes no reservedUntil (#3057)",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          const world = newWorld();
+          world.running = ["busy-1"];
+          const store = disk();
+          const send = slotFullDelivery();
+          yield* Effect.gen(function* () {
+            const { id, service } = yield* granted(world, store, send.delivery);
+            // Granted at NOW with reserveSeconds: 60, delivery refused for a slot.
+            yield* service.runDue();
+            assert.strictEqual(send.sent.length, 0);
+            assert.strictEqual(stored(store.files)[0]?.state, "delivering");
+            // Delivery stays blocked past the 60 s hold.
+            yield* TestClock.adjust(65_000);
+            send.state.full = false;
+            yield* service.runDue();
+            assert.strictEqual(send.sent.length, 1);
+            const text = send.sent[0]!.text;
+            assert.notInclude(text, "is held for this thread");
+            assert.include(text, "ended before this wake was delivered");
+            const delivered = stored(store.files).find((wait) => wait.id === id);
+            assert.strictEqual(delivered?.state, "delivered");
+            assert.isUndefined(delivered?.reservedUntil);
+          }).pipe(Effect.provide(serverLayer(world, slotsOn(1))));
+        }),
+    );
+
+    it.effect(
+      "restart while a granted slot wait is delivering: lost memory hold is not promised or recreated on delivery (#3057)",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          const world = newWorld();
+          world.running = ["busy-1"];
+          const store = disk();
+          const blocked = slotFullDelivery();
+          let id = "";
+          yield* Effect.gen(function* () {
+            const setup = yield* granted(world, store, blocked.delivery);
+            id = setup.id;
+            yield* setup.service.runDue();
+            assert.strictEqual(stored(store.files)[0]?.state, "delivering");
+          }).pipe(Effect.provide(serverLayer(world, slotsOn(1))));
+          // Server restarts 10 s later: the gate's in-memory hold is gone.
+          yield* TestClock.adjust(10_000);
+          const send = fakeDelivery();
+          yield* Effect.gen(function* () {
+            const { service } = yield* startService(store.fs, send.delivery);
+            yield* service.runDue();
+            assert.strictEqual(send.sent.length, 1);
+            assert.notInclude(send.sent[0]!.text, "is held for this thread");
+            assert.include(send.sent[0]!.text, "ended before this wake was delivered");
+            const delivered = stored(store.files).find((wait) => wait.id === id);
+            assert.strictEqual(delivered?.state, "delivered");
+            assert.isUndefined(delivered?.reservedUntil);
+          }).pipe(Effect.provide(serverLayer(world, slotsOn(1))));
+        }),
+    );
+
+    it.effect(
+      "restart after send was already accepted: preserves remaining stored reservedUntil without minting a new one (#3057)",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          const world = newWorld();
+          world.running = ["busy-1"];
+          const store = disk();
+          const blocked = slotFullDelivery();
+          let id = "";
+          yield* Effect.gen(function* () {
+            const setup = yield* granted(world, store, blocked.delivery);
+            id = setup.id;
+            yield* setup.service.runDue();
+            assert.strictEqual(stored(store.files)[0]?.state, "delivering");
+            assert.strictEqual(stored(store.files)[0]?.reservedUntil, "2026-11-14T12:01:00.000Z");
+          }).pipe(Effect.provide(serverLayer(world, slotsOn(1))));
+          // Server restarts 20 s later; the message was already accepted before the crash.
+          yield* TestClock.adjust(20_000);
+          const replayed: WaitDelivery = {
+            receiver: () => Effect.succeed({ type: "ok" }),
+            deliver: () => Effect.succeed({ type: "delivered", alreadySent: true }),
+          };
+          yield* Effect.gen(function* () {
+            const { service } = yield* startService(store.fs, replayed);
+            yield* service.runDue();
+            const delivered = stored(store.files).find((wait) => wait.id === id);
+            assert.strictEqual(delivered?.state, "delivered");
+            assert.strictEqual(delivered?.reservedUntil, "2026-11-14T12:01:00.000Z");
+          }).pipe(Effect.provide(serverLayer(world, slotsOn(1))));
+        }),
+    );
   });
 });

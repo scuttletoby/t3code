@@ -327,6 +327,12 @@ export class SlotGate extends Context.Service<
      * the thread held before counts again.
      */
     readonly drop: (keys: ReadonlyArray<string>) => Effect.Effect<void>;
+    /**
+     * When a granted slot wait's in-memory hold ends (epoch ms), or `null` when it expired, was
+     * used, was dropped, or was lost on restart. Used by wait delivery so a late wake never claims
+     * a slot is still held.
+     */
+    readonly heldUntil: (key: string) => Effect.Effect<number | null>;
     /** Waiters that no longer need a slot (gone, answered, stopped) leave the line now. */
     readonly leave: (keys: ReadonlyArray<string>) => Effect.Effect<void>;
     /**
@@ -1043,7 +1049,9 @@ const make = Effect.gen(function* () {
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
-        const running = ask.running.map((agent) => {
+        // `enforce` counts every running agent on this machine (including the caller), matching
+        // `SlotObserver`, because a running caller still occupies memory and a slot while acting.
+        const running = read.running.map((agent) => {
           const kind = kinds.get(agent.threadId) ?? WRITER_KIND;
           return { kind, demandMb: facts?.demand.get(agent.threadId) ?? null };
         });
@@ -1572,13 +1580,39 @@ const make = Effect.gen(function* () {
           ? yield* withCapacity(limits, read, nowMs)
           : { recorded: limits, modelled: limits };
       const ruled = ruledBoth.recorded;
-      const running = read?.running.filter((agent) => agent.threadId !== input.callerThreadId);
+      // Sending into another idle thread (`t3_thread_send`) leaves the running caller active beside
+      // the woken target, so the caller counts; delegation / self-wake still leaves itself out.
+      const running =
+        into !== undefined && into !== input.callerThreadId
+          ? read?.running
+          : read?.running.filter((agent) => agent.threadId !== input.callerThreadId);
       const visible = shown?.visible ?? new Set<string>();
       const kept = countedStarting(yield* keepStarting(shown?.visible, nowMs, limits), visible);
       // A store that cannot be read: its holds go uncounted (memory only); the caller's stored
       // holds are used up at the next good read.
       const heldRead = yield* liveHeld(waitsOn, nowMs);
       const reservations = heldRead.held;
+      // A live hold for this caller honors its 1 start past fixed count limits (e.g. if an ungated
+      // user message pushed running agents over maxPerMachine), while still enforcing the memory
+      // floor, enforce capacity rule, host kit, and any account limit the hold does not cover.
+      const ownHolds =
+        input.keepsHeld === true || input.callerThreadId === null
+          ? []
+          : reservations.filter((reservation) => reservation.threadId === input.callerThreadId);
+      const ownHeldAccounts = new Set(
+        ownHolds.flatMap((reservation) =>
+          reservation.account === undefined ? [] : [reservation.account],
+        ),
+      );
+      const heldRules: SlotLimits =
+        ownHolds.length === 0
+          ? ruled
+          : {
+              ...ruled,
+              machine: null,
+              account: (instanceId) =>
+                ownHeldAccounts.has(instanceId) ? null : ruled.account(instanceId),
+            };
       const others = onePerThread(
         reservations.filter((reservation) => reservation.threadId !== input.callerThreadId),
       );
@@ -1620,17 +1654,22 @@ const make = Effect.gen(function* () {
           freeMemoryBytes: memoryBytes,
           kind,
         });
+      // A caller spending its own live hold already won its slot ahead of ungranted waiters in line
+      // unless its target account still has an unheld account limit.
+      const firstAhead =
+        ownHolds.length > 0 && heldRules.account(input.targetInstanceId) === null ? [] : ahead;
       const decision = decisionWith(
         input.targetInstanceId,
-        [...kept, ...wakes, ...ahead],
+        [...kept, ...wakes, ...firstAhead],
         input.kind,
+        heldRules,
       );
       const alsoNeeds = input.alsoNeeds ?? [];
       const full = (
         refused: Extract<SlotDecision, { readonly type: "refuse" }>,
         free: number,
       ): SlotAcquire => {
-        const decision = withLine(refused, ahead);
+        const decision = withLine(refused, alsoNeeds.length === 0 ? firstAhead : ahead);
         return {
           type: "refuse",
           message: slotRefusalText(decision, waitsOn),
@@ -1660,7 +1699,7 @@ const make = Effect.gen(function* () {
         const refused = yield* kitRefusal(
           kit,
           input,
-          [...kept, ...wakes, ...ahead],
+          [...kept, ...wakes, ...(alsoNeeds.length === 0 ? firstAhead : ahead)],
           others.length,
           alsoNeeds.length,
         );
@@ -1809,12 +1848,32 @@ const make = Effect.gen(function* () {
                 freeMemoryBytes: memoryBytes,
                 nowMs,
               });
+        // In `enforce` mode, waking an idle waiter starts its own run beside the agent it will
+        // start: only grant when the capacity rule fits both (without inflating fixed `maxPerMachine`).
+        const ownCapacity = own.capacity;
+        const grantLimits: SlotLimits =
+          ownCapacity !== undefined &&
+          request.awake !== true &&
+          !visible.has(request.threadId) &&
+          !kept.some(
+            (entry) =>
+              entry.childThreadId === request.threadId || entry.queuedInto === request.threadId,
+          )
+            ? {
+                ...own,
+                capacity: (ask) =>
+                  ownCapacity({
+                    ...ask,
+                    starting: [...ask.starting, { token: -2_000, instanceId: "", atMs: nowMs }],
+                  }),
+              }
+            : own;
         const decision = slotDecision({
-          limits: own,
+          limits: grantLimits,
           running: (read?.running ?? []).filter((agent) => agent.threadId !== request.threadId),
           // Every other held thread not woken yet needs a slot for its wake-up as well as its
           // agent, the ones granted earlier in this call too. Its own wake-up is
-          // not counted, as a thread's own run never counts against its own start.
+          // not counted against fixed count limits, and is included in `grantLimits.capacity` above.
           starting: [...kept, ...pendingWakes(others, visible, kept, heldRead.woken), ...ahead],
           // Its own held slot is not counted: a grant moves it here, so the thread keeps one.
           reservations: others,
@@ -2056,6 +2115,13 @@ const make = Effect.gen(function* () {
         awakeKeys.delete(key);
       }
       yield* Ref.update(held, (current) => current.filter((entry) => !keys.includes(entry.key)));
+    }),
+    heldUntil: Effect.fn("SlotGate.heldUntil")(function* (key: string) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (usedKeys.has(key)) return null;
+      const current = yield* Ref.get(held);
+      const match = current.find((entry) => entry.key === key && entry.untilMs > nowMs);
+      return match?.untilMs ?? null;
     }),
     // A token is the gate's or the capacity rule's (`observeBeside`); each ignores the other's.
     started: Effect.fn("SlotGate.started")((token: SlotToken | null, childThreadId: ThreadId) =>
