@@ -11,7 +11,7 @@ one job that costs exactly MB, without the rule's job floor; with --kind it is t
 unknownKinds.job. "fits" says for every kind how many more pieces of it the rule admits now, one after another
 (capacityFill up to the group's ceiling). --pending (with --kind; #2523): starts the caller has allowed that run
 nowhere yet (T3's slot gate: starts that show no run, held slots, the rest of a batch), N of each KIND: the ask also
-costs each of them at its own kind's price, the cost one ask of that kind alone is charged (pending_mb), so three
+costs each of them at its own kind's price, the cost one ask of that kind alone is charged (pending_pieces), so three
 pending writers cost three writers, never one. Every answer says "accepts": ["pending"], so a caller knows it may
 pass them; an older kit refuses the option (exit 2), and its callers pass their sum as --mb instead.
 
@@ -1990,7 +1990,16 @@ def learn_agents(rule, path, seen, notes, now_s=None, *, write=True):
                 notes.append(f'{path}: not written ({e.strerror or e}): agent costs not learned this time')
             finally:
                 os.close(lock)
-    costs = {kind: {'mb': cr.learned_agent_mb(rule, r, kind, now_s * 1000)} for kind, r in runs.items() if r}
+    costs = {}
+    for kind, r in runs.items():
+        if not r:
+            continue
+        mb = cr.learned_agent_mb(rule, r, kind, now_s * 1000)
+        recent = cr.recent_peaks(r, now_s * 1000)
+        costs[kind] = {
+            'mb': mb,
+            'learned': len(recent) >= cr.AGENT_RUNS_TO_LOWER or mb > rule['kinds'][kind]['startMb'],
+        }
     for kind, own in project_costs(rule, runs, now_s * 1000).items():
         if kind in costs:
             costs[kind]['projects'] = own
@@ -2786,32 +2795,79 @@ def own_job_room(facts, d, held_mb):
     return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
 
 
-def pending_mb(rule, learned, pending, project):
-    """#2523: what a caller's pending starts ((raw kind, count) pairs) cost, each at its own kind's price: the cost one
-    ask of that kind alone is charged here (an agent's: its project's learned cost, else the machine-wide one, else its
-    start cost; any other kind's: its learned peak, else its start cost). A kind the rule does not know is a job of
-    unknownKinds.job, never cheap (ask_kind)."""
-    total = 0
+READ_ONLY_FLOOR_MB = 1024
+LIGHT_KIND = 'agent-light'
+
+
+def read_only_gate(facts, d):
+    """#2523: the same read-only gate as T3's slotObserve.ts readOnlyGate: an agent-light ask refused
+    only for level elevated starts while available memory and free swap are both at READ_ONLY_FLOOR_MB
+    and its cost fits the rule's budget (freeMb). Writers, unknown kinds, severe, unreadable readings,
+    a ceiling and no swap keep the rule's answer."""
+    if d['admit'] or d['kind'] != LIGHT_KIND or d['reason'] != 'elevated':
+        return d
+    free_mb, margin_mb, owed_mb, reserved_mb = d['freeMb'], d['marginMb'], d['owedMb'], d['reservedMb']
+    if any(v is None for v in (free_mb, margin_mb, owed_mb, reserved_mb)):
+        return d
+    swap = facts.get('swap')
+    swap_free_mb = (
+        math.floor(swap['freeMb'])
+        if isinstance(swap, dict)
+        and cr.is_num(swap.get('freeMb'))
+        and cr.is_num(swap.get('totalMb'))
+        and swap['freeMb'] <= swap['totalMb']
+        else 0
+    )
+    available_mb = free_mb + margin_mb + owed_mb + reserved_mb
+    if swap_free_mb < READ_ONLY_FLOOR_MB or available_mb < READ_ONLY_FLOOR_MB:
+        return d
+    return dict(d, admit=True, reason='read-only') if d['costMb'] <= free_mb else dict(d, reason='budget')
+
+
+def pending_pieces(rule, learned, pending, project):
+    """#2523: a caller's pending starts ((raw kind, count) pairs) as unmeasured pieces of the rule
+    (demandMb None) so group_live, ceilings, floors, job cores and agentGrowth see them, each priced at
+    its own kind's price (an agent's: its project's learned cost, else the machine-wide one, else its
+    start cost; any other kind's: its learned peak, else its start cost). Returns (pieces, total_mb)."""
+    pieces, total = [], 0
     for raw, count in pending:
         rk = ask_kind(rule, raw)
-        mb = own_agent_cost(rule, learned, rk, project) if rule['kinds'][rk]['group'] == 'agent' else None
+        spec = rule['kinds'][rk]
+        mb = own_agent_cost(rule, learned, rk, project) if spec['group'] == 'agent' else None
         if mb is None:
             mb = cr.cost_of(rule, rk, kind_learned(rule, learned, raw, rk), None)['mb']
         total += count * mb
-    return total
+        piece = {'kind': rk, 'demandMb': None}
+        piece['declaredMb'] = max(0, mb - spec['startMb']) if spec.get('plusDeclared') else mb
+        pieces.extend([piece] * count)
+    return pieces, total
 
 
-def with_pending(rule, ask, learned, extra_mb):
-    """The ask with its pending starts' extra_mb added to its own cost (as `cr.decision` works it out from `learned`),
-    through its declared size: a floor of any kind's cost, the size a plusDeclared kind adds. Never above the rule's
-    largest machine: a larger declared size would be read as a unit slip and dropped, so a huge sum costs less."""
-    if not extra_mb:
-        return ask
-    spec = rule['kinds'][ask['kind']]
-    alone = cr.cost_of(rule, ask['kind'], learned, ask.get('declaredMb'))['mb']
-    top = rule['readingBounds']['maxTotalMb']
-    declared = min(alone + extra_mb, top + (spec['startMb'] if spec.get('plusDeclared') else 0))
-    return dict(ask, declaredMb=declared - spec['startMb'] if spec.get('plusDeclared') else declared)
+def _is_cost_learned(rule, learned, kind, raw_kind, ask_rk, group, step_cost, project=None):
+    """#2523: whether this ask's kind price was learned from enough finished runs (not a cold start)."""
+    if not kind:
+        return False
+    if group == 'agent':
+        own = learned.get(ask_rk) if isinstance(learned, dict) else None
+        if not isinstance(own, dict):
+            return False
+        projects = own.get('projects')
+        if isinstance(projects, dict) and _is_project(project) and cr.is_num(projects.get(project)):
+            return True
+        if isinstance(own.get('learned'), bool):
+            return own['learned']
+        # Cache from an older kit without 'learned': learned only if it moved off startMb.
+        return cr.is_num(own.get('mb')) and own['mb'] != rule['kinds'][ask_rk]['startMb']
+    if raw_kind and isinstance(step_cost, dict) and set(step_cost) == {ask_rk} == {ticket_kind(rule, raw_kind)}:
+        return True
+    if rule['kinds'][ask_rk].get('plusDeclared'):
+        return False
+    own = (learned.get(raw_kind) or learned.get(ask_rk)) if isinstance(learned, dict) else None
+    if not isinstance(own, dict):
+        return False
+    if isinstance(own.get('learned'), bool):
+        return own['learned']
+    return cr.is_num(own.get('mb')) and own['mb'] != rule['kinds'][ask_rk]['startMb']
 
 
 def without_owes(readings):
@@ -2862,15 +2918,20 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                                        need_mb)['mb']
     if not kind:
         eval_rule, ask, ask_learned = _mb_rule(rule, need_mb, facts_group.get('cpuCores')), {'kind': MB_KIND}, {}
-    extra_mb = pending_mb(rule, learned, pending, project) if kind and pending else 0
-    ask = with_pending(eval_rule, ask, dict(ask_learned, **agent_costs), extra_mb)
-    d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
+    extra_pieces, extra_mb = pending_pieces(rule, learned, pending, project) if kind and pending else ([], 0)
+    facts_eval = dict(facts_group, pieces=facts_group['pieces'] + extra_pieces) if extra_pieces else facts_group
+    d = read_only_gate(
+        facts_eval,
+        cr.decision(eval_rule, facts_eval, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms),
+    )
     mine = own_piece(readings, group, job)
     free_mb, own_room = d['freeMb'], None
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
-        with_it = cr.decision(eval_rule, per_project(rule, facts_for(readings, group, cwds), learned)[0], ask,
-                              agent_costs, carry.get(group), now_ms)
+        with_facts = per_project(rule, facts_for(readings, group, cwds), learned)[0]
+        if extra_pieces:
+            with_facts = dict(with_facts, pieces=with_facts['pieces'] + extra_pieces)
+        with_it = cr.decision(eval_rule, with_facts, ask, agent_costs, carry.get(group), now_ms)
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
         own_room = own_job_room(readings['facts'], d, held_mb)
         free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
@@ -2887,8 +2948,11 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     free = roomy and not busy_cpu
     # Compare one ask on the same facts. The unrelated fill projections, probes and hold run only once.
     blocks = eval_rule.get('growthBlocks') is True
-    other = cr.decision(dict(eval_rule, growthBlocks=not blocks), facts_group, ask, dict(ask_learned, **agent_costs),
-                        carry.get(group), now_ms)
+    other = read_only_gate(
+        facts_eval,
+        cr.decision(dict(eval_rule, growthBlocks=not blocks), facts_eval, ask, dict(ask_learned, **agent_costs),
+                    carry.get(group), now_ms),
+    )
     other_free = not basic and not busy_cpu and (within or other['admit'])
     points = None if mode == 'reserve' else points
     growth = {'mode': mode, 'mb': points and cr.agent_growth_mb(points, readings['queue']['agents']),
@@ -2901,11 +2965,17 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
             rule, facts_for(given, group, cwds, job), learned)[0]
         reserve_group = facts_group if given is not readings else per_project(
             rule, facts_for(without_owes(given), group, cwds, job), learned)[0]
+        if extra_pieces:
+            real_group = dict(real_group, pieces=real_group['pieces'] + extra_pieces)
+            reserve_group = dict(reserve_group, pieces=reserve_group['pieces'] + extra_pieces)
         for name, by_rule, facts_by in (
                 ('reserve', dict(eval_rule, agentGrowth=None), reserve_group),
                 ('real', dict(eval_rule, agentGrowth=points, kinds=dict(eval_rule['kinds'], **kinds)),
                  dict(real_group, pieces=real_group['pieces'] + [{'kind': k, 'demandMb': None} for k in kinds]))):
-            by = cr.decision(by_rule, facts_by, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
+            by = read_only_gate(
+                facts_by,
+                cr.decision(by_rule, facts_by, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms),
+            )
             growth[name + 'Admit'] = not basic and not busy_cpu and (within or by['admit'])
             growth[name + 'OwedMb'] = by['owedMb']
         growth['heldMb'] = sum(h['mb'] for h in shadow)
@@ -2929,6 +2999,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
+    cost_learned = _is_cost_learned(rule, learned, kind, raw_kind, ask_rk, group, step_cost, project)
     out = {'v': 1, 'free': free, 'at': datetime.datetime.fromtimestamp(now_ms / 1000, datetime.timezone.utc)
            .isoformat(timespec='seconds'), 'kind': kind, 'level': d['level'], 'tier': readings['tier'], 'fits': fits,
            'growth': {'on': blocks, 'otherAdmit': other_free, 'otherOwedMb': other['owedMb']}, 'agentGrowth': growth,
@@ -2936,7 +3007,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                       'budgetMb': None if d['marginMb'] is None or avail is None else avail - d['marginMb'],
                       'reservedMb': None if d['owedMb'] is None else d['owedMb'] + d['reservedMb'],
                       'freeMb': free_mb, 'marginMb': d['marginMb'], 'owedMb': d['owedMb'],
-                      'holdMb': d['reservedMb'], 'costMb': d['costMb'],
+                      'holdMb': d['reservedMb'], 'costMb': d['costMb'], 'costLearned': cost_learned,
                       'swapFreeMb': math.floor(swap['freeMb']) if swap else 0,
                       'swapUsedPercent': round(100 - 100 * swap['freeMb'] / swap['totalMb'], 1) if swap else None,
                       'pressureFull10': facts['psi']['fullAvg10Pct'] if isinstance(facts['psi'], dict) else None,
@@ -3573,17 +3644,20 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         def learned(notes):
             kinds, _steps, _ = hq.load_peaks(state_dir, out=notes.append)
             out, top = {}, rule['learnedBounds']['maxPercent']
+            limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
+            has_runs = lambda runs: any(type(r) is int and 0 < r <= limit for r in (runs or ()))
             for k, spec in rule['kinds'].items():
                 if spec['group'] == 'job' and not spec.get('plusDeclared'):
                     q = k[4:] if k.startswith('job-') else k
-                    out[k] = {'mb': _learned_mb(hq, kinds.get(q, []), spec['startMb'], top)}
+                    runs = kinds.get(q, [])
+                    out[k] = {'mb': _learned_mb(hq, runs, spec['startMb'], top), 'learned': has_runs(runs)}
             for q, runs in kinds.items():
                 if '.' not in q or not runs or q in out:
                     continue
                 rk = ticket_kind(rule, q)
                 spec = rule['kinds'][rk]
                 if not spec.get('plusDeclared'):
-                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top)}
+                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top), 'learned': has_runs(runs)}
             return out
         def step_cost_map(notes):
             return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append))
@@ -3670,7 +3744,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             with Shadow(state_dir, asker(kind, opts['--mb']), now.timestamp()) as shadow:
                 code, out = answered(shadow and (shadow.held() if settings['mode'] == 'shadow' else []))
                 if shadow:
-                    shadow.keep(out, kind, rule_kind, out['memory']['costMb'] - out['memory'].get('pendingMb', 0),
+                    shadow.keep(out, kind, rule_kind, out['memory']['costMb'],
                                 rule['pressure']['severe']['availableBelowMarginPercent'],
                                 lambda: usual_seconds(hq, rule, state_dir, kind, rule_kind))
         else:
