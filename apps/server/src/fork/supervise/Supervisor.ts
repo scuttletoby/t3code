@@ -22,6 +22,7 @@ import { ServerConfig } from "../../config.ts";
 import * as IssueService from "../../issue/IssueService.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import { readBackgroundWaits } from "./backgroundReads.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -1044,16 +1045,10 @@ export const make = Effect.fn("Supervisor.make")(function* (
       const last = newest.get(child);
       return last !== undefined && runStatus(last.status) !== "running";
     });
-    const backgroundWaits = new Set<string>();
-    yield* Effect.forEach(
-      children.toSorted(),
-      (child) =>
-        awaitsBackground(ThreadId.make(child)).pipe(
-          Effect.tap((waits) =>
-            Effect.sync(() => (waits ? backgroundWaits.add(child) : undefined)),
-          ),
-        ),
-      { concurrency: 4, discard: true },
+    const backgroundWaits = yield* readBackgroundWaits(
+      children.toSorted().map((id) => ThreadId.make(id)),
+      projections,
+      awaitsBackground,
     );
 
     let sourceInput: SourceInput = {

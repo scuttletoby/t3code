@@ -66,6 +66,24 @@ interface Threads {
   readonly pages: Array<unknown>;
   /** The parent read the child with `t3_thread_read` after its run ended. */
   readByParent: boolean;
+  /** Provider-thread reads performed by `awaitsBackground`, for assertions. */
+  readonly providerThreadReads: Array<ThreadId>;
+  /** Pending-background candidates returned by the store (`null` simulates a store read error). */
+  pendingCandidates: ReadonlySet<ThreadId> | null;
+  /** Provider threads returned per child ID by `getThreadRecords(..., ["providerThreads"])`. */
+  readonly providerThreads: Map<ThreadId, ReadonlyArray<unknown>>;
+  /** Live session IDs (`null` entry in map simulates an unreadable session). */
+  readonly liveSessions: Map<string, boolean | null>;
+  /** Optional extra tasks beyond the default `t` -> `c`. */
+  readonly extraTasks: Array<{
+    readonly id: string;
+    readonly parent: ThreadId;
+    readonly child: ThreadId;
+    readonly status: string;
+    readonly delivery: string;
+  }>;
+  /** Override run status per thread (`running` exercises ended-only selection). */
+  readonly runStatus: Map<string, string>;
 }
 const threadsState = (): Threads => ({
   sent: [],
@@ -76,6 +94,12 @@ const threadsState = (): Threads => ({
   heads: [],
   pages: [],
   readByParent: false,
+  providerThreadReads: [],
+  pendingCandidates: new Set(),
+  providerThreads: new Map(),
+  liveSessions: new Map(),
+  extraTasks: [],
+  runStatus: new Map(),
 });
 
 /**
@@ -102,6 +126,11 @@ const world = (
             result: false,
             prompt: null,
           },
+          ...state.extraTasks.map((entry) => ({
+            ...entry,
+            result: false,
+            prompt: null,
+          })),
         ]),
       taskReport: () =>
         Effect.succeed({
@@ -139,11 +168,17 @@ const world = (
           return {};
         })) as never,
       getThreadRecords: ((threadId: ThreadId, fields: ReadonlyArray<string>) =>
-        Effect.succeed(
-          fields.includes("messages")
+        Effect.sync(() => {
+          if (fields.includes("providerThreads") && !fields.includes("providerSessions")) {
+            state.providerThreadReads.push(threadId);
+          }
+          return fields.includes("messages")
             ? { messages: [{ text: state.report }] }
             : fields.includes("providerThreads")
-              ? { providerThreads: [] }
+              ? {
+                  providerThreads: state.providerThreads.get(threadId) ?? [],
+                  ...(fields.includes("providerSessions") ? { providerSessions: [] } : {}),
+                }
               : fields.includes("turnItems")
                 ? {
                     turnItems:
@@ -161,17 +196,29 @@ const world = (
                         : [],
                   }
                 : {
-                    runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map((id) => ({
-                      id,
-                      status: "completed",
-                      startedAt: DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
-                      completedAt: DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
-                      delegatedTaskId: threadId === C ? "t" : null,
-                    })),
-                  },
-        )) as never,
+                    runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map(
+                      (id, idx, all) => ({
+                        id,
+                        status:
+                          idx === all.length - 1
+                            ? (state.runStatus.get(threadId) ?? "completed")
+                            : "completed",
+                        startedAt: DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
+                        completedAt:
+                          idx === all.length - 1 && state.runStatus.get(threadId) === "running"
+                            ? null
+                            : DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
+                        delegatedTaskId: threadId === C ? "t" : null,
+                      }),
+                    ),
+                  };
+        })) as never,
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
+      pendingBackgroundChildren: (ids) =>
+        state.pendingCandidates === null
+          ? Effect.fail("store-read-failed" as never)
+          : Effect.succeed(new Set(ids.filter((id) => state.pendingCandidates!.has(id)))),
       getThreadsWithPullRequests: () =>
         Effect.succeed(
           comments === undefined
@@ -248,7 +295,14 @@ const world = (
         }),
     }),
     HeadLedger.layerMemory,
-    Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+    Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+      isLive: (sessionId) => {
+        const value = state.liveSessions.get(sessionId);
+        return value === null
+          ? Effect.fail("session-unreadable" as never)
+          : Effect.succeed(value === true);
+      },
+    }),
     Layer.mock(PeerLinks.PeerLinks)({}),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: () => Effect.succeedNone,
@@ -623,6 +677,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         world(new Set(), undefined, state),
         reading,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          pendingBackgroundChildren: () => Effect.succeed(new Set()),
           getThreadsWithPullRequests: () =>
             Effect.succeed([
               {
@@ -745,6 +800,65 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         assert.isDefined(unreadable);
         assert.include(unreadable!.evidence, "Not confirmed:");
       }).pipe(Effect.provide(holdWorld));
+    },
+  );
+
+  it.effect(
+    "skips provider-thread reads for non-candidate children, handles late waits, reused children, and falls back on candidate read error",
+    () => {
+      const state = threadsState();
+      // Reused child C appears in two tasks; only ended children are checked and deduplicated.
+      state.extraTasks.push({
+        id: "t-reuse",
+        parent: P,
+        child: C,
+        status: "completed",
+        delivery: "pending",
+      });
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const supervisor = yield* Supervisor.make();
+
+        // Tick 1: C is not a candidate -> 0 providerThreads reads, report is owed.
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.providerThreadReads, []);
+        assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 1, wouldSend: false }]);
+
+        // Tick 2: late wait arrives on C with live session -> C becomes candidate, 1 read (deduped), alarm suppressed.
+        state.pendingCandidates = new Set([C]);
+        state.liveSessions.set("sess-live", true);
+        state.providerThreads.set(C, [
+          {
+            appThreadId: C,
+            providerSessionId: "sess-live",
+            pendingBackgroundTasks: [{ kind: "command", taskId: "late", awaited: true }],
+          },
+        ]);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.providerThreadReads, [C]);
+        assert.deepStrictEqual(rows(yield* read), []);
+
+        // Tick 3: session dies -> candidate read runs, dead session no longer suppresses report.
+        state.providerThreadReads.length = 0;
+        state.liveSessions.set("sess-live", false);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.providerThreadReads, [C]);
+        assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 1, wouldSend: false }]);
+
+        // Tick 4: store candidate read fails -> falls back to full check (unreadable session -> waiting).
+        state.providerThreadReads.length = 0;
+        state.pendingCandidates = null;
+        state.liveSessions.set("sess-live", null);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.providerThreadReads, [C]);
+        assert.deepStrictEqual(rows(yield* read), []);
+
+        // Tick 5: reused child starts running again -> ended-only filter excludes it from background check.
+        state.providerThreadReads.length = 0;
+        state.runStatus.set(C, "running");
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.providerThreadReads, []);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
 });
