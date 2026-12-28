@@ -36,7 +36,7 @@ period) has passed; the names of the day's files (run-<day>.2.txt and so on) do 
 at once, and a start that ends 0 removes the file (an hourly start with nothing to do is no success and keeps it).
 A machine file that cannot be read names no outDir, so that failure alerts at every start until it is fixed.
 """
-import errno, json, os, re, signal, subprocess, tempfile, time
+import calendar, errno, json, os, re, signal, subprocess, sys, tempfile, time
 
 from . import compare as comparing, engine, report as reporting
 from .facts import Facts, Unreadable, run_command
@@ -65,6 +65,17 @@ ALERT_FILE = 'last-alert.json'
 DAY_FILE = re.compile(r'\b((?:plan|run|compare)-)\d{4}-\d\d-\d\d(?:\.\d+)?\.txt\b')  # the same failure, another file
 NEW_ONLY = comparing.NEW_ONLY           # exit code 3
 KIT, EVENT = 'cleaner', 'daily-failed'  # the alert channel's FORK_KIT_ALERT_KIT and FORK_KIT_ALERT_EVENT
+# Scheduled healthy-disk whole run inside cleaner.daily.wholeRunWindow: at most 2 tries per window day (initial try
+# plus one retry) before waiting for the next day.
+MAX_WINDOW_TRIES = 2
+# Machine job queue (fork-kit/heavy): used for scheduled healthy-disk whole runs when installed and configured here.
+HEAVY_BIN = '/usr/local/libexec/heavy/current/bin/heavy'
+HEAVY_CONFIG = '/etc/heavy/config.json'
+HEAVY_KIND = 'cleaner'
+HEAVY_MB = 512
+HEAVY_WAIT_SECONDS = 300
+HEAVY_BUSY = 76
+QUEUED_ENV = 'FORK_CLEANER_QUEUED'
 
 
 def channel_alert(text, run=run_command):
@@ -281,13 +292,128 @@ def write_json(folder, name, data):
         raise
 
 
-def stopped_early(cfg, today):
-    """What the last whole run left, from the status file, when it started on `today` and stopped early; else
-    None (it did not, it started another day, or a status file from before `stoppedEarly`, none, or one it cannot
-    read)."""
+def _minutes(hhmm):
+    h, m = hhmm.split(':')
+    return int(h) * 60 + int(m)
+
+
+def window_day(window, at):
+    """The UTC start date ('YYYY-MM-DD') of the active window instance when `at` (epoch seconds) falls inside
+    `window` ('HH:MM-HH:MM' UTC, half-open [start, end), may cross midnight), else None (off or outside)."""
+    if not window:
+        return None
+    start, end = (_minutes(part) for part in window.split('-'))
+    tm = time.gmtime(at)
+    minute = tm.tm_hour * 60 + tm.tm_min
+    length = (end - start) % (24 * 60)
+    pos = (minute - start) % (24 * 60)
+    if pos >= length:
+        return None
+    return time.strftime('%Y-%m-%d', time.gmtime(int(at) - pos * 60 - tm.tm_sec))
+
+
+def _parse_stamp(text):
+    """Epoch seconds of an ISO UTC timestamp ('YYYY-MM-DDTHH:MM:SSZ'), or None."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return calendar.timegm(time.strptime(text, '%Y-%m-%dT%H:%M:%SZ'))
+    except ValueError:
+        return None
+
+
+def _status_day(status, window=''):
+    """The window day (or UTC date) recorded in `status`, falling back to `at` for status files written before
+    `day` existed; None when unreadable."""
+    day = status.get('day')
+    if isinstance(day, str) and day:
+        return day
+    ts = _parse_stamp(status.get('at'))
+    if ts is None:
+        return None
+    return window_day(window, ts) or time.strftime('%Y-%m-%d', time.gmtime(ts))
+
+
+def _whole_state(cfg, wday, status=None):
+    """(done, failed_tries) for window day `wday` from the status file (`last.json`). Missing, empty or unreadable
+    status returns (False, 0), so the window runs once."""
+    if status is None:
+        status = read_status(cfg)
+    if not status:
+        return False, 0
+    if status.get('doneDay') == wday:
+        return True, 0
+    if _status_day(status, cfg.whole_run_window) != wday:
+        return False, 0
+    if status.get('mode') != 'run' or isinstance(status.get('stoppedEarly'), dict):
+        return False, 0
+    code = status.get('exit')
+    if code == 0:
+        return True, 0
+    if isinstance(code, int) and not isinstance(code, bool):
+        raw = status.get('failedTries')
+        return False, raw if type(raw) is int and raw >= 0 else 1
+    return False, 0
+
+
+def heavy_configured(heavy_bin=HEAVY_BIN, heavy_config=HEAVY_CONFIG):
+    """True when the machine's job queue (fork-kit/heavy) is installed and configured here."""
+    return (bool(heavy_bin) and os.path.isfile(heavy_bin) and os.access(heavy_bin, os.X_OK)
+            and bool(heavy_config) and os.path.isfile(heavy_config))
+
+
+def queue_run(say, memory=None, *, heavy_bin=HEAVY_BIN, heavy_config=HEAVY_CONFIG,
+              cleaner_bin=None, run=subprocess.run, env=None):
+    """Runs `fork-cleaner daily --hourly` through the machine's heavy job queue when configured and not already in a
+    heavy scope. Returns the exit code, or None when heavy is not configured or already active (caller runs
+    directly). Exit 76 with heavy's wait-timeout message means the machine was busy: returns 0 without alerting or
+    consuming a try, so the next hourly start tries again."""
+    cur_env = os.environ if env is None else env
+    if cur_env.get('HEAVY_SCOPE') or cur_env.get(QUEUED_ENV):
+        return None
+    if not heavy_configured(heavy_bin, heavy_config):
+        return None
+    bin_path = cleaner_bin or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin', 'fork-cleaner'
+    )
+    cmd = [heavy_bin, '--kind', HEAVY_KIND, '--mb', str(HEAVY_MB), '--wait', str(HEAVY_WAIT_SECONDS),
+           '--', sys.executable, '-I', '-B', bin_path, 'daily', '--hourly']
+    try:
+        done = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env={**cur_env, QUEUED_ENV: '1'})
+    except OSError as ex:
+        say(f'fork-cleaner daily: could not start {heavy_bin} ({ex.strerror}): nothing done')
+        return 1
+    stdout_lines = done.stdout.splitlines() if done.stdout else []
+    stderr_lines = done.stderr.splitlines() if done.stderr else []
+    if done.returncode == HEAVY_BUSY and any('heavy: gave up after waiting' in line for line in stderr_lines):
+        say(f'fork-cleaner daily: machine busy ({heavy_bin} gave up waiting after {HEAVY_WAIT_SECONDS}s): '
+            'will try again at the next start')
+        if memory is not None:
+            memory.ran = False
+        return 0
+    # Emit stderr before stdout so the cleaner's final summary line stays last for `alerting`.
+    for line in stderr_lines:
+        say(line)
+    for line in stdout_lines:
+        say(line)
+    if done.returncode == 0 and memory is not None and any(line.endswith(': nothing to do') for line in stdout_lines):
+        memory.ran = False
+    return done.returncode
+
+
+def stopped_early(cfg, today, wday=None):
+    """What the last whole run left, from the status file, when it started on `today` (or in the current window
+    `wday`, for a window that crosses midnight) and stopped early; else None (it did not, it started another day,
+    or a status file from before `stoppedEarly`, none, or one it cannot read)."""
     status = read_status(cfg)
     early = status.get('stoppedEarly')
-    return early if isinstance(early, dict) and str(status.get('at', '')).startswith(today + 'T') else None
+    if not isinstance(early, dict):
+        return None
+    if str(status.get('at', '')).startswith(today + 'T'):
+        return early
+    if wday is not None and _status_day(status, cfg.whole_run_window) == wday:
+        return early
+    return None
 
 
 def read_status(cfg, name=STATUS_FILE):
@@ -360,13 +486,14 @@ def temp_due(cfg):
 
 
 def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
-          free=free_gb, hourly=False, memory=None, budget=None):
+          free=free_gb, hourly=False, memory=None, budget=None, queue=None):
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
-    "new only". `hourly` (the timer starts it every hour, the low-disk safety net): it runs whole only in run mode
-    and with less than lowFreeGB free, or to resume a whole run that stopped early today. On a healthy disk
-    it can run a daily checkpoint pass or a bounded temp batch. By hand it
-    always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
-    that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
+    "new only". `hourly` (the timer starts it every hour): in run mode it runs whole with less than lowFreeGB free,
+    to resume a whole run that stopped early, or once per UTC day inside `cleaner.daily.wholeRunWindow` on a healthy
+    disk (with at most one retry that day on failure, and through the machine's heavy job queue when configured). On
+    other healthy-disk starts it can run a daily checkpoint pass or a bounded temp batch. By hand it always runs
+    whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run that does
+    not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
     `budget`: how long it may start deletes (an engine.Budget; RUN_SECONDS from now when not given)."""
     supplied = budget
     budget = engine.Budget(RUN_SECONDS, first=FIRST_DELETE_SECONDS) if budget is None else budget
@@ -374,7 +501,9 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
         memory.folder = cfg.daily_dir
     at = now()
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
-    if hourly and not stopped_early(cfg, today):
+    wday = window_day(cfg.whole_run_window, at)
+    run_day = wday or today
+    if hourly and not stopped_early(cfg, today, wday):
         try:
             left = free(cfg.low_free_path)
         except OSError as ex:
@@ -382,21 +511,40 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
         else:
             why = f'{left:.0f} GB free on {cfg.low_free_path}, under {cfg.low_free_gb} GB (lowFreeGB): runs'
         if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):
-            if cfg.daily_mode == 'run' and cfg.checkpoint_repos and read_status(cfg, CHECKPOINT_FILE).get('day') != today:
-                return _daily(cfg, say, facts, run, systemctl, report, at, today, budget, checkpoints_only=True)
-            if cfg.daily_mode == 'run' and temp_due(cfg):
-                return _daily(cfg, say, facts, run, systemctl, report, at, today,
-                              supplied or engine.Budget(TEMP_SECONDS), temp_only=True)
-            say('fork-cleaner daily: hourly start, the low-disk safety net; '
-                + ('compare mode deletes nothing, so only a start by hand runs it' if cfg.daily_mode != 'run' else
-                   f'{left:.0f} GB free on {cfg.low_free_path} is not under {cfg.low_free_gb} GB (lowFreeGB)')
-                + ': nothing to do')
-            if memory is not None:
-                memory.ran = False      # no success: the last alert stays
-            return 0
-        say(f'fork-cleaner daily: hourly start, the low-disk safety net; {why}')
+            scheduled, scheduled_note = False, None
+            if cfg.daily_mode == 'run' and wday is not None:
+                done, tries = _whole_state(cfg, wday)
+                if not done and tries < MAX_WINDOW_TRIES:
+                    if queue is not None:
+                        queued = queue(say, memory)
+                        if queued is not None:
+                            return queued
+                    say(f'fork-cleaner daily: hourly start, inside wholeRunWindow {cfg.whole_run_window} UTC '
+                        f'({wday}, {left:.0f} GB free): runs whole'
+                        + (f' (retry {tries + 1} of {MAX_WINDOW_TRIES})' if tries else ''))
+                    scheduled = True
+                elif not done:
+                    scheduled_note = f'whole run for {wday} already failed {tries} times (not trying again today)'
+            if not scheduled:
+                if cfg.daily_mode == 'run' and cfg.checkpoint_repos and read_status(cfg, CHECKPOINT_FILE).get('day') != today:
+                    return _daily(cfg, say, facts, run, systemctl, report, at, today, budget, checkpoints_only=True)
+                if cfg.daily_mode == 'run' and temp_due(cfg):
+                    return _daily(cfg, say, facts, run, systemctl, report, at, today,
+                                  supplied or engine.Budget(TEMP_SECONDS), temp_only=True)
+                if scheduled_note:
+                    say(f'fork-cleaner daily: hourly start, {scheduled_note}: nothing to do')
+                else:
+                    say('fork-cleaner daily: hourly start, the low-disk safety net; '
+                        + ('compare mode deletes nothing, so only a start by hand runs it' if cfg.daily_mode != 'run' else
+                           f'{left:.0f} GB free on {cfg.low_free_path} is not under {cfg.low_free_gb} GB (lowFreeGB)')
+                        + ': nothing to do')
+                if memory is not None:
+                    memory.ran = False      # no success: the last alert stays
+                return 0
+        else:
+            say(f'fork-cleaner daily: hourly start, the low-disk safety net; {why}')
     elif hourly:
-        say(f'fork-cleaner daily: the last run today stopped early ({stopped_early(cfg, today).get("left")} left): '
+        say(f'fork-cleaner daily: the last run today stopped early ({stopped_early(cfg, today, wday).get("left")} left): '
             'goes on')
     lines = []
 
@@ -406,28 +554,37 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
 
     crash = None
     try:
-        final = _daily(cfg, tell, facts, run, systemctl, report, at, today, budget)
+        final = _daily(cfg, tell, facts, run, systemctl, report, at, today, budget, run_day=run_day)
     except Exception as ex:         # a bug: the status says "failed" now (not "late" 30 h later); then the journal
         crash, final = ex, 1
         tell(f'fork-cleaner daily: crashed ({type(ex).__name__}): see journalctl --user -u fork-cleaner')
-    final = _finish(cfg, say, at, lines, final, budget)
+    final = _finish(cfg, say, at, lines, final, budget, run_day=run_day)
     if crash is not None:
         raise crash                 # its traceback goes to the journal, and the unit fails
     return final
 
 
-def _finish(cfg, say, at, lines, final, budget):
+def _finish(cfg, say, at, lines, final, budget, run_day=None):
     """Writes the status file of a whole run, for the gardener's cleaner-daily check. A run mode start that did not
     get through its list (refused: lock busy, an old timer on; failed or crashed before or while deleting) keeps
     what today's early stop left (`stoppedEarly`), so the next hourly start still goes on."""
-    status = {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': final,
+    today = time.strftime('%Y-%m-%d', time.gmtime(at))
+    day = run_day or today
+    before_status = read_status(cfg)
+    status = {'version': STATUS_VERSION, 'at': _stamp(at), 'day': day, 'mode': cfg.daily_mode, 'exit': final,
               'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
     if budget.left:
         status['stoppedEarly'] = {'left': budget.left, 'deleted': budget.deleted}
     elif not budget.finished and cfg.daily_mode == 'run':
-        before = stopped_early(cfg, time.strftime('%Y-%m-%d', time.gmtime(at)))
+        before = stopped_early(cfg, today, day if cfg.whole_run_window else None)
         if before is not None:
             status['stoppedEarly'] = before
+    if cfg.daily_mode == 'run':
+        prior_done, prior_tries = _whole_state(cfg, day, status=before_status)
+        if (final == 0 and not status.get('stoppedEarly')) or prior_done:
+            status['doneDay'] = day
+        elif not status.get('stoppedEarly') and final != 0:
+            status['failedTries'] = prior_tries + 1
     try:
         os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
         write_status(cfg, status)
@@ -437,11 +594,13 @@ def _finish(cfg, say, at, lines, final, budget):
     return final
 
 
-def _early_status(cfg, say, at, budget, code, done, unread):
+def _early_status(cfg, say, at, budget, code, done, unread, run_day=None):
     """Writes the status of a run that stopped early before its report, which walks every class's sizes: if the unit's
     time limit kills the run there, the next hourly start still goes on. `_finish` replaces it at the end."""
+    day = run_day or time.strftime('%Y-%m-%d', time.gmtime(at))
     try:
-        write_status(cfg, {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': code,
+        write_status(cfg, {'version': STATUS_VERSION, 'at': _stamp(at), 'day': day, 'mode': cfg.daily_mode,
+                           'exit': code,
                            'summary': f'fork-cleaner daily ({cfg.daily_mode}): {done}; the report has not ended',
                            'unread': [l for l in unread if l.startswith('  ')][:40],
                            'stoppedEarly': {'left': budget.left, 'deleted': budget.deleted}})
@@ -453,7 +612,8 @@ def _stamp(seconds):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
 
 
-def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkpoints_only=False, temp_only=False):
+def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkpoints_only=False, temp_only=False,
+           run_day=None):
     mode = cfg.daily_mode
     if mode == 'run':
         try:
@@ -512,7 +672,8 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
         say(f'fork-cleaner daily ({step}): {line[len("exit 1: "):]}' if line.startswith('exit 1: ') else line)
 
     if budget.left:
-        _early_status(cfg, say, at, budget, 1 if any(codes) else 0, '; '.join(done), comparing.unread(lines))
+        _early_status(cfg, say, at, budget, 1 if any(codes) else 0, '; '.join(done), comparing.unread(lines),
+                      run_day=run_day)
     code = report(cfg, say, out=os.path.join(cfg.daily_dir, REPORT_FILE))
     codes.append(code)
     done.append(f'report exit {code}')

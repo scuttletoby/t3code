@@ -79,7 +79,7 @@ class Case(fx.Case):
         with open(self.old_state, 'w') as f:
             json.dump({'lines': lines, 'code': code}, f)
 
-    def daily_cfg(self, mode=None, timers=None, sources=None, **section):
+    def daily_cfg(self, mode=None, timers=None, sources=None, window=None, **section):
         daily = {'outDir': self.path('state', 'daily')}
         if mode:
             daily['mode'] = mode
@@ -87,12 +87,14 @@ class Case(fx.Case):
             daily['oldTimers'] = timers
         if sources is not None:
             daily['compare'] = sources
+        if window is not None:
+            daily['wholeRunWindow'] = window
         return self.tmp_cfg(daily=daily, **section)
 
     def source(self, name='old-retention', pattern=OLD_PATTERN):
         return {'name': name, 'command': [self.old, 'plan'], 'pattern': pattern}
 
-    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None, budget=None, report=None):
+    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None, budget=None, report=None, queue=None):
         """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads; `budget`: the run's
         time budget (an engine.Budget; the real one when not given). No alert: that is `alerting`, around it (class
         Alert)."""
@@ -102,7 +104,7 @@ class Case(fx.Case):
             disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30)))
         code = self.c.daily.daily(cfg, lines.append, facts=self.facts, systemctl=self.systemctl, report=report,
                                   now=lambda: at or self.now, free=lambda path: free, hourly=hourly, memory=memory,
-                                  budget=budget)
+                                  budget=budget, queue=queue)
         return code, lines
 
     def budget(self, deletes):
@@ -535,9 +537,258 @@ class Daily(Case):
         self.c.config.Config({'daily': {'outDir': '~/.local/state/x'}, 'logFile': self.path('state', 'cleaner.log')},
                              home=self.home)
         for bad in ({'mode': 'delete'}, {'oldTimers': ['old.service']}, {'oldTimers': ['../x.timer']},
-                    {'keepDays': 0}, {'what': 1}):
+                    {'keepDays': 0}, {'what': 1}, {'wholeRunWindow': 'bad'}, {'wholeRunWindow': '01:00-01:00'},
+                    {'wholeRunWindow': '24:00-05:00'}, {'wholeRunWindow': '1:00-5:00'},
+                    {'wholeRunWindow': '01:00-05:60'}, {'wholeRunWindow': 123}):
             with self.subTest(bad=bad), self.assertRaises(machine_file.MachineFileError):
                 self.tmp_cfg(daily=bad)
+
+    def test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside(self):
+        """#3053: healthy disk inside wholeRunWindow runs whole once; a second start the same day does not; outside
+        the window it does not; next day runs again; compare mode never deletes."""
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='01:00-05:00')
+        before = self.old_dir('job-before')
+        code, lines = self.daily(cfg, at=self.at_hour(0), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(before))                              # outside window: nothing deleted
+        self.assertIn('nothing to do', lines[-1])
+        self.assertFalse(os.path.exists(self.path('state', 'daily', 'last.json')))
+
+        code, lines = self.daily(cfg, at=self.at_hour(1), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(before))                           # first start in window: runs whole
+        self.assertIn('inside wholeRunWindow 01:00-05:00 UTC', lines[0])
+        self.assertEqual(self.status()['doneDay'], self.today())
+
+        second = self.old_dir('job-second')
+        code, lines = self.daily(cfg, at=self.at_hour(2), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(second))                              # second start same day: skipped
+        self.assertIn('nothing to do', lines[-1])
+
+        code, lines = self.daily(cfg, at=self.at_hour(5), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(second))                              # after window: skipped
+
+        code, lines = self.daily(cfg, at=self.at_hour(1) + fx.DAY, free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(second))                           # next UTC day in window: runs once
+
+        compare_cfg = self.daily_cfg('compare', ['old-retention.timer'], window='01:00-05:00')
+        keep = self.old_dir('job-compare')
+        code, lines = self.daily(compare_cfg, at=self.at_hour(1) + 2 * fx.DAY, free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(keep))
+        self.assertIn('compare mode deletes nothing', lines[-1])
+
+    def test_whole_run_window_stopped_early_goes_on_and_finishes_the_day(self):
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='01:00-05:00')
+        first, second = self.old_dir('job-1'), self.old_dir('job-2')
+        code, lines = self.daily(cfg, at=self.at_hour(1), free=1000, hourly=True, budget=self.budget(1))
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(first))
+        self.assertTrue(os.path.isdir(second))
+        self.assertNotIn('doneDay', self.status())
+        self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 1})
+
+        code, lines = self.daily(cfg, at=self.at_hour(2), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertIn('stopped early (1 left): goes on', lines[0])
+        self.assertFalse(os.path.lexists(second))
+        self.assertEqual(self.status()['doneDay'], self.today())
+
+        third = self.old_dir('job-3')
+        code, lines = self.daily(cfg, at=self.at_hour(3), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(third))
+        self.assertIn('nothing to do', lines[-1])
+
+    def test_whole_run_window_missing_unreadable_or_old_status_file(self):
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='01:00-05:00')
+        status_path = self.path('state', 'daily', 'last.json')
+        at = self.at_hour(1)
+        today_stamp = time.strftime('%Y-%m-%dT01:30:00Z', time.gmtime(at))
+        yesterday_stamp = time.strftime('%Y-%m-%dT01:30:00Z', time.gmtime(at - fx.DAY))
+
+        for name, content in (('missing', None), ('unreadable', '{broken json'), ('empty', '{}'),
+                              ('yesterday', json.dumps({'version': 1, 'at': yesterday_stamp, 'mode': 'run', 'exit': 0})),
+                              ('compare-today', json.dumps({'version': 1, 'at': today_stamp, 'mode': 'compare', 'exit': 0}))):
+            with self.subTest(status=name):
+                if content is None:
+                    if os.path.exists(status_path):
+                        os.unlink(status_path)
+                else:
+                    self.file(status_path, content)
+                job = self.old_dir(f'job-{name}')
+                code, lines = self.daily(cfg, at=at, free=1000, hourly=True)
+                self.assertEqual(code, 0, lines)
+                self.assertFalse(os.path.lexists(job))
+
+        # An older status file (without day/doneDay) showing a complete run today counts as done.
+        self.file(status_path, json.dumps({'version': 1, 'at': today_stamp, 'mode': 'run', 'exit': 0, 'summary': 'ok',
+                                           'unread': []}))
+        keep = self.old_dir('job-old-done')
+        code, lines = self.daily(cfg, at=self.at_hour(2), free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(keep))
+        self.assertIn('nothing to do', lines[-1])
+
+    def test_whole_run_window_retries_failure_at_most_once_then_waits_until_tomorrow(self):
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='01:00-05:00')
+        sent = []
+
+        def tick(hour, free=1000):
+            at = self.at_hour(hour)
+            lines, memory = [], self.c.daily.Memory()
+
+            def job(tell):
+                code, said = self.daily(cfg, at=at, free=free, hourly=True, memory=memory)
+                for line in said:
+                    tell(line)
+                return code
+            code = self.c.daily.alerting(job, lines.append, send=lambda text: (sent.append(text), (True, ''))[1],
+                                         memory=memory, now=lambda: at)
+            return code, lines
+
+        self.assertEqual(tick(1)[0], 2)                                     # try 1: fails and alerts
+        self.assertEqual(self.status()['failedTries'], 1)
+        self.assertEqual(len(sent), 1)
+
+        code, lines = tick(2)                                               # try 2: at most one retry
+        self.assertEqual(code, 2, lines)
+        self.assertIn('retry 2 of 2', lines[0])
+        self.assertEqual(self.status()['failedTries'], 2)
+        self.assertEqual(len(sent), 1)                                      # same alert not sent again
+
+        calls_before = len(self.calls(self.units))
+        code, lines = tick(3)                                               # try 3: skipped, no full read
+        self.assertEqual(code, 0, lines)
+        self.assertIn('already failed 2 times', lines[-1])
+        self.assertEqual(len(self.calls(self.units)), calls_before)
+        self.assertTrue(os.path.isfile(self.path('state', 'daily', 'last-alert.json')))
+
+        # Low disk still runs even after the healthy-disk failure cap.
+        self.assertEqual(tick(4, free=1)[0], 2)
+        self.assertGreater(len(self.calls(self.units)), calls_before)
+
+        # Next day in the window tries again and succeeds once fixed.
+        self.set_units(OFF)
+        job = self.old_dir('job-next-day')
+        code, lines = tick(1 + 24)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(job))
+        self.assertNotIn('failedTries', self.status())
+
+    def test_whole_run_window_crossing_midnight_and_clock_crossing_midnight_during_run(self):
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='23:00-03:00')
+        base = self.now // fx.DAY * fx.DAY                                  # 00:00 UTC today
+
+        # 23:30 UTC on day 0 starts the window; even if the clock passes midnight during the run, day is day 0.
+        first = self.old_dir('job-night-1')
+        code, lines = self.daily(cfg, at=base + 23.5 * fx.HOUR, free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(first))
+        day0 = time.strftime('%Y-%m-%d', time.gmtime(base))
+        self.assertEqual((self.status()['day'], self.status()['doneDay']), (day0, day0))
+
+        # 00:30 and 02:30 UTC on day 1 are still inside day 0's 23:00-03:00 window -> do not run again.
+        second = self.old_dir('job-night-2')
+        for offset in (24.5, 26.5):
+            code, lines = self.daily(cfg, at=base + offset * fx.HOUR, free=1000, hourly=True)
+            self.assertEqual(code, 0, lines)
+            self.assertTrue(os.path.isdir(second))
+            self.assertIn('nothing to do', lines[-1])
+
+        # 23:30 UTC on day 1 is the next window (day 1) -> stops early, then resumes at 00:30 UTC on day 2.
+        third = self.old_dir('job-night-3')
+        code, lines = self.daily(cfg, at=base + (24 + 23.5) * fx.HOUR, free=1000, hourly=True, budget=self.budget(1))
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(sum(os.path.exists(p) for p in (second, third)), 1)
+        code, lines = self.daily(cfg, at=base + (48 + 0.5) * fx.HOUR, free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertIn('stopped early (1 left): goes on', lines[0])
+        self.assertFalse(os.path.lexists(second) or os.path.lexists(third))
+        day1 = time.strftime('%Y-%m-%d', time.gmtime(base + fx.DAY))
+        self.assertEqual(self.status()['doneDay'], day1)
+
+        # 01:30 UTC on day 2 is still day 1's window -> does not run again.
+        fourth = self.old_dir('job-night-4')
+        code, lines = self.daily(cfg, at=base + (48 + 1.5) * fx.HOUR, free=1000, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(fourth))
+
+    def test_whole_run_window_uses_heavy_queue_when_configured(self):
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='01:00-05:00')
+        heavy_cfg = self.file(self.path('heavy-config.json'), '{"slice": "heavy.slice"}\n')
+        stub_heavy = '''#!{python} -I
+import json, os, sys
+with open({state!r}) as f:
+    state = json.load(f)
+with open({state!r} + '.calls', 'a') as f:
+    f.write(json.dumps({{'argv': sys.argv[1:], 'queued': os.environ.get('FORK_CLEANER_QUEUED')}}) + '\\n')
+for line in state.get('stderr', []):
+    sys.stderr.write(line + '\\n')
+for line in state.get('stdout', []):
+    sys.stdout.write(line + '\\n')
+sys.exit(state.get('code', 0))
+'''
+        heavy_bin, heavy_state = self.stub('heavy', stub_heavy, {'code': 0, 'stdout': ['fork-cleaner daily (run): done']})
+        at = self.at_hour(1)
+
+        def queue(say, memory, env=None):
+            return self.c.daily.queue_run(say, memory, heavy_bin=heavy_bin, heavy_config=heavy_cfg,
+                                          cleaner_bin=self.path('fake-cleaner'), env=env if env is not None else {})
+
+        # When heavy is configured and not already in a heavy scope, scheduled whole run delegates to heavy.
+        job = self.old_dir('job-queued')
+        code, lines = self.daily(cfg, at=at, free=1000, hourly=True, queue=queue)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(job))                                 # stub heavy ran instead of local delete
+        [call] = self.calls(heavy_state)
+        self.assertEqual(call['queued'], '1')
+        self.assertEqual(call['argv'][:6], ['--kind', 'cleaner', '--mb', '512', '--wait', '300'])
+        self.assertEqual(call['argv'][-2:], ['daily', '--hourly'])
+
+        # Exit 76 with heavy's wait-timeout line is not a failure: returns 0, keeps last-alert, no status written.
+        with open(heavy_state, 'w') as f:
+            json.dump({'code': 76, 'stderr': ['heavy: gave up after waiting 300s']}, f)
+        mem = self.c.daily.Memory()
+        code, lines = self.daily(cfg, at=at, free=1000, hourly=True, memory=mem, queue=queue)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(mem.ran)
+        self.assertIn('machine busy', lines[-1])
+        self.assertFalse(os.path.exists(self.path('state', 'daily', 'last.json')))
+
+        # Failed child through heavy puts stdout summary last (after heavy's stderr wait line) for alerting.
+        with open(heavy_state, 'w') as f:
+            json.dump({'code': 1, 'stderr': ['heavy: waiting for room'],
+                       'stdout': ['fork-cleaner daily (run): exit 1: something failed']}, f)
+        code, lines = self.daily(cfg, at=at, free=1000, hourly=True, queue=queue)
+        self.assertEqual(code, 1, lines)
+        self.assertEqual(lines[-1], 'fork-cleaner daily (run): exit 1: something failed')
+
+        # Already inside HEAVY_SCOPE: runs directly without calling heavy again.
+        calls_before = len(self.calls(heavy_state))
+        code, lines = self.daily(cfg, at=at, free=1000, hourly=True,
+                                 queue=lambda say, memory: queue(say, memory, env={'HEAVY_SCOPE': 'heavy-x.scope'}))
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(job))
+        self.assertEqual(len(self.calls(heavy_state)), calls_before)
+
+        # Missing heavy binary or config: runs directly without heavy.
+        job2 = self.old_dir('job-no-heavy')
+        code, lines = self.daily(
+            cfg, at=at + fx.DAY, free=1000, hourly=True,
+            queue=lambda say, memory: self.c.daily.queue_run(say, memory, heavy_bin=self.path('missing-heavy'),
+                                                             heavy_config=heavy_cfg, env={}))
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(job2))
 
 
 class Compare(Case):
@@ -925,7 +1176,9 @@ MUTATIONS = {
     'daily: a failed alert is said': ('daily', "            say(f'fork-cleaner daily: alert not sent: {why}')", '            pass',
                                       Alert, 'test_an_alert_that_cannot_be_sent_is_a_line_and_no_other_exit_code'),
     'daily: the command alerts': ('engine', "        return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly,\n"
-                                            "                                                                                      memory=memory)), say, memory=memory)",
+                                            "                                                                                      memory=memory,\n"
+                                            "                                                                                      queue=daily.queue_run)),\n"
+                                            "                              say, memory=memory)",
                                   "        return _with_config(say, lambda cfg: daily.daily(cfg, say, hourly=hourly))", Alert,
                                   'test_the_command_sends_through_the_machine_files_channel_a_bad_cleaner_section_too'),
     'daily: the alert kit and event': ('daily', "env=channel.environment(KIT, EVENT)", "env=channel.environment('cleaner', 'other')",
@@ -987,7 +1240,7 @@ MUTATIONS = {
     'daily: the budget stops new deletes': ('engine', 'if really and budget is not None and (budget.left or budget.over()):',
                                             'if False:', Daily, EARLY),
     'daily: the run gets the budget': ('daily', "say=lines.append, budget=budget)", 'say=lines.append)', Daily, EARLY),
-    'daily: an early stop goes on at the next hourly start': ('daily', '    if hourly and not stopped_early(cfg, today):',
+    'daily: an early stop goes on at the next hourly start': ('daily', '    if hourly and not stopped_early(cfg, today, wday):',
                                                               '    if hourly:', Daily, EARLY),
     'daily: the status says it stopped early': ('daily', "    if budget.left:\n        status['stoppedEarly']",
                                                 "    if budget.left:\n        status['stopped']", Daily, EARLY),
@@ -1009,6 +1262,24 @@ MUTATIONS = {
                                        'test_a_temp_entry_the_budget_left_comes_first_next_time'),
     'daily: an early stop of another day': ('daily', "str(status.get('at', '')).startswith(today + 'T')", 'True', Daily,
                                             'test_an_old_or_missing_status_file_reads_as_before'),
+    'daily: wholeRunWindow runs inside the window': ('daily', 'if cfg.daily_mode == \'run\' and wday is not None:',
+                                                     'if False:', Daily,
+                                                     'test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside'),
+    'daily: wholeRunWindow skips outside the window': ('daily', 'if pos >= length:\n        return None',
+                                                       'if False:\n        return None', Daily,
+                                                       'test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside'),
+    'daily: wholeRunWindow runs only once per day': ('daily', 'if not done and tries < MAX_WINDOW_TRIES:',
+                                                     'if tries < MAX_WINDOW_TRIES:', Daily,
+                                                     'test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside'),
+    'daily: wholeRunWindow caps failed retries': ('daily', 'if not done and tries < MAX_WINDOW_TRIES:',
+                                                  'if not done:', Daily,
+                                                  'test_whole_run_window_retries_failure_at_most_once_then_waits_until_tomorrow'),
+    'daily: wholeRunWindow bad value refused': ('config', "if len(parts) != 2 or not all(TIME_RE.match(p) for p in parts) or parts[0] == parts[1]:",
+                                                'if False:', Daily,
+                                                'test_the_out_folder_is_never_a_must_keep_path_a_root_or_the_home'),
+    'daily: wholeRunWindow queues through heavy when configured': ('daily', 'if queue is not None:\n                        queued = queue(say, memory)',
+                                                                   'if False:\n                        queued = queue(say, memory)', Daily,
+                                                                   'test_whole_run_window_uses_heavy_queue_when_configured'),
     'compare: new only has its own code': ('compare', 'else NEW_ONLY if new_only else 0', 'else 0', Compare,
                                            'test_new_only_is_a_bug_until_explained'),
     'compare: a failed source is incomplete': ('compare', 'if done.returncode != 0:', 'if False:', Compare,

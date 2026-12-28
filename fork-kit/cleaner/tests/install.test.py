@@ -163,6 +163,31 @@ class Install(fx.FakeHost):
         self.assertEqual(code, 1)
         self.assertIn("the machine file's alert channel:", err)
 
+    def test_a_bad_whole_run_window_in_machine_file_is_refused_at_install(self):
+        import machine_file
+        machine = self.path(machine_file.default_path())
+        os.makedirs(os.path.dirname(machine), exist_ok=True)
+        for bad in ('bad', '01:00-01:00', '25:00-05:00', '01:00-05:60', 123):
+            with self.subTest(bad=bad):
+                with open(machine, 'w') as f:
+                    json.dump({'version': 1, 'cleaner': {'daily': {'mode': 'run', 'wholeRunWindow': bad}}}, f)
+                os.chmod(machine, 0o644)
+                code, _, err = self.install('--timer')
+                self.assertEqual(code, 1, err)
+                self.assertIn("the machine file's cleaner.daily:", err)
+                self.assertIn('wholeRunWindow', err)
+                self.assertFalse(os.path.exists(self.path('/usr/local/libexec/fork-cleaner')))
+        # Valid windows (same-day, crossing midnight) and an old config without the key all install cleanly.
+        for daily in ({'mode': 'run'}, {'mode': 'run', 'wholeRunWindow': '01:00-05:00'},
+                      {'mode': 'run', 'wholeRunWindow': '23:00-03:00'}):
+            with self.subTest(daily=daily):
+                with open(machine, 'w') as f:
+                    json.dump({'version': 1, 'cleaner': {'daily': daily}}, f)
+                os.chmod(machine, 0o644)
+                code, _, err = self.install('--timer')
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.units(), [True, True])
+
     def test_a_unit_someone_writes_during_the_install_is_refused_and_kept(self):
         """The units are checked again right before they are written: one written while the installer ran (after
         its first check) is not overwritten."""
@@ -244,6 +269,9 @@ MUTATIONS = {
     'timer: refused while its user cannot use the alert channel': (
         'installer', "        if timer:\n            self.check_alert_channel()\n", '',
         'test_a_timer_whose_user_cannot_use_the_alert_channel_is_refused'),
+    'config: a bad cleaner.daily wholeRunWindow is refused at install': (
+        'installer', '        self.check_daily_config()\n', '',
+        'test_a_bad_whole_run_window_in_machine_file_is_refused_at_install'),
     'timer: kept by a run without the option': (
         'installer', "bool(self.read_config().get('timer'))", 'False',
         'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
