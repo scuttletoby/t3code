@@ -282,9 +282,9 @@ its scope as a job).
   it, so a later job that fits (and that the command admits) starts; once it is reserved it holds them by the
   pass-limit rule below, as any job that does not fit. `heavy queue --json` shows the setting
   (`settings.admitCommand`), so a caller can tell whether the machine's own check already runs here.
-- **Order.** Jobs marked `--first` go before all other waiters. Next come CI jobs together with jobs that have
-  waited `ciFirstSeconds` (30 min), then the remaining jobs. Each group goes by arrival.
-  Setting `ciFirstSeconds` to 0 puts everyone after the `--first` group in arrival order.
+- **Order.** Jobs marked `--first` go before all other waiters, then jobs marked `--next`. After them come CI jobs
+  together with jobs that have waited `ciFirstSeconds` (30 min), then the remaining jobs. Each group goes by
+  arrival. Setting `ciFirstSeconds` to 0 puts everyone after the `--next` group in arrival order.
 - **When a person is waiting.** List exact kind names in `heavy.queue.firstKinds`, for example
   `"firstKinds": ["server.wake"]`. The default is an empty list. Use
   `heavy --first --kind server.wake --mb 8000 -- wake-command` for a person and omit `--first` for an automatic
@@ -294,6 +294,24 @@ its scope as a job).
   a repeat call gets a new place. `heavy queue` and the wait log show the origin as `first`.
   Existing version 1 tickets keep their places within their group. An older reader counts a new ticket as an
   ordinary job. Update the kit before adding the setting, since old versions reject unknown machine keys.
+- **A deploy's jobs (#3132).** A deploy that must wake a server before it can deliver waited its whole hour behind
+  CI and every job older than 30 minutes. List the exact kinds in `heavy.queue.nextKinds` (default `[]`), for
+  example `["server.wake"]`, and run `heavy --next --kind server.wake --mb 8000 -- wake-command`.
+  - It goes after every `--first` job, also one that comes later, and before everyone else. It is reserved from
+    its first look. While a running queued job's end would make room for it, no later job passes it except
+    `--first` ones, in every `heavy.capacity.mode`. A large one therefore keeps room empty until it fits: list only
+    kinds a deploy waits for.
+  - It never asks a running job to stop. Memory, pressure, capacity and class limits apply as to any job.
+  - On a kind that is not listed (or with no list) `--next` does not count: the job waits as an ordinary job and
+    heavy says so. A deploy must not fail over a machine's setting, and the job gains nothing by asking. `--first`
+    is refused there instead, because it may stop other jobs. `--next` with `--first` or `--restartable` is a
+    usage error.
+  - A kit from before `--next` refuses the option (exit 2). A caller that must work with both looks for `--next`
+    in `heavy --help`. Update the kit before adding the setting, and remove the setting before going back.
+  - `heavy queue` and the wait log show the origin as `next`. The ticket stays version 1. A waiter of an older kit
+    in the same queue ranks it with CI jobs, by arrival, so the new rank holds against everyone only once the
+    waiters from before the update have left. Two `--next` jobs go by arrival. A timeout or death releases the
+    place.
 - **Letting disposable jobs give way.** Set `heavy.queue.restartableKinds` to an exact list, for example
   `["test.measure"]` (default `[]`). Run `heavy --restartable --kind test.measure -- measure-command` only if
   starting over is safe, including after a partial run. Use a dedicated kind. Heavy refuses CI, build and deploy
@@ -315,7 +333,7 @@ its scope as a job).
     mark cannot target a new run, and a ticket without the opt-in remains protected. An empty queue needs
     no recovery. Update the kit before adding the new key.
 - **Passing a waiting job.** A job that does not fit lets later jobs that fit pass until it is reserved.
-  Jobs without `--first` become reserved after `passLimitSeconds` (10 min on the monotonic clock) or after
+  Jobs without `--first` or `--next` become reserved after `passLimitSeconds` (10 min on the monotonic clock) or after
   `passLimitJobs` later jobs (10) pass them (#2742). A reservation holds later jobs only while queued jobs run (or are
   about to) whose end would make room for it, by the queue's figures and, for a job the capacity check refused, by
   that check's own: the end of the running queued jobs (each its reservation, or its use when that is more) must
@@ -333,8 +351,8 @@ its scope as a job).
   earlier running jobs end, even with every passer still running. This must hold for both the queue budget and
   the capacity check. The earlier jobs must cover the shortfall (`capShortMb`) plus any passers admitted since
   that figure (`shortAt`). Only jobs already running at that check count toward the shortfall. No new arrival
-  can join the set of earlier jobs, so repeated passes cannot keep extending the wait. Never past `--first`,
-  past a job larger than the budget, or past one the admit command refused without a figure. While no
+  can join the set of earlier jobs, so repeated passes cannot keep extending the wait. Never past `--first`
+  or `--next`, past a job larger than the budget, or past one the admit command refused without a figure. While no
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
@@ -346,7 +364,7 @@ its scope as a job).
     every reservation beside that allowance once the running jobs end. Only a known budget shortage can be
     covered, using running jobs in this slice alone. The real capacity check must still admit the job at normal
     pressure and within that allowance. There is no exception for another slice, a custom admit command,
-    low swap, mixed ticket versions or modes, `--first` or a job that must run alone.
+    low swap, mixed ticket versions or modes, `--first`, `--next` or a job that must run alone.
   - The queue issues one credit per ticket and consumes each affected reservation's credit under lock before
     a pass. A missing or damaged credit closes the exception. A crash partway through can lose a credit.
     A fresh queue starts empty. No duration history is needed. A long run keeps its ordinary charge and
@@ -360,14 +378,14 @@ its scope as a job).
     alongside the passer after the original running jobs ended. These are warnings, not causal measurements.
     Missing starts, ends or prices count as `unknown`, including a ticket that gave up. Check those and changes
     in pressure before enabling. Update the kit before adding this key because older readers reject it.
-- **CI priority (#2673).** A job without `--first` counts as CI only when heavy runs in a CI runner's job
+- **CI priority (#2673).** A job without `--first` or `--next` counts as CI only when heavy runs in a CI runner's job
   (`GITHUB_ACTIONS=true` and any non-empty `RUNNER_TRACKING_ID`, `GITHUB_RUN_ID` or `RUNNER_NAME`, so wrappers that
   strip `RUNNER_TRACKING_ID` to avoid runner job-end `SIGKILL` still count) **and** its caller is outside every T3
   agent scope (an `app-t3code*` slice or a `t3code-*.scope`: a command an agent runs cannot leave its cgroup by setting
   a variable);
   its ticket then says `origin: ci`. CI can pass an ordinary job even after its pass limit until that job has waited
   `ciFirstSeconds`. At that point its earlier arrival and reservation count against CI too, so steady CI traffic
-  cannot keep it waiting forever. The wait log names each job's `origin` (`first`, `ci` or `other`). Why
+  cannot keep it waiting forever. The wait log names each job's `origin` (`first`, `next`, `ci` or `other`). Why
   30 min: the waits of the last days were p90 10.5 min, p95 17 min, p99 34 min (all jobs, 2506 admissions); above
   the 10 min pass limit, so an agent's job between 10 and 30 min does not hold CI, and about where only the 1-2 %
   slowest waits are today.
@@ -385,7 +403,8 @@ its scope as a job).
   waiting end it as they would end the command.
 - **The queue's lock is never waited on without an end:** a lock held by a stuck process ends the wait with exit 76
   after `--wait` seconds (at least 5, and 2 h at most, also without `--wait`), and `heavy queue` and saving a peak after 30 s plus `admitTimeoutSeconds`
-  when an admit command is set (longer than one admit command can hold the lock). A finished job deletes its ticket
+  when an admit command is set (longer than one admit command can hold the lock). A wait that ends during a try for
+  the lock names the refusal of its last look first, then the lock (#3132). A finished job deletes its ticket
   without the lock. INT, TERM and HUP stay blocked while heavy waits in the queue and are taken only between looks,
   never while it holds the lock; once a job is admitted they stay blocked until heavy waits on the command, so one
   that comes in between stops heavy before the command starts, with one line. After a stop signal heavy tries for
@@ -417,6 +436,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "passLimitJobs": 10,
       "tinyPass": "off",
       "firstKinds": [],
+      "nextKinds": [],
       "restartableKinds": [],
       "ciFirstSeconds": 1800,
       "pollSeconds": 2,

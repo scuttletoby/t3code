@@ -1,6 +1,6 @@
 """heavy's memory queue: a job of a known kind starts only when its memory fits; the others wait in order.
 
-  heavy [--first | --restartable] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
+  heavy [--first | --next | --restartable] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
   heavy waits [--days N] [--json] [--growth | --tiny | --shadow] daily waits or trial report
 
@@ -26,12 +26,13 @@ machine without swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it by
 the jobs behind it until it is admitted; the pass limit still holds for it). A job that does not fit lets later
-jobs that fit now pass. Once it is reserved (--first, or it has waited passLimitSeconds, or
+jobs that fit now pass. Once it is reserved (--first, --next, or it has waited passLimitSeconds, or
 passLimitJobs later jobs passed it: #2742), by default nothing passes it while a queued job runs whose end
 would make room for it, by the queue's figures and by the MB the capacity rule found short for it (capShortMb:
 memory outside the queue, such as agents', is not given back by holding the queue). With tinyPass on, one job of
 at most 256 MB can pass if the reservation still fits beside its full allowance. Jobs marked --first go first
-(origin 'first', only for firstKinds), then CI (#2673: origin 'ci') and jobs that waited ciFirstSeconds, then the rest,
+(origin 'first', only for firstKinds), then --next (#3132: origin 'next', only for nextKinds: a deploy's jobs), then CI
+(#2673: origin 'ci') and jobs that waited ciFirstSeconds, then the rest,
 each group by arrival. Every slice's jobs share the machine's memory: a job the capacity rule (or the admit command)
 refused that is reserved is not passed by a job of another slice, nor by a job without --kind, while a queued job
 runs in any slice (#2624). A job that cannot fit even with every queued job ended (memory outside the queue is
@@ -125,6 +126,7 @@ STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recen
 SCRIPT_RUNS = 4             # a step heavy named after its script counts from this many runs on: other arguments may
                             # need more memory, so one small run must not set the size of the next one
 MAX_RESTARTS = 2
+RESERVED = ('first', 'next')  # origins reserved from their first look
 TINY_MB = 256
 TINY_CHARGE_MB = 1024       # includes the capacity rule's minimum and any learned price
 SAMPLE_SECONDS = 3
@@ -243,8 +245,9 @@ SETTINGS = {
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
     'passLimitJobs': (int, 10, _at_least(0)),               # #2742: or once this many later jobs passed it
     'firstKinds': (list, [], _exact_kinds),                # exact kinds allowed to request --first
+    'nextKinds': (list, [], _exact_kinds),                 # #3132: exact kinds whose --next counts
     'restartableKinds': (list, [], _exact_kinds),          # also needs --restartable on the command
-    'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # 0: arrival order after --first
+    'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # 0: arrival order after --first and --next
     'pollSeconds': ((int, float), 2, _at_least(0.2, 30)),
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
     'admitTimeoutSeconds': ((int, float), 20, _at_least(1, 300)),
@@ -753,6 +756,8 @@ class Ticket:
     @property
     def origin(self):
         origin = self.data.get('origin')
+        if origin != 'first' and self.data.get('next') is True:
+            return 'next'
         return origin if origin in ('first', 'ci') else 'other'
 
     def __getattr__(self, key):
@@ -930,8 +935,8 @@ class Queue:
         refused it on its last look (hookNo; one its own slice's room holds is not held by others' jobs). As in the
         slice (decide: holding_helps), only while that helps it: while a queued job runs in some slice (admitted,
         and those of the other slices), whose end makes room. With none running the capacity rule's floor admits
-        it (the first job always starts), so the hold never outlasts the jobs that run. A --first reservation also
-        holds older ordinary and CI callers. Slice-local sequence numbers cannot order two slices."""
+        it (the first job always starts), so the hold never outlasts the jobs that run. A --first or --next
+        reservation also holds older ordinary and CI callers. Slice-local sequence numbers cannot order two slices."""
         found = self.other_slices(own)
         if not (any(True for _ in admitted) or any(t.state != 'waiting' for _, t in found)):
             return None
@@ -941,9 +946,9 @@ class Queue:
                 continue
             if me and self.priority(t) > self.priority(me):
                 continue
-            if t.origin != 'first' and self.waited(t) <= my_wait:
+            if t.origin not in RESERVED and self.waited(t) <= my_wait:
                 continue
-            if me and me.origin == 'first':   # both --first: compare fixed times, with the slice breaking ties
+            if me and me.origin == t.origin and t.origin in RESERVED:     # fixed times, with the slice breaking ties
                 since = t.data.get('sinceMono')
                 if not isinstance(since, (int, float)) or (since, name) >= (me.sinceMono, self.box.slice_name):
                     continue
@@ -967,6 +972,8 @@ class Queue:
             return None
         if t.origin == 'first':
             return 'is reserved by --first'
+        if t.origin == 'next':
+            return 'is reserved by --next'
         if self.waited(t) >= self.cfg['passLimitSeconds']:
             return 'has waited past the pass limit'
         n = t.data.get('passed')
@@ -992,8 +999,8 @@ class Queue:
         ended; None: not known, so not checked) and by the capacity rule's (what t was found short of, capShortMb, and
         the charge of each passer admitted after that figure, must come back from the others alone). So passers only ever take room t could not use before those jobs end, and t
         starts no later than they end: they are a fixed set, and every later job is a passer. Never past a --first
-        job, past one refused with no figure (the admit command), or in another mode."""
-        if not self.cfg.get('modeReal') or t.origin == 'first':
+        or --next job, past one refused with no figure (the admit command), or in another mode."""
+        if not self.cfg.get('modeReal') or t.origin in RESERVED:
             return False
         since = t.data.get('since')
         if type(since) not in (int, float):
@@ -1039,6 +1046,8 @@ class Queue:
             data['step'] = step
         if origin in ('first', 'ci'):      # v1 readers ignore an origin they don't know
             data['origin'] = origin
+        elif origin == 'next':      # #3132: an older heavy knows no `next` and ranks the job with CI, by arrival
+            data.update(origin='ci', next=True)
         if self.tiny != 'off':
             data.update(ticketId=os.urandom(16).hex(), tinyMode=self.tiny)
             # Issue one credit only at creation. Never recreate it on a missing or damaged file.
@@ -1180,14 +1189,16 @@ class Queue:
         return debt if owes is None else min(debt, owes * MB)
 
     def priority(self, t):
-        """--first, then CI and jobs old enough to compete with it (#2673), then ordinary arrivals.
+        """--first, --next (#3132), then CI and jobs old enough to compete with it (#2673), then ordinary arrivals.
         With ciFirstSeconds 0 the last two groups are one. Pre-origin tickets are ordinary arrivals."""
         if t.origin == 'first':
             return 0
+        if t.origin == 'next':
+            return 1
         limit = self.cfg['ciFirstSeconds']
         if not limit or t.origin == 'ci' or self.waited(t) >= limit:
-            return 1
-        return 2
+            return 2
+        return 3
 
     def rank(self, t):
         return self.priority(t), t.seq
@@ -1319,7 +1330,7 @@ class Queue:
                 # A second walk for tiny jobs only. Keep assigning all earlier shares and class places.
                 # No credit for those shares, other slices, or a previous pass when proving room.
                 c, spec = class_of(cfg, t.kind)
-                if (t.origin == 'first' or need(t) + TINY_CHARGE_MB * MB > room_after
+                if (t.origin in RESERVED or need(t) + TINY_CHARGE_MB * MB > room_after
                         or (c and spec.get('maxJobs') and c == class_of(cfg, me.kind)[0])):
                     return False, 'reservation needs its room or class', fig
                 if refused:
@@ -1561,14 +1572,14 @@ class Queue:
         taking a lock and keeping its fd. keep_blocked: once admitted they stay blocked (heavy takes them itself,
         so a Ctrl-C just after the admission is no traceback); every other end restores the mask. alert: as in
         capacity_wait, a wait with no end sends one alert after STUCK_ALERT seconds (outside the lock) and goes on.
-        origin: 'first' for --first, 'ci' for other CI jobs (bin/heavy ci_origin), else None."""
+        origin: 'first' for --first, 'next' for --next, 'ci' for other CI jobs (bin/heavy ci_origin), else None."""
         sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
         self.sigs = sigs
         start = self.monotonic()
         wait_limit = min(wait_s, stall_s) if stall_s is not None else wait_s
         lock_deadline = max(start + min(wait_limit, LOCK_STUCK), start + LOCK_MIN)
-        t = None
+        t = why = None
         admitted = False
         self.refusals = Refusals(self.monotonic)
         progress_at = start
@@ -1665,9 +1676,9 @@ class Queue:
             is_stalled = stall_s is not None and waited < wait_s and stalled >= stall_s
             self.refusals.look('lock')
             self.log(kind, mb, waited, 'stalled' if is_stalled else 'gave-up', origin=origin or 'other')
-            if is_stalled:
-                raise GaveUp(f'gave up after waiting {_dur(waited)} (stalled {_dur(stalled)}): {e}') from None
-            raise GaveUp(f'gave up after waiting {_dur(waited)}: {e}') from None
+            how = f' (stalled {_dur(stalled)})' if is_stalled else ''
+            text = lock_text(e, why and f'{kind} {why}')
+            raise GaveUp(f'gave up after waiting {_dur(waited)}{how}: {text}') from None
         except BaseException:
             self.sigs = None
             release(self, t)
@@ -1682,8 +1693,8 @@ class Queue:
 
     def log(self, kind, mb, waited, outcome, origin=None, trial_only=None):
         """One line per job in the wait log (heavy_history.append: no lock, no row is ever rewritten). origin: 'first',
-        'ci' or 'other', so waits can be told apart (lines of kits before #2673 have none). Lines of kits before #2850
-        have no id, attempt, refused and lastRefusal."""
+        'next', 'ci' or 'other', so waits can be told apart (lines of kits before #2673 have none). Lines of kits
+        before #2850 have no id, attempt, refused and lastRefusal."""
         d = self.box.state_dir
         try:
             private_folders(d)
@@ -1736,6 +1747,12 @@ class _Locked:
 
     def __exit__(self, *exc):
         self.queue.drop()
+
+
+def lock_text(e, why):
+    """#3132: why a wait ended while it tried for the queue lock (LockBusy e): the refusal of its last look, when it had
+    one. The lock is held for seconds, so it is seldom what kept the job waiting."""
+    return f'{why} (on its last look; since then {e})' if why else str(e)
 
 
 def run_hook(argv, timeout):
@@ -1840,7 +1857,7 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
     sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
     before = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     start = monotonic()
-    last = last_print = None
+    last = last_print = why = None
     held = False
     stuck = StuckAlert(limit, out, alert)
     try:
@@ -1850,7 +1867,8 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
                 try:
                     lock.take(max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN))
                 except LockBusy as e:
-                    raise GaveUp(f'gave up after waiting {_dur(monotonic() - start)} for capacity: {e}') from None
+                    raise GaveUp(f'gave up after waiting {_dur(monotonic() - start)} for capacity: '
+                                 f'{lock_text(e, why)}') from None
                 finally:
                     lock.sigs = None
             across = None
