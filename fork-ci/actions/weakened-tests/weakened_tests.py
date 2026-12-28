@@ -6,14 +6,15 @@ again on each run, so a force push is compared with the base afresh), with git's
 file is compared with its old self instead of being reported as deleted. A test file is a file that matches a
 language's `files` globs; its tests are the matches of the language's `test` patterns (each names the test with a
 `name` group). A test's lines run from its first line (with the decorator or annotation lines just above it, the
-`before` patterns) to the next test's.
+`before` patterns) through its body. Lines outside all tests belong to the file.
 
 Listed, for each existing test (a test of the base side; new tests are never listed):
   - deleted: gone from the file, and no test of that name was added in another file the change touches (moved);
   - skipped: a `skip` pattern matches more often in the test's lines than before (@Disabled, pytest.mark.skip, it.skip);
   - focused: a `focus` pattern matches more often (it.only): the file's other tests stop running;
   - assertion: a line matching an `assert` pattern is gone or changed (whitespace aside);
-  - and for the file itself (name "(file)"): a skip or focus added outside any test, or a side that is not UTF-8.
+  - and for the file itself (name "(file)"): the same skip, focus and assertion checks outside all tests, or a side
+    that is not UTF-8. Files with no lines removed produce no rows.
 
 The patterns are config: Java, Python and Node defaults below, and a project's config (read from the BASE commit, so
 a pull request cannot change what judges it) adds patterns to a language or adds a language. Unknown keys and wrong
@@ -21,7 +22,7 @@ types make the report "could not read", never a quiet empty list; so does a comm
 merge base, a git error, or test files over `max_bytes`.
 
 The report is the job summary and one pull request comment (found by a marker and its author, edited in place: a
-re-run with the same result edits nothing). A run with nothing to list posts no comment until there was one. Only a
+re-run with the same result edits nothing). A complete report with no missing reasons posts no new comment. Only a
 run whose --head is the pull request's current head writes the comment: a run for an older head (a re-run of an old
 run, a push that landed mid-run) reports in the job summary only. The PR body is read for a "why" per listed test: a
 body line that names the test (or, for "(file)", the file) counts.
@@ -34,7 +35,7 @@ and missing_why are empty when the change could not be read; missing_why is empt
 --refused: git-clean refused the checkout, so no git runs; status is refused, and a report comment of an earlier head
 is replaced by a note (none is posted when there is none).
 """
-import argparse, collections, copy, json, os, re, subprocess, sys
+import argparse, collections, copy, io, json, os, re, subprocess, sys, tokenize
 
 MARKER = '<!-- fork-ci weakened-tests -->'
 FILE = '(file)'
@@ -79,7 +80,7 @@ DEFAULT_LANGUAGES = {
         'before': [],
         'skip': [r'\.(?:skip\w*|todo)\b', r'(?<![\w.$])x(?:it|test|describe)\b'],
         'focus': [r'\.only\b', r'(?<![\w.$])f(?:it|test|describe)\b'],
-        'assert': [r'\b(?:expect|assert)\w*\b'],
+        'assert': [r'^(?![ \t]*import\b).*\b(?:expect|assert)\w*\b'],
     },
 }
 
@@ -158,7 +159,7 @@ def load_config(text):
     compiled = {}
     for name, lang in langs.items():
         try:
-            compiled[name] = {'files': [glob_re(g) for g in lang['files']],
+            compiled[name] = {'kind': name, 'files': [glob_re(g) for g in lang['files']],
                               **{k: [re.compile(p, re.M) for p in lang[k]] for k in LANG_KEYS if k != 'files'}}
         except re.error as e:
             raise Unclear(f'the config: a pattern of {name} is not a regular expression: {e}')
@@ -171,32 +172,90 @@ def language(path, langs):
     return next((lang for lang in langs.values() if any(g.match(path) for g in lang['files'])), None) if path else None
 
 
+def python_statements(text):
+    """Logical line starts and their block depths. Continuations and string contents cannot start or end a test."""
+    depths, previous = {}, {}
+    depth, start = 0, None
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.INDENT:
+                depth += 1
+            elif token.type == tokenize.DEDENT:
+                depth -= 1
+            elif token.type == tokenize.NEWLINE:
+                previous[token.end[0]] = start
+                start = None
+            elif start is None and token.type not in (tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER):
+                start = token.start[0] - 1
+                depths[start] = depth
+    except (tokenize.TokenError, SyntaxError):
+        # A file in a newer dialect or mid-edit can still be checked by physical indentation.
+        return None, {}
+    return depths, previous
+
+
+# Delimiters in strings and comments do not close a method or call. Consume even an unclosed block to the limit.
+DELIMITERS = re.compile(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"""(?:\\.|(?!""")[^\\])*(?:"""|\Z)|
+                           "(?:\\.|[^"\\\n])*(?:"|\n|\Z)|'(?:\\.|[^'\\\n])*(?:'|\n|\Z)|
+                           `(?:\\.|[^`\\])*(?:`|\Z)|[{}()]''', re.S | re.X)
+
+
+def body_end(lines, line, limit, offset, kind, depths):
+    """Exclusive end, bounded by the next test even for incomplete source."""
+    if kind != 'python':
+        opening, closing, depth = ('(', ')', 1) if kind == 'node' else ('{', '}', 0)
+        block = '\n'.join(lines[line:limit])
+        for token in DELIMITERS.finditer(block, offset):
+            if token[0] == opening:
+                depth += 1
+            elif token[0] == closing and depth:
+                depth -= 1
+                if not depth:
+                    return line + block.count('\n', 0, token.start()) + 1
+    if depths is None:
+        depths = {i: len(lines[i]) - len(lines[i].lstrip()) for i in range(line, limit) if i == line or lines[i].strip()}
+    return next((i for i in range(line + 1, limit) if i in depths and depths[i] <= depths[line]), limit)
+
+
 def parse(text, lang):
-    """([Test], preamble lines): each test's lines, from its `before` lines to the next test's; the lines above the
-    first test are the file's own."""
+    """([Test], file lines): compare all lines outside the test bodies together, wherever they occur."""
     lines, found = text.split('\n'), {}
+    kind = lang['kind']
+    depths, previous = python_statements(text) if kind == 'python' else (None, {})
     for p in lang['test']:
-        line, at = 0, 0   # matches come in order: count the newlines since the last one, not from the top each time
+        line, at = 0, 0
         for m in p.finditer(text):
             line, at = line + text.count('\n', at, m.start()), m.start()
-            found.setdefault(line, m.group('name'))
+            if line in found or (depths is not None and line not in depths):
+                continue
+            name = re.sub(r"""\\(['"`\\])""", r'\1', m.group('name'))
+            after = m.end() if kind == 'node' else m.end('name')
+            found[line] = (name, after - (text.rfind('\n', 0, at) + 1))
     heads, last = [], -1
     for line in sorted(found):
         top = line
-        while top - 1 > last and any(b.search(lines[top - 1]) for b in lang['before']):
-            top -= 1
-        heads.append((top, found[line]))
+        while top > 0:
+            above = previous.get(top, top - 1)
+            if above <= last or not any(b.search(lines[above]) for b in lang['before']):
+                break
+            top = above
+        heads.append((top, line, *found[line]))
         last = line
-    tests = [Test(name, lines[top:heads[i + 1][0] if i + 1 < len(heads) else len(lines)])
-             for i, (top, name) in enumerate(heads)]
-    return tests, lines[:heads[0][0] if heads else len(lines)]
+    tests, own, end = [], [], 0
+    for i, (top, line, name, offset) in enumerate(heads):
+        own.extend(lines[end:top])
+        limit = heads[i + 1][0] if i + 1 < len(heads) else len(lines)
+        end = body_end(lines, line, limit, offset, kind, depths)
+        tests.append(Test(name, lines[top:end]))
+    own.extend(lines[end:])
+    return tests, own
 
 
 def norm(line):
     return ' '.join(line.split())
 
 
-def compare(path, name, old, new, lang, assertions=True):
+def compare(path, name, old, new, lang):
     """The items for one existing test (or the file's own lines): skips and focus added, assertions gone."""
     items, old_set = [], {norm(x) for x in old}
     for kind in ('skip', 'focus'):
@@ -206,12 +265,12 @@ def compare(path, name, old, new, lang, assertions=True):
                 items.append(Item(path, name, 'skipped' if kind == 'skip' else 'focused',
                                   next((h for h in hits if h not in old_set), hits[0])))
                 break
-    if assertions:
-        def asserts(lines):
-            return collections.Counter(norm(x) for x in lines if any(p.search(x) for p in lang['assert']))
-        gone = list((asserts(old) - asserts(new)).elements())
-        if gone:
-            items.append(Item(path, name, 'assertion', gone[0] + (f' (+{len(gone) - 1} more)' if len(gone) > 1 else '')))
+
+    def asserts(lines):
+        return collections.Counter(norm(x) for x in lines if any(p.search(x) for p in lang['assert']))
+    gone = list((asserts(old) - asserts(new)).elements())
+    if gone:
+        items.append(Item(path, name, 'assertion', gone[0] + (f' (+{len(gone) - 1} more)' if len(gone) > 1 else '')))
     return items
 
 
@@ -265,7 +324,7 @@ def find(base, head, config_path, git):
         new_lang = language(new_path, langs) if status != 'D' and new_mode in PLAIN_MODES else None
         if old_lang or new_lang:
             files.append((old_path if old_lang else None, old_sha if old_lang else None, old_lang,
-                          new_path if new_lang else None, new_sha if new_lang else None, new_lang))
+                          new_path if new_lang else None, new_sha if new_mode in PLAIN_MODES else None, new_lang))
     blobs = sorted({s for f in files for s in (f[1], f[4]) if s})
     sizes = git('cat-file', '--batch-check', input=''.join(s + '\n' for s in blobs).encode()) if blobs else b''
     if sizes is None:
@@ -278,30 +337,38 @@ def find(base, head, config_path, git):
         raise Unclear(f'the test files this change touches hold {total} bytes, over max_bytes {max_bytes}')
     items, gone, added = [], [], []
     for old_path, old_sha, old_lang, new_path, new_sha, new_lang in files:
+        old = git('cat-file', 'blob', old_sha) if old_sha else b''
+        new = git('cat-file', 'blob', new_sha) if new_sha else b''
+        if old is None or new is None:
+            raise Unclear('git could not read a test file')
+        # A single forward scan preserves order, duplicates and the final newline. Still pair moves into these files.
+        remaining = io.BytesIO(new)
+        only_added = all(line in remaining for line in io.BytesIO(old))
         try:
-            old = git('cat-file', 'blob', old_sha).decode('utf-8') if old_sha else None
-            new = git('cat-file', 'blob', new_sha).decode('utf-8') if new_sha else None
-        except (UnicodeDecodeError, AttributeError):
-            items.append(Item(new_path or old_path, FILE, 'unreadable', 'not UTF-8, or git could not read it'))
+            old_tests, old_own = parse(old.decode('utf-8'), old_lang) if old_lang else ([], [])
+            new_tests, new_own = parse(new.decode('utf-8'), new_lang) if new_lang else ([], [])
+        except UnicodeDecodeError:
+            if not only_added:
+                items.append(Item(new_path or old_path, FILE, 'unreadable', 'not UTF-8'))
             continue
-        old_tests, old_pre = parse(old, old_lang) if old is not None else ([], [])
-        new_tests, new_pre = parse(new, new_lang) if new is not None else ([], [])
-        if old is not None and new is not None:
-            items += compare(new_path, FILE, old_pre, new_pre, new_lang, assertions=False)
+        if not only_added:
+            items += compare(new_path or old_path, FILE, old_own, new_own, new_lang or old_lang)
         mine = collections.defaultdict(list)
         for t in new_tests:
             mine[t.name].append(t)
         for t in old_tests:
             if mine.get(t.name):
-                items += compare(new_path, t.name, t.lines, mine[t.name].pop(0).lines, new_lang)
-            else:
+                other = mine[t.name].pop(0)
+                if not only_added:
+                    items += compare(new_path, t.name, t.lines, other.lines, new_lang)
+            elif not only_added:
                 gone.append((old_path, t, old_lang))
-        added += [(new_path, t, new_lang) for ts in mine.values() for t in ts]
+        added += [(None if only_added else new_path, t, new_lang) for ts in mine.values() for t in ts]
     for old_path, t, old_lang in gone:   # moved to another file the change touches: compared there
         hit = next((a for a in added if a[1].name == t.name), None)
         if hit:
             added.remove(hit)
-            items += compare(hit[0], t.name, t.lines, hit[1].lines, hit[2])
+            items += compare(hit[0] or old_path, t.name, t.lines, hit[1].lines, hit[2])
         else:
             items.append(Item(old_path, t.name, 'deleted', ''))
     return Found(sorted(set(items)), mb)
@@ -483,7 +550,7 @@ def cli(argv=None, env=None, gh=None, out=print):
     except OSError as e:
         out(f'::warning::weakened-tests: could not write the outputs: {escape(e)}')
     if not a.no_comment:
-        comment(gh, a, pull, text, items == [], out)
+        comment(gh, a, pull, text, items is not None and all(why), out)
     return 0
 
 

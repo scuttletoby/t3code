@@ -238,7 +238,8 @@ class Skipped(unittest.TestCase):
         r.branch()
         text = r.edit('tests/test_calc.py', 'def test_sub', '@pytest.mark.skip(reason="flaky")\ndef test_sub')
         text = text.replace('    def test_name(self):\n', '    @pytest.mark.xfail\n    def test_name(self):\n')
-        head = r.commit({'tests/test_calc.py': text})
+        self.assertEqual(r.find(r.commit({'tests/test_calc.py': text})), [])   # only insertions, even skips
+        head = r.commit({'tests/test_calc.py': text.replace('def helper():', 'def helper() -> int:')})
         self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_name', 'skipped'),
                                         ('tests/test_calc.py', 'test_sub', 'skipped')])
 
@@ -246,14 +247,14 @@ class Skipped(unittest.TestCase):
         r = Repo(self)
         r.branch()
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', 'def test_sub',
-                                                     '@pytest.mark.skipif(True, reason="x")\ndef test_sub')})
+                                                     '@pytest.mark.skipif(\n    True, reason="x"\n)\nasync def test_sub')})
         self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_sub', 'skipped')])
 
     def test_java_disabled_and_assume(self):
         r = Repo(self)
         r.branch()
         text = r.edit('src/test/java/demo/CalcTest.java', '    @Test\n    void adds',
-                      '    @Disabled("later")\n    @Test\n    void adds')
+                      '    @Disabled("later")\n    @Test\n    public void adds')
         text = text.replace('    void divides() {\n', '    void divides() {\n        assumeTrue(fast());\n')
         head = r.commit({'src/test/java/demo/CalcTest.java': text})
         self.assertEqual(r.find(head), [('src/test/java/demo/CalcTest.java', 'adds', 'skipped'),
@@ -272,7 +273,7 @@ class Skipped(unittest.TestCase):
         r = Repo(self)
         r.branch()
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', 'import pytest\n',
-                                                     'import pytest\n\npytestmark = pytest.mark.skip\n')})
+                                                     'import pytest as pt\n\npytestmark = pt.mark.skip\n')})
         self.assertEqual(r.find(head), [('tests/test_calc.py', wt.FILE, 'skipped')])
 
     def test_a_skip_that_was_already_there_is_not_listed(self):
@@ -288,6 +289,11 @@ class Assertions(unittest.TestCase):
         r = Repo(self)
         r.branch()
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', '    assert helper() == 1\n', '')})
+        self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_add', 'assertion')])
+
+        # Moving the same line out of the test into a helper still loses the test's check.
+        moved = PY.replace('    assert helper()', '\n\nclass Helpers:\n    def check(self):\n        assert helper()')
+        head = r.commit({'tests/test_calc.py': moved})
         self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_add', 'assertion')])
 
     def test_a_changed_assertion_is_listed_with_its_old_line(self):
@@ -325,6 +331,24 @@ class NotListed(unittest.TestCase):
                          'web/new.test.ts': 'it.only("x", () => {});\n'})
         self.assertEqual(r.find(head), [])
 
+    def test_insertions_before_helpers_and_module_code(self):
+        path = 'test_shapes.py'
+        first = 'def test_first():\n    assert first()\n'
+        helper = 'def check():\n    assert valid()\n'
+        for middle, tail in [
+                ('def test_next(): pass\n', helper + 'def test_last(): pass\n'),
+                ('class Extra:\n    def test_next(self): pass\n', 'assert valid()\nclass More:\n    assert valid()\n'),
+                ('def test_next(): pass\n' + '\n' * 27, '\n' * 59 + helper)]:
+            with self.subTest(middle=middle):
+                r = Repo(self, {path: first + tail})
+                r.branch()
+                self.assertEqual(r.find(r.commit({path: first + middle + tail})), [])
+                # Exercise the boundary even when another line was deleted in this file.
+                changed = first.replace('def ', 'async def ') + middle + tail
+                self.assertEqual(r.find(r.commit({path: changed})), [])
+                head = r.commit({path: changed.replace('assert valid()', 'pass', 1)})
+                self.assertEqual(r.find(head), [(path, wt.FILE, 'assertion')])
+
     def test_a_renamed_test_file_is_not_deleted(self):
         r = Repo(self)
         r.branch()
@@ -337,7 +361,8 @@ class NotListed(unittest.TestCase):
         r = Repo(self)
         r.branch()
         r.commit(move={'tests/test_calc.py': 'tests/test_renamed.py'})
-        head = r.commit({'tests/test_renamed.py': PY.replace('import pytest\n', 'import pytest\npytestmark = pytest.mark.skip\n')})
+        text = PY.replace('import pytest\n', 'import pytest as pt\npytestmark = pt.mark.skip\n')
+        head = r.commit({'tests/test_renamed.py': text})
         self.assertEqual(r.find(head), [('tests/test_renamed.py', wt.FILE, 'skipped')])
 
     def test_a_renamed_file_still_reports_what_it_weakens(self):
@@ -354,6 +379,9 @@ class NotListed(unittest.TestCase):
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', sub, ''),
                          'tests/test_sub.py': sub})
         self.assertEqual(r.find(head), [])
+
+        head = r.commit({'tests/test_sub.py': sub.replace('assert 2 - 1 == 1', 'pass')})
+        self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_sub', 'assertion')])
 
     def test_only_the_pr_s_own_changes_count(self):
         """A base that moved on (adding an assertion) after the PR branched: the PR does not remove it."""
@@ -375,6 +403,19 @@ class Parsing(unittest.TestCase):
                     '@CsvSource({\n        "a, 1",\n        "b, 2",\n    })', '@Timeout(value = (5))'):
             with self.subTest(ann=ann):
                 self.assertEqual([t.name for t in wt.parse(text.format(ann), java)[0]], ['adds', 'subs'])
+
+    def test_body_boundaries(self):
+        langs = wt.load_config(None)[0]
+        for language, body, helper in [
+                ('python', 'def test_a(\n):\n    s = """\ndef test_fake():\n"""\n    assert s', 'assert ready()'),
+                ('java', '@Test void a() {\n  if (ok) { log("}"); } // }\n  assertTrue(ok);\n}',
+                 'void check() { assertTrue(ready()); }'),
+                ('node', 'it("a", () => {\n  log(")"); /* ) */\n  expect(ok).toBe(true);\n});',
+                 'function check() { expect(ready()).toBe(true); }')]:
+            with self.subTest(language=language):
+                tests, own = wt.parse(helper + '\n' + body + '\n' + helper, langs[language])
+                self.assertEqual([t.lines for t in tests], [body.split('\n')])
+                self.assertEqual(own, [helper, helper])
 
     def test_a_hostile_test_file_parses_about_as_fast_as_a_plain_one(self):
         """Every line shape that made a test pattern backtrack, timed against a plain test file of a similar size parsed
@@ -415,13 +456,16 @@ print(json.dumps({'plain': best(*plain), 'hostile': [[lang, text[:12], best(lang
 class Config(unittest.TestCase):
     def test_a_project_adds_patterns_read_from_the_base(self):
         cfg = {'languages': {'java': {'skip': ['@Flaky\\b']}, 'kotlin': {'files': ['**/*Test.kt'],
-                                                                         'test': ['@Test\\s+fun\\s+(?P<name>\\w+)']}}}
-        kt = 'class KTest {\n    @Test fun works() {\n        check(1)\n    }\n}\n'
+                                                                         'test': ['@Test\\s+fun\\s+(?P<name>\\w+)'],
+                                                                         'assert': ['check\\(']}}}
+        kt = 'class KTest {\n    @Test fun works() {\n        check(1)\n    }\n    fun helper() { check(2) }\n}\n'
         r = Repo(self, {**FILES, CONFIG: json.dumps(cfg), 'src/test/kotlin/KTest.kt': kt})
         r.branch()
-        text = r.edit('src/test/java/demo/CalcTest.java', '    @Test\n    void adds', '    @Flaky\n    @Test\n    void adds')
+        text = r.edit('src/test/java/demo/CalcTest.java', '    @Test\n    void adds',
+                      '    @Flaky\n    @Test\n    public void adds')
         head = r.commit({'src/test/java/demo/CalcTest.java': text}, delete=['src/test/kotlin/KTest.kt'])
         self.assertEqual(r.find(head), [('src/test/java/demo/CalcTest.java', 'adds', 'skipped'),
+                                        ('src/test/kotlin/KTest.kt', wt.FILE, 'assertion'),
                                         ('src/test/kotlin/KTest.kt', 'works', 'deleted')])
 
     def test_the_pr_s_own_config_is_not_used(self):
@@ -647,6 +691,12 @@ class Comment(unittest.TestCase):
         self.assertEqual(gh.writes(), [])
         self.assertIn('None of the existing tests', c.summary)
 
+        gh.comments.append({'id': 3, 'login': BOT, 'body': MARK + '\nold false loss'})
+        c.run(head, gh)
+        c.run(head, gh)
+        self.assertEqual(gh.writes(), [('PATCH', 'repos/o/r/issues/comments/3')])
+        self.assertIn('None of the existing tests', gh.ours()[0]['body'])
+
     def test_only_its_own_marked_comment_is_edited(self):
         r = Repo(self)
         head = self.weakened(r)
@@ -669,6 +719,15 @@ class Comment(unittest.TestCase):
         self.assertRegex(body, r'`test_sub`[^\n]*\| yes \|')
         self.assertRegex(body, r'`test_add`[^\n]*\| no \|')
         self.assertIn('Without a why', body)
+
+        node = r'it("reads \"x\"", () => {});'
+        r = Repo(self, {'read.test.js': node})
+        head = r.commit(delete=['read.test.js'])
+        gh, c = FakeGh(body='Removed reads "x" with the reader.'), Cli(self, r)
+        out = c.run(head, gh)
+        self.assertEqual((out['count'], out['missing_why']), ('1', '0'))
+        self.assertIn('`reads "x"`', c.summary)
+        self.assertEqual(gh.writes(), [])
 
     def test_a_body_edit_that_adds_the_why_updates_the_comment(self):
         r = Repo(self)
