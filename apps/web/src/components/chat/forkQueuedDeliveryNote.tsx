@@ -8,6 +8,7 @@ import {
 import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
 import { useQuietThreadProjection } from "~/state/entities";
+import { useUpdatePause } from "../fork/updatePause/useForkUpdatePauseItems";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   awaitingDelivery,
@@ -24,6 +25,7 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
   const route = useThreadRouteRef();
   const ref = entry !== undefined && route?.threadId === entry.run.threadId ? route : null;
   const projection = useQuietThreadProjection(ref)?.projection;
+  const updatePaused = useUpdatePause(ref?.environmentId ?? null) !== null;
   if (projection == null || entry === undefined) return null;
   const activeRun = resolveActiveThreadRun(projection);
   const providerThread = projection.providerThreads.find(
@@ -46,6 +48,7 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
         ["/compact", "/logout"].includes(runMessage.text.trim().toLowerCase())
       ),
     pausedWhy: queuePauseReason(projection, entry.run),
+    updatePaused,
   };
 }
 

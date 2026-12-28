@@ -303,6 +303,8 @@ const RPC_AGGREGATES = {
   "fork.mcpProfileFacts": "server", // Fork (MCP profile facts)
   "fork.ownerRead": "server", // Fork (owner views)
   "fork.ownerAct": "server", // Fork (owner views)
+  "fork.updatePause": "server", // Fork (update pause)
+  "fork.endUpdatePause": "server", // Fork (update pause)
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 /** Every RPC method name. A method tag outside this set is not a name from the code. */

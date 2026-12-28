@@ -442,6 +442,7 @@ class FakeBarrier:
 
     def __init__(self, machine):
         self.machine, self.barrier, self.busy, self.refuse = machine, None, lambda: [], None
+        self.raised = []  # each raise's body
         self.ended = None  # (body) -> whether that work ended; None: a build older than the question
         self.token = b'\xfb\xff token'
         machine.write('home/userdata/secrets/update-barrier-token.bin', self.token)
@@ -461,6 +462,8 @@ class FakeBarrier:
         if path == '/ended' and self.ended is None:
             return 404, None
         self._log(path[1:])
+        if path == '/raise':
+            self.raised.append(body)
         if path == '/ended':
             return 200, {'ended': self.ended(body)}
         if self.refuse:

@@ -18,7 +18,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 export interface QueuedDelivery {
-  readonly kind: "steering_in" | "queued" | "paused";
+  readonly kind: "steering_in" | "queued" | "paused" | "after_update";
   readonly label: string;
   /** Why it waits, for the row's tooltip. */
   readonly why: string;
@@ -35,6 +35,8 @@ export interface QueuedDeliveryContext {
   readonly takesEarlierSteers: boolean;
   /** Why this row waits although no turn runs, from `queuePauseReason`. */
   readonly pausedWhy: string | null;
+  /** The machine pauses its agents for an update (fork issue 886 S14). */
+  readonly updatePaused?: boolean;
 }
 
 export const sendNowAvailable = "Send now available";
@@ -208,6 +210,13 @@ export function queuedDelivery(
   if (run.status !== "queued") return null;
   const pausedWhy = context?.pausedWhy ?? (run.queueHeld === true ? HELD_UNSEEN : null);
   if (pausedWhy !== null) return { kind: "paused", label: "Paused", why: pausedWhy };
+  if (context?.updatePaused === true) {
+    return {
+      kind: "after_update",
+      label: "Goes out after the update",
+      why: "An update is being installed. This is saved, and goes out by itself once the update is done.",
+    };
+  }
   if (run.steerWhenReadyRunId !== undefined && steersIn(entry, context)) {
     return {
       kind: "steering_in",

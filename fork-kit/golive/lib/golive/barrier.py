@@ -157,7 +157,8 @@ def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
         if left is not None:  # a killed run's (this run holds the kit's lock): a fresh one, with its full two hours
             _call(cfg.home, server, 'POST', '/lift')
         got = _call(cfg.home, server, 'POST', '/raise',
-                    {'by': _by(run.id, run.command), 'targetVersion': cfg.target_version or server['version']})
+                    {'by': _by(run.id, run.command), 'targetVersion': cfg.target_version or server['version'],
+                     **({'automatic': True} if cfg.automatic else {})})  # T3 refuses it after a person's "Not now"
     except (Missing, Unanswered) as e:
         got = {'state': 'refused', 'reason': str(e) or 'the live build has none'}
     if got.get('state') != 'raised':
@@ -173,7 +174,7 @@ def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
         try:
             got = status(cfg.home, server)
             if _raised_by(got) != _by(run.id, run.command):
-                return 'the update barrier was lifted by something else'
+                return 'the update barrier was lifted by something else (a person may have pressed "Not now" in T3)'
             if got['paused']:
                 facts['pausedAfterSeconds'] = round(time.monotonic() - began, 1)
                 say(f'every run is paused after {facts["pausedAfterSeconds"]} s')

@@ -27,10 +27,13 @@ import {
   RoleQuestionAnswerBody,
   RoleQuestionsRead,
 } from "./forkRoleQuestions.ts";
+import { EndUpdatePauseAnswer, UpdatePause } from "./forkUpdatePause.ts";
 
 /** The method names. Not in upstream's `WS_METHODS`: they are the fork's own. */
 export const FORK_OWNER_READ_METHOD = "fork.ownerRead" as const;
 export const FORK_OWNER_ACT_METHOD = "fork.ownerAct" as const;
+export const FORK_UPDATE_PAUSE_METHOD = "fork.updatePause" as const;
+export const FORK_END_UPDATE_PAUSE_METHOD = "fork.endUpdatePause" as const;
 
 const NonEmptyId = Schema.String.check(Schema.isNonEmpty());
 
@@ -112,5 +115,20 @@ export const WsForkOwnerReadRpc = Rpc.make(FORK_OWNER_READ_METHOD, {
 export const WsForkOwnerActRpc = Rpc.make(FORK_OWNER_ACT_METHOD, {
   payload: ForkOwnerActInput,
   success: ForkOwnerActAnswer,
+  error: EnvironmentAuthorizationError,
+});
+
+/** The machine's update pause now, then each change; `null` while none is up. */
+export const WsForkUpdatePauseRpc = Rpc.make(FORK_UPDATE_PAUSE_METHOD, {
+  payload: Schema.Struct({}),
+  success: Schema.NullOr(UpdatePause),
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+/** Not one of `fork.ownerAct`'s: it needs the right to update the machine, not only to run agents. */
+export const WsForkEndUpdatePauseRpc = Rpc.make(FORK_END_UPDATE_PAUSE_METHOD, {
+  payload: Schema.Struct({ raisedAt: Schema.String }),
+  success: EndUpdatePauseAnswer,
   error: EnvironmentAuthorizationError,
 });

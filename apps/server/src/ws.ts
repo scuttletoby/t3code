@@ -4500,6 +4500,8 @@ const layerWsRpc = (
           "fork.mcpProfileFacts": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)
           "fork.ownerRead": (input) => ForkOwnerViews.read(input), // Fork (owner views)
           "fork.ownerAct": (input) => ForkOwnerViews.act(input), // Fork (owner views)
+          "fork.updatePause": () => ForkOwnerViews.watchUpdatePause, // Fork (update pause)
+          "fork.endUpdatePause": (input) => ForkOwnerViews.endUpdatePause(input), // Fork (update pause)
           [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
             processResourceMonitor.readHistory(input),
           [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),

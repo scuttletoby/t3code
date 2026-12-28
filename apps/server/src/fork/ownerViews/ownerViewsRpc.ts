@@ -5,6 +5,7 @@
  */
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
+  EndUpdatePauseAnswer,
   ForkOwnerActAnswer,
   ForkOwnerActInput,
   ForkOwnerReadAnswer,
@@ -16,6 +17,7 @@ import type {
   RoleQuestionActionAnswer,
   RoleQuestionAnswerBody,
   RoleQuestionsRead,
+  UpdatePause,
 } from "@t3tools/contracts/rpc";
 import type {
   GuardApprovalDecideAnswer,
@@ -31,12 +33,17 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 
 /**
  * What a view's layer gives. A read that fails (`"failed"`), or a mirror read of a thread that is
  * not here (`null`), answers `unavailable`.
  */
 export interface OwnerViewParts {
+  readonly agentMemory: Effect.Effect<{
+    readonly takenBytes: number;
+    readonly floorBytes: number;
+  } | null>;
   readonly mirror: (threadId: ThreadId) => Effect.Effect<PromptMirror | null | "failed">;
   readonly index: Effect.Effect<PromptIndex | "failed">;
   readonly steps: Effect.Effect<NeedsYouSteps>;
@@ -54,6 +61,8 @@ export interface OwnerViewParts {
   readonly drain: Effect.Effect<MachineDrainAnswer>;
   readonly undrain: Effect.Effect<MachineUndrainAnswer>;
   readonly newestBuild: Effect.Effect<NewestBuildRead>;
+  readonly updatePause: Stream.Stream<UpdatePause | null>;
+  readonly endUpdatePause: (raisedAt: string) => Effect.Effect<EndUpdatePauseAnswer>;
 }
 
 export class OwnerViews extends Context.Service<
@@ -110,6 +119,14 @@ const orUnavailable = (read: Effect.Effect<ForkOwnerReadAnswer>) =>
 export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnswer> =>
   Effect.flatMap(partsNow, (parts) => {
     switch (input.view) {
+      case "agentMemory":
+        return parts.agentMemory === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(
+              Effect.map(parts.agentMemory, (sample): ForkOwnerReadAnswer =>
+                sample === null ? unavailableRead("failed") : { view: "agentMemory", ...sample },
+              ),
+            );
       case "mirror":
         return parts.mirror === undefined
           ? Effect.succeed(unavailableRead("not_run"))
@@ -217,3 +234,18 @@ export const act = (input: ForkOwnerActInput): Effect.Effect<ForkOwnerActAnswer>
           : Effect.map(parts.undrain, (answer) => ({ act: "undrain", answer }));
     }
   });
+
+/** The handler upstream's ws.ts calls for `fork.updatePause`. */
+export const watchUpdatePause: Stream.Stream<UpdatePause | null> = Stream.unwrap(
+  Effect.map(partsNow, (parts) => parts.updatePause ?? Stream.succeed(null)),
+);
+
+/** The handler upstream's ws.ts calls for `fork.endUpdatePause`. */
+export const endUpdatePause = (input: {
+  readonly raisedAt: string;
+}): Effect.Effect<EndUpdatePauseAnswer> =>
+  Effect.flatMap(
+    partsNow,
+    (parts): Effect.Effect<EndUpdatePauseAnswer> =>
+      parts.endUpdatePause?.(input.raisedAt) ?? Effect.succeed({ state: "none" }),
+  );

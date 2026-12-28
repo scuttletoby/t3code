@@ -54,6 +54,12 @@ it.each([
     "steering_in",
   ],
   [
+    "any row while the machine pauses its agents for an update",
+    entry({ steerWhenReadyRunId: active }),
+    { ...thread(steering), updatePaused: true },
+    "after_update",
+  ],
+  [
     "a person's steer parked for an earlier run joins a turn that steers",
     entry({ steerWhenReadyRunId: earlierRun }),
     thread(steering),
