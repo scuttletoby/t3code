@@ -36,6 +36,17 @@ def wait_for(predicate, timeout=5.0, interval=0.02):
     return predicate()
 
 
+def accepts(sock_path):
+    """True once a server listens on the socket. A stale socket file refuses. Its inode number says nothing:
+    ext4 gives the new socket the number the unlinked stale one had."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(sock_path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    return True
+
+
 def stop_proc(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -93,7 +104,7 @@ class UsageRelayTest(unittest.TestCase):
             'usageLimits': {'checkedAt': checked, 'windows': [week]},
         })
 
-    def start_connect_to_serve(self, peer, client_cfg_path, old_inode=None):
+    def start_connect_to_serve(self, peer, client_cfg_path):
         """Start `connect --once` whose sshCommand spawns `serve <peer>` directly over stdio."""
         proc = subprocess.Popen(
             [sys.executable, '-I', '-B', str(RELAY_PATH), 'connect', '--config', str(client_cfg_path), '--once'],
@@ -102,17 +113,7 @@ class UsageRelayTest(unittest.TestCase):
         self.addCleanup(stop_proc, proc)
         sock = self.state_dir / f'{peer}.sock'
 
-        def ready():
-            if not sock.exists():
-                return False
-            if old_inode is None:
-                return True
-            try:
-                return os.lstat(sock).st_ino != old_inode
-            except FileNotFoundError:
-                return False
-
-        self.assertTrue(wait_for(ready, timeout=5.0), f'socket {sock} never appeared; proc={proc.poll()}')
+        self.assertTrue(wait_for(lambda: accepts(sock), timeout=5.0), f'no server on {sock}; proc={proc.poll()}')
         return proc, sock
 
     def ask_cmd(self, peer, cfg_path=None):
@@ -370,7 +371,7 @@ class UsageRelayTest(unittest.TestCase):
         srv.wait(timeout=3)
         stop_proc(srv)
         self.assertTrue(sock.exists(), 'SIGKILL leaves a stale socket on disk')
-        stale_inode = os.lstat(sock).st_ino
+        self.assertFalse(accepts(sock), 'nothing listens on the stale socket')
         self.assertTrue((self.state_dir / 'peer-a.lock').exists())
 
         # Ask against the stale socket must fail closed as "no reading", never "no hold".
@@ -379,7 +380,7 @@ class UsageRelayTest(unittest.TestCase):
         self.assertEqual(readings, [])
 
         # Starting connect+serve again recovers over the stale socket and stale lock files.
-        proc2, sock2 = self.start_connect_to_serve('peer-a', client_cfg, old_inode=stale_inode)
+        proc2, sock2 = self.start_connect_to_serve('peer-a', client_cfg)
 
         # A local caller that connects and drops or sends garbage does not kill serve.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_client:
