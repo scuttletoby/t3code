@@ -499,9 +499,9 @@ class Tick(Temp):
         self.assertEqual(len(self.api.dispatches()), 2)
 
     def test_an_error_waits_and_doubles_never_a_tight_loop(self):
-        self.api.fail['dispatch'] = github.ApiError('POST ...: HTTP 422 Unexpected inputs')
+        self.api.fail['dispatch'] = github.ApiError('POST ...: HTTP 503 Unavailable', status=503)
         self.assertEqual(self.tick(self.cfg, self.api), 1)
-        self.assertIn('HTTP 422', self.err)
+        self.assertIn('HTTP 503', self.err)
         status = self.status()
         self.assertFalse(status['ok'])
         self.assertEqual(status['entries'][f'{R1} nightly.yml']['result'], 'error')
@@ -517,6 +517,51 @@ class Tick(Temp):
         self.tick(self.cfg, self.api, now=NOW + datetime.timedelta(minutes=17))
         self.assertEqual(self.state()['entries'][f'{R1} nightly.yml']['result'], 'dispatched')
         self.assertNotIn('failures', self.state()['entries'][f'{R1} nightly.yml'])
+
+    def test_a_refused_dispatch_alerts_once_and_only_holds_that_request(self):
+        message = 'HTTP 422 Unexpected inputs provided'
+        self.api.fail['dispatch'] = github.ApiError(message, status=422)
+        key = f'{R1} nightly.yml'
+        for minutes in (0, 5, 65):
+            self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(minutes=minutes)), 1)
+            self.assertIn(message, self.err)
+            self.assertFalse(self.status()['ok'])
+        self.assertEqual(len(self.api.dispatches()), 1)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.alerts[0][1], kick.REFUSED_EVENT)
+        for part in (key, message):
+            self.assertIn(part, self.err)
+            self.assertIn(part, self.alerts[0][0])
+        # A corrected request can still rescue this slot. A new slot gets its own chance too.
+        self.cfg.entries[0].inputs = {'mode': 'corrected'}
+        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(hours=2)), 1)
+        self.assertEqual(len(self.alerts), 2)
+        del self.api.fail['dispatch']
+        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=1)), 0)
+        self.assertEqual(len(self.api.dispatches()), 3)
+        # A 422 about a temporarily disabled workflow still backs off and retries instead of holding the slot.
+        self.api.fail['dispatch'] = github.ApiError("HTTP 422 Cannot trigger a 'workflow_dispatch' on a disabled workflow",
+                                                    status=422)
+        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=2)), 1)
+        self.assertEqual(self.status()['entries'][key]['result'], 'error')
+        self.assertEqual(len(self.alerts), 2)
+        del self.api.fail['dispatch']
+        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=2, minutes=6)), 0)
+        self.assertEqual(len(self.api.dispatches()), 5)
+
+    def test_a_stop_before_the_alert_keeps_the_refusal_and_an_old_mark_cannot_hide_work(self):
+        self.api.fail['dispatch'] = github.ApiError('HTTP 400 Invalid request', status=400)
+        with self.assertRaises(KeyboardInterrupt):
+            kick.tick(self.cfg, self.state_dir, self.api, NOW, io.StringIO(), io.StringIO(),
+                      alert=mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(hours=1)), 1)
+        self.assertEqual((len(self.api.dispatches()), len(self.alerts)), (1, 1))
+        entry = self.cfg.entries[0]
+        old = {'slot': github.iso(entry.slot(NOW)), 'cron': entry.cron.line, 'result': 'refused'}
+        kick.write_json(os.path.join(self.state_dir, 'state.json'), {'version': 1, 'entries': {entry.key: old}})
+        del self.api.fail['dispatch']
+        self.assertEqual(self.tick(self.cfg, self.api), 0)
+        self.assertEqual(len(self.api.dispatches()), 2)
 
     def test_one_entry_failing_does_not_stop_the_others(self):
         cfg = self.config([{'repo': R1, 'workflow': 'a.yml', 'cron': '*/10 * * * *', 'ref': 'main'},
@@ -846,6 +891,15 @@ class Transports(Temp):
             self.assertEqual([r['status'] for r in rows], [200, 404])
             self.assertEqual(rows[0]['remaining'], 4000)
             self.assertNotIn('private', str(rows))
+            workflow = '/repos/' + R1 + '/actions/workflows/nightly.yml/dispatches'
+            TokenServer.answers['POST', workflow] = (422, {}, {'message': 'No ref found for: private'})
+            for probe in (True, False):
+                with self.assertRaises(github.ApiError):
+                    api.dispatch(R1, 'nightly.yml', keepon.PROBE_REF, {}, probe=probe)
+            posts = [json.loads(c.args[0].split(b': ', 1)[1]) for c in send.call_args_list[-2:]]
+            self.assertEqual([(r['route'], r['status']) for r in posts], [('POST probe', 422), ('POST workflows', 422)])
+            self.assertNotIn('private', str(posts))
+            self.assertNotIn(R1, str(posts))
             send.side_effect = OSError('offline')
             self.assertEqual(api._call('GET', path), {})
 
@@ -1397,6 +1451,19 @@ MUTATIONS = {
                          'AuthByOwner.test_no_call_routes_to_a_logins_runner'),
     'an owner key twice': ('kick', "getattr(raw, 'pairs', raw.items())", 'raw.items()',
                            'AuthByOwner.test_a_bad_owner_login_refuses_the_whole_config'),
+    'refused dispatch is not sent again': (
+        'kick', '                if refused_dispatch(e):', '                if False:',
+        'Tick.test_a_refused_dispatch_alerts_once_and_only_holds_that_request'),
+    'refused dispatch alerts once': (
+        'kick', "if not isinstance(mark, dict) or mark.get('result') != 'refused' or mark.get('told') is True:",
+        "if not isinstance(mark, dict) or mark.get('result') != 'refused':",
+        'Tick.test_a_refused_dispatch_alerts_once_and_only_holds_that_request'),
+    'old refusal mark cannot hide work': (
+        'kick', "        if old.get('result') in ('ran', 'dispatched'):", '        if True:',
+        'Tick.test_a_stop_before_the_alert_keeps_the_refusal_and_an_old_mark_cannot_hide_work'),
+    'probe route in REST journal': (
+        'github', "route='POST probe' if probe else None", 'route=None',
+        'Transports.test_rest_journal_names_responses_and_cannot_interrupt_the_tick'),
 }
 
 

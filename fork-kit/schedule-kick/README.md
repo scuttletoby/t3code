@@ -179,6 +179,15 @@ tick also logs one line per entry to the journal (`journalctl --user -u schedule
   than an hour ahead are dropped. Forward: one run for the new slot, as for a host that was off. A host clock a
   little ahead of GitHub's, with the state file lost: the grace puts the dispatch after the slot in GitHub's time
   too, so the run list still finds it (with `graceMinutes: 0` it may not, and the slot can run twice).
+- **Refused start (4xx):** a dispatch refusal that retrying the exact same request cannot fix (4xx other than a rate
+  limit, timeout, or a workflow or repository switched off at the moment, such as 400, 403 without rate limit, 404 or
+  422 for bad inputs, missing `workflow_dispatch` or missing ref) is logged with the repository, workflow and GitHub's
+  message, recorded in `state.json` for that slot and request (`ref` and `inputs`), exits 1 (`ok: false`) and raises
+  **one** `dispatch-refused` alert. Running again for the same slot and request makes no API call and sends no second
+  alert, while still logging the refusal and exiting 1; changing `ref` or `inputs` in the config tries again for the
+  same slot, and the next cron slot gets its own chance. Stopping half-way after the refusal is saved keeps it (no
+  second dispatch) and retries an unsent alert after an hour (`alertTriedAt`). An old or partial `refused` record
+  without `request` and `error` is ignored rather than treated as `done`, so it cannot hide work.
 - **GitHub errors:** one entry's error, or a fault in the tool, does not stop the others; it waits (5 minutes,
   doubling, at most an hour) before trying again. A tick that breaks outside one entry writes `ok: false` and the
   reason to the status file and exits 1. A rate limit (also GitHub's secondary limit: a 403 or 429 with
@@ -386,7 +395,9 @@ record: one full list call, as before.
 disabled for this repository" while each workflow reads `active` and the repository's Actions setting reads enabled,
 so the workflow list cannot show it. Every 15 minutes each entry's repository gets one probe: a `workflow_dispatch` of
 one of its active workflows (one the entry keeps on) on the branch `schedule-kick-probe-no-such-branch`, which does not
-exist, so no run starts. Only GitHub's usual answer to that (422 "No ref found for: ...") means Actions takes
+exist, so no run starts. The probe is logged under `"route": "POST probe"` in the `fork-github` REST journal (apart
+from real `"POST workflows"` dispatches), and GitHub's usual 422 (`No ref found for: ...`) logs one line with the
+repository, workflow and answer text to keep-on's journal. Only GitHub's usual answer to that (422 "No ref found for: ...") means Actions takes
 dispatches; GitHub answers the block before it looks for the branch (tested on a blocked repository). The block's 422
 makes the status target `OWNER/REPO#actions` read "Actions off (blocked by GitHub)": an error on every pass (exit 1)
 until a later probe gets "No ref found", and **one** alert-channel message (marked told only after a send works; a

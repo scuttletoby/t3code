@@ -43,6 +43,7 @@ class FakeApi:
         self.blocked = False        # GitHub blocks Actions on every repository: each dispatch gets the 422
         self.branches = set()       # (repo, branch) that exist for branch_exists (the keep-on probe's branch)
         self.probe_answer = None    # an ApiError the keep-on probe gets instead of GitHub's usual "No ref found"
+        self.probed = []            # (repo, workflow, ref) dispatches called with probe=True
 
     def add_run(self, repo, workflow, created, event='schedule', branch='main'):
         self.runs.setdefault((repo, workflow), []).append((created, event, branch))
@@ -77,8 +78,10 @@ class FakeApi:
                  for i, row in ids.items() if row[0] >= since]
         return {'total_count': len(found), 'workflow_runs': found[(page - 1) * size:page * size]}
 
-    def dispatch(self, repo, workflow, ref, inputs):
+    def dispatch(self, repo, workflow, ref, inputs, probe=False):
         self.calls.append(('dispatch', repo, workflow, ref, dict(inputs)))
+        if probe:
+            self.probed.append((repo, workflow, ref))
         if self.blocked:
             raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 Actions has '
                                   'been disabled for this repository.', status=422)

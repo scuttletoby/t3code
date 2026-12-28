@@ -48,6 +48,7 @@ GRACE_MINUTES = 5
 TICK_MINUTES = 5                            # the timer's period (systemd/schedule-kick.timer)
 MAX_GRACE_MINUTES = 60
 COUNTED_EVENTS = ('schedule', 'workflow_dispatch')
+REFUSED_EVENT = 'dispatch-refused'
 TRUSTED_OWNERS = (0,)                       # who may own gh-as and the folders above it (root)
 
 OWNER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z')
@@ -695,15 +696,37 @@ def held(entry, folder, now):
     return None
 
 
+def _request(entry):
+    """What a dispatch sends for `entry`: a change to ref or inputs is a new request that can rescue the slot."""
+    return {'ref': entry.ref, 'inputs': dict(entry.inputs)}
+
+
+def refused_dispatch(e):
+    """True for a dispatch 4xx that retrying the exact same request will not fix (not a rate limit, timeout, or a
+    workflow or repository switched off at the moment)."""
+    return (e.status is not None and 400 <= e.status < 500 and e.status != 408
+            and not e.rate_limited and not any(p.search(str(e)) for p in headsmod.ENTRY_WIDE))
+
+
+def _same_refusal(old, entry, slot):
+    """True when `old` is a complete refusal record of this exact slot, cron and dispatch request. An old or partial
+    record (without `request` or `error`) does not match, so it cannot hide work."""
+    return (old.get('result') == 'refused' and old.get('slot') == iso(slot) and old.get('cron') == entry.cron.line
+            and old.get('request') == _request(entry) and isinstance(old.get('error'), str) and bool(old['error']))
+
+
 def kick_one(entry, api, state, now, folder):
     """(result, message) for one entry; state['entries'][key] updated in place."""
     slot = entry.slot(now)
     old = state['entries'].get(entry.key, {})
     if old.get('slot') == iso(slot) and old.get('cron') == entry.cron.line:
-        return 'done', f'slot {iso(slot)} already {old.get("result", "handled")}'
+        if old.get('result') in ('ran', 'dispatched'):
+            return 'done', f'slot {iso(slot)} already {old["result"]}'
     hold = held(entry, folder, now)
     if hold:        # nothing recorded: the first tick after it handles the latest slot, so one run, not one per slot
         return 'held', hold
+    if _same_refusal(old, entry, slot):
+        return 'refused', f'slot {iso(slot)} refused (not sent again): {old["error"]}'
     wait = waiting_until(old.get('retryAfter'), now)
     if wait is not None:
         return 'waiting', f'after {old.get("failures", 1)} error(s), next try after {iso(wait)}'
@@ -716,7 +739,17 @@ def kick_one(entry, api, state, now, folder):
         if any(counts(row, entry, slot) for row in rows):
             result = 'ran'
         else:
-            api.dispatch(entry.repo, entry.workflow, entry.ref, entry.inputs)
+            try:
+                api.dispatch(entry.repo, entry.workflow, entry.ref, entry.inputs)
+            except ApiError as e:
+                if refused_dispatch(e):
+                    error = str(e)[:300]
+                    state['entries'][entry.key] = {
+                        'cron': entry.cron.line, 'slot': iso(slot), 'result': 'refused', 'at': iso(now),
+                        'request': _request(entry), 'error': error, 'told': False,
+                    }
+                    return 'refused', f'slot {iso(slot)} refused (not sent again): {error}'
+                raise
             result = 'dispatched'
     except ApiError as e:
         if e.rate_limited:      # the budget, not this entry: the pause holds every entry, no backoff of its own
@@ -809,11 +842,13 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
                                for n, left, _ in low)
         status[key] = {'result': result, 'message': message}
         line = f'schedule-kick: {label}: {result}: {message}'
-        print(line, file=err if result == 'error' else out)
-        failed |= result == 'error'
+        print(line, file=err if result in ('error', 'refused') else out)
+        failed |= result in ('error', 'refused')
         if json.dumps(state, sort_keys=True) != before:
             write_json(state_path, state)       # after each entry: a stop half-way keeps what is done
         paused = waiting_until(state.get('pauseUntil'), now)
+        if result == 'refused' and isinstance(item, Entry):
+            _tell_refused(item, state, state_path, now, heads_alert)
     for key, _, _, _, item in jobs:
         status[key]['auth'] = cfg.auth_for(item.repo)[2]       # which login, never a token
     if paused is not None:
@@ -829,6 +864,25 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     if paused is not None:
         _tell_pause(state, state_path, now, paused, heads_alert)
     return 1 if failed else 0
+
+
+def _tell_refused(entry, state, state_path, now, send):
+    """Tell the owner once about a refused dispatch; retry at most once an hour if the send fails or stops."""
+    from .keepon import ALERT_EVERY
+    mark = state['entries'].get(entry.key)
+    if not isinstance(mark, dict) or mark.get('result') != 'refused' or mark.get('told') is True:
+        return
+    tried = parse_time(mark.get('alertTriedAt'))
+    if tried is not None and now - ALERT_EVERY < tried <= now:
+        return
+    mark['alertTriedAt'] = iso(now)
+    write_json(state_path, state)       # before the send: a hang or stop waits its hour too
+    if send(f'{entry.repo} {entry.workflow}: GitHub refused workflow_dispatch for slot {mark.get("slot")} '
+            f'(ref {entry.ref}, not sent again for this request): {mark.get("error")}',
+            event=REFUSED_EVENT):
+        mark['told'] = True
+        mark.pop('alertTriedAt', None)
+        write_json(state_path, state)
 
 
 def _tell_pause(state, state_path, now, paused, send):
