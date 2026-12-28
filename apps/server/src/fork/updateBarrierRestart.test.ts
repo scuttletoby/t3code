@@ -351,7 +351,8 @@ describe("a restart behind the update barrier", () => {
       yield* runContinuation(runId);
       const texts = yield* continuationsOf(runId);
       assert.lengthOf(texts, 1);
-      assert.include(texts[0], "asks again");
+      // An answer just before the stop may still have reached the call.
+      assert.include(texts[0], "may or may not have run. Check that first");
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const after = yield* orchestrator.getThreadProjection(threadId);
       const card = after.turnItems.find((item) => item.type === "approval_request");
