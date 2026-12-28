@@ -33,7 +33,7 @@ export function AutomaticUpdatesRow() {
       description={
         automaticMixed
           ? MIXED
-          : `For T3 run as a background service (t3 up), not the desktop app. On: installs newer releases once no thread is working. Off: use Update or t3 update yourself. ${defaultIs("automaticUpdates")}`
+          : `For T3 run as a background service (t3 up), not the desktop app. On: installs newer releases; working agents pause for the restart, then go on. Off: use Update or t3 update yourself. ${defaultIs("automaticUpdates")}`
       }
       resetAction={
         !automaticMixed && automatic !== DEFAULT_SERVER_SETTINGS.automaticUpdates ? (

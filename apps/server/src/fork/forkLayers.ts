@@ -20,6 +20,7 @@ import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as HeadlessUsageRefresher from "../usage/HeadlessUsageRefresher.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
@@ -202,6 +203,13 @@ export const mcpProfileTurnCheck = Layer.merge(
   McpProfileSwitchCheckLayer.layer,
 );
 
+const layerUpdateBarrier = UpdateBarrier.layer.pipe(
+  Layer.provide(
+    // The runtime's own sink: the wait for a busy run must see the events its turns commit.
+    Layer.mergeAll(ProjectionStore.layer, EffectOutbox.layer, RuntimeLayer.layerEventSink),
+  ),
+);
+
 /** In the routes, after upstream's follower of tasks in linked environments. */
 export const layerRoutes = Layer.mergeAll(
   // /mcp reads the usage pacer and the slot gate only if they are there (the usage pacing gate,
@@ -215,15 +223,12 @@ export const layerRoutes = Layer.mergeAll(
     }).pipe(Effect.withSpan("ForkLayers.mcpGatesPresent")),
   ),
   // Off unless automaticUpdates is on; shares the Update button's ServerSelfUpdate in server.ts.
-  ServerAutoUpdate.layer,
+  ServerAutoUpdate.layer.pipe(Layer.provide(layerUpdateBarrier)),
   // GET /api/fork/activity: 404 unless activityProbe is on; local programs on this machine only.
   ActivityProbe.layer,
-  // GET /api/fork/update-barrier and POST .../raise, .../lift: the update pause barrier (issue 886);
+  // GET /api/fork/update-barrier and POST .../raise, .../lift, .../ended: the update pause barrier (issue 886);
   // local programs with the home's token only.
-  UpdateBarrier.layerRoute.pipe(
-    Layer.provide(UpdateBarrier.layer),
-    Layer.provide(Layer.mergeAll(ProjectionStore.layer, EffectOutbox.layer)),
-  ),
+  UpdateBarrier.layerRoute.pipe(Layer.provide(layerUpdateBarrier)),
   // While the barrier is up, a Claude run's next tool call waits before it starts (issue 886 B4).
   UpdateBarrier.layerSafePoint,
   // GET /api/fork/machine-drain and POST .../start, .../end: drain this machine (issue 884 S3);

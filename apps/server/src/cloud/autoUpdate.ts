@@ -1,7 +1,7 @@
-// Automatic updates for boot-service installs, once threads are quiet and the optional hook agrees.
-// The handoff closes the WorkAdmission gate and writes a marker; held work starts once the
-// restarted server's update is committed. The gate stays closed until exit or the launcher's
-// record says no restart is coming (AUTO_UPDATE_MAX_HOLD_MS applies only while not pending).
+// Automatic updates for boot-service installs, while threads work (issue 886). `updateCommand`, when set,
+// does it all. Else the runs pause behind the update barrier until exit, and the next start lifts it.
+// No pause in time: lifted, and tried again when the named calls end. A handoff's barrier comes down
+// here only when the launcher's record says no restart is coming.
 import { ServerSelfUpdateError, type ServerSelfUpdateOutcome } from "@t3tools/contracts/server";
 import { type ServerSettingsError } from "@t3tools/contracts/settings";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
@@ -11,7 +11,6 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -31,7 +30,14 @@ import * as ProcessRunner from "../processRunner.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
-import { WorkAdmission, type WorkAdmissionGate } from "../workAdmission.ts";
+import {
+  type BusyAtTimeout,
+  type NotPaused,
+  type PauseAnswer,
+  pauseRuns,
+  UpdateBarrierService,
+} from "../fork/updateBarrier.ts";
+import { AUTOMATIC_UPDATE_BY, WorkAdmission, type WorkAdmissionGate } from "../workAdmission.ts";
 import { ServerSelfUpdate } from "./selfUpdate.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import {
@@ -47,7 +53,9 @@ const MINUTE = 60_000;
 export const AUTO_UPDATE_FIRST_CHECK_DELAY_MS = 5 * MINUTE;
 export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * MINUTE;
 export const AUTO_UPDATE_QUIET_POLL_MS = MINUTE;
-/** How long one found release waits for quiet before the wait ends until the next check. */
+/** How long a raised barrier waits for every run to pause before it comes down again. */
+export const AUTO_UPDATE_PAUSE_WAIT_MS = 10 * MINUTE;
+/** How long one found release waits for the hook (and a terminal command) until the next check. */
 export const AUTO_UPDATE_MAX_QUIET_WAIT_MS = 2 * 60 * MINUTE;
 /** After a failed attempt, so a release that cannot install is not fetched every hour. */
 export const AUTO_UPDATE_FAILURE_BACKOFF_MS = 6 * 60 * MINUTE;
@@ -444,13 +452,18 @@ export interface AutoUpdateDeps {
   readonly bootService: boolean;
   readonly gate: WorkAdmissionGate;
   readonly preferences: Effect.Effect<
-    { readonly automaticUpdates: boolean; readonly automaticUpdatesQuietCommand: string },
+    {
+      readonly automaticUpdates: boolean;
+      readonly automaticUpdatesQuietCommand: string;
+      readonly updateCommand: string;
+    },
     ServerSettingsError
   >;
   readonly newestRelease: Effect.Effect<string | undefined, { readonly reason: string }>;
   readonly launcherRecord: Effect.Effect<LauncherRecord>;
-  /** Null when no thread or terminal is working, else why not; read failures are a reason. */
-  readonly activity: Effect.Effect<string | null>;
+  readonly barrier: UpdateBarrierService["Service"];
+  /** Null when no terminal command runs, else why not: a stop ends one, and nothing pauses it. */
+  readonly terminals: Effect.Effect<string | null>;
   /** Null when the quiet hook (if any) allows the update, else why not. */
   readonly askHook: (command: string, targetVersion: string) => Effect.Effect<string | null>;
   readonly update: ServerSelfUpdate["Service"]["update"];
@@ -460,8 +473,12 @@ export interface AutoUpdateDeps {
 type InstallResult =
   /** Unconfirmed: the launcher was asked but its answer was lost, so it may still restart. */
   | { readonly type: "handed-off"; readonly since: number; readonly confirmed: boolean }
-  /** Work started while staging; the staged runtime is reused by the next attempt. */
-  | { readonly type: "busy"; readonly reason: string }
+  /** Not paused in time (`busy`: what ran), or a hook's no; the next attempt reuses the runtime. */
+  | {
+      readonly type: "busy";
+      readonly reason: string;
+      readonly busy?: BusyAtTimeout;
+    }
   /** Refused before it began, e.g. the Update button's update is running. */
   | { readonly type: "not-started"; readonly reason: string }
   | { readonly type: "failed"; readonly reason: string };
@@ -477,9 +494,18 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
   const loggedPastCap = yield* Ref.make(false);
   const lastUnreadable = yield* Ref.make<string | null>(null);
   const backedOffFailureId = yield* Ref.make<string | undefined>(undefined);
-  const hookCommand = deps.preferences.pipe(
-    Effect.map((preferences) => preferences.automaticUpdatesQuietCommand),
-  );
+  /** A named call ended: the next step is due now, not at the next tick. */
+  const callEnded = yield* Ref.make(false);
+  /** This process raised the barrier for the update under way. */
+  const barrierUp = yield* Ref.make(false);
+  const letGo = Effect.gen(function* () {
+    if (!(yield* Ref.getAndSet(barrierUp, false))) return;
+    const answer = yield* deps.barrier.lift;
+    if (answer.state !== "refused") return;
+    yield* Effect.logError("Automatic server update: the update barrier could not be lifted.", {
+      reason: answer.reason,
+    });
+  });
 
   const logUnreadable = (reason: string, message: string) =>
     Ref.getAndSet(lastUnreadable, reason).pipe(
@@ -488,54 +514,62 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
       ),
     );
 
-  /** Null when the server may restart now, else why not. The hook first, thread state last. */
-  const quietReason = Effect.fn("cloud.auto_update.quietReason")(function* (targetVersion: string) {
-    const command = yield* hookCommand.pipe(Effect.orElseSucceed(() => null));
-    if (command === null) return "settings could not be read";
-    const hook = yield* deps.askHook(command, targetVersion);
-    if (hook !== null) return hook;
-    return yield* deps.activity;
-  });
-
-  /** The last check, right before the handoff: closes the gate, and opens it again unless quiet. */
-  const holdIfQuiet = Effect.fn("cloud.auto_update.holdIfQuiet")(function* (targetVersion: string) {
+  /** Null when the update may start now, else why not. Working threads are no reason: they pause. */
+  const notNow = Effect.fn("cloud.auto_update.notNow")(function* (targetVersion: string) {
     const preferences = yield* deps.preferences.pipe(Effect.orElseSucceed(() => null));
     if (preferences === null) return "settings could not be read";
     if (!preferences.automaticUpdates) return "automatic server updates were turned off";
-    const command = preferences.automaticUpdatesQuietCommand;
-    const hook = yield* deps.askHook(command, targetVersion);
+    const putOff = yield* deps.barrier.putOff;
+    if (putOff !== null) return putOff;
+    const hook = yield* deps.askHook(preferences.automaticUpdatesQuietCommand, targetVersion);
     if (hook !== null) return hook;
-    // Anything saved after the gate closes is either counted below (and stops the update) or held,
-    // and the marker lets startup recovery keep and later start the held part. Recovery decides by
-    // that order, not by request times; `heldAt` only tells a fresh marker from a stale one.
-    const heldAt = DateTime.formatIso(yield* DateTime.now);
-    const starting = yield* deps.gate.hold;
-    let reason =
-      starting > 0
-        ? `${starting} piece${starting === 1 ? "" : "s"} of work starting`
-        : yield* deps.activity;
-    if (reason === null) {
-      reason = yield* deps.gate.markHeldForUpdate({ heldAt, targetVersion }).pipe(
-        Effect.as(null),
-        Effect.catch((error) =>
-          Effect.succeed(`the update hold could not be recorded (${error.reason})`),
-        ),
-      );
-    }
-    if (reason !== null) yield* deps.gate.release;
-    else {
+    // The update command judges the terminals and the runs itself.
+    return preferences.updateCommand === "" ? yield* deps.terminals : null;
+  });
+
+  /** The last step before the handoff: every run paused behind the barrier, or it is down again. */
+  const pauseWork = Effect.fn("cloud.auto_update.pauseWork")(function* (targetVersion: string) {
+    const reason = yield* notNow(targetVersion);
+    if (reason !== null) return { paused: false, reason } satisfies PauseAnswer;
+    const answer = yield* pauseRuns(deps.barrier, {
+      by: AUTOMATIC_UPDATE_BY,
+      targetVersion,
+      waitMs: AUTO_UPDATE_PAUSE_WAIT_MS,
+    });
+    if (answer.paused) {
+      yield* Ref.set(barrierUp, true);
       yield* Effect.logInfo(
-        "Automatic server update: new work waits for the restart and starts after it.",
-        { targetVersion, heldAt, maxHoldMinutes: AUTO_UPDATE_MAX_HOLD_MS / MINUTE },
+        "Automatic server update: every run is paused; they go on after the restart.",
+        { targetVersion, maxHoldMinutes: AUTO_UPDATE_MAX_HOLD_MS / MINUTE },
       );
     }
-    return reason;
+    return answer;
+  });
+
+  /** `updateCommand` installs updates here: it pauses the runs, tries again by itself, and restarts
+   * this server, so nothing is held or followed. */
+  const handOver = Effect.fn("cloud.auto_update.handOver")(function* (targetVersion: string) {
+    yield* deps.update({ targetVersion }).pipe(
+      Effect.andThen(
+        Effect.logInfo("Automatic server update handed to the update command.", { targetVersion }),
+      ),
+      Effect.catch((error) =>
+        Effect.logWarning(
+          "Automatic server update: the update command refused; it retries later.",
+          {
+            targetVersion,
+            reason: error.reason,
+          },
+        ),
+      ),
+    );
+    yield* Ref.set(state, afterFailure(yield* Clock.currentTimeMillis));
   });
 
   const install = Effect.fn("cloud.auto_update.install")(function* (targetVersion: string) {
-    const lateReason = yield* Ref.make<string | null>(null);
+    const notPaused = yield* Ref.make<NotPaused | null>(null);
     const started = yield* Ref.make(false);
-    /** When the gate closed for good and the launcher is being asked. */
+    /** When every run was paused and the launcher is being asked. */
     const heldSince = yield* Ref.make<number | null>(null);
     const accepted = yield* Ref.make(false);
     return yield* deps
@@ -546,14 +580,16 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
             Effect.andThen(
               stage !== "installing"
                 ? Effect.void
-                : holdIfQuiet(targetVersion).pipe(
-                    Effect.flatMap((reason) =>
-                      reason === null
+                : pauseWork(targetVersion).pipe(
+                    Effect.flatMap((answer) =>
+                      answer.paused
                         ? Clock.currentTimeMillis.pipe(
                             Effect.flatMap((nowMs) => Ref.set(heldSince, nowMs)),
                           )
-                        : Ref.set(lateReason, reason).pipe(
-                            Effect.andThen(Effect.fail(new ServerSelfUpdateError({ reason }))),
+                        : Ref.set(notPaused, answer).pipe(
+                            Effect.andThen(
+                              Effect.fail(new ServerSelfUpdateError({ reason: answer.reason })),
+                            ),
                           ),
                     ),
                   ),
@@ -570,9 +606,12 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
         ),
         Effect.catch((error) =>
           Effect.gen(function* () {
-            const late = yield* Ref.get(lateReason);
-            // holdIfQuiet opened the gate again itself.
-            if (late !== null) return { type: "busy", reason: late } satisfies InstallResult;
+            const late = yield* Ref.get(notPaused);
+            // pauseWork took the barrier down again itself.
+            if (late !== null) {
+              const { paused: _paused, ...why } = late;
+              return { type: "busy", ...why } satisfies InstallResult;
+            }
             const since = yield* Ref.get(heldSince);
             // The launcher's reply timed out or the IPC failed after it was asked: it may still
             // restart this server, so new work keeps waiting while watchHandoff follows its record.
@@ -592,14 +631,16 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
               } satisfies InstallResult;
             }
             // Refused, or failed before the launcher was asked: no restart is coming.
-            yield* deps.gate.release;
+            yield* letGo;
             return (yield* Ref.get(started))
               ? ({ type: "failed", reason: error.reason } satisfies InstallResult)
               : ({ type: "not-started", reason: error.reason } satisfies InstallResult);
           }),
         ),
-        // Defects and interruptions: nothing says a restart is coming either.
-        Effect.onError(() => deps.gate.release),
+        // Defects and interruptions: nothing says a restart is coming either, unless it was accepted.
+        Effect.onError(() =>
+          Ref.get(accepted).pipe(Effect.flatMap((coming) => (coming ? Effect.void : letGo))),
+        ),
       );
   });
 
@@ -658,7 +699,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
         yield* Ref.set(state, afterFailure(nowMs));
         return;
       case "offer":
-        yield* Effect.logInfo("Automatic server update found a newer release; waiting for quiet.", {
+        yield* Effect.logInfo("Automatic server update found a newer release.", {
           currentVersion: deps.currentVersion,
           targetVersion: decision.version,
         });
@@ -671,7 +712,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     nowMs: number,
     why: string,
   ) {
-    yield* deps.gate.release;
+    yield* letGo;
     yield* deps.resetAfterDroppedHandoff;
     yield* Effect.logWarning(
       "Automatic server update: the launcher did not restart this server; held work starts now.",
@@ -684,7 +725,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     yield* Ref.set(state, afterFailure(nowMs));
   });
 
-  /** The gate stays closed until exit. It opens again only when the launcher's record shows it
+  /** The barrier stays up until exit. It comes down only when the launcher's record shows it
    * will not restart this server, or after AUTO_UPDATE_MAX_HOLD_MS unless the record shows this
    * update pending (the restart is still coming: work that started now would be cut off by it).
    * Before the cap an unreadable record or a lost answer keeps the hold too. */
@@ -694,6 +735,8 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
   ) {
     const heldMs = nowMs - current.since;
     const pastCap = heldMs >= AUTO_UPDATE_MAX_HOLD_MS;
+    // Too late for a person's "Not now" for as long as this keeps the barrier up.
+    yield* deps.barrier.stopIsComing;
     const record = yield* deps.launcherRecord;
     if (
       record.type === "update" &&
@@ -739,7 +782,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     nowMs: number,
   ) {
     const version = current.version;
-    const reason = yield* quietReason(version);
+    const reason = yield* notNow(version);
     const probed = afterProbe(current, nowMs, reason);
     if (probed.outcome === "give-up") {
       yield* Effect.logInfo(
@@ -763,10 +806,15 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
       yield* Ref.set(state, probed.state);
       return;
     }
-    yield* Effect.logInfo("Automatic server update starting; the server is quiet.", {
+    yield* Effect.logInfo("Automatic server update starting.", {
       currentVersion: deps.currentVersion,
       targetVersion: version,
     });
+    const installer = yield* deps.preferences.pipe(
+      Effect.map((preferences) => preferences.updateCommand),
+      Effect.orElseSucceed(() => ""),
+    );
+    if (installer !== "") return yield* handOver(version);
     const result = yield* install(version);
     const after = yield* Clock.currentTimeMillis;
     switch (result.type) {
@@ -778,13 +826,31 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
           confirmed: result.confirmed,
         });
         return;
-      case "busy":
-        yield* Effect.logInfo("Automatic server update is waiting; not quiet at the handoff.", {
+      case "busy": {
+        yield* Effect.logInfo("Automatic server update is waiting; not paused at the handoff.", {
           targetVersion: version,
           reason: result.reason,
         });
         yield* Ref.set(state, afterProbe(current, after, result.reason).state);
+        if (result.busy === undefined) return;
+        // No timer: pausing again before that call ends would stop everyone for nothing.
+        const ended = yield* deps.barrier.whenEnded(result.busy).pipe(
+          Effect.as(true),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Automatic server update could not follow the busy runs.", {
+              cause,
+            }).pipe(Effect.as(false)),
+          ),
+        );
+        const nowMs = yield* Clock.currentTimeMillis;
+        // From the release check again: a newer one may be out by now.
+        const next: AutoUpdateState = ended
+          ? { phase: "idle", nextCheckAt: nowMs }
+          : afterFailure(nowMs);
+        yield* Ref.set(state, next);
+        yield* Ref.set(callEnded, ended);
         return;
+      }
       case "not-started":
         yield* Effect.logInfo("Automatic server update is waiting; another update is running.", {
           targetVersion: version,
@@ -801,7 +867,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     }
   });
 
-  const tick = Effect.gen(function* () {
+  const step = Effect.gen(function* () {
     const nowMs = yield* Clock.currentTimeMillis;
     const current = yield* Ref.get(state);
     // A handoff in progress is followed whatever the settings say now.
@@ -846,9 +912,16 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
       }
       return;
     }
-    const step = nextAutoUpdateStep(current, nowMs);
-    if (step.type === "check") return yield* check(nowMs);
-    if (step.type === "probe" && current.phase === "waiting") return yield* probe(current, nowMs);
+    const due = nextAutoUpdateStep(current, nowMs);
+    if (due.type === "check") return yield* check(nowMs);
+    if (due.type === "probe" && current.phase === "waiting") return yield* probe(current, nowMs);
+  });
+  const tick = Effect.gen(function* () {
+    yield* step;
+    while (yield* Ref.getAndSet(callEnded, false)) {
+      yield* step; // the release check
+      yield* step; // and the update, when it still has one
+    }
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("Automatic server update tick failed.", { cause }),
@@ -885,8 +958,7 @@ export const runningTerminalCommands = Effect.fn("cloud.auto_update.runningTermi
 
 /**
  * What works now: every recovery thread's runs, requests and background work plus running terminal
- * commands, with the busy threads listed. One count for the automatic updater and the activity probe,
- * so both mean the same "busy". Fails, rather than counting zero, when thread state cannot be read.
+ * commands, with the busy threads listed, for the activity probe. Fails, rather than counting zero, when thread state cannot be read.
  */
 export const makeActivityBreakdown = Effect.fn("cloud.auto_update.makeActivityBreakdown")(
   function* (input: {
@@ -926,22 +998,6 @@ export const makeActivityBreakdown = Effect.fn("cloud.auto_update.makeActivityBr
   },
 );
 
-/** makeActivityBreakdown's counts alone: what the automatic updater decides on. */
-export const makeActivityCounter = (input: Parameters<typeof makeActivityBreakdown>[0]) =>
-  makeActivityBreakdown(input).pipe(
-    Effect.map((count) =>
-      count.pipe(
-        Effect.map(
-          ({
-            busyThreads: _busyThreads,
-            remoteDelegates: _remoteDelegates,
-            ...activity
-          }): AutoUpdateActivity => activity,
-        ),
-      ),
-    ),
-  );
-
 const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
@@ -954,19 +1010,13 @@ const make = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const terminals = yield* TerminalManager.TerminalManager;
+  const terminalCommands = yield* runningTerminalCommands(yield* TerminalManager.TerminalManager);
+  const barrier = yield* UpdateBarrierService;
   const gate = yield* WorkAdmission;
   const releaseContext = yield* Effect.context<HttpClient.HttpClient>();
   const mirror = managedUpdateMirror(policy.document);
   const channel = cliReleaseChannelOf(packageJson.version);
   const statePath = path.join(serverConfig.baseDir, "runtime", SERVICE_STATE_FILE);
-
-  const countActivity = yield* makeActivityCounter({ projections, terminals });
-  const activity = countActivity.pipe(
-    Effect.map(activityReason),
-    Effect.orElseSucceed(() => "thread state could not be read"),
-  );
 
   const askHook = (command: string, targetVersion: string) => {
     if (command === "") return Effect.succeed(null);
@@ -1006,7 +1056,10 @@ const make = Effect.gen(function* () {
       : resolveMirrorVersion(mirror, channel)
     ).pipe(Effect.provideContext(releaseContext)),
     launcherRecord: readLauncherRecord(fs, statePath),
-    activity,
+    barrier,
+    terminals: terminalCommands.pipe(
+      Effect.map((running) => activityReason({ ...noActivity, terminalCommands: running })),
+    ),
     askHook,
     update: selfUpdate.update,
     resetAfterDroppedHandoff: selfUpdate.resetAfterDroppedHandoff,
@@ -1015,6 +1068,4 @@ const make = Effect.gen(function* () {
   yield* forkParked(Effect.sleep(TICK).pipe(Effect.andThen(updater.tick), Effect.forever));
 });
 
-export const layer = Layer.effectDiscard(make).pipe(
-  Layer.provide(Layer.merge(ProcessRunner.layer, ProjectionStore.layer)),
-);
+export const layer = Layer.effectDiscard(make).pipe(Layer.provide(ProcessRunner.layer));

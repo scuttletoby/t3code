@@ -13,13 +13,21 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpRouter from "effect/http/HttpRouter";
 
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { type UpdatePause } from "@t3tools/contracts/rpc";
 
+import type {
+  BuiltProviderEvents,
+  ProviderEventBuilder,
+} from "../../testkit/story/ProviderEvents.ts";
+import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -32,6 +40,8 @@ import {
   layerRoute,
   layerSafePoint,
   makeUpdateBarrier,
+  UPDATE_STOP_WINDOW_MS,
+  UPDATE_BARRIER_ENDED_PATH,
   UPDATE_BARRIER_LIFT_PATH,
   UPDATE_BARRIER_PATH,
   UPDATE_BARRIER_RAISE_PATH,
@@ -85,6 +95,8 @@ const startedGate = Effect.gen(function* () {
   return gate;
 });
 
+const noEvents = { latestSequence: () => Effect.succeed(0), stream: () => Stream.never } as never;
+
 const fakeProjections = (threads: Ref.Ref<Record<string, never>>) =>
   ({
     getRecoveryThreadIds: () => Ref.get(threads).pipe(Effect.map(Object.keys)),
@@ -101,7 +113,118 @@ const fakeOutbox = (continuations: Record<string, string> = {}) =>
     },
   }) as never;
 
+// A native command has its own tool node under the runless child root.
+function nativeCommand(parent: ThreadId, child: ThreadId, leftover: boolean): ProviderEventBuilder {
+  const started = Provider.nativeChild(parent, {
+    child,
+    status: leftover ? "completed" : "running",
+    nativeTaskId: "worker",
+  });
+  return {
+    ...started,
+    build: Effect.fn("nativeCommand")(function* (
+      ...args: Parameters<ProviderEventBuilder["build"]>
+    ) {
+      const [turn, ctx] = args;
+      const { events } = yield* started.build(turn, ctx);
+      const root = events.find((event) => event.type === "node.updated")!.node;
+      const nodeId = NodeId.make("node:build");
+      const id = TurnItemId.make("item:build");
+      return {
+        events: [
+          ...events,
+          {
+            type: "node.updated",
+            driver: turn.driver,
+            node: {
+              ...root,
+              id: nodeId,
+              parentNodeId: root.id,
+              kind: "tool_call",
+              status: "running",
+              completedAt: null,
+            },
+          },
+          {
+            type: "turn_item.updated",
+            driver: turn.driver,
+            turnItem: {
+              id,
+              threadId: child,
+              nodeId,
+              runId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "command_execution",
+              status: "running",
+              input: "npm run build",
+              title: null,
+              startedAt: root.startedAt,
+              updatedAt: yield* DateTime.now,
+              completedAt: null,
+            },
+          },
+        ],
+        ingested: (event) => event.type === "turn-item.updated" && event.payload.id === id,
+      } satisfies BuiltProviderEvents;
+    }),
+  };
+}
+
 describe("whyNotPaused", () => {
+  it.effect.each(["stop", "completion", "restart"] as const)(
+    "releases a native child's unfinished command on %s",
+    (end) => {
+      const story = Story.make({
+        name: "native-command",
+        providers: { claudeAgent: { driver: "claudeAgent" } },
+      });
+      const parent = Thread.ref("parent");
+      const child = Thread.ref("child");
+      return story(
+        Story.runningTurn(parent, "start a build"),
+        Story.emit(nativeCommand(parent, child, end === "restart")),
+        Story.projection(child, (p) => {
+          expect(whyNotPaused(p)?.why).toContain("command execution");
+        }),
+        ...(end === "stop"
+          ? [
+              Story.when(Thread.stopSubagent(parent, child)),
+              Story.call(Provider.stopSubagent, { threadId: parent, nativeTaskId: "worker" }),
+              Story.succeed(Provider.stopSubagent, {
+                status: "cancelled",
+                completedAt: at("2026-12-22T10:02:00Z"),
+                result: "Stopped",
+              }),
+            ]
+          : end === "completion"
+            ? [
+                Story.emit(
+                  Provider.nativeChild(parent, {
+                    child,
+                    status: "completed",
+                    nativeTaskId: "worker",
+                  }),
+                ),
+              ]
+            : [
+                Story.emit(Provider.turnCompleted(parent)),
+                Story.reconcile("startup"),
+                Story.reconcile("startup"),
+              ]),
+        Story.projection(child, (p) => {
+          expect(whyNotPaused(p)).toBeNull();
+          const status = end === "completion" ? "failed" : "cancelled";
+          expect(p.turnItems.find((i) => i.id === "item:build")?.status).toBe(status);
+          expect(p.nodes.find((n) => n.kind === "tool_call")?.status).toBe(status);
+        }),
+      );
+    },
+  );
+
   it("cuts own session work, not a delegated child, a wait or model output", () => {
     // Between model outputs: the restart continues the turn in its session.
     expect(whyNotPaused(projection())).toBeNull();
@@ -133,6 +256,14 @@ describe("whyNotPaused", () => {
     });
     expect(whyNotPaused(projection({ runs: [run("run-1", "starting")] }))?.why).toBe(
       "turn starting",
+    );
+    const ended = [run("run-1", "completed")];
+    const native = item({ type: "subagent", origin: "provider_native", title: "Worker" });
+    expect(whyNotPaused(projection({ runs: ended, turnItems: [native] }))?.why).toBe(
+      "background work running: Worker",
+    );
+    expect(whyNotPaused(projection({ runs: ended, turnItems: [item({})] }))?.why).toBe(
+      "background work running: npm run build",
     );
     // A build an older provider thread still runs after its turn ended.
     const roster = {
@@ -186,6 +317,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(threads),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       expect(yield* barrier.raise({ by: "golive", targetVersion: "2" })).toMatchObject({
         state: "raised",
@@ -246,6 +378,7 @@ describe("update barrier service", () => {
           gate,
           projections: fakeProjections(threads),
           outbox: fakeOutbox(),
+          events: noEvents,
         });
         const reached: Array<() => void> = [];
         // The route's own registration, on a gate that says when a call reaches its wait.
@@ -310,6 +443,7 @@ describe("update barrier service", () => {
           gate,
           projections: fakeProjections(threads),
           outbox: fakeOutbox(),
+          events: noEvents,
         });
         let reached: (() => void) | undefined;
         yield* Layer.build(layerSafePoint).pipe(
@@ -357,6 +491,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(threads),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       yield* before.raise({ by: "golive", targetVersion: "2" });
       expect(yield* before.status).toMatchObject({ paused: true });
@@ -373,6 +508,7 @@ describe("update barrier service", () => {
         gate: restarted,
         projections: fakeProjections(threads),
         outbox: fakeOutbox({ "run-a": "pending", "run-d": "cancelled" }),
+        events: noEvents,
       });
       expect(yield* after.status).toMatchObject({ raised: true, paused: true });
       const lifted = yield* after.lift;
@@ -395,16 +531,122 @@ describe("update barrier service", () => {
       const gate = yield* startedGate;
       const barrier = makeUpdateBarrier({
         gate,
-        projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
+        // A message sent while the barrier is up: its turn cannot begin, so once the gate is idle
+        // it is no reason to wait.
+        projections: fakeProjections(
+          yield* Ref.make<Record<string, never>>({
+            "thread-a": projection({ runs: [run("run-1", "starting")] }),
+          }),
+        ),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       const starting = yield* Effect.forkChild(gate.admit(Effect.never));
       for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
       yield* barrier.raise({ by: "golive", targetVersion: "2" });
-      expect(yield* barrier.status).toMatchObject({ paused: false, startingWork: 1 });
+      expect(yield* barrier.status).toMatchObject({
+        paused: false,
+        startingWork: 1,
+        notPaused: [{ why: "turn starting" }],
+      });
       yield* Fiber.interrupt(starting);
       expect(yield* barrier.status).toMatchObject({ paused: true, startingWork: 0 });
     }),
+  );
+
+  // What the app shows (issue 886 S14): pushed as it changes, and gone with the barrier.
+  it.effect("shows a person what it waits for, and their Not now ends that pause once", () =>
+    Effect.gen(function* () {
+      const gate = yield* startedGate;
+      const barrier = makeUpdateBarrier({
+        gate,
+        projections: fakeProjections(
+          yield* Ref.make<Record<string, never>>({
+            "thread-a": projection({ turnItems: [item({})] }),
+          }),
+        ),
+        outbox: fakeOutbox(),
+        events: noEvents,
+      });
+      const shown: Array<UpdatePause | null> = [];
+      const viewer = yield* Effect.forkChild(
+        Stream.runForEach(barrier.watchPause, (pause) => Effect.sync(() => shown.push(pause))),
+      );
+      yield* TestClock.adjust("1 minute");
+      expect(shown).toEqual([null]);
+      yield* barrier.raise({ by: "golive", targetVersion: "2" });
+      yield* barrier.status;
+      yield* TestClock.adjust("1 second");
+      const raisedAt = (yield* gate.barrier)!.raisedAt;
+      expect(shown.at(-1)).toEqual({
+        raisedAt,
+        phase: "pausing",
+        waitingFor: [{ threadId: "thread-a", title: "Build thread" }],
+      });
+      // Two people press: one ends it, the other's press finds it over.
+      const answers = yield* Effect.all([barrier.endPause(raisedAt), barrier.endPause(raisedAt)], {
+        concurrency: 2,
+      });
+      expect(answers.map((answer) => answer.state).toSorted()).toEqual(["ended", "none"]);
+      expect(yield* gate.isHeld).toBe(false);
+      yield* TestClock.adjust("1 second");
+      expect(shown.at(-1)).toBeNull();
+      // Automatic updates wait an hour; one a person asks for does not, and an old press spares it.
+      const again = { by: "golive", targetVersion: "2" };
+      yield* TestClock.adjust("59 minutes");
+      expect(yield* barrier.raise({ ...again, automatic: true })).toMatchObject({
+        state: "refused",
+        reason: expect.stringContaining("a person put automatic updates off until"),
+      });
+      expect(yield* barrier.raise(again)).toMatchObject({ state: "raised" });
+      expect(yield* barrier.endPause(raisedAt)).toEqual({ state: "none" });
+      yield* barrier.lift;
+      yield* TestClock.adjust("1 minute");
+      expect(yield* barrier.raise({ ...again, automatic: true })).toMatchObject({
+        state: "raised",
+      });
+      yield* Fiber.interrupt(viewer);
+    }),
+  );
+
+  it.effect(
+    "is too late for Not now while T3 is about to stop or being checked, not for good",
+    () =>
+      Effect.gen(function* () {
+        const gate = yield* startedGate;
+        const raised = yield* gate.raiseBarrier({ by: "golive", targetVersion: "2" });
+        const { raisedAt } = raised.barrier;
+        const make = (bootedBehind?: { readonly raisedAt: string; readonly atMs: number }) =>
+          Effect.map(Ref.make<Record<string, never>>({}), (threads) =>
+            makeUpdateBarrier({
+              gate,
+              projections: fakeProjections(threads),
+              outbox: fakeOutbox(),
+              events: noEvents,
+              bootedBehind,
+            }),
+          );
+        const phase = (barrier: typeof UpdateBarrierService.Service) =>
+          Stream.runHead(barrier.watchPause).pipe(
+            Effect.map((pause) => Option.getOrNull(pause)?.phase),
+          );
+        const before = yield* make();
+        expect(yield* phase(before)).toBe("pausing");
+        expect((yield* before.status).paused).toBe(true);
+        expect(yield* phase(before)).toBe("stopping");
+        expect(yield* before.endPause(raisedAt)).toEqual({ state: "tooLate" });
+        // The restart: the program that raised it checks the new T3, and its look changes nothing.
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        const after = yield* make({ raisedAt, atMs: now });
+        yield* after.status;
+        expect(yield* phase(after)).toBe("finishing");
+        expect(yield* after.endPause(raisedAt)).toEqual({ state: "tooLate" });
+        // Whoever was to stop T3 died: people are not locked out until the barrier lifts itself.
+        yield* TestClock.adjust(UPDATE_STOP_WINDOW_MS);
+        expect(yield* phase(before)).toBe("pausing");
+        expect(yield* before.endPause(raisedAt)).toMatchObject({ state: "ended" });
+        expect(yield* gate.isHeld).toBe(false);
+      }),
   );
 
   it.effect("refuses to raise on a gate some work does not go through", () =>
@@ -416,6 +658,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       expect(yield* barrier.raise({ by: "golive", targetVersion: "2" })).toEqual({
         state: "refused",
@@ -435,6 +678,7 @@ describe("update barrier route", () => {
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       const services = yield* Layer.build(
         HttpRouter.serve(layerRoute, { disableListenLog: true, disableLogger: true }).pipe(
@@ -499,6 +743,18 @@ describe("update barrier route", () => {
       expect(JSON.parse(raised.text)).toMatchObject({ state: "raised", alreadyRaised: false });
       const status = yield* send(HttpClientRequest.get(UPDATE_BARRIER_PATH, { headers: token }));
       expect(JSON.parse(status.text)).toMatchObject({ raised: true, paused: true });
+      const ended = (body: unknown) =>
+        send(
+          HttpClientRequest.post(UPDATE_BARRIER_ENDED_PATH, { headers: token }).pipe(
+            HttpClientRequest.bodyJsonUnsafe(body),
+          ),
+        );
+      expect((yield* ended({ threadIds: "thread-a" })).status).toBe(400);
+      expect((yield* ended({ threadIds: ["thread-a"], before: "soon" })).status).toBe(400);
+      expect(yield* ended({ threadIds: [], before: "2026-12-27T22:41:05.123456+00:00" })).toEqual({
+        status: 200,
+        text: JSON.stringify({ ended: true }),
+      });
       const lifted = yield* send(
         HttpClientRequest.post(UPDATE_BARRIER_LIFT_PATH, { headers: token }),
       );

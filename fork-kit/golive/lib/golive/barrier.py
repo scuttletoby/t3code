@@ -28,6 +28,19 @@ class Unanswered(Exception):
     """The live T3 did not answer about its barrier, or not in a way this kit knows."""
 
 
+class TimedOut(str):
+    """Why a barrier came down with runs still busy, with what ended() asks about: their threads, and until when."""
+    threads, before = (), ''
+
+
+class StillBusy(journal.Refused):
+    """Refused because runs were still busy when the wait ran out; the barrier is down again and nothing was cut."""
+
+    def __init__(self, why, timed_out):
+        super().__init__(why)
+        self.timed_out = timed_out
+
+
 def _call(home, server, method, path='', body=None):
     """(HTTP status, the JSON answer) of the live server's own barrier route, asked on loopback first (the route
     answers only local callers). The token goes to no process but the live server."""
@@ -165,9 +178,9 @@ def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
                 facts['pausedAfterSeconds'] = round(time.monotonic() - began, 1)
                 say(f'every run is paused after {facts["pausedAfterSeconds"]} s')
                 return None
-            now = busy(got)
+            now, answered = busy(got), True
         except (Missing, Unanswered) as e:
-            now = f'the live T3 could not say: {e}'
+            now, answered = f'the live T3 could not say: {e}', False
         if owner_says_go:
             facts['cut'] = now
             say(f'not waiting, on the owner\'s go, for: {now}')
@@ -175,8 +188,11 @@ def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
         if stopped():
             return 'stopped while waiting for the runs to pause'
         if time.monotonic() - began >= cfg.pause_wait_seconds:
-            return (f'not every run paused within {cfg.pause_wait_seconds} s: {now}. Nothing was cut off and all work '
-                    f'goes on; `t3-golive {run.command} --owner-says-go` stops them anyway')
+            why = TimedOut(f'not every run paused within {cfg.pause_wait_seconds} s: {now}. Nothing was cut off and '
+                           f'all work goes on; `t3-golive {run.command} --owner-says-go` stops them anyway')
+            why.threads = [r['threadId'] for r in got.get('notPaused') or [] if isinstance(r.get('threadId'), str)]
+            why.before = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            return why if answered else str(why)
         if now != last:
             say(f'waiting for: {now}')
             last = now
@@ -205,8 +221,19 @@ def changed(run, cfg, server, with_barrier, quiet_now):
 def refusal(run, cfg, adapter, why, say):
     """The error that ends a run before the stop, its barrier lifted (one that stays up is not a clean refusal)."""
     held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
-    return RuntimeError(f'{why}; T3 was not stopped; then {held}') if held else journal.Refused(
-        f'{why}; T3 was not stopped')
+    if held:
+        return RuntimeError(f'{why}; T3 was not stopped; then {held}')
+    said = f'{why}; T3 was not stopped'
+    return StillBusy(said, why) if isinstance(why, TimedOut) else journal.Refused(said)
+
+
+def ended(cfg, server, timed_out):
+    """Whether the work a barrier timed out on has ended. T3 answers when it ends, or "not yet" after some seconds:
+    ask again. Missing: a live build older than this question."""
+    got = _call(cfg.home, server, 'POST', '/ended', {'threadIds': timed_out.threads, 'before': timed_out.before})
+    if not isinstance(got.get('ended'), bool):
+        raise Unanswered('its answer is not one this kit knows')
+    return got['ended']
 
 
 def _mine(run):
