@@ -145,10 +145,35 @@ READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tai
     tee tr cp dd'''.split()) + r')(?![A-Za-z0-9_-])|<')
 
 
+# renderJobs (#3131): the hook reads a shell script the command runs. A command starts one with a word that holds a `/`
+# (`./render.sh`) or with a shell; behind one of rule-guard's wrappers, keywords and text runners it can be any word
+SCRIPT_READERS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'su', 'runuser', 'source', '.'}
+CARRIERS = set('''sudo env timeout nice ionice stdbuf exec time command builtin nohup setsid chrt taskset flock numactl
+    doas runuser systemd-run unbuffer chronic heavy xargs ! { if then elif else while until do watch find eval
+    trap'''.split())
+SPLIT = re.compile(r'[;&|(){}`\n]+')
+ASSIGN = re.compile(r'[A-Za-z_]\w*\+?=')
+
+
+def may_run_script(plain):
+    """Whether a command of `plain` (the command's text without quotes) may run a shell script file."""
+    for part in SPLIT.split(plain):
+        words = part.split()
+        if not words:
+            continue
+        first = words[0]
+        if first in CARRIERS or first[0] in '<>' or first[0].isdigit() or ASSIGN.match(first):
+            if any('/' in w or w in SCRIPT_READERS for w in words):
+                return True
+        elif '/' in first or first in SCRIPT_READERS:
+            return True
+    return False
+
+
 def rule(data, env):
     """rule-guard's own first step, as a word search: a Bash or Monitor command that names none of the programs its
     rules read (git, gh, curl, wget, rm, sed, mv, a T3 name, a heavy command, a package runner; with testJobs on, a test
-    command; with typecheckJobs on, a type check command), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
+    command; with typecheckJobs on, a type check command; with renderJobs on, a renderer or what may run a script), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
     a Read or Grep whose path and glob hold no such hint and no glob or brace; any other tool, but create_issue where
     ruleGuard.issueDuplicates (#1769), ruleGuard.issueCheckedRepos (issueFiling) or ruleGuard.issueLabels (#1255)
     names a repo, and a child start while loadGate is on (#2387: its brief is read)."""
@@ -177,6 +202,8 @@ def rule(data, env):
         words |= {r['words'][0] for r in settings['testCommands']}
     if settings['typecheckJobs']:   # type checks too, where they must run as heavy jobs
         words |= {r['words'][0] for r in settings['typecheckCommands']}
+    if settings['renderJobs']:   # #3131: renders too
+        words |= {r['words'][0] for r in settings['renderCommands']}
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     # wideSearch (#2783): include the search programs in the same scan only for a possible wide start.
     # A custom root could be a relative child of the working directory.
@@ -186,7 +213,8 @@ def rule(data, env):
         words.update(SEARCH_WORDS)
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
     return ('<<' not in plain and 'docker' not in plain.lower() and not found.search(plain) and not SECRET_HINT.search(plain)
-            and not (GLOB.search(plain) and READ_WORDS.search(plain)))
+            and not (GLOB.search(plain) and READ_WORDS.search(plain))
+            and not (settings['renderJobs'] and may_run_script(plain)))
 
 
 FAST = {'capacity-pipe-guard': capacity_pipe,

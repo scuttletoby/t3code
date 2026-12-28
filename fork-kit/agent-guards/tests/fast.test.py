@@ -196,6 +196,29 @@ class RuleContractTest(unittest.TestCase):
             finally:
                 fx.use_machine(fx.NO_MACHINE)
 
+    def test_with_render_jobs_on_a_command_that_may_run_a_script_goes_to_the_hook(self):
+        """#3131: `./render desk` names no program; only the hook can read the script. Other calls stay fast."""
+        fx.use_machine(fx.NO_MACHINE)
+        g = fx.load_hook('rule-guard')
+        self.assertLessEqual(set(g.WRAPPERS) | g.KEYWORDS | g.TEXT_ARGS | {'find', 'eval', 'trap'}, fast.CARRIERS)
+        self.assertLessEqual(g.SHELLS | {'source', '.'}, fast.SCRIPT_READERS)
+        scripts = ('./r a', 'cd x && ./r a > l 2>&1', '~/x/r a', 'X="a b" ./r', 'nohup setsid ./r &', '>l ./r', '. r',
+                   'bash r', 'if true; then x/r; fi', 'r() { x/r; }; r', 'echo "$(./r)"', 'cat r | sh', 'ls\n./r',
+                   'timeout 9 ./r', '"./r" a', 'eval ./r', 'env X=1 ./r')
+        plain = ('ls -la /tmp/x', 'cd /a/b && ls', 'cat a/b | head -3', 'echo a/b > c/d', 'sleep 1; date')
+        with tempfile.TemporaryDirectory() as d:
+            fx.use_machine(fx.machine_file(d, {'ruleGuard': {'renderJobs': True}}))
+            try:
+                for cmd in (*scripts, 'blender -b a.blend'):
+                    with self.subTest(cmd=cmd):
+                        self.assertFalse(fast.rule(event(cmd), {}), cmd)
+                for cmd in plain:
+                    with self.subTest(cmd=cmd):
+                        self.assertTrue(fast.rule(event(cmd), {}), cmd)
+            finally:
+                fx.use_machine(fx.NO_MACHINE)
+        self.assertTrue(fast.rule(event('./r a'), {}))   # off: as before
+
 
 class ViaFast:
     """Mixed into a hook's own test class: every hook run of it goes through the fast path."""

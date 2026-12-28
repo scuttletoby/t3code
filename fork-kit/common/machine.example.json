@@ -189,6 +189,10 @@
       ],
       "testKind": "test",
       "testMb": 768,
+      "renderJobs": true,
+      "renderCommands": [{ "words": ["blender", "-b"] }, { "words": ["blender", "--background"] }],
+      "renderKind": "render",
+      "renderMb": 6144,
       "typecheckJobs": true,
       "typecheckCommands": [
         { "words": ["tsc"] },

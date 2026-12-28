@@ -48,6 +48,8 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...],
+                       "renderJobs": false, "renderKind": "render", "renderMb": 6144,
+                       "renderCommands": [{"words": ["blender", "-b"]}, {"words": ["blender", "--background"]}],
                        "typecheckJobs": false, "typecheckKind": "typecheck",
                        "typecheckCommands": [{"words": ["tsc"]}, {"words": ["effect-tsgo", "tsc*"]}, ...]},
     "issuesNamed":    {"repos": [{"repo": "owner/name", "config": ".github/fork-issue-state.json", "branch": "main"}]},
@@ -283,6 +285,10 @@ TYPECHECK_COMMANDS = [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')
     {'words': ['oxlint', '--type-aware']}] + [
     {'words': [*pre, 'vp', w]} for pre in ([], ['effect-tsgo']) for w in ('check', 'lint')] + [
     {'words': ['vp', 'run', 'typecheck']}]
+# rule-guard's renderCommands (#3131): renders without a window, which can take many GB. Where ruleGuard.renderJobs is on,
+# each runs only as a heavy job (`heavy --kind <renderKind> --mb <renderMb> -- <command>`), also when a shell script the
+# command runs starts it. A row's first word is the program, its other words stand anywhere before a `--`.
+RENDER_COMMANDS = [{'words': ['blender', '-b']}, {'words': ['blender', '--background']}]
 KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')   # heavy_queue.KIND_RE
 
 
@@ -503,6 +509,10 @@ SPEC = {
         'testCommands': (list, TEST_COMMANDS, None),
         'testKind': (str, 'test', _kind),
         'testMb': (int, 768, _positive),
+        'renderJobs': (bool, False, None),
+        'renderCommands': (list, RENDER_COMMANDS, None),
+        'renderKind': (str, 'render', _kind),
+        'renderMb': (int, 6144, _positive),   # a measured 5.2 GB render, with the 15 % heavy adds to a peak
         'typecheckJobs': (bool, False, None),
         'typecheckCommands': (list, TYPECHECK_COMMANDS, None),
         'typecheckKind': (str, 'typecheck', _kind),
@@ -670,7 +680,7 @@ def _record_problem(k, v):
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
               'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem,
-              'typecheckCommands': _heavy_problem,
+              'typecheckCommands': _heavy_problem, 'renderCommands': _heavy_problem,
               'refuseCommands': _command_row_problem, 'files': _budget_problem}
 
 
