@@ -500,6 +500,8 @@ def _settle(cfg, reason, out, err):
     return 0
 
 
+AUTOMATIC_HELP = ('an automatic update: with runs still busy when the wait ends, wait until the calls it named end and '
+                  'try again')
 SSH_OK_HELP = ('go on although SSH sessions hold connections to the T3 port (a T3 desktop app connected over SSH may '
                'start a server of its own while T3 is stopped; a switch stops such servers)')
 
@@ -580,6 +582,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--target', help='switch to this exact version instead of golive.targetVersion')
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    p.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
     p = sub.add_parser('stage-plan', help='list staged releases a verified switch would remove, with byte counts')
     p.add_argument('--keep', type=int, help='preview keeping this many extra releases, even when cleanup is off')
     p.add_argument('--target', help='also protect this exact target version')
@@ -597,12 +600,13 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-rollout unit')
+    p.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
     sub.add_parser('update-request', help='what T3 runs for an in-app update (bin/t3-golive-update, the fork setting '
                    'updateCommand): start the switch', description='Run by T3 (bin/t3-golive-update) for the button, '
                    'a client\'s request or automatic updates, with T3CODE_UPDATE_TARGET_VERSION and '
                    'T3CODE_UPDATE_ORIGIN (manual or automatic) set: checks the asked build is the rehearsed target and '
-                   'starts `t3-golive switch` detached (manual: now, SSH clients included; automatic: at a quiet '
-                   'point). Exit 0: it started; else the first line says why.')
+                   'starts `t3-golive switch` detached: it stops T3 once every run is paused (manual: SSH clients '
+                   'included). Exit 0: it started; else the first line says why.')
     p = sub.add_parser('follow', help='a release was published: move to it as an automatic update, until it is live',
                        description='What a wake on "release published" runs (the caretaker\'s onRelease), again until '
                                    'it exits 0. Exit 0: this build or a newer one is live. 75: a golive run is going, '
@@ -712,13 +716,14 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             return switch.update_request(cfg, adapter, os.environ, out, err)
         if args.command == 'rollout':
             return switch.main_rollout(cfg, adapter, args.here, args.owner_says_go, out, err,
-                                       ssh_clients_ok=args.ssh_clients_ok, target=args.target)
+                                       ssh_clients_ok=args.ssh_clients_ok, target=args.target,
+                                       automatic=args.automatic)
         if args.command == 'switch-guard':
             switch.guard(cfg, adapter, args.run, args.wait, say=lambda line: print(line, file=out, flush=True),
                          lose_work_since=args.lose_work_since)
             return 0
         return switch.main_switch(cfg, adapter, args.here, args.owner_says_go, out, err,
-                                  ssh_clients_ok=args.ssh_clients_ok, target=args.target)
+                                  ssh_clients_ok=args.ssh_clients_ok, target=args.target, automatic=args.automatic)
     if args.command in ('copy', 'guard'):
         from golive import coldcopy  # it uses run_check from this module
         if args.command == 'guard':

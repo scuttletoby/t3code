@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
@@ -30,6 +31,7 @@ import {
   layerRoute,
   layerSafePoint,
   makeUpdateBarrier,
+  UPDATE_BARRIER_ENDED_PATH,
   UPDATE_BARRIER_LIFT_PATH,
   UPDATE_BARRIER_PATH,
   UPDATE_BARRIER_RAISE_PATH,
@@ -82,6 +84,8 @@ const startedGate = Effect.gen(function* () {
   yield* gate.finishHeldWork;
   return gate;
 });
+
+const noEvents = { latestSequence: () => Effect.succeed(0), stream: () => Stream.never } as never;
 
 const fakeProjections = (threads: Ref.Ref<Record<string, never>>) =>
   ({
@@ -184,6 +188,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(threads),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       expect(yield* barrier.raise({ by: "golive", targetVersion: "2" })).toMatchObject({
         state: "raised",
@@ -244,6 +249,7 @@ describe("update barrier service", () => {
           gate,
           projections: fakeProjections(threads),
           outbox: fakeOutbox(),
+          events: noEvents,
         });
         const reached: Array<() => void> = [];
         // The route's own registration, on a gate that says when a call reaches its wait.
@@ -308,6 +314,7 @@ describe("update barrier service", () => {
           gate,
           projections: fakeProjections(threads),
           outbox: fakeOutbox(),
+          events: noEvents,
         });
         let reached: (() => void) | undefined;
         yield* Layer.build(layerSafePoint).pipe(
@@ -355,6 +362,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(threads),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       yield* before.raise({ by: "golive", targetVersion: "2" });
       expect(yield* before.status).toMatchObject({ paused: true });
@@ -371,6 +379,7 @@ describe("update barrier service", () => {
         gate: restarted,
         projections: fakeProjections(threads),
         outbox: fakeOutbox({ "run-a": "pending", "run-d": "cancelled" }),
+        events: noEvents,
       });
       expect(yield* after.status).toMatchObject({ raised: true, paused: true });
       const lifted = yield* after.lift;
@@ -395,6 +404,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       const starting = yield* Effect.forkChild(gate.admit(Effect.never));
       for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
@@ -414,6 +424,7 @@ describe("update barrier service", () => {
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       expect(yield* barrier.raise({ by: "golive", targetVersion: "2" })).toEqual({
         state: "refused",
@@ -433,6 +444,7 @@ describe("update barrier route", () => {
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
         outbox: fakeOutbox(),
+        events: noEvents,
       });
       const services = yield* Layer.build(
         HttpRouter.serve(layerRoute, { disableListenLog: true, disableLogger: true }).pipe(
@@ -497,6 +509,18 @@ describe("update barrier route", () => {
       expect(JSON.parse(raised.text)).toMatchObject({ state: "raised", alreadyRaised: false });
       const status = yield* send(HttpClientRequest.get(UPDATE_BARRIER_PATH, { headers: token }));
       expect(JSON.parse(status.text)).toMatchObject({ raised: true, paused: true });
+      const ended = (body: unknown) =>
+        send(
+          HttpClientRequest.post(UPDATE_BARRIER_ENDED_PATH, { headers: token }).pipe(
+            HttpClientRequest.bodyJsonUnsafe(body),
+          ),
+        );
+      expect((yield* ended({ threadIds: "thread-a" })).status).toBe(400);
+      expect((yield* ended({ threadIds: ["thread-a"], before: "soon" })).status).toBe(400);
+      expect(yield* ended({ threadIds: [], before: "2026-12-27T22:41:05.123456+00:00" })).toEqual({
+        status: 200,
+        text: JSON.stringify({ ended: true }),
+      });
       const lifted = yield* send(
         HttpClientRequest.post(UPDATE_BARRIER_LIFT_PATH, { headers: token }),
       );

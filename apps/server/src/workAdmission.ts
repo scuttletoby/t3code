@@ -58,6 +58,10 @@ const UpdateHold = Schema.Struct({
 });
 export type UpdateHold = typeof UpdateHold.Type;
 
+/** T3's own automatic update raised the barrier: the start after it lifts it (`startHeldWork`), as no
+ * other program does. */
+export const AUTOMATIC_UPDATE_BY = "T3 automatic update";
+
 export const MACHINE_DRAIN_FILE = "machine-drain.json";
 
 const MachineDrain = Schema.Struct({
@@ -548,6 +552,22 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     if (lifted.startNow) yield* runHeldWorkStarter;
     return { lifted: true, barrier: lifted.barrier, heldRuns: lifted.heldRuns } as const;
   });
+  /** Startup's ask to start held work: now, or by whatever lifts the barrier or ends the drain. */
+  const startOrDefer = serially(
+    Effect.gen(function* () {
+      const current = yield* Ref.get(state);
+      const waits = current.barrier !== undefined || current.drain !== undefined;
+      yield* Ref.set(heldStart, waits ? "deferred" : "done");
+      if (waits) {
+        yield* Effect.logInfo(
+          current.barrier !== undefined
+            ? "Held work waits for the update barrier to lift."
+            : "Held work waits for the machine to be undrained.",
+        );
+      }
+      return !waits;
+    }),
+  ).pipe(Effect.flatMap((startNow) => (startNow ? runHeldWorkStarter : Effect.void)));
   const expireBarrier = Effect.fn("workAdmission.expireBarrier")(
     function* (barrier: UpdateBarrier) {
       const leftMs = barrierLeftMs(barrier, DateTime.toEpochMillis(yield* DateTime.now));
@@ -687,21 +707,15 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     // Behind the barrier the lift starts it; the marker keeps the runs until then.
     startHeldWork: heldFromBoot
       ? Effect.void
-      : serially(
-          Effect.gen(function* () {
-            const current = yield* Ref.get(state);
-            const waits = current.barrier !== undefined || current.drain !== undefined;
-            yield* Ref.set(heldStart, waits ? "deferred" : "done");
-            if (waits) {
-              yield* Effect.logInfo(
-                current.barrier !== undefined
-                  ? "Held work waits for the update barrier to lift."
-                  : "Held work waits for the machine to be undrained.",
-              );
-            }
-            return !waits;
+      : liftWhere((barrier) => barrier.by === AUTOMATIC_UPDATE_BY).pipe(
+          Effect.catchTags({
+            UpdateHoldMarkerError: (error) =>
+              Effect.logError("The automatic update's barrier could not be lifted after it.", {
+                reason: error.reason,
+              }),
           }),
-        ).pipe(Effect.flatMap((startNow) => (startNow ? runHeldWorkStarter : Effect.void))),
+          Effect.andThen(startOrDefer),
+        ),
     setPreparationResumer: (resume) => Ref.set(resumer, resume),
     resumePreparation: (preparation) =>
       Ref.get(resumer).pipe(

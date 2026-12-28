@@ -23,6 +23,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -39,6 +40,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
+import { makeUpdateBarrier } from "./updateBarrier.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
@@ -481,5 +483,52 @@ describe("a restart behind the update barrier", () => {
           assert.isUndefined(run?.queueHeld, id);
         }
       }).pipe(Effect.provide(layerServer)),
+  );
+
+  it.effect("the wait for a busy run ends with that run's own event in the real store", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const events = yield* EventSink.EventSinkV2;
+      yield* askingRun("command");
+      const { gate } = yield* raised;
+      const barrier = makeUpdateBarrier({
+        gate,
+        projections: yield* ProjectionStore.ProjectionStoreV2,
+        outbox: yield* EffectOutbox.EffectOutboxV2,
+        events,
+      });
+      // This provider has no safe point: the barrier waits for the turn's end.
+      const { notPaused } = yield* barrier.status;
+      assert.lengthOf(notPaused, 1);
+      const before = yield* DateTime.now;
+      const waiting = yield* Effect.forkChild(barrier.whenEnded({ threadIds: [threadId], before }));
+      const write = Effect.fn("test.write")(function* (
+        id: string,
+        status: "running" | "completed",
+      ) {
+        const now = yield* DateTime.now;
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* events.write({
+          commandId: CommandId.make(`command:${id}`),
+          events: [
+            {
+              id: EventId.make(`event:${id}`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...run, status },
+            },
+          ],
+        });
+      });
+      yield* write("still", "running");
+      assert.isUndefined(waiting.pollUnsafe());
+      yield* write("end", "completed");
+      yield* Fiber.join(waiting);
+      // Asked after it ended, as a kit that lost the answer does: at once.
+      yield* barrier.whenEnded({ threadIds: [threadId], before });
+    }).pipe(Effect.provide(layerServer)),
   );
 });

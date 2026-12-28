@@ -906,7 +906,7 @@ class UpdateRequest(Published, SwitchBase):
         self.assertEqual(self.request()[0], 0)
         self.assertEqual(self.request(origin='automatic')[0], 0)
         self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok'],
-                                           [coldcopy.KIT_BIN, 'switch', '--here']])
+                                           [coldcopy.KIT_BIN, 'switch', '--here', '--automatic']])
 
     def test_a_request_is_refused_with_why_on_its_first_line(self):
         self.rehearsed()
@@ -933,7 +933,7 @@ class UpdateRequest(Published, SwitchBase):
         code, out = self.request(target=newer, origin='manual')
         self.assertEqual(code, 0, out)
         self.assertEqual(self.detached(), [
-            [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer],
+            [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--automatic'],
             [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'],
         ])
         # Already live or downgrade or malformed: refused without launching anything.
@@ -960,7 +960,7 @@ class UpdateRequest(Published, SwitchBase):
         self.rehearsed(targetVersion=newer, targetSha256=sha_newer)
         code, out = self.request(target=newer, origin='automatic')
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.detached()[-1], [coldcopy.KIT_BIN, 'switch', '--here', '--target', newer])
+        self.assertEqual(self.detached()[-1], [coldcopy.KIT_BIN, 'switch', '--here', '--target', newer, '--automatic'])
 
     def test_with_release_base_url_a_version_it_does_not_publish_for_this_machine_is_refused_now(self):
         self.configure(releaseBaseUrl='https://releases.example.test/download')
@@ -1314,7 +1314,8 @@ class Follow(Published, SwitchBase):
         code, line = self.follow(f'v{self.newer}')
         self.assertEqual((code, line), (switch.FOLLOW_LATER, f'golive: started the move to t3 {self.newer}; ask again '
                                                              'later'))
-        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', self.newer]])
+        self.assertEqual(self.detached(),
+                         [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', self.newer, '--automatic']])
         with switch.rollout_lock(self.m.state, owner_label=f'rollout {self.newer}'):  # it runs: asked again later
             self.assertEqual(self.follow(f'v{self.newer}')[0], switch.FOLLOW_LATER)
         with journal.lock(self.m.state, 'switch', exclusive=True):
@@ -1343,7 +1344,8 @@ class Follow(Published, SwitchBase):
         self.assertIn(f'a switch to t3 {self.newer} went back here', line)
         newest = '0.2.0-nightly.20261222.10000.fork.1'
         self.assertEqual(self.follow(f'v{newest}')[0], switch.FOLLOW_LATER)  # the next release is followed
-        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', newest]])
+        self.assertEqual(self.detached(),
+                         [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', newest, '--automatic']])
 
     def test_a_release_that_runs_the_same_starts_no_switch_and_any_doubt_does(self):
         self.configure(releaseBaseUrl='https://releases.example.test/download')
@@ -1370,7 +1372,7 @@ class Follow(Published, SwitchBase):
                 self.assertIn(f't3 {version} runs the same code as t3 {fx.LIVE}', line)
             self.assertEqual(self.detached(), [])
             self.assertEqual(self.follow(f'v{real}')[0], switch.FOLLOW_LATER)  # against what runs, not the last skipped
-            moved = [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', real]]
+            moved = [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', real, '--automatic']]
             self.assertEqual(self.detached(), moved)
 
             none = 'none: no source map\n'
@@ -2436,6 +2438,73 @@ class Barrier(SwitchBase):
             self.assertEqual(switch.update_request(config.load(), self.adapter, env, out, out), 0, out.getvalue())
             argv = [c for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached'][-1][2]
             self.assertNotIn('--owner-says-go', argv)
+            self.assertEqual('--automatic' in argv, origin == 'automatic')
+
+    def automatic(self):
+        said, cfg = [], config.load()
+        with switch.rollout_lock(cfg.state_dir):
+            return switch._until_paused(cfg, self.adapter, True, lambda: switch.run_switch(
+                cfg, self.adapter, say=said.append), said.append), said
+
+    def test_an_automatic_update_tries_again_when_the_call_it_named_ends(self):
+        self.barrier.busy = lambda: self.BUSY
+        asked, answers = [], iter([False, False, True])
+
+        def ended(body):
+            asked.append(body)
+            self.assertIsNone(self.barrier.barrier)  # everyone works on while it waits
+            done = next(answers)
+            if done:
+                self.barrier.busy = lambda: []
+            return done
+        self.barrier.ended = ended
+        result, said = self.automatic()
+        self.assertEqual(result['verified'], fx.TARGET)
+        self.assertEqual(self.own_calls(),
+                         ['raise', 'lift', 'ended', 'ended', 'ended', 'raise', 'pre', 'stop', 'lift', 'post'])
+        self.assertEqual({tuple(a['threadIds']) for a in asked}, {('t1',)})
+        self.assertIn('Long build', next(line for line in said if 'Trying again' in line))
+
+    def test_without_the_question_the_automatic_update_refuses_as_before(self):
+        self.barrier.busy = lambda: self.BUSY  # a live build older than the question
+        with self.assertRaisesRegex(barrier.StillBusy, 'not every run paused within 1 s'):
+            self.automatic()
+        self.assertEqual(self.own_calls(), ['raise', 'lift'])
+
+    def test_a_press_takes_over_an_automatic_update_that_waits_for_a_call(self):
+        self.barrier.busy = lambda: self.BUSY
+        self.barrier.ended = lambda body: time.sleep(0.05) or False
+        box = []
+
+        def run():
+            try:
+                self.automatic()
+            except Exception as e:
+                box.append(e)
+        with mock.patch.object(switch, 'TAKEOVER_LOOK', 0.02):
+            waiting = threading.Thread(target=run)
+            waiting.start()
+            end = time.monotonic() + 20
+            while coldcopy.quiet_wait_holder(self.m.state) is None and time.monotonic() < end:
+                time.sleep(0.02)
+            out = io.StringIO()
+            env = {'T3CODE_UPDATE_TARGET_VERSION': fx.TARGET, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
+            self.assertEqual(switch.update_request(config.load(), self.adapter, env, out, out), 1)  # one at a time
+            env['T3CODE_UPDATE_ORIGIN'] = 'manual'
+            self.assertEqual(switch.update_request(config.load(), self.adapter, env, out, out), 0, out.getvalue())
+            waiting.join(20)
+        self.assertIsInstance(box[0], coldcopy.QuietSuperseded)
+
+    def test_a_build_that_went_back_is_not_asked_for_again_on_its_own(self):
+        run = {'id': 'r1', 'command': 'switch', 'began': 'x', 'pid': 1, 'end': {'result': 'failed'}, 'settled': None,
+               'steps': [{'step': 'update', 'phase': 'started', 'data': {'version': fx.TARGET}}]}
+        out = io.StringIO()
+        env = {'T3CODE_UPDATE_TARGET_VERSION': fx.TARGET, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
+        with mock.patch.object(journal, 'read', return_value=([run], None)), \
+                mock.patch.object(journal, 'describe', return_value='a switch'):
+            self.assertEqual(switch.update_request(config.load(), self.adapter, env, out, out), 1)
+        self.assertIn('went back here', out.getvalue())
+        self.assertEqual(self.own_calls(), [])
 
 
 class Interrupts(SwitchBase):

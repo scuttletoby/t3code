@@ -3,7 +3,11 @@
  * so a restart boots behind it. `status` records the live runs; `lift` reports what became of each.
  * Only local programs with the home's token reach it, as it changes state.
  */
-import { isOrchestrationV2WorkActive, ThreadId } from "@t3tools/contracts";
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2DomainEvent,
+  ThreadId,
+} from "@t3tools/contracts";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Context from "effect/Context";
@@ -13,11 +17,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { timingSafeEqualBase64Url } from "../auth/utils.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import {
   type BarrierRun,
@@ -32,6 +38,9 @@ import { codexHasSafePoint } from "./codexSafePoint.ts";
 export const UPDATE_BARRIER_PATH = "/api/fork/update-barrier";
 export const UPDATE_BARRIER_RAISE_PATH = `${UPDATE_BARRIER_PATH}/raise`;
 export const UPDATE_BARRIER_LIFT_PATH = `${UPDATE_BARRIER_PATH}/lift`;
+export const UPDATE_BARRIER_ENDED_PATH = `${UPDATE_BARRIER_PATH}/ended`;
+/** How long one `/ended` request waits for its answer; the caller asks again after a "not yet". */
+const ENDED_ANSWER_WITHIN = "20 seconds";
 /** `<stateDir>/secrets/update-barrier-token.bin`; the caller sends its bytes base64url-encoded. */
 export const UPDATE_BARRIER_TOKEN_SECRET = "update-barrier-token";
 
@@ -298,6 +307,22 @@ export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop
   );
 });
 
+/** What a barrier that ran out of time waited for: these threads' work from before `before`. With no
+ * thread it was only work still starting. */
+export interface BusyAtTimeout {
+  readonly threadIds: ReadonlyArray<string>;
+  readonly before: DateTime.Utc;
+}
+
+/** Whether `event` can end work a stop waits for; a running call's output, and text, cannot. */
+const mayEndWork = (event: OrchestrationV2DomainEvent) =>
+  event.type !== "turn-item.updated" || !isOrchestrationV2WorkActive(event.payload.status);
+
+const eventThreads = (event: OrchestrationV2DomainEvent) =>
+  event.type === "provider-thread.updated" && event.payload.appThreadId !== null
+    ? [String(event.threadId), String(event.payload.appThreadId)]
+    : [String(event.threadId)];
+
 export class UpdateBarrierService extends Context.Service<
   UpdateBarrierService,
   {
@@ -308,6 +333,11 @@ export class UpdateBarrierService extends Context.Service<
     /** Fails when thread state cannot be read: a reader must never take that for paused. */
     readonly status: Effect.Effect<UpdateBarrierStatus, ProjectionStore.ProjectionStoreV2Error>;
     readonly lift: Effect.Effect<LiftAnswer>;
+    /** Returns once none of that work runs any more, woken by its own events: when an update that ran
+     * out of time tries again. Work the threads start later does not count. */
+    readonly whenEnded: (
+      busy: BusyAtTimeout,
+    ) => Effect.Effect<void, ProjectionStore.ProjectionStoreV2Error | EventSink.EventSinkV2Error>;
   }
 >()("t3/fork/updateBarrier/UpdateBarrierService") {}
 
@@ -318,8 +348,9 @@ export const makeUpdateBarrier = (deps: {
     "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
   >;
   readonly outbox: Pick<EffectOutbox.EffectOutboxV2["Service"], "get">;
+  readonly events: Pick<EventSink.EventSinkV2["Service"], "latestSequence" | "stream">;
 }) => {
-  const { gate, projections, outbox } = deps;
+  const { gate, projections, outbox, events } = deps;
   const raise = Effect.fn("fork.updateBarrier.raise")(function* (input: {
     readonly by: string;
     readonly targetVersion: string;
@@ -417,7 +448,42 @@ export const makeUpdateBarrier = (deps: {
     }),
     Effect.withSpan("fork.updateBarrier.lift"),
   );
-  return UpdateBarrierService.of({ raise, status, lift });
+  const stillRuns = (threadId: string, before: DateTime.Utc) =>
+    projections.getRuntimeRecoveryProjection(ThreadId.make(threadId)).pipe(
+      Effect.map((projection) => {
+        const busy = whyNotPaused(projection);
+        // `since` is its oldest work's start; background work a provider only lists has none.
+        return (
+          busy !== null &&
+          (busy.since === null ||
+            DateTime.isLessThanOrEqualTo(DateTime.makeUnsafe(busy.since), before))
+        );
+      }),
+      Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(false) }),
+    );
+  const whenEnded = Effect.fn("fork.updateBarrier.whenEnded")(function* (busy: BusyAtTimeout) {
+    const ended =
+      busy.threadIds.length === 0
+        ? gate.inFlight.pipe(Effect.map((starting) => starting === 0))
+        : Effect.forEach(busy.threadIds, (threadId) => stillRuns(threadId, busy.before)).pipe(
+            Effect.map((running) => !running.includes(true)),
+          );
+    const named = new Set(busy.threadIds);
+    // The event number first: an end between the look and the stream is replayed, never missed.
+    const afterSequence = yield* events.latestSequence();
+    if (yield* ended) return;
+    yield* events.stream({ afterSequence, reactor: "withTurnItems" }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          mayEndWork(event) &&
+          (named.size === 0 || eventThreads(event).some((threadId) => named.has(threadId))),
+      ),
+      Stream.mapEffect(() => ended),
+      Stream.takeUntil((done) => done),
+      Stream.runDrain,
+    );
+  });
+  return UpdateBarrierService.of({ raise, status, lift, whenEnded });
 };
 
 export const layer = Layer.effect(
@@ -427,9 +493,66 @@ export const layer = Layer.effect(
       gate: yield* WorkAdmission,
       projections: yield* ProjectionStore.ProjectionStoreV2,
       outbox: yield* EffectOutbox.EffectOutboxV2,
+      events: yield* EventSink.EventSinkV2,
     });
   }),
 );
+
+/** Lifted again: nothing was cut. `busy`: it ran out of time waiting for this. */
+export interface NotPaused {
+  readonly paused: false;
+  readonly reason: string;
+  readonly busy?: BusyAtTimeout;
+}
+export type PauseAnswer = { readonly paused: true } | NotPaused;
+const notPaused = (reason: string, busy?: BusyAtTimeout): PauseAnswer => ({
+  paused: false,
+  reason,
+  ...(busy === undefined ? {} : { busy }),
+});
+
+/** How often a raised barrier is asked whether every run is paused. */
+const PAUSE_LOOK = "1 second";
+
+/**
+ * Raises the barrier for an update T3 installs itself and waits until every run is paused, at most
+ * `waitMs`. Up when it answers paused; down again on every other end, an interruption included.
+ */
+export const pauseRuns = Effect.fn("fork.updateBarrier.pauseRuns")(function* (
+  barrier: Pick<UpdateBarrierService["Service"], "raise" | "status" | "lift">,
+  input: { readonly by: string; readonly targetVersion: string; readonly waitMs: number },
+) {
+  const raised = yield* barrier.raise({ by: input.by, targetVersion: input.targetVersion });
+  if (raised.state === "refused") return notPaused(raised.reason);
+  const { raisedAt, by } = raised.barrier;
+  if (raised.alreadyRaised) {
+    return notPaused(`the update barrier is already up, raised by ${by}`);
+  }
+  return yield* Effect.gen(function* () {
+    const until = DateTime.addDuration(DateTime.makeUnsafe(raisedAt), input.waitMs);
+    while (true) {
+      const status = Option.getOrUndefined(yield* barrier.status.pipe(Effect.option));
+      if (status !== undefined && status.barrier?.raisedAt !== raisedAt) {
+        return notPaused("the update barrier was lifted by something else");
+      }
+      if (status?.paused === true) return { paused: true } satisfies PauseAnswer;
+      const now = yield* DateTime.now;
+      if (DateTime.isGreaterThanOrEqualTo(now, until)) {
+        yield* barrier.lift;
+        if (status === undefined) return notPaused("thread state could not be read");
+        const named = status.notPaused.map((thread) => `"${thread.title}" (${thread.why})`);
+        return notPaused(
+          `not every run paused in time: ${named.join("; ") || "work is still starting"}`,
+          {
+            threadIds: status.notPaused.map((thread) => thread.threadId),
+            before: now,
+          },
+        );
+      }
+      yield* Effect.sleep(PAUSE_LOOK);
+    }
+  }).pipe(Effect.onError(() => barrier.lift));
+});
 
 /** Claude and Codex tool calls wait at their safe point while the barrier is up (cleanPauseGate.ts). */
 export const layerSafePoint = Layer.effectDiscard(
@@ -447,6 +570,11 @@ const RaiseBody = Schema.Struct({
   targetVersion: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(100)),
 });
 const decodeRaiseBody = Schema.decodeUnknownOption(RaiseBody);
+const EndedBody = Schema.Struct({
+  threadIds: Schema.Array(Schema.String).check(Schema.isMaxLength(1000)),
+  before: Schema.String,
+});
+const decodeEndedBody = Schema.decodeUnknownOption(EndedBody);
 
 /**
  * Only a local program holding the token: anyone else on or off this machine gets the plain 404
@@ -472,7 +600,7 @@ export const handleLocalWithToken = Effect.fn("fork.updateBarrier.handle")(funct
   return yield* answer;
 });
 
-/** GET status, POST raise `{by, targetVersion}`, POST lift. */
+/** GET status, POST raise `{by, targetVersion}`, POST lift, POST ended `{threadIds, before}`. */
 export const layerRoute = Layer.unwrap(
   Effect.gen(function* () {
     const barrier = yield* UpdateBarrierService;
@@ -506,6 +634,24 @@ export const layerRoute = Layer.unwrap(
     const lift = barrier.lift.pipe(
       Effect.map((answer) => json(answer, answer.state === "refused" ? 409 : 200)),
     );
+    const ended = Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const body = decodeEndedBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
+      const before = body.pipe(Option.flatMap(({ before }) => DateTime.make(before)));
+      if (body._tag === "None" || before._tag === "None") {
+        return json({ error: "body must be {threadIds, before}, before a time" }, 400);
+      }
+      const done = yield* barrier
+        .whenEnded({ threadIds: body.value.threadIds, before: before.value })
+        .pipe(Effect.timeoutOption(ENDED_ANSWER_WITHIN));
+      return json({ ended: Option.isSome(done) }, 200);
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("update barrier could not follow the busy runs", { cause }).pipe(
+          Effect.as(json({ error: "thread state could not be read" }, 503)),
+        ),
+      ),
+    );
     const handleBarrier = <R>(
       answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>,
     ) => handleLocalWithToken("update barrier", readToken, answer);
@@ -513,6 +659,7 @@ export const layerRoute = Layer.unwrap(
       HttpRouter.add("GET", UPDATE_BARRIER_PATH, handleBarrier(status)),
       HttpRouter.add("POST", UPDATE_BARRIER_RAISE_PATH, handleBarrier(raise)),
       HttpRouter.add("POST", UPDATE_BARRIER_LIFT_PATH, handleBarrier(lift)),
+      HttpRouter.add("POST", UPDATE_BARRIER_ENDED_PATH, handleBarrier(ended)),
     );
   }),
 );
