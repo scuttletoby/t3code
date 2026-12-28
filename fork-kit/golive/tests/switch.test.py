@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
 from golive import back, barrier, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, pause, rehearse, \
-    stage, strays, switch  # noqa: E402
+    stage, strays, switch, webfiles  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -194,7 +194,7 @@ class SwitchBase(unittest.TestCase):
     def server(self):
         return live.live_server(self.m.home, self.adapter.service()['mainPid'])
 
-    def kill_after(self, step, phase, nth=1):
+    def kill_after(self, step, phase, nth=1, run=None):
         """The run is killed right after it journals `step phase` the nth time; its end line is cut off afterwards."""
         real, seen = journal.Run._append, []
 
@@ -206,7 +206,7 @@ class SwitchBase(unittest.TestCase):
                     raise Killed(step)
         with mock.patch.object(journal.Run, '_append', append):
             with self.assertRaises(Killed):
-                self.switch()
+                (run or self.switch)()
         path = os.path.join(self.m.state, 'journal.jsonl')
         with open(path, 'rb') as f:
             lines = f.read().splitlines(keepends=True)
@@ -1419,6 +1419,189 @@ class Follow(Published, SwitchBase):
                     with mock.patch.object(switch, 'update_request', return_value=0) as asked:
                         self.assertEqual(self.follow(f'v{kits[0]}')[0], switch.FOLLOW_LATER)
                     asked.assert_called_once()
+
+
+class WebOnly(Published, SwitchBase):
+    """#3042: a release in which only the web app changed goes live through the link runtime/web-live, beside the
+    running server. The fake server follows the link as apps/server/src/fork/liveWeb.ts does (Machine.web_file)."""
+    first, second, third = [f'0.1.10-nightly.20261113.4600.fork.{n}' for n in (1, 2, 3)]
+
+    def setUp(self):
+        super().setUp()
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        for name, text in self.web(fx.LIVE).items():
+            self.m.write(f'home/runtime/versions/{fx.LIVE}/{name}', text)
+        patcher = mock.patch.object(webfiles, 'TRY_AGAIN', 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def web(self, version, **stamps):
+        """client/ of a build; stamps: server, contracts (None: a release without it)."""
+        of = {'server': 'a' * 64, 'contracts': 'c' * 64, 'runtime': hashlib.sha256(version.encode()).hexdigest(),
+              **stamps}
+        return {'client/index.html': f'<p>{version}</p>', 'client/assets/main.js': version,
+                **{f'client/{k}.sha256': f'{v}\n' for k, v in of.items() if v is not None}}
+
+    def release(self, version, **stamps):
+        sums = self.m.path('stage/SHA256SUMS')
+        with open(sums, encoding='utf-8') as f:
+            earlier = f.read()
+        with open(SLEEP, 'rb') as f:
+            self.m.stage_release(version, files={'t3': f.read(), 'lib/runtime.txt': 'x', **self.web(version, **stamps)})
+        with open(sums, 'a', encoding='utf-8') as f:
+            f.write(''.join(line for line in earlier.splitlines(True) if f't3-{version}-' not in line))
+
+    def rollout(self, version):
+        return switch.run_rollout(config.load().with_target(version), self.adapter, owner_says_go=True,
+                                  say=self.said.append)
+
+    def follow(self, version):
+        out = io.StringIO()
+        return switch.follow(config.load(), self.adapter, f'v{version}', out, out), out.getvalue()
+
+    def page(self):
+        return live.page(self.server(), '/', 1000)[0].decode()
+
+    def linked(self):
+        return webfiles.linked(self.m.home)
+
+    def web_folders(self):
+        versions = self.m.path('home/runtime/versions')
+        return sorted(n for n in os.listdir(versions) if n.startswith('.golive') or webfiles.ours(f'{versions}/{n}'))
+
+    def test_a_web_only_release_sets_the_link_and_stops_nothing(self):
+        self.release(self.first)
+        server = self.server()
+        self.assertEqual(self.rollout(self.first), {'webFiles': self.first})
+        self.assertIn('web files only, no restart', self.said[-1])
+        self.assertEqual(os.readlink(self.m.path('home/runtime/web-live')), f'versions/{self.first}/client')
+        self.assertEqual((self.page(), self.server()), (f'<p>{self.first}</p>', server))
+        self.assertEqual((self.calls(), os.listdir(self.m.backups)), ([], []))  # no hook, stop, guard or copy
+        code, said = self.follow(self.first)
+        self.assertEqual(code, 0)
+        self.assertIn(f'the web files of t3 {self.first} are live beside the server t3 {fx.LIVE}', said)
+        out = io.StringIO()
+        check.main(['check', '--target', self.first], out=out)
+        beside = f'web files of t3 {self.first} are live beside the server t3 {fx.LIVE}'
+        self.assertIn(beside, out.getvalue())
+        self.assertIn(beside, '\n'.join(back.status(config.load(), self.adapter)[1]))
+
+    def test_the_next_web_only_release_moves_the_link_on_and_is_compared_with_the_running_server(self):
+        for version in (self.first, self.second, self.third):
+            self.release(version)
+            self.assertEqual(self.rollout(version), {'webFiles': version})
+            self.assertEqual(self.page(), f'<p>{version}</p>')
+        self.assertEqual(self.web_folders(), [self.second, self.third])  # the one before serves the pages still open
+        self.release(fx.TARGET)
+        with mock.patch.object(coldcopy, '_free_bytes', return_value=0):  # never linked: the older one stays live
+            self.assertIsNone(webfiles.go_live(config.load(), self.adapter, self.said.append))
+        self.assertEqual(self.page(), f'<p>{self.third}</p>')
+        # The linked version's own stamps say nothing about the server that runs.
+        self.m.write(f'home/runtime/versions/{self.third}/client/server.sha256', f'{"b" * 64}\n')
+        self.release(fx.TARGET, server='b' * 64)
+        self.assertIsNone(webfiles.fits(config.load(), self.adapter, fx.TARGET))
+
+    def test_a_release_with_a_server_change_or_without_a_stamp_takes_the_normal_switch(self):
+        self.release(self.first)
+        self.rollout(self.first)
+        for stamps in ({'server': 'b' * 64}, {'server': None}, {'server': 'none: no source map'},
+                       {'contracts': 'd' * 64}, {'contracts': None}):
+            with self.subTest(stamps):
+                self.release(self.second, **stamps)
+                cfg = config.load().with_target(self.second)
+                self.assertIsNone(webfiles.go_live(cfg, self.adapter, self.said.append))
+                self.assertEqual(self.linked(), self.first)
+        self.release(fx.TARGET, server='b' * 64)
+        self.rehearsed()
+        self.assertEqual(self.rollout(fx.TARGET)['verified'], fx.TARGET)
+        self.assertIn('stop', self.calls())
+        self.assertFalse(os.path.lexists(self.m.path('home/runtime/web-live')))  # it does not fit the new server
+        self.assertEqual(back._verified(self.last_run()), fx.TARGET)  # not the version of the link it removed
+        self.assertEqual(self.web_folders(), [])
+
+    def test_a_page_that_is_not_served_removes_the_link_and_takes_the_normal_switch(self):
+        self.m.serves_link = False
+        self.release(fx.TARGET)
+        self.rehearsed()
+        self.assertEqual(self.rollout(fx.TARGET)['verified'], fx.TARGET)
+        self.assertTrue(any('they are not live: the server serves another index.html' in line for line in self.said),
+                        self.said)
+        web = [run for run in journal.read(self.m.state)[0] if run['command'] == 'web-live'][-1]
+        self.assertIn('web-unlink', self.names(run=web))  # at once: the switch that follows can still be refused
+        self.assertIn('stop', self.calls())
+        self.assertFalse(os.path.lexists(self.m.path('home/runtime/web-live')))
+        self.assertEqual(self.web_folders(), [])  # the whole build took the place of its web files
+
+    def test_killed_at_any_step_it_needs_no_settling_and_runs_again(self):
+        for step in ('web-install', 'web-link', 'web-read-back'):
+            for phase in ('started', 'done'):
+                with self.subTest(step=step, phase=phase):
+                    self.release(self.first)
+                    self.kill_after(step, phase, run=lambda: self.rollout(self.first))
+                    self.assertIsNone(journal.unfinished(self.m.state))
+                    self.assertIn(self.page(), (f'<p>{fx.LIVE}</p>', f'<p>{self.first}</p>'))
+                    self.assertEqual(self.rollout(self.first), {'webFiles': self.first})
+                    self.assertEqual(self.page(), f'<p>{self.first}</p>')
+                    os.unlink(self.m.path('home/runtime/web-live'))
+        self.release(self.second)
+        self.rollout(self.second)
+        self.assertEqual(self.web_folders(), [self.second])  # what the killed runs left is gone
+
+    def test_a_link_left_by_hand_or_to_a_pruned_version_is_told_and_replaced(self):
+        link = self.m.path('home/runtime/web-live')
+        self.release(self.first)
+        for to in (self.m.path('stage'), self.m.path(f'home/runtime/versions/{fx.LIVE}/client'),
+                   'versions/0.1.10-nightly.1.fork.1/client'):
+            with self.subTest(to):
+                os.symlink(to, link)
+                self.assertIn('is not in use', '\n'.join(back.status(config.load(), self.adapter)[1]))
+                self.assertEqual(self.rollout(self.first), {'webFiles': self.first})
+                self.assertEqual(self.page(), f'<p>{self.first}</p>')
+                os.unlink(link)
+
+    def test_a_press_of_update_says_so_and_a_second_one_is_told_it_is_live(self):
+        self.release(self.first)
+
+        def press():
+            out = io.StringIO()
+            env = {'T3CODE_UPDATE_TARGET_VERSION': self.first, 'T3CODE_UPDATE_ORIGIN': 'manual'}
+            return switch.update_request(config.load(), self.adapter, env, out, out), out.getvalue()
+        code, said = press()
+        self.assertEqual(code, 0, said)
+        self.assertIn(f'golive: t3 {self.first}: web files only, no restart', said)
+        started = [c[2][1] for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached']
+        self.assertEqual(started, ['rollout'])  # never the switch, although its build is staged
+        self.rollout(self.first)
+        code, said = press()
+        self.assertEqual(code, 1)
+        self.assertIn(f'the web files of t3 {self.first} are live here already', said)
+
+    def test_follow_compares_a_release_with_the_web_files_that_are_live(self):
+        self.release(self.first)
+        self.rollout(self.first)
+        stamps = {n: hashlib.sha256(v.encode()).hexdigest() for n, v in ((2, self.first), (3, fx.LIVE))}
+
+        def sums(url, max_bytes):  # .2 changes nothing against .1; .3 takes the web change back
+            version = url.rsplit('/', 2)[-2][1:]
+            stamp = hashlib.sha256(f'{stamps[int(version[-1])]}\n'.encode()).hexdigest()
+            return f'{"0" * 64}  t3-{version}-{live.platform_key()}.tar.gz\n{stamp}  runtime.sha256\n'.encode()
+        with mock.patch.object(stage, '_download_bytes', side_effect=sums):
+            code, said = self.follow(self.second)
+            self.assertEqual(code, 0)
+            self.assertIn('runs the same code', said)
+            self.assertEqual(self.follow(self.third)[0], switch.FOLLOW_LATER)
+
+    def test_prune_keeps_the_staged_release_the_link_names(self):
+        self.configure(keepStaged=0)
+        for version in (self.first, self.second):
+            self.release(version)
+        self.rollout(self.first)
+        with journal.run(self.m.state, 'prune', scratch=True) as run:
+            switch.prune.staged_releases(run, config.load(), self.said.append)
+        staged = os.listdir(self.m.stage)
+        self.assertIn(self.first, staged)
+        self.assertNotIn(self.second, staged)
+        self.assertEqual(self.page(), f'<p>{self.first}</p>')
 
 
 class StageAndRollout(SwitchBase):

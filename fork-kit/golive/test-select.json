@@ -14,6 +14,7 @@
     {
       "test": "fork-kit/golive/**",
       "reads": [
+        ".github/scripts/fork-contracts-stamp.cjs",
         "apps/server/src/auth/EnvironmentAuth.ts",
         "apps/server/src/claudeModelOptions.ts",
         "apps/server/src/cli/auth.ts",
@@ -30,6 +31,7 @@
         "apps/server/src/cloud/serviceProtocol.ts",
         "apps/server/src/config.ts",
         "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/liveWeb.ts",
         "apps/server/src/fork/modelPolicyRoutesMarker.ts",
         "apps/server/src/golive/forkReport.ts",
         "apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts",

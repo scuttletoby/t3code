@@ -77,8 +77,9 @@ def _journal(cfg, add, info, own_id):
         info.append(f'last run: {journal.describe(last)}; it changed only its own clone: nothing to settle')
     elif (last is not None and journal.only_throwaway(last) and (last['end'] or {}).get('result') != 'ok'
           and not last['settled']):
-        info.append(f'last run: {journal.describe(last)}; it changed only its own pre-copy folder (no manifest, never '
-                    'used; status names it if it is still there): nothing to settle')
+        info.append(f'last run: {journal.describe(last)}; ' + (
+            'the next update does it again' if last['command'] == 'web-live' else 'it changed only its own pre-copy '
+            'folder (no manifest, never used; status names it if it is still there)') + ': nothing to settle')
     elif last is not None and last['end'] is not None and last['end']['result'] != 'ok' and not last['settled']:
         info.append(f'last run: {last["command"]} ended {last["end"]["result"]} before its first step: '
                     f'{last["end"]["detail"]}')
@@ -91,6 +92,7 @@ def _journal(cfg, add, info, own_id):
 def _checks(cfg, adapter, result, add, info, own_id, ssh_clients_ok=False):
     """Every check, in an order where a refusal always wins: "nothing to do" (exit 0) is answered only when no
     check has failed, and "already on the target" only from a live server started by the boot service."""
+    from golive import webfiles  # it uses this module
     _journal(cfg, add, info, own_id)
 
     def all_ok():
@@ -141,6 +143,8 @@ def _checks(cfg, adapter, result, add, info, own_id, ssh_clients_ok=False):
         add('live server', True, f't3 {server["version"]}, pid {server["pid"]}, port {server["port"]}')
         ok, said = live.http_answers(server)  # as the switch's verify asks: it could never pass where this fails
         add('http', ok, said if ok else f'{said}; a switch could not verify T3 here and would go back')
+        if web := webfiles.told(cfg.home, server):
+            info.append(web)
     except live.NotLive as e:
         add('live server', False, str(e))
     clients_problem(cfg, server, ssh_clients_ok, add, info)

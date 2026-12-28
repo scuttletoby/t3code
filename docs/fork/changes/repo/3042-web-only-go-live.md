@@ -1,0 +1,5 @@
+- Change: `t3-golive` puts a release in which only the web app changed live beside the running server: each release carries `client/server.sha256`, one hash of what the server is built from, and when the running build has the same one the kit sets the link `runtime/web-live` and checks the page, with no pause, restart or data copy.
+- Why: a change to the web app alone still stopped every running agent for a server restart.
+- Setting: none; a release or a running build without a readable hash, or a page that is not served, takes the normal switch
+- Default: on
+- PR: [#3042](https://github.com/scuttletoby/t3code/issues/3042)

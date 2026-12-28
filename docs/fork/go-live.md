@@ -145,7 +145,8 @@ Main publishes a release on every push. Once the switch above has verified, a ma
 `golive.releaseBaseUrl` (and, for a T3 without the update barrier, `quietCommand`) in the machine file, and give the caretaker of the user T3 runs as an
 `onRelease` entry for the fork with the command `t3-golive follow --target`. Each new release then goes through the
 same stage, copy, rehearse and switch once every run is paused, with the way back; a build that went back is not tried
-again on its own. A release that changes nothing T3 runs is skipped, without a restart. The kit's page, section "Following releases as they land", says what happens when releases
+again on its own. A release that changes nothing T3 runs is skipped, without a restart, and one that changes only the web app goes live
+beside the running server, also without a restart. The kit's page, section "Following releases as they land", says what happens when releases
 overlap a run, a run stops half-way, or the machine was offline.
 
 ## Then: one feature at a time

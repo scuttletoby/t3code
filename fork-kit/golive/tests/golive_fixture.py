@@ -108,6 +108,7 @@ class Machine:
         self.backups = self.path('backups')
         self.bin = self.path('bin')
         self.server, self.http, self.loopback_hold = None, None, None
+        self.serves_link = True  # False: a server that does not serve runtime/web-live
         self.barrier = None  # FakeBarrier: a live build that has one (None: an older build, 404)
         self.listen()
         self.strays = []  # stray servers a test started (spawn_stray)
@@ -197,6 +198,7 @@ class Machine:
         self.host = host
         for _ in range(100):
             self.http = listener(host or '127.0.0.1', says, barrier=self.barrier)
+            self.http.web = self.web_file
             self.port = self.http.server_address[1]
             if not host or ':' in host or host in ('127.0.0.1', '0.0.0.0'):
                 return
@@ -206,6 +208,25 @@ class Machine:
             except OSError:  # taken on 127.0.0.1: pick another port
                 self._stop_listening()
         raise RuntimeError(f'no port free on both {host} and 127.0.0.1 in 100 picks')
+
+    def web_file(self, path):
+        """What the running server's web folder holds at `path`, as apps/server/src/fork/liveWeb.ts picks the folder:
+        the linked one while it is newer than the server and has the same contracts. None: no such file."""
+        with open(self.path('home/runtime/service-state.json')) as f:
+            version = json.load(f)['activeVersion']
+        own, link = self.path(f'home/runtime/versions/{version}/client'), self.path('home/runtime/web-live')
+
+        def read(folder, name):
+            try:
+                with open(os.path.join(folder, name), 'rb') as f:
+                    return f.read()
+            except OSError:
+                return None
+        at = os.path.realpath(link)
+        fits = (self.serves_link and os.path.isdir(at)
+                and live.compare_versions(os.path.basename(os.path.dirname(at)), version) > 0
+                and read(at, 'contracts.sha256') == read(own, 'contracts.sha256') is not None)
+        return read(at if fits else own, 'index.html' if path == '/' else path[1:])
 
     def _stop_listening(self):
         if self.http is not None:
@@ -477,6 +498,11 @@ class Answers(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self._barrier('GET'):
             return
+        if (page := self.server.web and self.server.web(self.path)) is not None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(page)
+            return
         said = self.server.says  # None: any HTTP answer counts (T3 asks for a login first)
         self.send_response(401 if said is None else 200)
         self.end_headers()
@@ -494,7 +520,7 @@ def listener(host, says=None, port=0, barrier=None):
     """An HTTP listener of this test process; says: the JSON it answers with."""
     cls = type('Listener6', (Listener,), {'address_family': socket.AF_INET6}) if ':' in host else Listener
     found = cls((host, port), Answers)
-    found.says, found.barrier = says, barrier
+    found.says, found.barrier, found.web = says, barrier, None
     threading.Thread(target=found.serve_forever, args=(0.02,), daemon=True).start()
     return found
 

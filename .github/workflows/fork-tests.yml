@@ -832,6 +832,7 @@ jobs:
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
             /apps/server/src/fork/agentSlotsCountFile.ts
+            /apps/server/src/fork/liveWeb.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
@@ -1052,6 +1053,7 @@ jobs:
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
             /apps/server/src/fork/agentSlotsCountFile.ts
+            /apps/server/src/fork/liveWeb.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts

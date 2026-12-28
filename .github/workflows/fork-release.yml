@@ -662,7 +662,7 @@ jobs:
           fi
 
       # Lets a running server tell whether this build's web files fit it (apps/server/src/fork/liveWeb.ts), and
-      # `t3-golive follow` whether this release runs anything new (runtime.sha256).
+      # `t3-golive follow` whether this release runs anything new (runtime.sha256), and on the server (server.sha256).
       - name: Stamp the web build with its contracts and what runs
         shell: bash
         run: node .github/scripts/fork-contracts-stamp.cjs apps/server/dist/client
