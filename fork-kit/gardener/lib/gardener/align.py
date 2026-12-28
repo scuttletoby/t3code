@@ -27,7 +27,7 @@ State: every file is written whole (temporary file, then rename), so a stop half
 version; a missing or unreadable state file is an empty one (everything is read again); one run at a time (a
 lock), and a run again with nothing changed reads only the heads.
 """
-import base64, contextlib, datetime, fcntl, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
+import base64, contextlib, datetime, fcntl, glob, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
 import urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -40,6 +40,10 @@ SECTION = 'fork-align'
 MACHINE_PATH = None   # tests only
 GITHUB = 'https://github.com/'   # tests only
 OWNER_UID = 0         # tests only
+GH_APPS = '/etc/gh-apps/apps'     # the gh-apps kit's Apps, one NAME.json each with its "repo"
+GH_MINT = '/usr/local/libexec/gh-apps/gh-mint'
+TOKEN_RE = re.compile(r'[A-Za-z0-9_.-]{20,4096}')
+RESET_MAX = 3700      # GitHub's limits reset within the hour: a later time in an answer is not believed
 REQ = machine_file.REQUIRED
 MachineFileError = machine_file.MachineFileError
 STATE_VERSION = 1
@@ -55,6 +59,15 @@ SKILL_DIRS = ('.claude/skills', '.agents/skills', 'Skills', 'skills')
 
 class Unreadable(Exception):
     pass
+
+
+class Limited(Unreadable):
+    """GitHub's limit for calls without a login (60 an hour, shared by every program behind this address) is used up:
+    not a refusal, a wait until `reset`."""
+
+    def __init__(self, reset):
+        super().__init__(f"GitHub's anonymous API limit (60 an hour for this address) is used up until {_iso(reset)}")
+        self.reset = reset
 
 
 class Busy(Exception):
@@ -291,12 +304,12 @@ class Env:
         self.gh, self.git = cfg['gh'], cfg['git']
         self.step = lambda name, seconds: None   # a Lock's step while one is held
 
-    def run(self, args, cwd=None, timeout=600, env=None):
+    def run(self, args, cwd=None, timeout=600, env=None, text=''):
+        """text: the program's stdin (what may not stand on a command line)."""
         self.step(' '.join(os.path.basename(a) for a in args[:2]), timeout)
         e = dict(os.environ, GIT_TERMINAL_PROMPT='0', GH_PROMPT_DISABLED='1', **(env or {}))
         try:
-            return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
-                                  stdin=subprocess.DEVNULL, env=e)
+            return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=text, env=e)
         except (OSError, subprocess.TimeoutExpired) as ex:
             return subprocess.CompletedProcess(args, 127, '', str(ex))
 
@@ -321,6 +334,25 @@ class Env:
             return json.loads(r.stdout)
         except ValueError:
             raise Unreadable(f'gh api {path}: not JSON') from None
+
+    def app_token(self, repo):
+        """(root) A token of the gh-apps kit's App for `repo`, or '' on a machine without one."""
+        for path in sorted(glob.glob(os.path.join(GH_APPS, '*.json'))):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    mine = json.load(f)['repo'].lower() == repo.lower()
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if not mine:
+                continue
+            r = self.run(['/usr/sbin/runuser', '-u', 'ghkeys', '--', GH_MINT, '--app', os.path.basename(path)[:-5]],
+                         cwd='/', timeout=180, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+            token = r.stdout.strip()
+            if not r.returncode and TOKEN_RE.fullmatch(token):
+                return token
+            print(f'fork-align: gh-mint gave no App token ({r.stderr.strip()[-200:]}): asking GitHub without a login',
+                  file=sys.stderr, flush=True)
+        return ''
 
     def raw(self, repo, sha, rel):
         url = f'https://raw.githubusercontent.com/{repo}/{sha}/{rel}'
@@ -375,6 +407,44 @@ class Env:
                 self.run([self.git, '--git-dir', mirror, 'update-ref', '-d', ref], timeout=60)
 
 
+def _used_up(headers):
+    """The time a used-up limit ends, from the answer's X-RateLimit-* headers; None when it was not that."""
+    found = {}
+    try:
+        with open(headers, encoding='latin-1') as f:
+            for line in f:
+                name, _, value = line.partition(':')
+                found[name.strip().lower()] = value.strip()
+    except OSError:
+        return None
+    reset = found.get('x-ratelimit-reset', '')
+    return int(reset) if found.get('x-ratelimit-remaining') == '0' and re.fullmatch('[0-9]{1,11}', reset) else None
+
+
+def protected_branch(env, repo, folder):
+    """GitHub's own answer about ci-release, read by root itself over TLS. A login changes only whose limit pays for
+    the call, never the answer: the App token where this machine has one, else (or when GitHub refuses it) none."""
+    headers = os.path.join(folder, 'headers')
+    curl = ['/usr/bin/curl', '-q', '-fsSL', '--proto', '=https', '--tlsv1.2', '--max-redirs', '0', '-D', headers]
+    url = f'https://api.github.com/repos/{repo}/branches/ci-release'
+    token = env.app_token(repo)
+    if token:                                     # on stdin, never on a command line or disk
+        r = env.run([*curl, '-K', '-', url], timeout=120, text=f'header = "Authorization: Bearer {token}"\n')
+        if not r.returncode:
+            return r.stdout
+        print(f'fork-align: GitHub did not answer the App token ({r.stderr.strip()[-200:]}): asking without a login',
+              file=sys.stderr, flush=True)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(headers)                        # only this call's own headers tell a used-up limit
+    r = env.run([*curl, url], timeout=120)
+    if r.returncode:
+        reset = _used_up(headers)
+        if reset is not None:
+            raise Limited(reset)
+        raise Unreadable(f'cannot read ci-release: {r.stderr.strip()[-200:]}')
+    return r.stdout
+
+
 @contextlib.contextmanager
 def release_tree(env, repo, parent, latest, tags):
     """Check the exact protected tip before running any release code. Extract the mirror's archive only once."""
@@ -389,12 +459,9 @@ def release_tree(env, repo, parent, latest, tags):
         raise Unreadable(str(e)) from None
     try:
         # Unlike a standalone bootstrap, align only accepts the tip. Equality proves ancestry without /compare.
-        r = env.run(['/usr/bin/curl', '-q', '-fsSL', '--proto', '=https', '--tlsv1.2', '--max-redirs', '0',
-                     f'https://api.github.com/repos/{repo}/branches/ci-release'], timeout=120)
-        if r.returncode:
-            raise Unreadable(f'cannot read ci-release: {r.stderr.strip()[-200:]}')
+        answer = protected_branch(env, repo, folder)
         try:
-            branch = json.loads(r.stdout)
+            branch = json.loads(answer)
             tip = branch['commit']['sha']
             if branch['protected'] is not True or not SHA_RE.fullmatch(sha) or not SHA_RE.fullmatch(tip):
                 raise Unreadable(f'{sha} is not the protected ci-release tip')
@@ -779,9 +846,27 @@ def report(r):
 # ---- the root run: kit upgrades --------------------------------------------------------------------------------
 
 def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
+    """One round of upgrades (_apply_kits). A used-up anonymous limit comes before any kit is touched: wait, with no
+    lock held, for the time GitHub gives, then start the round again from the beginning (by then there may be a newer
+    release, or another run has done the work). Once: used up again right after its reset is an error."""
+    env = env or Env(cfg)
+    try:
+        return _apply_kits(cfg, env, now, prefix, dry_run)
+    except Limited as e:
+        wait = max(0, e.reset - _clock()) + 5
+        if wait > RESET_MAX:
+            raise Unreadable(f'{e}, longer than any GitHub limit lasts; no kit changed') from None
+        print(f'fork-align: {e}: no kit changed yet, this run waits for it', file=sys.stderr, flush=True)
+        _sleep(wait)
+    try:
+        return _apply_kits(cfg, env, now, prefix, dry_run)
+    except Limited as e:
+        raise Unreadable(f'{e}, again right after its reset; no kit changed') from None
+
+
+def _apply_kits(cfg, env, now, prefix, dry_run):
     """Install the latest release of each configured kit that is behind (root). The gardener kit (this code) goes
     last. Returns the record written to kitsState."""
-    env = env or Env(cfg)
     now = now or now_utc()
     today = now.date().isoformat()
     path = prefix + cfg['kitsState']
@@ -826,6 +911,8 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
             if top is None:
                 try:
                     top = stack.enter_context(release_tree(env, cfg['source'], parent, latest, tags))
+                except Limited:
+                    raise
                 except Unreadable as e:
                     raise Unreadable(f'{e}; no kit changed') from None
             prev = rec.get('from', '') if pending else (have or {}).get('sha', '')

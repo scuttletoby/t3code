@@ -45,6 +45,12 @@ class FakeEnv:
         self.no_download = set()        # shas whose archive download fails
         self.branch = {'protected': True, 'commit': {'sha': self.tip}}
         self.api_limit = 1
+        self.reset = None               # when the anonymous limit is used up: the end of it GitHub gives
+        self.token = ''                 # the App token of this machine; 'refused': GitHub does not take it
+
+    def app_token(self, repo):
+        assert repo == SRC
+        return self.token
 
     def ls_remote(self, repo, *refs):
         self.calls.append(('ls-remote', repo))
@@ -107,7 +113,7 @@ class FakeEnv:
     def keep(self, mirror, shas):
         self.calls.append(('keep', mirror, sorted(shas)))
 
-    def run(self, args, cwd=None, timeout=600, env=None):
+    def run(self, args, cwd=None, timeout=600, env=None, text=''):
         self.calls.append(('run', tuple(args)))
         ok = lambda out='', code=0, err='': subprocess.CompletedProcess(args, code, out, err)  # noqa: E731
         if 'clone' in args:
@@ -121,8 +127,15 @@ class FakeEnv:
             return ok(self.pr_state.get(args[3], 'OPEN') + '\n')
         if args[0] == '/usr/bin/curl':
             assert args[-1] == f'https://api.github.com/repos/{SRC}/branches/ci-release'
+            assert not self.token or self.token not in ' '.join(args)
+            if text:
+                assert text == f'header = "Authorization: Bearer {self.token}"\n' and args[-3:-1] == ['-K', '-']
+                return ok(json.dumps(self.branch)) if self.token != 'refused' else ok(code=22, err='HTTP 401')
             self.api_limit -= 1
             if self.api_limit < 0:
+                with open(args[args.index('-D') + 1], 'w') as f:
+                    f.write('HTTP/2 403\r\n' + (f'X-RateLimit-Remaining: 0\r\nx-ratelimit-reset: {self.reset}\r\n'
+                                              if self.reset else 'x-ratelimit-remaining: 9\r\n') + '\r\n')
                 return ok(code=22, err='HTTP 403')
             return ok(json.dumps(self.branch))
         if 'rollback' in args:
@@ -450,6 +463,62 @@ class Kits(Base):
         align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=1))
         for kit in ('heavy', 'gardener'):
             self.assertEqual(self.current(kit), SHA[8])
+
+    def test_the_app_token_pays_for_the_branch_read_and_a_refused_one_does_not_stop_it(self):
+        for token, left in (('t' * 40, 1), ('refused', 0)):   # what is left of the one anonymous call
+            with self.subTest(token=token), contextlib.redirect_stderr(io.StringIO()):
+                self.env.token, self.env.api_limit = token, 1
+                self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+                for kit in ('gardener', 'heavy'):
+                    self.env.switch(kit, SHA[5])
+                align.apply_kits(self.cfg, self.env, NOW)
+                self.assertEqual((self.current('heavy'), self.env.api_limit), (SHA[8], left))
+        self.env.switch('heavy', SHA[5])                      # a login is no way past the check
+        self.env.token, self.env.branch['protected'] = 't' * 40, False
+        with self.assertRaisesRegex(align.Unreadable, 'protected.*no kit changed'):
+            align.apply_kits(self.cfg, self.env, NOW)
+
+    def test_the_app_token_comes_from_the_one_app_of_the_repository(self):
+        apps, env, asked = os.path.join(self.tmp, 'apps'), align.Env(self.cfg), []
+        os.makedirs(apps)
+        for name, text in (('a', '{"repo": "x/y"}'), ('b', 'broken'), ('c', json.dumps({'repo': SRC.upper()}))):
+            with open(os.path.join(apps, name + '.json'), 'w') as f:
+                f.write(text)
+        for out, code, want in (('ghs_1_eyJ-a.b.c' + 'x' * 20, 0, True), ('two words', 0, False), ('', 1, False)):
+            env.run = lambda args, **kw: asked.append(args) or subprocess.CompletedProcess(args, code, out + '\n', 'no')
+            with mock.patch.object(align, 'GH_APPS', apps), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(env.app_token(SRC), out if want else '')
+            self.assertEqual(asked.pop()[-2:], ['--app', 'c'])
+        self.assertEqual(env.app_token('no/app'), '')
+
+    def test_a_used_up_limit_is_waited_for_once_and_the_round_starts_again(self):
+        t, slept = [1_000_000.0], []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            t[0] += seconds
+            with self.kits_lock(SHA[7]):                      # nothing is locked while it waits
+                pass
+            self.env.api_limit = again
+            self.env.latest, self.env.tip = 9, SHA[9]         # a newer release came out meanwhile
+            self.env.branch['commit']['sha'] = SHA[9]
+        self.env.boot = {('gardener', SHA[9]): 0, ('heavy', SHA[9]): 0}
+        err = io.StringIO()
+        with mock.patch.object(align, '_clock', lambda: t[0]), mock.patch.object(align, '_sleep', sleep), \
+                contextlib.redirect_stderr(err):
+            self.env.api_limit, self.env.reset = 0, 1_000_000 + 7200      # no GitHub limit lasts that long
+            with self.assertRaisesRegex(align.Unreadable, 'longer than.*no kit changed'):
+                align.apply_kits(self.cfg, self.env, NOW)
+            self.assertEqual(slept, [])
+            again, self.env.api_limit, self.env.reset = 0, 0, 1_000_000 + 1800   # used up again at once
+            with self.assertRaisesRegex(align.Unreadable, 'used up.*again right after.*no kit changed'):
+                align.apply_kits(self.cfg, self.env, NOW)
+            self.assertEqual((slept, self.boots(), self.current('heavy')), ([1805], [], SHA[5]))
+            again, self.env.api_limit, self.env.reset = 1, 0, int(t[0]) + 60
+            s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {'gardener': 'installed', 'heavy': 'installed'})
+        self.assertEqual((slept[1:], self.current('heavy')), ([65], SHA[9]))
+        self.assertIn('is used up until 1970-01-12 14:16:40Z: no kit changed yet', err.getvalue())
 
     def test_app_token_refusal_precedes_other_kits_and_does_not_block_the_next_round(self):
         self.env.switch('gh-apps', SHA[5])
