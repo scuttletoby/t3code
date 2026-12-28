@@ -284,8 +284,11 @@ tags; it is only read. Its GitHub reads are the release list and the newest issu
   (#N)` at the end of a squash merge's subject, or `Merge pull request #N`) that no earlier release's tag reached, so
   a rebase that copies old commits does not release them again. Commits a `notFrom` tag reaches are another project's
   history (the upstream a fork follows); a number above the repository's newest issue or pull request is another
-  repository's. The oldest release whose tag is in `--git` is the edge and has no row. A tag missing from `--git` is a
-  problem: its changes count in the next release until it is fetched.
+  repository's. Fetch tags just before export. The oldest available tag sets the lower bound for later ranges.
+  It keeps any previously recorded row. A release removed from GitHub also keeps its recorded row, so later
+  ranges cannot claim those changes. The exporter recalculates ranges it can still read, including moved tags.
+  A published release missing from `--git` still reports a problem and keeps any recorded row. Without one,
+  its changes count in the next release until the tag is fetched.
 - **Verified.** `--installs` is a t3-golive `journal.jsonl` (one per machine): a `verify` step done, or a `settle`
   naming the build the owner verified. `--smoke` is JSONL of `{"release", "at", "status": "passed"}`. Per file, in time
   order, a switch up from the release before installs every release it skipped: they count at that switch. A file's
