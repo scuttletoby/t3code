@@ -127,7 +127,7 @@ export const runGoesOnAfterUpdate = Effect.fn("fork.updateBarrier.runGoesOnAfter
 type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
 
 const ASK_AGAIN =
-  "T3 Code was updated while you waited for an approval, so that call never ran. If you still need it, make the call again: it asks again.";
+  "T3 Code was updated while you waited for an approval, so that call may or may not have run. Check that first, and make it again only if it did not: it then asks again.";
 
 /** The continued run's prompt when the update closed a request: `text`, and the answer or "ask again". */
 export const closedRequestsPrompt = Effect.fn("fork.updateBarrier.closedRequestsPrompt")(function* (
