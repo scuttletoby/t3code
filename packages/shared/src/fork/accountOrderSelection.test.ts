@@ -81,6 +81,14 @@ const spentWork = account("work", 100);
 const openHome = account("home", 40);
 const openSpare = account("spare", 10);
 
+const otherModelLimit = {
+  id: "seven_day_fable",
+  kind: "weekly",
+  label: "Weekly · Fable",
+  usedPercent: 100,
+  resetsAt,
+} as const;
+
 describe("new thread drafts follow the account order", () => {
   it.each([
     ["the default pick is spent: first account with room", [spentWork, openHome], {}, "home"],
@@ -134,6 +142,32 @@ describe("new thread drafts follow the account order", () => {
       [spentWork, openHome],
       { now: Date.parse("2026-09-03T15:00:00Z") },
       null,
+    ],
+    [
+      "another model's full allowance does not move the default pick",
+      [
+        account("work", 10, {
+          usageLimits: {
+            checkedAt: fresh,
+            windows: [...openSpare.usageLimits!.windows, otherModelLimit],
+          },
+        }),
+        openHome,
+      ],
+      {},
+      null,
+    ],
+    [
+      "an account reporting only another model's allowance has no known room",
+      [
+        spentWork,
+        account("home", null, {
+          usageLimits: { checkedAt: fresh, windows: [{ ...otherModelLimit, usedPercent: 0 }] },
+        }),
+        openSpare,
+      ],
+      {},
+      "spare",
     ],
     ["a spent target is skipped", [spentWork, account("home", 100), openSpare], {}, "spare"],
     [

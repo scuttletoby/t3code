@@ -50,9 +50,7 @@ function sameLogin(identity: AccountIdentity, left: ServerProvider, right: Serve
   );
 }
 
-const appliesTo = (window: ServerProviderUsageWindow, model: string) =>
-  (window.modelIds === undefined || window.modelIds.includes(model)) &&
-  (window.providerIds === undefined || window.providerIds.includes(model.split("/")[0] ?? ""));
+type ExhaustedWindow = typeof import("../usageLimits.ts").exhaustedUsageWindow;
 
 type Standing =
   | { readonly kind: "open" }
@@ -64,6 +62,7 @@ function standingOf(
   settings: ServerSettings,
   model: string,
   now: number,
+  exhausted: ExhaustedWindow,
 ): Standing {
   const pacing = settings.usagePacing?.[provider.instanceId];
   if (pacing?.noLimits === true) return { kind: "open" };
@@ -77,15 +76,26 @@ function standingOf(
     checkedAt - now > AHEAD_MS
   )
     return { kind: "unknown" };
-  const current = limits.windows.filter((window) => {
-    if (!appliesTo(window, model)) return false;
-    const resetsAt = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
-    return !Number.isFinite(resetsAt) || resetsAt > now;
-  });
+  // Use the same model pools, plan windows and reset checks as the normal fallback.
+  // At threshold zero this also asks whether we have any current meter for this model.
+  const atThreshold = (threshold: number) =>
+    exhausted(
+      {
+        ...provider,
+        usageLimits: {
+          ...limits,
+          windows: limits.windows.map((window) =>
+            window.usedPercent >= threshold ? { ...window, usedPercent: 100 } : window,
+          ),
+        },
+      },
+      now,
+      model,
+    );
   const reserve = pacing?.reservePercent ?? 0;
-  const spent = current.find((window) => window.usedPercent >= 100 - reserve);
+  const spent = reserve === 0 ? exhausted(provider, now, model) : atThreshold(100 - reserve);
   if (spent !== undefined) return { kind: "spent", window: spent };
-  return current.length === 0 ? { kind: "unknown" } : { kind: "open" };
+  return atThreshold(0) === undefined ? { kind: "unknown" } : { kind: "open" };
 }
 
 const listsModel = (provider: ServerProvider, model: string) =>
@@ -95,7 +105,11 @@ const listsModel = (provider: ServerProvider, model: string) =>
       candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()) === true,
   );
 
-export function forkAccountOrderSelection(input: DraftSelectionInput, identity: AccountIdentity) {
+export function forkAccountOrderSelection(
+  input: DraftSelectionInput,
+  identity: AccountIdentity,
+  exhausted: ExhaustedWindow,
+) {
   const selection = input.defaultSelection;
   const settings = input.settings;
   if (input.explicitSelection || !selection || !settings) return null;
@@ -103,7 +117,7 @@ export function forkAccountOrderSelection(input: DraftSelectionInput, identity: 
   const order = orderThatApplies(settings, projectId);
   const current = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   if (current === undefined || order.length === 0) return null;
-  const standing = standingOf(current, settings, selection.model, input.now);
+  const standing = standingOf(current, settings, selection.model, input.now, exhausted);
   if (standing.kind !== "spent") return null;
   for (const instanceId of order) {
     const target = input.providers.find((entry) => entry.instanceId === instanceId);
@@ -118,7 +132,7 @@ export function forkAccountOrderSelection(input: DraftSelectionInput, identity: 
       !isProviderAvailable(target) ||
       !resolveProjectProviderInstanceEnabled(settings, projectId, target.instanceId) ||
       !listsModel(target, selection.model) ||
-      standingOf(target, settings, selection.model, input.now).kind !== "open"
+      standingOf(target, settings, selection.model, input.now, exhausted).kind !== "open"
     )
       continue;
     return {

@@ -167,8 +167,8 @@ export function resolveNewThreadModelSelection(input: {
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)
-  if (forkOrdered !== null) return forkOrdered; // Fork (account order)
+  const ordered = forkAccountOrderSelection(input, providerAccountIdentity, exhaustedUsageWindow);
+  if (ordered !== null) return ordered; // Fork (account order)
   if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
