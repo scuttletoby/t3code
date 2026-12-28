@@ -1516,6 +1516,7 @@ class WebOnly(Published, SwitchBase):
         self.assertEqual(self.rollout(fx.TARGET)['verified'], fx.TARGET)
         self.assertIn('stop', self.calls())
         self.assertFalse(os.path.lexists(self.m.path('home/runtime/web-live')))  # it does not fit the new server
+        self.assertEqual(back._verified(self.last_run()), fx.TARGET)  # not the version of the link it removed
         self.assertEqual(self.web_folders(), [])
 
     def test_a_page_that_is_not_served_removes_the_link_and_takes_the_normal_switch(self):
@@ -1538,8 +1539,11 @@ class WebOnly(Published, SwitchBase):
                     self.assertIsNone(journal.unfinished(self.m.state))
                     self.assertIn(self.page(), (f'<p>{fx.LIVE}</p>', f'<p>{self.first}</p>'))
                     self.assertEqual(self.rollout(self.first), {'webFiles': self.first})
-                    self.assertEqual((self.page(), self.web_folders()), (f'<p>{self.first}</p>', [self.first]))
+                    self.assertEqual(self.page(), f'<p>{self.first}</p>')
                     os.unlink(self.m.path('home/runtime/web-live'))
+        self.release(self.second)
+        self.rollout(self.second)
+        self.assertEqual(self.web_folders(), [self.second])  # what the killed runs left is gone
 
     def test_a_link_left_by_hand_or_to_a_pruned_version_is_told_and_replaced(self):
         link = self.m.path('home/runtime/web-live')

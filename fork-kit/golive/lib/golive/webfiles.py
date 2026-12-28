@@ -9,7 +9,8 @@ built from, and contracts.sha256. The running build's own stamps are compared, n
 The folder holds client/ and MARK only. Without a t3 and .install-complete it is no runtime to upstream, whose prune
 at each server start passes it by, so the link still holds after a restart; the kit removes such folders itself
 (tidy). Every step is throwaway (journal.py): the server ignores a link that does not fit it, and the next run does
-each step again, so a run that was killed needs no settling.
+each step again, so a run that was killed needs no settling. No step has a `version` fact: in a switch or a back that is
+the build it verified (back._facts).
 """
 import os, re, shutil, time
 
@@ -118,7 +119,7 @@ def _set_link(run, home, version):
 
 
 def _unlink(run, home, why):
-    with run.step('web-unlink', version=linked(home), why=why, throwaway=True):
+    with run.step('web-unlink', web=linked(home), why=why, throwaway=True):
         os.unlink(_link(home))
         keptruntime._fsync_dir(os.path.dirname(_link(home)))
 
@@ -211,11 +212,11 @@ def go_live(cfg, adapter, say):
     before = live_version(home, server)
     with journal.run(cfg.state_dir, 'web-live') as run:
         try:
-            with run.step('web-install', version=version, throwaway=True) as facts:
+            with run.step('web-install', web=version, throwaway=True) as facts:
                 facts.update(_install(run, cfg, version))
-            with run.step('web-link', version=version, before=before, throwaway=True):
+            with run.step('web-link', web=version, before=before, throwaway=True):
                 _set_link(run, home, version)
-            with run.step('web-read-back', version=version, throwaway=True) as facts:
+            with run.step('web-read-back', web=version, throwaway=True) as facts:
                 for n in range(TRIES):
                     time.sleep(TRY_AGAIN if n else 0)
                     why = facts['problem'] = not_served(home, server)
@@ -226,7 +227,8 @@ def go_live(cfg, adapter, say):
         if why is not None:
             if linked(home) == version:  # an older link stays when this one was never set
                 _unlink(run, home, why)
-            say(f'only web files changed in t3 {version}, but they are not live: {why}. Going on with the normal switch')
+            say(f'only web files changed in t3 {version}, but they are not live: {why}. '
+                'Going on with the normal switch')
             return None
         say(f'web files of t3 {version} are live beside the server t3 {server["version"]}: web files only, no restart')
         try:
