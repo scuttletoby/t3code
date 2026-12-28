@@ -1,18 +1,17 @@
 """One row per direct work folder. Names and file metadata only for the inventory."""
 import collections, copy, errno, os, stat, time
 
+import git_objects
+
 from . import config, guard, rules
 from .facts import GITHUB_URL, Unreadable, git, origin_url, worktree_list
 from .guard import Refusal
 
 DAYS = 7
+# Extra stores (such as LFS), operation state and hand-written hooks are not proved by GitHub commit checks.
+GIT_ADMIN = frozenset('HEAD ORIG_HEAD FETCH_HEAD COMMIT_EDITMSG index description config branches hooks '
+                      'info logs objects refs packed-refs shallow'.split())
 HEADER = 'path\tbytes\tnewest_file_utc\tproject\tkind\tfiles\tcontents\tclass\treason'
-
-
-class WorkRoot(config.CloneRoot):
-    def __init__(self, root, keep=(), move=(), regenerable=()):
-        super().__init__(root, regenerable)
-        self.keep, self.move = keep, move
 
 
 def field(value):
@@ -27,6 +26,7 @@ class Row:
         self.types, self.names, self.links = collections.Counter(), [], set()
         self.status, self.reason, self.look = 'keep', None, None
         self.ident = None
+        self.plain_data = False
 
     def line(self):
         newest = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.newest)) if self.newest is not None else ''
@@ -69,6 +69,14 @@ class Row:
                     child = entry.stat(follow_symlinks=False)
                     if top:
                         self.names.append(entry.name)
+                        if not stat.S_ISDIR(child.st_mode):
+                            self.plain_data = True
+                    elif entry.name == '.git':
+                        self.reason = self.reason or Refusal('another git folder inside')
+                    if not admin and guard.matches(entry.name, guard.CREDENTIAL_NAMES):
+                        self.plain_data = True
+                    if not admin and entry.name == guard.KEEP_FILE:
+                        self.reason = self.reason or Refusal('KEEP file')
                     if child.st_dev != st.st_dev:
                         raise Unreadable('mount inside folder')
                     self.visit(fd, entry.name, child, admin=admin or entry.name == '.git')
@@ -87,15 +95,28 @@ def clone_refusal(cfg, facts, root, row):
         return Refusal('linked or unknown worktrees')
     if not entries[0].get('HEAD', '').strip('0'):
         return Refusal('no commit')
-    refusal = rules.borrow_refusal(cfg, path)
+    if git(path, 'rev-parse', '--show-toplevel') != path + '\n':
+        return Refusal('different working folder')
+    admin = os.path.join(path, '.git')
+    extra = set(os.listdir(admin)) - GIT_ADMIN
+    if extra:
+        return Refusal('local git data', rules.some(sorted(extra)))
+    for folder, allowed in (('hooks', lambda n: n.endswith('.sample')), ('info', lambda n: n == 'exclude')):
+        try:
+            if any(not allowed(n) for n in os.listdir(os.path.join(admin, folder))):
+                return Refusal('local git data', folder)
+        except FileNotFoundError:
+            pass
+    refusal = rules.borrow_refusal(cfg, path, strict=True)
     if refusal:
         return refusal
     # Ask for individual files even below ignored directories. The clone rule's implicit exceptions
     # (generated hooks, for example) do not count as an operator's explicit list here.
     for name in git(path, 'ls-files', '--others', '-z').split('\0'):
-        if name and not any(part in root.regenerable for part in name.split('/')[:-1]):
+        if name and (not any(part in root.regenerable for part in name.split('/')[:-1])
+                     or any(guard.matches(part, guard.CREDENTIAL_NAMES) for part in name.split('/'))):
             return Refusal('local files', name)
-    refusal, _ = rules.only_here(facts, root, path, 'clone', row.project)
+    refusal, _ = rules.only_here(facts, root, path, 'clone', row.project, checked_others=True)
     if refusal:
         return refusal
     # Also retain dangling commits with no ref or reflog left to prove them pushed.
@@ -111,20 +132,23 @@ def decide(cfg, facts, root, row):
         return row.reason
     if row.kind == 'worktree':
         return Refusal('linked worktree')
-    if row.kind == 'folder' and any(n not in root.regenerable for n in row.names):
+    if row.kind == 'folder' and (row.plain_data or any(n not in root.regenerable for n in row.names)):
         row.status = 'unclear'
         return Refusal('unclassified contents', 'no proof these can be made again')
     if facts.now - row.latest < DAYS * rules.DAY:
         return Refusal('changed within seven days')
-    refusal = guard.above_refusal(path, facts.mounts()) or rules.workspace_refusal(facts, path)
+    refusal = guard.above_refusal(path, facts.mounts())
+    if not refusal and row.kind == 'clone':
+        refusal = clone_refusal(cfg, facts, root, row)
+    if not refusal:
+        refusal = rules.workspace_refusal(facts, path)
     if refusal:
         return refusal
-    if rules._hidden_unread(facts.processes()):
+    processes = facts.processes()
+    if rules._hidden_unread(processes):
+        processes.look_again()
+    if rules._hidden_unread(processes):
         return Refusal('could not read', 'a running process hides its open files')
-    if row.kind == 'clone':
-        refusal = clone_refusal(cfg, facts, root, row)
-        if refusal:
-            return refusal
     look = guard.examine(cfg, facts, path, 'clone' if row.kind == 'clone' else 'path', folders=True)
     if look.refusal:
         return look.refusal
@@ -171,6 +195,8 @@ def inspect(cfg, facts, root, path, interrupted=False):
             row.status, row.reason = 'move', Refusal('manual backup and restore verification required')
         else:
             row.reason = decide(cfg, facts, root, row)
+            if row.look:
+                row.look.checked = started
     except (OSError, Unreadable, RecursionError) as ex:
         changed = isinstance(ex, OSError) and ex.errno in (errno.ENOENT, errno.ESTALE, errno.ENOTDIR, errno.ELOOP)
         row.status = 'keep'
@@ -185,7 +211,11 @@ def listing(cfg, facts, root, say):
         return 2
     # Let the guard and borrowing check see this root for this read only.
     view = copy.copy(cfg)
-    view.clone_roots = [*cfg.clone_roots, root]
+    configured = next((work for work in cfg.work_roots if work.root == root.root), None)
+    if configured:
+        root = config.WorkRoot(root.root, (*root.keep, *configured.keep), configured.move, configured.regenerable)
+    else:
+        view.work_roots = [*cfg.work_roots, root]
     try:
         interrupted = {entry['path'] for entry in read_journal(cfg)}
         names = sorted(os.listdir(root.root))
@@ -201,3 +231,48 @@ def listing(cfg, facts, root, say):
             say(row.line())
             failed |= row.reason.code == 'could not read'
     return int(failed)
+
+
+def plan(cfg, facts, plan, measure):
+    for root in cfg.work_roots:
+        names, problem = rules._entries(root.root)
+        if problem:
+            plan.kept.append(rules.Kept(root.root, 'work-folders', problem.code, problem.detail))
+            continue
+        for name in names or ():
+            path = os.path.join(root.root, name)
+            if path in plan.skip:
+                continue
+            if name not in root.approved or config.matches(name, root.keep) or name in root.move:
+                code = ('must keep' if config.matches(name, root.keep) else
+                        'move' if name in root.move else 'not approved')
+                plan.kept.append(rules.Kept(path, 'work-folders', code, 'no automatic action'))
+                continue
+            row = inspect(cfg, facts, root, path)
+            if row is None:
+                continue
+            if row.status == 'may go':
+                plan.checkout(rules.Item('clone' if row.kind == 'clone' else 'path', path, 'work-folders',
+                                         row.reason.code, row.size, row.look))
+            else:
+                plan.checkout(rules.Kept(path, 'work-folders', row.reason.code, row.reason.detail, row.size))
+
+
+def recheck(cfg, facts, item):
+    parent, name = os.path.split(item.path)
+    root = next((r for r in cfg.work_roots if r.root == parent and name in r.approved), None)
+    if root is None:
+        return Refusal('not approved')
+    # A previous object list cannot prove that a new dangling commit has been pushed.
+    if item.kind == 'clone':
+        facts = copy.copy(facts)
+        facts.local = git_objects.Local(git, Unreadable)
+    row = inspect(cfg, facts, root, item.path)
+    if row is not None and row.status != 'may go':
+        return row.reason
+    if row is None or row.ident != item.look.ident:
+        return Refusal('in use', 'folder changed since planning')
+    if row.look.newest != item.look.newest or row.look.seen != item.look.seen:
+        return Refusal('in use', 'contents changed since planning')
+    item.look = row.look
+    return None

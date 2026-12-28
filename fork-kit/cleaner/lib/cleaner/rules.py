@@ -1394,13 +1394,15 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     return None
 
 
-def only_here(facts, repo, path, kind, github):
+def only_here(facts, repo, path, kind, github, *, checked_others=False):
     """(refusal, git_dir): why the folder holds something that is only here (a change, an ignored file that is no
     build output, a hidden change, an unfinished git operation, refs of its own, a submodule's history; for a clone
     also a stash, a local origin, a commit or tag GitHub does not have); refusal None when it holds nothing of that.
     `repo.regenerable` names its build output. Raises Unreadable when git cannot answer."""
     changed, ignored = [], []
-    fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching').split('\0')
+    # work-folders already checked every non-index file with ls-files, including untracked build output.
+    options = ['--untracked-files=no'] if checked_others else ['--untracked-files=normal', '--ignored=matching']
+    fields = git(path, 'status', '--porcelain', '-z', *options).split('\0')
     while fields:
         field = fields.pop(0)
         if len(field) < 4:
@@ -1859,21 +1861,33 @@ def workspace_refusal(facts, path):
     return None
 
 
-def borrowed_from(cfg):
+def borrowed_from(cfg, strict=False):
     """{the object folder another clone borrows, with its links resolved: [the borrowing clones]}, read from
     objects/info/alternates (git clone --reference or --shared) of every clone directly in a clones root. Raises
     Unreadable when an alternates file there cannot be read: which clone it borrows from is then not known."""
     out = {}
-    for croot in cfg.clone_roots:
+    for croot in [*cfg.clone_roots, *cfg.work_roots]:
         try:
             names = sorted(os.listdir(croot.root))
-        except OSError:
+        except OSError as ex:
+            if strict:
+                raise Unreadable(f'{croot.root}: {ex.strerror}') from None
             continue                # the root itself is reported by plan_clones
         for name in names:
             path = os.path.join(croot.root, name)
             objects = os.path.join(path, '.git', 'objects')
             alternates = os.path.join(objects, 'info', 'alternates')
-            if os.path.islink(path) or not os.path.lexists(alternates):
+            if os.path.islink(path):
+                continue
+            try:
+                st = os.lstat(alternates)
+                if strict and (not stat.S_ISREG(st.st_mode) or os.path.realpath(alternates) != alternates):
+                    raise Unreadable(f'{alternates}: not a regular file or reached through a link')
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as ex:
+                if strict:
+                    raise Unreadable(f'{alternates}: {ex.strerror}') from None
                 continue
             try:
                 with open(alternates, encoding='utf-8', errors='surrogateescape') as f:
@@ -1887,10 +1901,10 @@ def borrowed_from(cfg):
     return out
 
 
-def borrow_refusal(cfg, path):
+def borrow_refusal(cfg, path, strict=False):
     """A Refusal when another clone of a root borrows this clone's objects (it would break if this one went)."""
     try:
-        borrowed = borrowed_from(cfg)
+        borrowed = borrowed_from(cfg, strict)
     except Unreadable as ex:
         return Refusal('could not read', f'the alternates of the clones ({ex})')
     mine = os.path.realpath(os.path.join(path, '.git', 'objects'))
@@ -2020,11 +2034,16 @@ def recheck_clone(cfg, facts, item):
     return Refusal('not a candidate', 'no clones root in the machine file has this folder')
 
 
+def plan_work_folders(cfg, facts, plan, measure):
+    from . import work_folders
+    work_folders.plan(cfg, facts, plan, measure)
+
+
 # --- all rules ----------------------------------------------------------------------------------------------------
 # The rules, by the name each one writes on what it plans: the one list of them. The disk report (report.py) needs
 # a class for each (config.CLASSES), and report.test.py fails for a rule here that has none.
 RULES = {'worktrees': plan_worktrees, CLONES: plan_clones, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
-         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle,
+         'work-folders': plan_work_folders, compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle,
          checkpoints.RULE: checkpoints.plan_checkpoints, pack.RULE: pack.plan_pack}
 # Kinds whose step never leaves a path half gone (compress.py: the original or its checked copy is always there;
 # dedupe.py: every name holds a whole file, one rename replaces a duplicate by its link, and a part is one more name
@@ -2057,6 +2076,9 @@ def recheck(cfg, facts, item):
         return pack.recheck(cfg, facts, item)
     if item.rule == checkpoints.RULE:
         return checkpoints.recheck(cfg, facts, item)
+    if item.rule == 'work-folders':
+        from . import work_folders
+        return work_folders.recheck(cfg, facts, item)
     if item.rule == CLONES:
         return recheck_clone(cfg, facts, item)
     if item.kind in ('worktree', 'clone'):

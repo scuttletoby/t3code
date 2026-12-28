@@ -43,6 +43,7 @@ CLASSES = (
     ('agent scratch', 'rule:agent-scratch'),
     ('idle folders', 'rule:idle'),
     ('loose clones', 'rule:clones'),
+    ('work folders', 'rule:work-folders'),
     ('update backups', 'rule:pack-backups'),
     ('checkpoint repos', 'rule:checkpoints'),
     ('agent tool homes', AGENT_HOMES),
@@ -227,6 +228,7 @@ SPEC = {
     'report': (dict, {}, None),
     'idle': (dict, {}, None),
     'clones': (dict, {}, None),
+    'workFolders': (list, (), None),
     'backups': (dict, {}, None),
     'checkpoints': (dict, {}, None),
 }
@@ -350,6 +352,13 @@ CLONES_SPEC = {
     'finishedHours': (int, 2, _at_least(MIN_CLONE_FINISHED_HOURS)),
     'workspaces': (list, (), _globs_abs),    # more databases naming workspaces; T3's own (WORKSPACE_GLOBS) always
 }
+WORK_FOLDER_SPEC = {
+    'root': (str, machine_file.REQUIRED, _path),
+    'approved': (list, (), _names),
+    'keep': (list, (), _name_globs),
+    'move': (list, (), _names),
+    'regenerable': (list, (), _names),
+}
 CLONE_ROOT_SPEC = {
     'root': (str, machine_file.REQUIRED, _path),        # the folder the clones are directly in
     'regenerable': (list, (), _names),                  # names of ignored build output, on top of REGENERABLE
@@ -432,6 +441,8 @@ KEY_KINDS = {
     # folder is packed and read back before it goes; no archive is deleted).
     'backups': 'picks', 'backups.folder': 'picks', 'backups.keep': 'floor', 'backups.prefixes': 'picks',
     'roots.regenerable': 'loosens',
+    'workFolders': 'picks', 'workFolder.root': 'picks', 'workFolder.approved': 'picks',
+    'workFolder.keep': 'keeps more', 'workFolder.move': 'keeps more', 'workFolder.regenerable': 'loosens',
     # checkpoints: repos picks which git repositories to prune; days/supersededDays have floors; workspaces adds
     # more T3 databases (every matched DB's live threads are kept).
     'checkpoints': 'picks', 'checkpoints.repos': 'picks', 'checkpoints.days': 'floor',
@@ -483,6 +494,12 @@ class CloneRoot:
 
     def __init__(self, root, regenerable):
         self.root, self.regenerable = root, regenerable
+
+
+class WorkRoot(CloneRoot):
+    def __init__(self, root, keep=(), move=(), regenerable=(), approved=()):
+        super().__init__(root, regenerable)
+        self.keep, self.move, self.approved = tuple(keep), tuple(move), frozenset(approved)
 
 
 class ColdFolder:
@@ -661,6 +678,16 @@ class Config:
                     raise machine_file.MachineFileError(f'{where}.backups.folder: {backups["folder"]} is, holds or is '
                                                         f'inside {other}, a folder another rule deletes from')
 
+        self.work_roots = []
+        for i, entry in enumerate(values['workFolders']):
+            at = f'{where}.workFolders[{i}]'
+            work = machine_file.fields(entry, WORK_FOLDER_SPEC, at)
+            path = self._root(work['root'], f'{at}.root')
+            others = self.roots() | ({self.scratch_root} if self.scratch_enabled else set())
+            if os.path.realpath(path) != path or any(_holds(other, path) or _holds(path, other) for other in others):
+                raise machine_file.MachineFileError(f'{at}.root: {path} uses a link or overlaps another rule')
+            self.work_roots.append(WorkRoot(path, work['keep'], work['move'], tuple(work['regenerable']), work['approved']))
+
         checkpoints = machine_file.fields(values['checkpoints'], CHECKPOINTS_SPEC, f'{where}.checkpoints')
         self.checkpoint_days = checkpoints['days']
         self.checkpoint_superseded_days = checkpoints['supersededDays']
@@ -744,6 +771,8 @@ class Config:
                     if any(matches(part.lower(), MUST_KEEP_NAMES) for part in form.split('/')):
                         raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which is or is in '
                                                             f'a must-keep name ({", ".join(MUST_KEEP_NAMES)})')
+                if any(_holds(work.root, os.path.realpath(place)) for work in self.work_roots):
+                    raise machine_file.MachineFileError(f'{at}.root: {place} is inside a work folder root')
                 for other in others:
                     if _holds(place, other):
                         raise machine_file.MachineFileError(f'{at}.root: {v["root"]} matches {place}, which is or holds '
@@ -898,6 +927,7 @@ class Config:
             roots.add(self.tmp_root)
         if self.backup_folder:
             roots.add(self.backup_folder)
+        roots.update(work.root for work in self.work_roots)
         return frozenset(roots | self.idle_roots)
 
     def session_parent(self, folder):

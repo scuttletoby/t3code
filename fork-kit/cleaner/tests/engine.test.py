@@ -1120,11 +1120,13 @@ class Config(Case):
             | {f'idle.{k}' for k in cf.IDLE_SPEC} | {f'idleFolder.{k}' for k in cf.IDLE_FOLDER_SPEC} \
             | {f'clones.{k}' for k in cf.CLONES_SPEC} | {f'roots.{k}' for k in cf.CLONE_ROOT_SPEC} \
             | {f'backups.{k}' for k in cf.BACKUPS_SPEC} | {f'checkpoints.{k}' for k in cf.CHECKPOINTS_SPEC}
+        keys.update(f'workFolder.{k}' for k in cf.WORK_FOLDER_SPEC)
         self.assertEqual(set(cf.KEY_KINDS), keys)
         self.assertLessEqual(set(cf.KEY_KINDS.values()), {'own file', 'floor', 'keeps more', 'picks', 'loosens', 'compare only',
                                                           'report only'})
         self.assertEqual([k for k, v in cf.KEY_KINDS.items() if v == 'loosens'],
-                         ['repos.regenerable', 'repos.pushedToDefault', 'folders.layered', 'roots.regenerable'])
+                         ['repos.regenerable', 'repos.pushedToDefault', 'folders.layered', 'roots.regenerable',
+                          'workFolder.regenerable'])
 
     def test_the_launcher_runs(self):
         exe = os.path.join(fx.KIT, 'bin', 'fork-cleaner')

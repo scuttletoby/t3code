@@ -33,7 +33,7 @@ fork-cleaner daily    what the timer runs: plan, report and compare (cleaner.dai
                       a UTC day inside cleaner.daily.wholeRunWindow; otherwise daily checkpoints or a bounded temp batch.
                       Any failure sends an alert
 
-What may go is decided by five rules (worktrees, clones, docker, tmp, agent-scratch) and the "cleaner" section of the
+What may go is decided by rules (worktrees, clones, work-folders, docker, tmp, agent-scratch) and the "cleaner" section of the
 machine file; three more delete no content: compress-cold replaces cold files in the folders it names by a checked
 zstd copy, dedupe turns files with the same bytes in the folders it names into hard links of one of them, and
 pack-backups packs all but the newest backups into a checked .tar.zst each.
@@ -558,7 +558,7 @@ def main(argv, say=print):
         options = []
     if command == 'list-work' and options and len(options) % 2 and all(o == '--keep' for o in options[1::2]):
         from . import work_folders
-        root = work_folders.WorkRoot(options[0], options[2::2])
+        root = config.WorkRoot(options[0], options[2::2])
         options = []
     elif command == 'list-work':
         say(USAGE)
