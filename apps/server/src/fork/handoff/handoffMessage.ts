@@ -36,6 +36,10 @@ import { type NewerMessage, queuedMessagesLine } from "./handoffNewer.ts";
 /** Half of upstream's 16K cap: the new session needs the latest exchanges, not the whole story. */
 const HANDOFF_TRANSCRIPT_BUDGET = 8_000;
 
+const limit = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 2_000;
+export const fitsHandoff = (text: string) =>
+  text.length <= limit && expandAssistantCitationsForProvider(text).length <= limit;
+
 const EFFORT_OPTION_IDS = ["effort", "reasoningEffort"];
 
 /** What part 2's begin and end lines name: the command's output, or the old session's notes. */
@@ -258,9 +262,6 @@ export function handoffMessageText(input: {
         : HANDOFF_LIMIT_WAIT_RULES;
 
   // Measure exactly what dispatch measures. Never split a fence, a queued request or a list entry.
-  const limit = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 2_000;
-  const fits = (text: string) =>
-    text.length <= limit && expandAssistantCitationsForProvider(text).length <= limit;
   const shortRules =
     next?.complete && input.stoppedAtLimit === undefined ? handoffNewerRules(newer.length) : rules;
   const fallback =
@@ -268,13 +269,13 @@ export function handoffMessageText(input: {
       ? "The handoff command output was too large. Read earlier messages with t3_thread_read."
       : HANDOFF_NOTES_IN_THREAD;
   for (const source of [notes, fallback]) {
-    if (!fits(source)) continue;
+    if (!fitsHandoff(source)) continue;
     const full = facts(limit);
     const withHistory = [full, source, history, rules].join("\n\n");
-    if (fits(withHistory)) return withHistory;
+    if (fitsHandoff(withHistory)) return withHistory;
     for (const budget of [limit, 12_000, 4_000, 1_000, 0]) {
       const text = [budget === limit ? full : facts(budget), source, rules].join("\n\n");
-      if (fits(text)) return text;
+      if (fitsHandoff(text)) return text;
     }
     // Even fixed fields or the next message can be too large. The queue delivers it separately.
     const minimal = [
@@ -282,7 +283,7 @@ export function handoffMessageText(input: {
       source,
       shortRules,
     ].join("\n\n");
-    if (fits(minimal)) return minimal;
+    if (fitsHandoff(minimal)) return minimal;
   }
   return [fallback, shortRules].join("\n\n");
 }
