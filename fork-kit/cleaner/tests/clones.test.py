@@ -424,7 +424,7 @@ class WorkFolders(Case):
     def inventory(self, *keep):
         cfg, lines = self.cfg(), []
         module = self.c.work_folders
-        code = module.listing(cfg, self.facts(cfg), module.WorkRoot(self.work, keep), lines.append)
+        code = module.listing(cfg, self.facts(cfg), self.c.config.WorkRoot(self.work, keep), lines.append)
         self.assertFalse(os.path.exists(cfg.log_file))
         self.assertFalse(os.path.exists(cfg.lock_file))
         rows = [dict(zip(lines[0].split('\t'), line.split('\t'), strict=True)) for line in lines[1:]]
@@ -451,6 +451,7 @@ class WorkFolders(Case):
         self.assertEqual(self.inventory('emp*')[1][empty]['class'], 'keep')
         self.assertTrue(os.path.isfile(result))
 
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every folder')
     def test_inventory_checks_git_and_keeps_unreadable_siblings(self):
         clean = self.age(self.clone('clean', into=self.work), 8)
         stash = self.clone('stash', into=self.work)
@@ -464,9 +465,108 @@ class WorkFolders(Case):
         finally:
             os.chmod(unreadable, 0o700)
         self.assertEqual((code, rows[unreadable]['class']), (1, 'keep'))
+        # An unreadable sibling could borrow this clone's objects. Check both again once it is readable.
+        self.assertIn('alternates', rows[clean]['reason'])
+        code, rows = self.inventory()
+        self.assertEqual(code, 0)
         self.assertIn('stash', rows[stash]['reason'])
         self.assertEqual(rows[clean]['class'], 'may go', rows[clean])
         self.assertEqual(rows[clean]['project'], fx.REPO)
+
+    def work_cfg(self, *approved, **options):
+        return self.cfg(workFolders=[dict(root=self.work, approved=list(approved), **options)])
+
+    def test_only_reviewed_rows_go_and_a_second_run_does_nothing(self):
+        for name in ('empty', 'cache', 'hold', 'backup', 'unknown', 'recent', 'other'):
+            folder = self.mkdir('work', name)
+            if name == 'cache':
+                self.file(os.path.join(folder, 'build', 'output'))
+            if name == 'unknown':
+                self.file(os.path.join(folder, 'report.csv'))
+            self.age(folder, 1 if name == 'recent' else 8)
+        self.assertFalse(self.plan(self.cfg()).items)
+        self.assertFalse(self.plan(self.work_cfg()).items)
+        cfg = self.work_cfg('empty', 'cache', 'hold', 'backup', 'unknown', 'recent',
+                            keep=['ho*'], move=['backup'], regenerable=['build'])
+        lines = []
+        self.assertEqual(self.c.work_folders.listing(cfg, self.facts(cfg), self.c.config.WorkRoot(self.work), lines.append), 0)
+        self.assertTrue(any('/backup\t' in line and '\tmove\t' in line for line in lines))
+        self.assertTrue(any('/hold\t' in line and '\tkeep\t' in line for line in lines))
+        for _ in range(2):
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(set(os.listdir(self.work)), {'hold', 'backup', 'unknown', 'recent', 'other'})
+        with open(cfg.log_file) as log:
+            deleted = [line for line in log if ' deleted /' in line]
+        self.assertEqual(len(deleted), 2)
+        self.assertTrue(all('work-folders' in line for line in deleted))
+
+    def test_last_check_keeps_new_users_and_a_change_during_read(self):
+        cfg = self.work_cfg('job')
+        path = self.age(self.mkdir('work', 'job'), 8)
+        self.assertFalse(self.plan(cfg, workspaces=lambda: [os.path.join(path, 'src')]).items)
+        self.unit_names.add(path)
+        self.assertFalse(self.plan(cfg).items)
+        self.unit_names.clear()
+        item, = self.plan(cfg).items
+        self.busy.add(path)
+        self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+        self.assertEqual(item.done, 'refused')
+        self.busy.clear()
+        original = self.c.guard.examine
+
+        def changed(*args, **kwargs):
+            self.file(os.path.join(path, 'new'))
+            return original(*args, **kwargs)
+
+        with mock.patch.object(self.c.guard, 'examine', changed):
+            code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(any('in use' in line for line in lines), lines)
+        self.assertTrue(os.path.isfile(os.path.join(path, 'new')))
+
+    def test_interrupted_delete_is_journaled_and_never_resumed(self):
+        cfg = self.work_cfg('clone')
+        path = self.age(self.clone('clone', into=self.work), 8)
+        with mock.patch.object(self.c.rules, '_clear', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cleaner(cfg)
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(any('half deleted' in line for line in lines))
+        self.assertTrue(os.path.isdir(path))
+
+    def test_git_and_link_checks_are_repeated_after_approval(self):
+        cfg = self.work_cfg('clean', 'local', 'linked', 'ignored', 'external', 'history', regenerable=['out'])
+        clean, local, linked, ignored, external, history = [self.clone(n, into=self.work) for n in
+                                                          ('clean', 'local', 'linked', 'ignored', 'external', 'history')]
+        self.file(os.path.join(clean, 'out', 'generated'))
+        self.commit(local)
+        self.worktree(linked, 'another')
+        self.file(os.path.join(ignored, 'node_modules', 'only-here'))
+        os.symlink(self.home, os.path.join(external, 'out'))
+        self.commit(history)
+        self.git(history, 'reset', '--hard', 'HEAD~')
+        for path in (clean, local, linked, ignored, external, history):
+            self.age(path, 8)
+        items = self.plan(cfg).items
+        self.assertEqual([item.path for item in items], [clean])
+        self.file(os.path.join(clean, '.git', 'local-notes'))
+        self.age(clean, 8)
+        self.assertKept(self.plan(cfg), clean, 'local git data')
+        self.assertEqual(self.delete_all(cfg, self.facts(cfg), items)[0], 0)
+        self.assertEqual(items[0].done, 'refused')
+        self.assertEqual(len(os.listdir(self.work)), 6)
+        self.git(history, 'reflog', 'expire', '--expire=now', '--all')
+        self.age(history, 8)
+        self.assertKept(self.plan(cfg), history, 'unreferenced commit')
+
+    def test_approval_and_output_names_are_literal_and_roots_are_exclusive(self):
+        for key in ('regenerable', 'approved', 'move'):
+            with self.assertRaises(machine_file.MachineFileError):
+                self.cfg(workFolders=[{'root': self.work, key: ['*']}])
+        with self.assertRaises(machine_file.MachineFileError):
+            self.cfg(workFolders=[{'root': self.work}], clones={'roots': [{'root': self.work}]})
 
 
 MUTATIONS = {
