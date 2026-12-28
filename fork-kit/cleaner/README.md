@@ -12,22 +12,22 @@ The core, its rules (six that delete, `compress-cold`, `dedupe` and `pack-backup
 to replace still delete on a host, the timer runs in compare mode: it plans, reports and compares what it would
 delete with what they would, and deletes nothing.
 
-| Part         | File                                    | What it does                                                          |
-| ------------ | --------------------------------------- | --------------------------------------------------------------------- |
-| config       | `lib/cleaner/config.py`                 | reads the `cleaner` section of the machine file                       |
-| facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker         |
-| guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice                      |
-| rules        | `lib/cleaner/rules.py`                  | `worktrees`, `clones`, `docker`, `tmp`, `agent-scratch`: what and why |
-| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in              |
-| compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy           |
-| dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link            |
-| pack         | `lib/cleaner/pack.py`                   | `pack-backups`: old backup folders packed, read back, then removed    |
-| checkpoints  | `lib/cleaner/checkpoints.py`            | `checkpoints`: prune old T3 checkpoint refs while keeping live ones   |
-| `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                                |
-| `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                           |
-| `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces                |
-| `daily`      | `lib/cleaner/daily.py`                  | what the timer runs: compare mode or run mode                         |
-| installer    | `sbin/fork-cleaner-install`, `systemd/` | the version folder, the links, the timer                              |
+| Part         | File                                    | What it does                                                                          |
+| ------------ | --------------------------------------- | ------------------------------------------------------------------------------------- |
+| config       | `lib/cleaner/config.py`                 | reads the `cleaner` section of the machine file                                       |
+| facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker                         |
+| guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice                                      |
+| rules        | `lib/cleaner/rules.py`                  | `worktrees`, `clones`, `work-folders`, `docker`, `tmp`, `agent-scratch`: what and why |
+| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in                              |
+| compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy                           |
+| dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link                            |
+| pack         | `lib/cleaner/pack.py`                   | `pack-backups`: old backup folders packed, read back, then removed                    |
+| checkpoints  | `lib/cleaner/checkpoints.py`            | `checkpoints`: prune old T3 checkpoint refs while keeping live ones                   |
+| `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                                                |
+| `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                                           |
+| `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces                                |
+| `daily`      | `lib/cleaner/daily.py`                  | what the timer runs: compare mode or run mode                                         |
+| installer    | `sbin/fork-cleaner-install`, `systemd/` | the version folder, the links, the timer                                              |
 
 ## Commands
 
@@ -49,7 +49,7 @@ common extensions and top names, class and reason. Backslashes, tabs and line br
 A link is counted without following it. An unreadable row stays, its measurements can be partial and the
 command exits 1. Treat the list as private because it contains local names.
 
-Only an empty folder or a verified clean clone unchanged for seven days can be `may go`. Folder changes also
+By default only an empty folder or a verified clean clone unchanged for seven days can be `may go`. Folder changes also
 restart that wait. Linked worktrees stay with the worktree rule. Unexplained files are `unclear` and stay.
 Listing never writes a log or enables deletion.
 
@@ -398,6 +398,38 @@ reflog files, and the time of last use is read only from those: `used under 24 h
 only `mergedHours` and the other checks do (the commits its reflogs name are still asked of git and checked). Two repositories of the machine file that share one `root` are each judged against their own GitHub
 repository (a clone counts only for the repository its `origin` names); the `worktrees` rule's last check still
 takes the first repository whose root holds the folder.
+
+### Reviewed work folders
+
+The optional `cleaner.workFolders` list defaults to empty. Give each work root its own rule. It cannot
+overlap a clones, worktrees or other cleanup root. Start with no approvals, run `list-work` and review
+the rows before adding individual folder names to `approved`. Then check `plan` before using `run`.
+
+```jsonc
+{
+  // Inside cleaner
+  "workFolders": [
+    {
+      "root": "~/work",
+      "approved": [],
+      "keep": ["archive-*"],
+      "move": ["measurements"],
+      "regenerable": ["build"],
+    },
+  ],
+}
+```
+
+Only `keep` takes shell patterns. It wins over `move`, and both override approval. A `move` designation
+is for a person to handle after verifying an off-site backup and a matching restore. The cleaner never
+moves or removes these folders. Approvals persist by name, so retire them before reusing a name.
+`regenerable` lists literal output directory names. In a plain folder every top-level entry must be such
+a directory. In a clone they are the only exceptions for ignored or untracked files. Tracked edits,
+unverified history, stashes, linked worktrees and links still prevent deletion.
+
+The full run repeats the checks, including active processes, units and T3 workspaces, before deleting.
+It logs the attempt and result. A change during inspection keeps the folder. A stopped deletion stays
+in the cleaner journal for manual inspection. The next run leaves the remaining files alone.
 
 ### `clones`
 
