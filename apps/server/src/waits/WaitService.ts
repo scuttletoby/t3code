@@ -928,7 +928,23 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     const findOrRefuse = (contents: WaitStore.WaitStoreContents) => {
       const open = contents.waits.filter((wait) => wait.threadId === threadId && isOpen(wait));
       const same = open.find((wait) => wait.key === key);
-      if (same !== undefined) return Effect.succeedSome(same);
+      if (same !== undefined) {
+        // Only an explicit timeout can extend a live wait. A retry without one must not
+        // reset the clock, and a result already waiting for delivery is final.
+        if (
+          same.state !== "waiting" ||
+          request.input.timeoutMinutes === undefined ||
+          deadline.deadlineAt <= Date.parse(same.deadlineAt)
+        ) {
+          return Effect.succeedSome(same);
+        }
+        const extended = { ...same, deadlineAt: iso(deadline.deadlineAt) };
+        const waits = contents.waits.map((wait) => (wait === same ? extended : wait));
+        return commitOrFail({ ...contents, waits }, settings.waitFor).pipe(
+          Effect.andThen(onChange),
+          Effect.as(Option.some(extended)),
+        );
+      }
       const refusal =
         open.length >= settings.waitFor.maxPerThread
           ? `This thread already has ${open.length} open waits, the most allowed. Cancel one first.`
@@ -971,9 +987,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
         now,
         threadId,
         projectId,
-        // Stored with the wait; a run that answers after it was stored writes it then.
-        pin: (next) =>
-          adopted ? pinStored(waitId, target, next) : Effect.sync(() => void (pinned = next)),
+        pin: (next) => Effect.sync(() => void (pinned = next)),
       };
       // A slot wait asks the gate instead, which holds a slot it grants at once.
       started =
@@ -1031,7 +1045,19 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           const contents = yield* loadedOrFail(true);
           const again = yield* findOrRefuse(contents);
           if (Option.isSome(again)) return waitingResult(again.value, true);
-          const builtWith = pinned;
+          // A slow host read can continue after registration, but a slow remote lookup
+          // has not yet established which pull request to watch. Never adopt it blind.
+          if (
+            target.kind === "pr" &&
+            target.spec.host === undefined &&
+            pinned === null &&
+            (Option.isNone(answer) || judgement.type === "failed")
+          ) {
+            return yield* failure(
+              "invalid",
+              "T3 could not determine the host for this pull request in time. Pass the full pull request URL in pr.url or try again. Nothing was stored.",
+            );
+          }
           const record = {
             id: waitId,
             threadId,
@@ -1055,11 +1081,6 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           if (started !== null && Option.isNone(answer)) {
             // Still running in time: it is the wait's one run, and the next pass takes its answer.
             adopted = true;
-            // A pin the run made while the wait was being written is saved now, not lost until
-            // its next check, which might judge a changed remote.
-            if (pinned !== null && pinned !== builtWith) {
-              yield* pinInStore(waitId, target, pinned, settings);
-            }
             yield* carry(waitId, started);
           } else if (started !== null) {
             // Not checked here: the next sweep judges it, and before the waits it judged last time.

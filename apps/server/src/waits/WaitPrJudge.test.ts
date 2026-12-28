@@ -14,7 +14,6 @@ import {
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type { WaitForInput, WaitRecord } from "@t3tools/contracts/waitFor";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -532,6 +531,37 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
     },
   );
 
+  it.effect("a longer explicit timeout extends the same PR wait across a restart", () => {
+    const host = fakeHost();
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      host.prs.set("acme/widgets#7", { state: "open", headSha: HEAD_A });
+      const filePath = yield* storePath;
+      const service = yield* makeService(filePath, yield* makePrJudge());
+      const input = prWait({ repository: "acme/widgets", number: 7, until: "merged" });
+      const first = yield* register(service, { ...input, timeoutMinutes: 1 });
+      const longer = yield* register(service, { ...input, timeoutMinutes: 10 });
+      assert.strictEqual(first.state, "waiting");
+      assert.strictEqual(longer.state, "waiting");
+      if (first.state !== "waiting" || longer.state !== "waiting") return;
+      assert.strictEqual(longer.waitId, first.waitId);
+      assert.isTrue(longer.deduped);
+      assert.strictEqual(longer.deadlineAt, "2026-11-15T12:10:00.000Z");
+      const restarted = yield* makeService(filePath, yield* makePrJudge());
+      yield* TestClock.adjust(SWEEP);
+      assert.deepStrictEqual(yield* restarted.judgeDue(), { judged: 1, ended: 0 });
+      assert.deepStrictEqual(yield* register(restarted, input), longer);
+      assert.deepStrictEqual(yield* register(restarted, { ...input, timeoutMinutes: 1 }), longer);
+      host.prs.set("acme/widgets#7", { state: "merged", headSha: HEAD_A });
+      yield* TestClock.adjust(SWEEP);
+      assert.deepStrictEqual(yield* restarted.judgeDue(), { judged: 1, ended: 1 });
+      assert.deepStrictEqual(
+        (yield* storedWaits(filePath)).map((wait) => wait.result?.outcome),
+        ["merged"],
+      );
+    }).pipe(Effect.provide(Layer.merge(host.layer, ServerSettingsService.layerTest(ON))));
+  });
+
   it.effect(
     "a project without a remote waits on a repository another project of T3 has as its remote",
     () => {
@@ -929,51 +959,33 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
   );
 
   it.effect(
-    "a pin made while the new wait is being written is saved with it, so a changed remote is never read (#118)",
+    "a slow host lookup refuses a number wait, but a slow read of a known host keeps its pin",
     () => {
       const host = fakeHost();
       return Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
         host.prs.set("acme/widgets#7", { state: "open", headSha: HEAD_A });
-        // In memory, so every write answers at once while the test clock moves.
         const filePath = `${MEMORY_ROOT}/${WAIT_STORE_FILE}`;
-        const memoryFs = yield* FileSystem.FileSystem;
-        const writing = yield* Deferred.make<void>();
-        const pinned = yield* Deferred.make<void>();
-        let armed = true;
-        // The wait's first write ends in a rename onto the store; it is held there until the pin.
-        const fs: FileSystem.FileSystem = {
-          ...memoryFs,
-          rename: (from, to) =>
-            armed && to.endsWith(WAIT_STORE_FILE)
-              ? Effect.gen(function* () {
-                  armed = false;
-                  yield* Deferred.succeed(writing, undefined);
-                  yield* Deferred.await(pinned);
-                  return yield* memoryFs.rename(from, to);
-                })
-              : memoryFs.rename(from, to),
-        };
         const letFibersRun = Effect.gen(function* () {
           for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
         });
         const prJudge = yield* makePrJudge();
-        // At registration the read answers only after the 3 s limit, while the wait is written.
-        const lateRead: WaitJudge<"pr"> = (target, context) =>
-          context.waitId !== null
-            ? prJudge(target, context)
-            : Deferred.await(writing).pipe(
-                Effect.andThen(
-                  prJudge(target, {
-                    ...context,
-                    pin: (next) =>
-                      context.pin!(next).pipe(Effect.andThen(Deferred.succeed(pinned, undefined))),
-                  }),
-                ),
-              );
-        const service = yield* makeService(filePath, lateRead).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
+        const unresolved = yield* makeService(filePath, () => Effect.never);
+        const unknown = yield* Effect.forkChild(
+          refusal(unresolved, prWait({ repository: "acme/widgets", number: 7, until: "merged" })),
         );
+        yield* letFibersRun;
+        yield* TestClock.adjust(5_000);
+        assert.include((yield* Fiber.join(unknown)).message, "pr.url");
+        assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(filePath));
+
+        // The remote resolves within the registration budget, the host read finishes later.
+        const lateRead: WaitJudge<"pr"> = (target, context) =>
+          prJudge(target, {
+            ...context,
+            pin: (next) => context.pin!(next).pipe(Effect.andThen(Effect.sleep(6_000))),
+          });
+        const service = yield* makeService(filePath, lateRead);
         const registering = yield* Effect.forkChild(
           register(service, prWait({ number: 7, until: "merged" })),
         );
