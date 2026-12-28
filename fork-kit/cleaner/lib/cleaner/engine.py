@@ -28,8 +28,9 @@ fork-cleaner report   one line: GB per class on this host, and what runs freed s
 fork-cleaner compare  what plan would delete next to what the old tools' dry runs would (cleaner.daily.compare)
 fork-cleaner daily    what the timer runs: plan, report and compare (cleaner.daily.mode "compare", the default),
                       or run and report ("run", refused while a timer in cleaner.daily.oldTimers is on or unknown)
-                      --hourly (the timer, every hour): in run mode, run all rules on low space or to resume,
-                      otherwise daily checkpoints or a bounded temp batch. Any failure sends an alert
+                      --hourly (the timer, every hour): in run mode, run all rules on low space, to resume, or once
+                      a UTC day inside cleaner.daily.wholeRunWindow; otherwise daily checkpoints or a bounded temp batch.
+                      Any failure sends an alert
 
 What may go is decided by five rules (worktrees, clones, docker, tmp, agent-scratch) and the "cleaner" section of the
 machine file; three more delete no content: compress-cold replaces cold files in the folders it names by a checked
@@ -563,9 +564,13 @@ def main(argv, say=print):
         return 2  # root
     if command == 'daily':
         from . import daily         # a failed daily run alerts, a machine file it cannot use too
+        if os.environ.get(daily.QUEUED_ENV):
+            return _with_config(say, lambda cfg: daily.daily(cfg, say, hourly=hourly))
         memory = daily.Memory()     # outDir, once the machine file is read: one alert per failure, not one an hour
         return daily.alerting(lambda tell: _with_config(tell, lambda cfg: daily.daily(cfg, tell, hourly=hourly,
-                                                                                      memory=memory)), say, memory=memory)
+                                                                                      memory=memory,
+                                                                                      queue=daily.queue_run)),
+                              say, memory=memory)
     if command == 'plan':
         from . import daily         # the alert channel the daily run needs: said now, not at 3 am
         problems = daily.channel_problems()
