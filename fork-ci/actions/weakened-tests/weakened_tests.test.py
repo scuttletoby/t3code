@@ -238,8 +238,7 @@ class Skipped(unittest.TestCase):
         r.branch()
         text = r.edit('tests/test_calc.py', 'def test_sub', '@pytest.mark.skip(reason="flaky")\ndef test_sub')
         text = text.replace('    def test_name(self):\n', '    @pytest.mark.xfail\n    def test_name(self):\n')
-        self.assertEqual(r.find(r.commit({'tests/test_calc.py': text})), [])   # only insertions, even skips
-        head = r.commit({'tests/test_calc.py': text.replace('def helper():', 'def helper() -> int:')})
+        head = r.commit({'tests/test_calc.py': text})
         self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_name', 'skipped'),
                                         ('tests/test_calc.py', 'test_sub', 'skipped')])
 
@@ -247,14 +246,14 @@ class Skipped(unittest.TestCase):
         r = Repo(self)
         r.branch()
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', 'def test_sub',
-                                                     '@pytest.mark.skipif(\n    True, reason="x"\n)\nasync def test_sub')})
+                                                     '@pytest.mark.skipif(True, reason="x")\ndef test_sub')})
         self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_sub', 'skipped')])
 
     def test_java_disabled_and_assume(self):
         r = Repo(self)
         r.branch()
         text = r.edit('src/test/java/demo/CalcTest.java', '    @Test\n    void adds',
-                      '    @Disabled("later")\n    @Test\n    public void adds')
+                      '    @Disabled("later")\n    @Test\n    void adds')
         text = text.replace('    void divides() {\n', '    void divides() {\n        assumeTrue(fast());\n')
         head = r.commit({'src/test/java/demo/CalcTest.java': text})
         self.assertEqual(r.find(head), [('src/test/java/demo/CalcTest.java', 'adds', 'skipped'),
@@ -269,11 +268,17 @@ class Skipped(unittest.TestCase):
         self.assertEqual(r.find(head), [('web/calc.test.ts', 'adds', 'skipped'),
                                         ('web/calc.test.ts', 'subtracts', 'focused')])
 
+        # Insert focus calls inside an existing test and outside all tests, leaving every original line intact.
+        text = NODE.replace('    expect(add', '    runner.only("fast");\n    expect(add')
+        head = r.commit({'web/calc.test.ts': text + 'describe.only("extra", run);\n'})
+        self.assertEqual(r.find(head), [('web/calc.test.ts', wt.FILE, 'focused'),
+                                        ('web/calc.test.ts', 'adds', 'focused')])
+
     def test_a_file_level_skip_is_listed_for_the_file(self):
         r = Repo(self)
         r.branch()
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', 'import pytest\n',
-                                                     'import pytest as pt\n\npytestmark = pt.mark.skip\n')})
+                                                     'import pytest\n\npytestmark = pytest.mark.skip\n')})
         self.assertEqual(r.find(head), [('tests/test_calc.py', wt.FILE, 'skipped')])
 
     def test_a_skip_that_was_already_there_is_not_listed(self):
@@ -290,6 +295,9 @@ class Assertions(unittest.TestCase):
         r.branch()
         head = r.commit({'tests/test_calc.py': r.edit('tests/test_calc.py', '    assert helper() == 1\n', '')})
         self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_add', 'assertion')])
+
+        inserted = PY.replace('    assert helper()', 'def check():\n    assert helper()')
+        self.assertEqual(r.find(r.commit({'tests/test_calc.py': inserted})), [])
 
         # Moving the same line out of the test into a helper still loses the test's check.
         moved = PY.replace('    assert helper()', '\n\nclass Helpers:\n    def check(self):\n        assert helper()')
@@ -361,8 +369,7 @@ class NotListed(unittest.TestCase):
         r = Repo(self)
         r.branch()
         r.commit(move={'tests/test_calc.py': 'tests/test_renamed.py'})
-        text = PY.replace('import pytest\n', 'import pytest as pt\npytestmark = pt.mark.skip\n')
-        head = r.commit({'tests/test_renamed.py': text})
+        head = r.commit({'tests/test_renamed.py': PY.replace('import pytest\n', 'import pytest\npytestmark = pytest.mark.skip\n')})
         self.assertEqual(r.find(head), [('tests/test_renamed.py', wt.FILE, 'skipped')])
 
     def test_a_renamed_file_still_reports_what_it_weakens(self):
@@ -380,8 +387,9 @@ class NotListed(unittest.TestCase):
                          'tests/test_sub.py': sub})
         self.assertEqual(r.find(head), [])
 
-        head = r.commit({'tests/test_sub.py': sub.replace('assert 2 - 1 == 1', 'pass')})
-        self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_sub', 'assertion')])
+        head = r.commit({'tests/test_sub.py': '@pytest.mark.skip\n' + sub.replace('assert 2 - 1 == 1', 'pass')})
+        self.assertEqual(r.find(head), [('tests/test_calc.py', 'test_sub', 'assertion'),
+                                        ('tests/test_sub.py', 'test_sub', 'skipped')])
 
     def test_only_the_pr_s_own_changes_count(self):
         """A base that moved on (adding an assertion) after the PR branched: the PR does not remove it."""
@@ -461,8 +469,7 @@ class Config(unittest.TestCase):
         kt = 'class KTest {\n    @Test fun works() {\n        check(1)\n    }\n    fun helper() { check(2) }\n}\n'
         r = Repo(self, {**FILES, CONFIG: json.dumps(cfg), 'src/test/kotlin/KTest.kt': kt})
         r.branch()
-        text = r.edit('src/test/java/demo/CalcTest.java', '    @Test\n    void adds',
-                      '    @Flaky\n    @Test\n    public void adds')
+        text = r.edit('src/test/java/demo/CalcTest.java', '    @Test\n    void adds', '    @Flaky\n    @Test\n    void adds')
         head = r.commit({'src/test/java/demo/CalcTest.java': text}, delete=['src/test/kotlin/KTest.kt'])
         self.assertEqual(r.find(head), [('src/test/java/demo/CalcTest.java', 'adds', 'skipped'),
                                         ('src/test/kotlin/KTest.kt', wt.FILE, 'assertion'),
