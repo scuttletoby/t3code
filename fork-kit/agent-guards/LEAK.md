@@ -158,8 +158,20 @@ refused. Operators written together (`(true); gh ...`, `true;(gh ...)`, `)&&`, `
 the hook for `mcp__<server>__create_issue`, `comment_on_issue` and `pull_request_create`, `_update`, `_respond`,
 `_review` and `_merge`: every text of the call's input (values and keys, at any depth, also `%XX`-decoded) is read,
 for the repos of each of its `repository` and `scope` (`OWNER/NAME`), `url` (a GitHub item or repo URL) and `key`
-(`OWNER/NAME#N`) it is given: one that does not parse, a `projectId` (the tool picks the tracker) or none of them is
-not known, so read. Other tools run unread.
+(`OWNER/NAME#N`) it is given; one that does not parse is not known. Where these do not decide a call of T3's own
+server (`t3-code`), the guard takes the target T3 itself uses, from T3's own database
+(`$T3CODE_HOME/userdata/statev2.sqlite`, else `~/.t3`; opened read-only, and only after a pattern matched):
+
+- a new PR: the repo of the thread's worktree, else of the project's folder. `pull_request_create` has no repo field.
+- an issue with no `url`/`scope`, or a PR by `number` alone: the repo of the project's folder (of `projectId`, when
+  given). A project with an issue tracker bound in Settings posts there first: not known.
+- a PR with no `number`: the branch's PR, so the worktree's and the project's repo. T3 ignores a `repository` then.
+
+Claude Code's hooks have the thread's id. Codex's and Antigravity's have only its folder, so every thread and project
+of that folder counts. A folder's repo is known only with exactly one GitHub remote, as for a plain `gh`. Everything
+else is not known, so read: no database or one of another version, an `environmentId`, a field the guard does not
+know, `GH_REPO`, `GH_HOST` or a git folder set in the hook's environment, and another server's tool that names no
+repo. Other tools run unread.
 
 On a match it refuses (exit 2) with the pattern file's **line number** only: the refusal never holds the pattern or
 the matched text, so it can be pasted anywhere. It writes nothing (no log). Commands that post nothing (echo, grep,
