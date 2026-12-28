@@ -740,9 +740,9 @@ esac''')
                                 ({'SUDO_USER': 'alice'}, None, 'gho_user_alice'),          # else the sudo user's
                                 ({}, None, None),                                          # no login: anonymous
                                 ({'FAKE_GH_TOKEN': 'gho_ok\nurl = "https://x"'}, None, None),  # not one token
-                                ({'FAKE_GH_TOKEN': 'gho_old'}, 'gho_old', None),           # a refused login: anonymous
                                 ({'APPS': '1'}, None, 'ghs_1_eyJ-a.b.c'),                  # else the App's
-                                ({'APPS': '1', 'FAKE_GH_TOKEN': 'gho_root'}, None, 'gho_root')):
+                                ({'APPS': '1', 'FAKE_GH_TOKEN': 'gho_root'}, None, 'gho_root'),
+                                ({'FAKE_GH_TOKEN': 'gho_old'}, 'gho_old', None)):          # a refused login: anonymous
             with self.subTest(env=env, bad=bad):
                 for f in (self.log, self.log + '.auth', os.path.join(self.fix, 'bad-token')):
                     os.path.exists(f) and os.unlink(f)
