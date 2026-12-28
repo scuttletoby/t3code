@@ -39,10 +39,16 @@ import {
   HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
+  HANDOFF_RESEND_MARK,
   HANDOFF_RETRY_SUFFIX,
+  handoffWriteIds,
 } from "./handoffFacts.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
-import { quietHandoffShellMark, RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
+import {
+  quietHandoffRunOrSql,
+  quietHandoffShellMark,
+  RELAY_COMPLETION_HOLD_MS,
+} from "./handoffShell.ts";
 
 const base = projection({ usedTokens: 0 });
 const userMessage = base.messages[0]!;
@@ -524,6 +530,114 @@ describe("the thread shell of a completed quiet handoff run", () => {
           yield* store.getThreadProjection(empty),
         );
         assert.equal(js.latestRunStopRequested, false);
+      }).pipe(Effect.provide(storeLayer)),
+  );
+
+  it.effect(
+    "scoped suffix stripping agrees between JavaScript and SQL across suffix combinations, strip order, handoff prefix, emoji IDs and alias safety",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        interface Case {
+          readonly tid: ThreadId;
+          readonly srcId: RunId;
+          readonly msgId: MessageId;
+          readonly status: OrchestrationV2Run["status"];
+          readonly expected: boolean;
+        }
+        const cases: Array<Case> = [];
+        const add = (
+          tag: string,
+          makeMsg: (tid: ThreadId, src: RunId) => string,
+          status: OrchestrationV2Run["status"],
+          expected: boolean,
+          ids?: { readonly tid: string; readonly src: string },
+        ) => {
+          const tid = ThreadId.make(ids?.tid ?? `suffix-${cases.length}-${tag}`);
+          const srcId = RunId.make(ids?.src ?? `${tid}:${runId}`);
+          cases.push({ tid, srcId, msgId: MessageId.make(makeMsg(tid, srcId)), status, expected });
+        };
+
+        // All 8 canonical subsets of (:resend, :account, :fallback), completed and failed.
+        for (const resend of [false, true]) {
+          for (const account of [false, true]) {
+            for (const fallback of [false, true]) {
+              const id = (tid: ThreadId, src: RunId) =>
+                handoffWriteIds(tid, src, { resend, account, fallback }).messageId;
+              add("ok", id, "completed", true);
+              add("fail", id, "failed", fallback);
+            }
+          }
+        }
+        // Loud and retry marks keep the notice alerting.
+        const full = (tid: ThreadId, src: RunId) =>
+          handoffWriteIds(tid, src, { resend: true, account: true, fallback: true }).messageId;
+        add("loud-ok", (t, s) => `${full(t, s)}${HANDOFF_LOUD_SUFFIX}`, "completed", false);
+        add("loud-fail", (t, s) => `${full(t, s)}${HANDOFF_LOUD_SUFFIX}`, "failed", false);
+        add("retry", (t, s) => `${full(t, s)}${HANDOFF_RETRY_SUFFIX}`, "completed", false);
+        // Wrong suffix orders must never suppress a notice by mistake.
+        for (const bad of [
+          `${HANDOFF_FALLBACK_SUFFIX}${HANDOFF_ACCOUNT_SUFFIX}`,
+          `${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_RESEND_MARK}`,
+          `${HANDOFF_FALLBACK_SUFFIX}${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_RESEND_MARK}`,
+        ]) {
+          add("wrong-ok", (t, s) => `handoff-write:${t}:${s}${bad}`, "completed", false);
+          add("wrong-fail", (t, s) => `handoff-write:${t}:${s}${bad}`, "failed", false);
+        }
+        // Write suffixes must not be stripped from a `handoff:` run id.
+        add(
+          "handoff-guard-miss",
+          (t, s) => `handoff:${t}:${s}${HANDOFF_FALLBACK_SUFFIX}`,
+          "completed",
+          false,
+        );
+        add("handoff-guard-exact", (t, s) => `handoff:${t}:${s}`, "completed", true, {
+          tid: "suffix-handoff-exact",
+          src: `suffix-handoff-exact:${runId}${HANDOFF_FALLBACK_SUFFIX}`,
+        });
+        // Multi-byte / surrogate-pair emoji ID with full suffix stack.
+        add("emoji-ok", full, "completed", true, { tid: "thread-🚀-テスト", src: "run-🎯-１" });
+        add("emoji-fail", full, "failed", true, { tid: "thread-🚀-fail", src: "run-🎯-２" });
+
+        for (const c of cases) {
+          const hId = RunId.make(`${c.tid}:handoff`);
+          yield* seed(
+            {
+              runs: [
+                run({ id: c.srcId }),
+                handoffRun({ id: hId, userMessageId: c.msgId, status: c.status }),
+              ],
+              messages: [
+                message({ id: MessageId.make(`${c.tid}:user`), runId: c.srcId }),
+                message({ ...handoffMessage(c.msgId), runId: hId }),
+              ],
+            },
+            c.tid,
+          );
+        }
+        for (const c of cases) {
+          const { relayPhase: _relayPhase, latestRunId, ...read } = yield* readStop(c.tid);
+          assert.equal(latestRunId, RunId.make(`${c.tid}:handoff`));
+          assert.deepStrictEqual(
+            read,
+            {
+              js: c.expected,
+              sql: c.expected,
+              narrowed: c.expected,
+              one: c.expected,
+              awareness: c.expected,
+            },
+            `mismatch for ${c.tid}`,
+          );
+        }
+        // Alias safety: an outer table alias named `tail` does not collide with the scoped column.
+        const fullCase = cases[14]!;
+        const rows = yield* sql<{ readonly quiet: number }>`
+          SELECT (${quietHandoffRunOrSql(sql, "tail")} 0) AS quiet
+          FROM orchestration_v2_projection_runs tail
+          WHERE tail.thread_id = ${fullCase.tid} AND tail.run_id = ${RunId.make(`${fullCase.tid}:handoff`)}
+        `;
+        assert.deepStrictEqual(rows, [{ quiet: 1 }]);
       }).pipe(Effect.provide(storeLayer)),
   );
 });

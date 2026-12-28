@@ -119,8 +119,10 @@ export const quietHandoffRunOrSql = (sql: SqlClient.SqlClient, alias: string) =>
   const endsWith = (value: typeof rest, suffix: string) =>
     sql`substr(${value}, ${-suffix.length}) = ${suffix}`;
   const stripWriteSuffix = (value: typeof rest, suffix: string) =>
-    sql`(CASE WHEN ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(value, suffix)}
-      THEN substr(${value}, 1, length(${value}) - ${suffix.length}) ELSE ${value} END)`;
+    // Bind the input once; repeating it in every CASE branch multiplies the SQL fourfold per suffix.
+    sql`(SELECT CASE WHEN ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(sql`tail`, suffix)}
+      THEN substr(tail, 1, length(tail) - ${suffix.length}) ELSE tail END
+      FROM (SELECT ${value} AS tail))`;
   // The source run's id: `rest` without a write turn's `:fallback`, `:account` and `:resend` (a
   // loud id never reads quiet).
   const source = stripWriteSuffix(
