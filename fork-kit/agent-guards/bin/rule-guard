@@ -111,6 +111,13 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             one shown lets it through. About tidiness too, so what it cannot tell passes: a title or body it cannot
             read (a variable, a command's output but `$(cat ..)`), another machine's command (ssh), a tool call that
             names a project but no repo, and a list gh cannot give within 4 s.
+  renderJobs the same, for a render without a window (ruleGuard.renderCommands: `blender -b`, `blender --background`;
+            #3131: a 5.2 GB one ran in an agent's own shell, unseen by heavy), only where the machine file turns
+            ruleGuard.renderJobs on. Also one that a shell script starts which the call runs (one level deep, also a
+            script the same call writes): the fix then runs the script as the job, `heavy --kind <renderKind> --mb
+            <renderMb> -- ./render.sh ..`. `--version`, `--help` and blender with a window pass. Not seen: a render
+            started by a program that is no shell script (Python, node, make) or by a script of a script, and a
+            renderer named only by a variable (`"$BLENDER" -b`).
   unitFreeze (12-19: an agent froze the CI and heavy slices to speed its own copy; the thaw crashed heavy) a unit of
             ruleGuard.sharedUnits (globs over unit names; default ci.slice, heavy.slice, *runner*, *merge-queue*: the
             CI runners, heavy and merge queues every agent's work runs in) frozen or stopped in place: `systemctl
@@ -184,7 +191,7 @@ load are not this machine's. Text that only mentions a command passes: echo, gre
 no command), a comment, a commit message (except the marker itself, which is what ciSkip reads).
 
 Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file (but for
-t3Cli), a heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they
+t3Cli and renderJobs), a heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they
 are no shell text; issueDuplicates and issueFiling read `create_issue`), a remote's URL rewritten by `insteadOf`, a
 heavy command's flag outside HEAVY_VALUES with its value as the next word after the row's words (`vp test --shard
 1/4` reads `1/4` as a filter and passes), a message given by `-C|-c COMMIT`, a `gh api graphql` mutation for upstream
@@ -250,6 +257,8 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
         {'words': [py, *rest]} for py in ('python', 'python3', 'python3.*')
         for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['test_*.py'], ['*/test_*.py'],
                      ['*_test.py'])],
+    'renderJobs': False, 'renderKind': 'render', 'renderMb': 6144,
+    'renderCommands': [{'words': ['blender', '-b']}, {'words': ['blender', '--background']}],
     'typecheckJobs': False, 'typecheckKind': 'typecheck',
     'typecheckCommands': [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
         {'words': ['effect-tsgo', w]} for w in ('tsc*', 'tsrs*', 'oxlint')] + [
@@ -269,9 +278,9 @@ def _settings():
 
 
 SETTINGS, SETTINGS_PROBLEM = _settings()
-# testJobs and typecheckJobs say "run it as `heavy --kind ..`"; with no heavy here that fix cannot run (#1616): the
+# testJobs, typecheckJobs and renderJobs say "run it as `heavy --kind ..`"; with no heavy here that fix cannot run (#1616): the
 # machine file is wrong, so the part keeps its default (off) and the problem is said on every call
-_NO_HEAVY = [p for p in ('testJobs', 'typecheckJobs') if SETTINGS.get(p)] if not shutil.which('heavy') else []
+_NO_HEAVY = [p for p in ('testJobs', 'typecheckJobs', 'renderJobs') if SETTINGS.get(p)] if not shutil.which('heavy') else []
 if _NO_HEAVY:
     SETTINGS = dict(SETTINGS, **dict.fromkeys(_NO_HEAVY, False))
     SETTINGS_PROBLEM = '; '.join(filter(None, [SETTINGS_PROBLEM, ', '.join(f'ruleGuard.{p}' for p in _NO_HEAVY)
@@ -471,8 +480,9 @@ HEAVY_VALUES = {'--reporter', '--outputFile', '--config', '-c', '--pool', '--env
                 '--minWorkers', '--testTimeout', '--hookTimeout', '--retry', '--bail', '--concurrency-limit', '--log',
                 '--tsConfig', '--max-issues'}
 HELP = {'--help', '-h'}
-# a version call checks or tests nothing; -v is --version only in tsc's family (pytest -v and vp check -v run it all)
+# a version call checks or tests nothing; -v is --version only in tsc's family and blender (pytest -v and vp check -v run it all)
 VERSION, TSC_FAMILY = {'--version'}, {'tsc', 'tsgo', 'tsrs', 'vue-tsc'}
+V_IS_VERSION = TSC_FAMILY | {'blender'}
 # ciRerun, runCancel (#2387): GitHub's re-run and cancel endpoints, and a workflow named by its file or id
 RERUN_API = re.compile(r'(?:^|/)actions/(?:runs/[^/]+/(?:rerun|rerun-failed-jobs|attempts/[^/]+/rerun)|jobs/[^/]+/rerun)/?$')
 CANCEL_API = re.compile(r'(?:^|/)actions/runs/[^/]+/(?:force-)?cancel/?$')
@@ -500,19 +510,20 @@ class Cmd:
     whose `when` starts with another's runs only where that one ran). The op `<(` in its redirections: it reads
     something that cannot be known (a `<(..)`, an unquoted heredoc with a variable). script: the script file it was
     read from (read_script), else None. alts: its words with a `for` loop's variable as each of the loop's words
-    (loop_alts), for the job parts."""
+    (loop_alts), for the job parts. via: the words that run the script it was read from, for renderJobs' fix."""
     __slots__ = ('words', 'raws', 'docs', 'pipe_in', 'cwd', 'redirs', 'prev', 'remote', 'unknown', 'origin', 'env',
-                 'job', 'when', 'script', 'alts')
+                 'job', 'when', 'script', 'alts', 'via')
 
     def __init__(self, words, raws, pipe_in, cwd, remote=False, unknown=False, env=None):
         self.words, self.raws, self.docs, self.pipe_in, self.cwd = words, raws, [], pipe_in, cwd
         self.redirs, self.prev, self.remote, self.unknown, self.origin = [], None, remote, unknown, None
         self.env, self.job, self.when, self.script, self.alts = dict(env or {}), False, (), None, ()
+        self.via = None
 
     def copy(self, words, raws):
         c = Cmd(words, raws, self.pipe_in, self.cwd, self.remote, self.unknown, self.env)
         c.docs, c.redirs, c.prev, c.origin, c.job = self.docs, self.redirs, self.prev, self.origin or self, self.job
-        c.script, c.alts = self.script, self.alts
+        c.script, c.alts, c.via = self.script, self.alts, self.via
         return c
 
 
@@ -628,7 +639,9 @@ class Reader:
         self.env = dict(env or {})
         self.sure = True   # whether the text being read runs for sure in the shell it is read for (eval: its place)
         self.job = False   # whether the text being read runs inside a heavy job (`heavy --kind K bash -c '..'`)
-        self.script = None   # the script file the text being read is (read_script): only t3Cli judges its commands
+        # the script file the text being read is (read_script), and the words that run it: only t3Cli and the job parts
+        # with 'scripts' (renderJobs) judge its commands
+        self.script, self.via = None, None
         self.frames = []   # the groups of this shell open around what is read (an eval's text is read inside them)
         # {variable: how many exports may set it}; the function bodies' commands ((start, stop, their own counts))
         self.touched, self.bodies = {}, []
@@ -656,23 +669,35 @@ class Reader:
         finally:
             self.cwd, self.unknown, self.env, self.sure, self.frames = saved
 
-    def read_script(self, path, depth, need_shell_line=False):
-        """Read a shell script file the command runs, one level deep (#2499): not from a script, another machine, a
-        folder it cannot know or a path in a variable; not a file over MAX_FILE, a binary, or (need_shell_line) one
-        whose first line names no shell."""
+    def written(self, full):
+        """The heredoc text an earlier command of this call leaves in the file `full`, or None."""
+        for c in reversed(self.cmds):
+            if c.docs and any(op in ('>', '>|') and HID not in t and _path(t, c.cwd) == full for op, t in c.redirs):
+                return '\n'.join(c.docs)
+        return None
+
+    def read_script(self, path, depth, via, need_shell_line=False):
+        """Read a shell script file the command runs (via: the words that run it), one level deep (#2499): not from a
+        script, another machine, a folder it cannot know or a path in a variable; not a file over MAX_FILE, a binary,
+        or (need_shell_line) one whose first line names no shell. A script the same call wrote just before (`cat > F
+        <<'EOF'`) is read as that text: the file on disk is not there yet, or an older one."""
         if self.script or self.remote or self.unknown or not path or HID in path:
             return
         full = _at(self.cwd, path)
-        try:
-            if full is None or not os.path.isfile(full) or os.path.getsize(full) > MAX_FILE:
+        if full is None:
+            return
+        text = self.written(os.path.normpath(full))
+        if text is None:
+            try:
+                if not os.path.isfile(full) or os.path.getsize(full) > MAX_FILE:
+                    return
+                with open(full, 'rb') as f:
+                    data = f.read(MAX_FILE)
+            except (OSError, ValueError):
                 return
-            with open(full, 'rb') as f:
-                data = f.read(MAX_FILE)
-        except (OSError, ValueError):
-            return
-        if b'\0' in data:
-            return
-        text = data.decode('utf-8', 'replace')
+            if b'\0' in data:
+                return
+            text = data.decode('utf-8', 'replace')
         if need_shell_line and text.startswith('#!'):
             line = text.split('\n', 1)[0][2:].split()
             prog = base(line[0]) if line else ''
@@ -680,11 +705,11 @@ class Reader:
                 prog = next((base(w) for w in line[1:] if not w.startswith('-')), '')
             if prog not in SCRIPT_SHELLS:
                 return
-        self.script = path
+        self.script, self.via = path, via
         try:
             self.child(self.read, text, depth=depth + 1)
         finally:
-            self.script = None
+            self.script = self.via = None
 
     def handed_on(self, ws, depth, sure=True):
         """Read the shell text a simple command hands on (sure: whether the command runs for sure in this shell, which
@@ -722,7 +747,9 @@ class Reader:
                 break
         run = script_run(ws, k)
         if run and run[0] != 'stdin':
-            self.read_script(run[1], depth, run[0] == 'exec')
+            # `. FILE` cannot be a job itself: a shell that runs FILE can
+            via = ['bash', *ws[k + 1:]] if base(ws[k]) in ('source', '.') else ws
+            self.read_script(run[1], depth, via, run[0] == 'exec')
         if k < len(ws):
             word, args = base(ws[k]), ws[k + 1:]
             if word == 'eval':   # runs in this shell: its exports count where the eval itself runs for sure
@@ -749,6 +776,7 @@ class Reader:
                             self.cmds.append(Cmd(args[i + 1:j], raws[i + 1:j], '', self.cwd, self.remote,
                                                  self.unknown, self.env))
                             self.cmds[-1].job, self.cmds[-1].script = self.job, self.script
+                            self.cmds[-1].via = self.via
                             self.handed_on(args[i + 1:j], depth + 1)
                         i = j
                     i += 1
@@ -759,14 +787,14 @@ class Reader:
         script files; the text of an `echo` or `printf` piped into it as its commands (#1616)."""
         for op, target in c.redirs:
             if op == '<':
-                self.read_script(target, depth)
+                self.read_script(target, depth, ['bash', target])
         if c.prev is not None:
             ws, k = command_at(c.prev.words)
             name, args = (base(ws[k]), ws[k + 1:]) if k < len(ws) else ('', [])
             if name == 'cat':
                 for f in _cat_files(ws, k):
                     if f != '-':
-                        self.read_script(f, depth)
+                        self.read_script(f, depth, ['bash', f])
             elif name == 'echo':
                 while args and re.fullmatch(r'-[neE]+', args[0]):
                     args = args[1:]
@@ -1049,7 +1077,7 @@ class Reader:
                     pipe_in = s[state['pipe']:start] if start is not None and start > state['pipe'] else ''
                     c = Cmd(cmd, rs, pipe_in, self.cwd, self.remote, self.unknown, self.env)
                     c.redirs, c.prev, c.job, c.when = mine.get('redirs', []), state['from'], self.job, when()
-                    c.script = self.script
+                    c.script, c.via = self.script, self.via
                     loops = {f['loop'][0]: f['loop'][1] for f in frames if f.get('loop')}
                     c.alts = loop_alts(cmd, rs, loops) if loops else ()
                     self.cmds.append(c)
@@ -1586,8 +1614,9 @@ def heavy_job(ws, k):
     return found
 
 
-# A part that runs a kind of command only as a heavy job (#1538 tests, typecheckJobs type checks): its rows, its kind
-# and --mb (None: the kind's learned need), and the words of its refusal.
+# A part that runs a kind of command only as a heavy job (#1538 tests, typecheckJobs type checks, #3131 renders): its
+# rows, its kind and --mb (None: the kind's learned need), the words of its refusal, and scripts: whether a command in
+# a shell script the call runs counts too (the job is then the script).
 JOB_PARTS = {
     'testJobs': {'rows': 'testCommands', 'kind': 'testKind', 'mb': 'testMb', 'what': 'a test run',
                  'noun': 'test run', 'short': 'test', 'job': 'a test job',
@@ -1597,12 +1626,26 @@ JOB_PARTS = {
                       'noun': 'type check', 'short': 'type check', 'job': 'a typecheck job',
                       'why': 'A plain `heavy npx effect-tsgo tsc` grew to 12 GB: plain heavy reserves nothing, so it '
                              'started with 2.5 GB free, filled the swap and was killed by earlyoom'},
+    'renderJobs': {'rows': 'renderCommands', 'kind': 'renderKind', 'mb': 'renderMb', 'what': 'a render in the background',
+                   'noun': 'render', 'short': 'render', 'job': 'a render job', 'scripts': True,
+                   'why': "A 5.2 GB render ran in an agent's own shell, where heavy does not see it, and other jobs "
+                          'were admitted next to it until the machine had no memory left'},
 }
+
+
+def own_args(rows, words):
+    """The arguments of the program words[0] itself: a renderer's end at `--`."""
+    end = words.index('--') if rows == 'renderCommands' and '--' in words else len(words)
+    return words[1:end]
 
 
 def job_row(rows, words):
     """The row of `rows` (testCommands, typecheckCommands) that words are (match_row; flags may stand between its
-    words), or None."""
+    words), or None. renderCommands: the row's program with its other words anywhere before a `--` (`blender a.blend
+    -b`; behind the `--` are the scene script's own)."""
+    if rows == 'renderCommands':
+        return next((row for row in SETTINGS[rows] if fnmatch.fnmatchcase(base(words[0]), row['words'][0])
+                     and all(fnmatch.filter(own_args(rows, words), w) for w in row['words'][1:])), None)
     return next((row for row in SETTINGS[rows] if match_row(row['words'], words)), None)
 
 
@@ -1610,9 +1653,9 @@ def job_run(rows, words, cwd, depth=0, unknown=False):
     """('', ) when `words` (from the program word on) are a command of `rows`, (' (the script ..)',) when a package
     script they run holds one (its text read as heavy() reads it; a command of the script that runs as a heavy job
     passes), else None. pnpm and yarn run a program of that name when no script has it (`pnpm vitest`)."""
-    if any(w in HELP or w in VERSION for w in words[1:]):
+    if any(w in HELP or w in VERSION for w in own_args(rows, words)):
         return None
-    if '-v' in words[1:] and base(words[0]) in TSC_FAMILY:
+    if '-v' in own_args(rows, words) and base(words[0]) in V_IS_VERSION:
         return None
     if job_row(rows, words):
         return ('',)
@@ -1649,8 +1692,8 @@ def job_run(rows, words, cwd, depth=0, unknown=False):
 
 def job_reason(part, cmd, ws, k, p, runner):
     """The refusal reason when ws (a simple command, its command word at k) is a command of JOB_PARTS[part] (tests:
-    #1538, type checks: typecheckJobs) that does not run as a heavy job, else None. Only where the machine file
-    turns that part on: heavy works for this machine's agents."""
+    #1538, type checks: typecheckJobs, renders: renderJobs) that does not run as a heavy job, else None. Only where the
+    machine file turns that part on: heavy works for this machine's agents."""
     spec = JOB_PARTS[part]
     if cmd.job or heavy_job(ws, k) == 'kind':
         return None
@@ -1664,6 +1707,9 @@ def job_reason(part, cmd, ws, k, p, runner):
                 break
     if not hit:
         return None
+    if cmd.script:   # the job is the whole script, as the call runs it
+        hit = (f' (it runs `{" ".join(ws).replace(HID, "..")}` in the script {cmd.script})',)
+        ws, k = command_at(cmd.via)
     first = next((i for i, w in enumerate(ws) if not ASSIGN.match(w)), k)   # its wrappers too (`timeout 60 ..`)
     shown, plain = ' '.join(ws[first:]), ''
     if heavy_job(ws, k) == 'plain':   # the fix replaces that heavy (and its flags), it does not wrap it again
@@ -3285,6 +3331,17 @@ def decide_tool(tool, tool_input):
     return None
 
 
+def job_reasons(cmd, ctx, ws, k):
+    """The refusal of the first job part that is on and refuses ws; of a script's command: the parts with 'scripts'."""
+    p, runner = program(ws, k)
+    for part, spec in JOB_PARTS.items():
+        if SETTINGS.get(part) and (spec.get('scripts') or not cmd.script):   # .get: the kit's lib may be an older one
+            why = ctx.run(job_reason, part, cmd, ws, k, p, runner)
+            if why:
+                return why
+    return None
+
+
 def reasons(cmd, ctx, depth=0):
     """The refusal reason for one simple command, or None. A part that fails is left out (ctx.errors)."""
     ws, k = command_at(cmd.words)
@@ -3293,8 +3350,9 @@ def reasons(cmd, ctx, depth=0):
             return None
         return next((SECRET_REASON.format('`$(< FILE)`', t.split('/')[-1]) for op, t in cmd.redirs
                      if op == '<' and secret_file(t)), None)
-    if cmd.script:   # a script file the command runs (#2499): its T3 CLI only, the rest is the project's
-        return None if 't3Cli' in OFF else ctx.run(t3_reason, cmd, ws, k)
+    if cmd.script:   # a script file the command runs (#2499): its T3 CLI and its renders, the rest is the project's
+        why = None if 't3Cli' in OFF else ctx.run(t3_reason, cmd, ws, k)
+        return why or (None if cmd.remote else job_reasons(cmd, ctx, ws, k))
     raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)   # env -S split the words: no source text for them
     name = base(ws[k])
     if 'unitFreeze' not in OFF:   # also on another machine: its CI runners are shared too
@@ -3380,12 +3438,7 @@ def reasons(cmd, ctx, depth=0):
                     'local whole-repo knip run used 3.4 GB for 14 minutes and filled a machine shared by other '
                     'agents. Run what you changed (`vp test run <file>`, `knip --workspace <dir>`, '
                     '`vp run check:changed`) and leave the whole run to CI.')
-    for part in JOB_PARTS:
-        if SETTINGS[part]:
-            why = ctx.run(job_reason, part, cmd, ws, k, p, runner)
-            if why:
-                return why
-    return None
+    return job_reasons(cmd, ctx, ws, k)
 
 
 def ci_rerun_reason(args):
