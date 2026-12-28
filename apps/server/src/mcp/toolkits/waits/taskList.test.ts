@@ -405,28 +405,43 @@ describe("task_list", () => {
       const held = ThreadId.make("held");
       const missing = ThreadId.make("missing");
       const reads = new Set<ThreadId>();
-      const listed = yield* callTaskList({}).pipe(
-        Effect.provide(
-          toolsLayer({
-            tasks: [],
-            children: [...idle, running, waiting, held, missing],
-            index: [
-              ...idle.map((id) => ({ id, mayBeLive: false })),
-              ...[running, waiting, held].map((id) => ({ id, mayBeLive: true })),
-            ],
-            shells: new Map([
-              ...idle.map((id) => [id, shell(id)] as const),
-              [running, shell(running, { status: "running" })],
-              [waiting, shell(waiting, { activityRunStatus: "waiting" })],
-              // A held queue can block handoff without showing as active in the shell.
-              [held, shell(held, { handoffBlocked: true })],
-            ]),
-            reads,
+      const children = [...idle, running, waiting, held, missing];
+      const layer = toolsLayer({
+        tasks: children.map((childThreadId) =>
+          delegatedTask({
+            id: childThreadId,
+            childThreadId,
+            completionDelivery: { state: "acknowledged", observedByRunId: null },
           }),
         ),
-      );
+        index: [
+          ...idle.map((id) => ({ id, mayBeLive: false })),
+          ...[running, waiting, held].map((id) => ({ id, mayBeLive: true })),
+        ],
+        shells: new Map([
+          ...idle.map((id) => [id, shell(id)] as const),
+          [running, shell(running, { status: "running" })],
+          [waiting, shell(waiting, { activityRunStatus: "waiting" })],
+          // A held queue can block handoff without showing as active in the shell.
+          [held, shell(held, { handoffBlocked: true })],
+        ]),
+        reads,
+      });
+      const listed = yield* callTaskList({}).pipe(Effect.provide(layer));
       expect(listed.tasks).toEqual([]);
       expect(listed.slots).toEqual([{ where: "local", live: 2, unknown: 1 }]);
+      expect(reads).toEqual(new Set([running, waiting, held, missing]));
+
+      reads.clear();
+      const history = yield* callTaskList({ includeSettled: true }).pipe(Effect.provide(layer));
+      expect(history.tasks.map((task) => task.activity)).toEqual([
+        ...idle.map(() => "ended"),
+        "live",
+        "live",
+        "ended",
+        "unknown",
+      ]);
+      expect(history.slots).toEqual(listed.slots);
       expect(reads).toEqual(new Set([running, waiting, held, missing]));
     }),
   );

@@ -105,20 +105,36 @@ export const listTasks = Effect.fn("waits.taskList")(function* (input: TaskListI
   }
   const threadScope = scope as McpThreadInvocationScope;
   const remote = yield* RemoteDelegation.RemoteDelegation;
+  const fullHistory = input.includeSettled === true || input.checkLinked === true;
   const records = yield* threads
-    .getThreadRecords(
-      caller.id,
-      ["subagents"],
-      input.includeSettled === true || input.checkLinked === true
-        ? {}
-        : { omitSettledSubagents: true },
-    )
+    .getThreadRecords(caller.id, ["subagents"], fullHistory ? {} : { omitSettledSubagents: true })
     .pipe(Effect.mapError(unavailable));
   const all = records.subagents.filter(
     (task) => isDelegatedTask(task) && task.threadId === caller.id,
   );
   const listed =
     input.includeSettled === true ? all : all.filter((task) => resultDelivery(task) !== "settled");
+
+  // Slots include settled children sent more work. Use the same index for listed tasks
+  // and slot-only children, so requesting history doesn't rebuild every idle shell.
+  const otherChildren = new Set(
+    fullHistory
+      ? all.flatMap((task) => (task.childThreadId === null ? [] : [task.childThreadId]))
+      : yield* threads
+          .listAppOwnedChildThreadIds(caller.id)
+          .pipe(Effect.orElseSucceed((): ReadonlyArray<ThreadId> => [])),
+  );
+  const idle = new Set<ThreadId>();
+  if (otherChildren.size >= CHILD_INDEX_THRESHOLD) {
+    const index = yield* threads.listActiveShellIndex().pipe(Effect.orElseSucceed(() => []));
+    for (const entry of index) {
+      // Candidates, archived or missing children and failed reads still need the full shell.
+      if (entry.mayBeLive === false && otherChildren.delete(entry.id)) idle.add(entry.id);
+    }
+  }
+  for (const task of listed) {
+    if (task.childThreadId !== null) otherChildren.delete(task.childThreadId);
+  }
 
   // Environments where one read timed out: their other tasks are not asked again.
   const silent = new Set<EnvironmentId>();
@@ -133,12 +149,16 @@ export const listTasks = Effect.fn("waits.taskList")(function* (input: TaskListI
       }),
     );
   };
-  const activityOf = (task: OrchestrationV2Subagent): Effect.Effect<ChildActivity> =>
-    task.childThreadId !== null
-      ? threads.getThreadShell(task.childThreadId).pipe(
+  const localRead = (id: ThreadId): Effect.Effect<ChildActivity> =>
+    idle.has(id)
+      ? Effect.succeed("ended")
+      : threads.getThreadShell(id).pipe(
           Effect.map(localActivity),
           Effect.orElseSucceed(() => "unknown" as const),
-        )
+        );
+  const activityOf = (task: OrchestrationV2Subagent): Effect.Effect<ChildActivity> =>
+    task.childThreadId !== null
+      ? localRead(task.childThreadId)
       : // A follower recorded the end of a remote task; it is read there only while it is open,
         // or while the stop it owes there is not sent yet (its thread may still run there).
         isEndedTask(task) && task.remoteChild?.stoppedThere !== false
@@ -163,28 +183,10 @@ export const listTasks = Effect.fn("waits.taskList")(function* (input: TaskListI
     { concurrency: REMOTE_READ_CONCURRENCY },
   );
 
-  // Slots count every local child, also one of a settled task that was sent more work since.
-  const otherChildren = new Set(
-    yield* threads
-      .listAppOwnedChildThreadIds(caller.id)
-      .pipe(Effect.orElseSucceed((): ReadonlyArray<ThreadId> => [])),
-  );
-  for (const task of tasks) otherChildren.delete(task.threadId);
-  // Only a negative index entry rules out work. Check possible matches (including held
-  // queues) against the full shell, as well as archived or missing children and failed reads.
-  if (otherChildren.size >= CHILD_INDEX_THRESHOLD) {
-    const index = yield* threads.listActiveShellIndex().pipe(Effect.orElseSucceed(() => []));
-    for (const entry of index) {
-      if (entry.mayBeLive === false) otherChildren.delete(entry.id);
-    }
-  }
   const otherActivity = yield* Effect.forEach(
     otherChildren,
     (threadId) =>
-      threads.getThreadShell(threadId).pipe(
-        Effect.map((shell) => ({ where: "local" as const, activity: localActivity(shell) })),
-        Effect.orElseSucceed(() => ({ where: "local" as const, activity: "unknown" as const })),
-      ),
+      localRead(threadId).pipe(Effect.map((activity) => ({ where: "local" as const, activity }))),
     { concurrency: REMOTE_READ_CONCURRENCY },
   );
 
