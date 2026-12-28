@@ -528,7 +528,8 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'warmed_by': '',
-         'warmed_by_url': '', 'split': 'plan', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
+         'warmed_by_url': '', 'cache_source': '', 'split': 'plan', 'tooling': 'all', 'tooling_tests': 'true',
+         'secret_tests': 'true', 'tier': 'full'}
 SUITE = ['workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server']
 # Fork tests' red-main jobs (#862 S6): after fork_ci_result on a push of main, never part of a suite.
 MAIN_RED = {'main_red', 'main_red_issue'}
@@ -677,6 +678,20 @@ class Wiring(unittest.TestCase):
         # Jobs skip only when the post-merge check has nothing to test either (#862 S5; fork-contracts main-verify).
         self.assertEqual(self.jobs['changes']['outputs']['warmed_by'],
                          "${{ steps.verify.outputs.mode == 'nothing' && steps.warm.outputs.warmed_by || '' }}")
+        # Direct cache-source marker: exported even when verify runs changed tests, never used to select or skip jobs.
+        self.assertEqual(self.jobs['changes']['outputs']['cache_source'],
+                         "${{ steps.verify.outputs.mode != 'all' && steps.warm.outputs.warmed_by || '' }}")
+        for jname, job in self.jobs.items():
+            if jname != 'fork_ci_result':
+                self.assertNotIn('needs.changes.outputs.cache_source', json.dumps(job), jname)
+        src_step = step('fork_ci_result', "Cache source ${{ needs.changes.outputs.cache_source || 'none' }}")
+        self.assertEqual(src_step.get('if'), "needs.changes.outputs.cache_source != ''")
+        self.assertNotIn('continue-on-error', src_step)
+        rnames = [x.get('name') for x in self.jobs['fork_ci_result']['steps']]
+        self.assertLess(rnames.index('Main verified'), rnames.index(src_step['name']))
+        self.assertLess(rnames.index(src_step['name']), rnames.index('Tested main'))
+        self.assertEqual(step('changes', 'Main verify')['env'].get('SHADOW_WARMED_BY'),
+                         '${{ steps.warm.outputs.shadow_warmed_by }}')
         # The cache inputs are compared with the newest full push run's commit, not `before` (#1399 round 2); the
         # lookup fetches that commit itself, with the checkout's credentials.
         self.assertNotIn('BEFORE', s['env'])
@@ -824,6 +839,240 @@ class Wiring(unittest.TestCase):
             self.assertTrue(save[0]['with']['key'].startswith(restore['with']['restore-keys']), k)
             self.assertTrue(save[0]['with']['key'].endswith('-${{ github.sha }}'), k)
         self.assertIn('rustc${{ steps.rustc.outputs.version }}', step('lint', 'Restore Cargo cache')['with']['key'])
+
+
+class CacheSourceShadow(unittest.TestCase):
+    """Log-only direct source run ID revalidation: compares with today's lookup without changing which jobs run."""
+
+    def setUp(self):
+        self.env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_REF': 'refs/heads/main', 'SHA': 'e' * 40, 'RUN_ID': '22',
+                    'RUN_ATTEMPT': '1', 'CACHE_KEYS': '\n'.join(PREFIXES)}
+
+    def scenario(self, case):
+        runs = [run(i, ago=i * 60) for i in range(1, 7)]
+        jobs = {i: [result_job(None)] for i in range(1, 7)}
+        jobs[5] = [result_job('a' * 40)]
+        mark = {'name': 'Cache source 5', 'conclusion': 'success'}
+        jobs[1][0]['steps'].append(mark)
+        kw, env, rustc_v = {}, dict(self.env), RUSTC
+        if case == 'valid_top4':
+            runs = runs[:4]
+            jobs[3] = [result_job('a' * 40)]
+            mark['name'] = 'Cache source 3'
+        elif case == 'unlisted':
+            runs.pop(4)
+        elif case == 'self':
+            mark['name'] = 'Cache source 22'
+        elif case == 'red':
+            runs[4]['conclusion'] = 'failure'
+        elif case == 'rerun_target':
+            jobs[5][0]['conclusion'] = 'failure'
+        elif case == 'foreign':
+            runs[4]['head_repository']['full_name'] = 'x/y'
+        elif case == 'wrong_event':
+            runs[4]['event'] = 'pull_request'
+        elif case == 'wrong_workflow':
+            runs[4]['path'] = '.github/workflows/other.yml'
+        elif case == 'ambiguous':
+            jobs[1][0]['steps'].append(dict(mark))
+        elif case == 'partial':
+            jobs[5][0]['steps'][-1]['conclusion'] = 'skipped'
+        elif case == 'chain':
+            jobs[5] = [result_job(None)]
+            jobs[5][0]['steps'].append({'name': 'Cache source 6', 'conclusion': 'success'})
+            jobs[6] = [result_job('b' * 40)]
+        elif case == 'evicted':
+            kw['caches'] = SAVED[1:]
+        elif case == 'malformed':
+            mark['name'] = 'Cache source 5.0'
+        elif case == 'malformed_none':
+            mark['name'] = 'Cache source none'
+        elif case == 'skipped_none':
+            mark['name'] = 'Cache source none'
+            mark['conclusion'] = 'skipped'
+        elif case == 'empty':
+            runs = []
+        elif case == 'old':
+            jobs[1][0]['steps'].pop()
+        elif case == 'regular':
+            jobs[3] = [result_job('b' * 40)]
+            jobs[1][0]['steps'].pop()
+        elif case == 'bad_marker':
+            mark['conclusion'] = 'failure'
+        elif case == 'duplicate':
+            jobs[5] = jobs[5] * 2
+        elif case == 'broken':
+            kw['fail'] = ('actions/runs/5/jobs',)
+        elif case == 'broken_preserves_warm':
+            jobs[3] = [result_job('b' * 40)]
+            kw['fail'] = ('actions/runs/5/jobs',)
+        elif case == 'broken_caches':
+            kw['fail'] = ('actions/caches',)
+        elif case == 'changed_fallback':
+            runs[2]['head_sha'] = '2' * 40
+            jobs[3] = [result_job('b' * 40)]
+        elif case == 'force':
+            env['RUN_ATTEMPT'] = '2'
+        elif case == 'rust':
+            rustc_v = None
+        fake = Fake(runs, jobs, **kw)
+        diffs = []
+
+        def fake_git(*args):
+            if args[0] == 'diff':
+                diffs.append(args[-2])
+                if case.startswith('changed') and args[-2] == '1' * 40:
+                    return 'pnpm-lock.yaml'
+            return ''
+
+        cur_run, cur_why, shadow = ftt.evaluate(env, fake, rev_parse=fake_git, rustc=lambda: rustc_v)
+        return cur_run, cur_why, shadow, fake, diffs
+
+    def test_every_edge_case_preserves_today_and_bounds_shadow_reads(self):
+        # (case, cur_id, shadow_id, shadow_why, differ, hint_status, caches)
+        cases = [
+            ('valid', None, 5, 'warm_hint', True, 'valid', 'present'),
+            ('valid_top4', 3, 3, 'warm_hint', False, 'valid', 'present'),
+            ('unlisted', None, None, 'no_full_in_top4', False, 'ineligible', 'unchecked'),
+            ('self', None, None, 'no_full_in_top4', False, 'ineligible', 'unchecked'),
+            ('red', None, None, 'no_full_in_top4', False, 'ineligible', 'unchecked'),
+            ('rerun_target', None, None, 'no_full_in_top4', False, 'not_full', 'unchecked'),
+            ('foreign', None, None, 'no_full_in_top4', False, 'ineligible', 'unchecked'),
+            ('wrong_event', None, None, 'no_full_in_top4', False, 'ineligible', 'unchecked'),
+            ('wrong_workflow', None, None, 'no_full_in_top4', False, 'ineligible', 'unchecked'),
+            ('ambiguous', None, None, 'no_full_in_top4', False, 'ambiguous', 'unchecked'),
+            ('partial', None, None, 'no_full_in_top4', False, 'not_full', 'unchecked'),
+            ('chain', None, None, 'no_full_in_top4', False, 'not_full', 'unchecked'),
+            ('evicted', None, None, 'cache_miss', False, 'valid', 'missing'),
+            ('malformed', None, None, 'no_full_in_top4', False, 'malformed', 'unchecked'),
+            ('malformed_none', None, None, 'no_full_in_top4', False, 'malformed', 'unchecked'),
+            ('skipped_none', None, None, 'no_full_in_top4', False, 'none', 'unchecked'),
+            ('empty', None, None, 'no_full_in_top4', False, 'not_needed', 'unchecked'),
+            ('old', None, None, 'no_full_in_top4', False, 'none', 'unchecked'),
+            ('regular', 3, 3, 'warm_top4', False, 'none', 'present'),
+            ('bad_marker', None, None, 'no_full_in_top4', False, 'bad_marker', 'unchecked'),
+            ('duplicate', None, None, 'no_full_in_top4', False, 'not_full', 'unchecked'),
+            ('broken', None, None, 'error', False, 'error', 'unchecked'),
+            ('broken_preserves_warm', 3, None, 'error', True, 'error', 'unchecked'),
+            ('broken_caches', None, None, 'error', False, 'valid', 'unchecked'),
+            ('changed', None, None, 'no_full_in_top4', False, 'changed_input', 'unchecked'),
+            ('changed_fallback', 3, 3, 'warm_top4', False, 'changed_input', 'present'),
+            ('force', None, None, 'rerun', False, 'not_needed', 'unchecked'),
+            ('rust', None, None, 'rustc_unknown', False, 'valid', 'unchecked'),
+        ]
+        for case, cur_id, shadow_id, shadow_why, differ, hint_status, caches in cases:
+            with self.subTest(case=case):
+                cur_run, _, shadow, fake, diffs = self.scenario(case)
+                self.assertEqual(cur_run['id'] if cur_run else None, cur_id, shadow)
+                self.assertEqual(shadow['shadow_run'], shadow_id, shadow)
+                self.assertEqual(shadow['shadow_why'], shadow_why, shadow)
+                self.assertEqual(shadow['differ'], differ, shadow)
+                self.assertEqual(shadow['hint_status'], hint_status, shadow)
+                self.assertEqual(shadow['caches'], caches, shadow)
+                self.assertLessEqual(shadow['shadow_jobs_api'], ftt.MAX_BASE_READS + 1, shadow)
+                # Each candidate commit is diffed at most once per invocation.
+                self.assertEqual(len(diffs), len(set(diffs)), diffs)
+                if case == 'force':
+                    self.assertEqual(fake.calls, [])
+                if case == 'valid':
+                    self.assertEqual((shadow['cur_jobs_api'], shadow['shadow_jobs_api'], shadow['extra_api']), (4, 2, 2))
+                if case == 'valid_top4':
+                    self.assertEqual((shadow['cur_jobs_api'], shadow['shadow_jobs_api'], shadow['extra_api']), (3, 2, 0))
+
+    def test_find_main_logs_shadow_without_changing_outputs_or_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, summ = pathlib.Path(tmp, 'out'), pathlib.Path(tmp, 'sum')
+            runs = [run(i, ago=i * 60) for i in range(1, 7)]
+            jobs = {i: [result_job(None)] for i in range(1, 7)}
+            jobs[5] = [result_job('a' * 40)]
+            jobs[1][0]['steps'].append({'name': 'Cache source 5', 'conclusion': 'success'})
+            env = {**self.env, 'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summ)}
+            old = {k: os.environ.get(k) for k in ('GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY')}
+            os.environ.update({'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summ)})
+            try:
+                # Rank-5 valid hint: today STILL refreshes (`warm=true`), never emits `warmed_by`.
+                out.write_text('')
+                summ.write_text('')
+                self.assertEqual(ftt.find_main(env, Fake(runs, jobs), rev_parse=lambda *a: '', rustc=lambda: RUSTC), 0)
+                self.assertEqual(out.read_text(), 'warm=true\nshadow_warmed_by=5\n')
+                self.assertIn('Cache source shadow: current=refresh current_run=none current_why=no_full_in_top4 '
+                              'shadow=warm shadow_run=5 shadow_why=warm_hint differ=yes hint=5 hint_status=valid '
+                              'caches=present api_jobs=4->2 extra_api=2', summ.read_text())
+
+                # API error on hinted rank-5 run when rank 3 is warm: today STILL skips via run 3.
+                out.write_text('')
+                summ.write_text('')
+                jobs_warm = {**jobs, 3: [result_job('b' * 40)]}
+                self.assertEqual(ftt.find_main(env, Fake(runs, jobs_warm, fail=('actions/runs/5/jobs',)),
+                                               rev_parse=lambda *a: '', rustc=lambda: RUSTC), 0)
+                self.assertTrue(out.read_text().startswith('warmed_by=3\nwarmed_by_url='))
+                self.assertIn('shadow=refresh shadow_run=none shadow_why=error differ=yes hint=5 hint_status=error',
+                              summ.read_text())
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_verify_main_logs_shadow_verify_without_changing_mode_or_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / 'repo').mkdir()
+            repo = Repo(root / 'repo')
+            repo.commit('x.ts', 'export const x = 1\n')
+            a = repo.commit('x.test.ts', 'import { x } from "./x"\n')
+            b = repo.commit('x.ts', 'export const x = 2\n')
+            out, summ, paths = root / 'out', root / 'sum', root / 'paths'
+            env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_REF': 'refs/heads/main', 'SHA': b, 'RUN_ID': '99',
+                   'CACHE_MISS': 'true', 'SHADOW_WARMED_BY': '5',
+                   'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summ), 'PATHS_FILE': str(paths)}
+            old = {k: os.environ.get(k) for k in ('GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY')}
+            os.environ.update({'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summ)})
+            try:
+                # Shadow verify sees `since`, while today keeps `mode=all` and does not write PATHS_FILE.
+                out.write_text('')
+                summ.write_text('')
+                fake = VFake([run(2, head=a)], jobs={2: [verified_job()]})
+                self.assertEqual(ftt.verify_main(env, fake, rev_parse=repo.rev_parse), 0)
+                self.assertEqual(out.read_text(), 'mode=all\n')
+                self.assertFalse(paths.exists())
+                self.assertIn(f'Cache source shadow verify: current_mode=all shadow_mode=since shadow_run=5 '
+                              f'extra_api={len(fake.calls)} why=', summ.read_text())
+
+                # Shadow verify sees `nothing` when the merged PR's run tested on the verified parent.
+                out.write_text('')
+                summ.write_text('')
+                head = 'e' * 40
+                pr_job = result_job(None)
+                pr_job['steps'].insert(1, {'name': f'Tested main commit {a}', 'conclusion': 'success'})
+                fake_nothing = VFake(
+                    [run(2, head=a)],
+                    jobs={2: [verified_job()], 50: [pr_job]},
+                    pulls={b: [{'number': 5, 'merge_commit_sha': b, 'merged_at': STAMP(60), 'head': {'sha': head}}]},
+                    pr_runs=[run(50, event='pull_request', head=head, ago=1200)],
+                )
+                self.assertEqual(ftt.verify_main(env, fake_nothing, rev_parse=repo.rev_parse), 0)
+                self.assertEqual(out.read_text(), 'mode=all\n')
+                self.assertIn(f'Cache source shadow verify: current_mode=all shadow_mode=nothing shadow_run=5 '
+                              f'extra_api={len(fake_nothing.calls)} why=', summ.read_text())
+
+                # Shadow verify API error never changes `mode=all` or fails the step.
+                out.write_text('')
+                summ.write_text('')
+                bad = VFake([run(2, head=a)], fail=('actions/runs/',))
+                self.assertEqual(ftt.verify_main(env, bad, rev_parse=repo.rev_parse), 0)
+                self.assertEqual(out.read_text(), 'mode=all\n')
+                self.assertIn('Cache source shadow verify: current_mode=all shadow_mode=error shadow_run=5 '
+                              'extra_api=2 why=OSError:', summ.read_text())
+
+                # Malformed SHADOW_WARMED_BY makes no extra API calls.
+                out.write_text('')
+                summ.write_text('')
+                quiet = VFake([run(2, head=a)], jobs={2: [verified_job()]})
+                self.assertEqual(ftt.verify_main({**env, 'SHADOW_WARMED_BY': 'bad'}, quiet, rev_parse=repo.rev_parse), 0)
+                self.assertEqual(quiet.calls, [])
+                self.assertNotIn('Cache source shadow verify:', summ.read_text())
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
 if __name__ == '__main__':
