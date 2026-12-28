@@ -19,10 +19,12 @@ and to stop at any step; one installer at a time. The steps every kit shares are
 import os, sys
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
-sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'),
+                os.path.join(_kit, 'lib')]
 try:
     import kit_install  # noqa: E402
     import alert, machine_file  # noqa: E402 - the machine file's alert channel the timer's user needs
+    from cleaner import config as cleaner_config  # noqa: E402
 except ImportError as e:     # a copy an installer from before kit_install.py made: it copied no common/kit_install.py
     sys.exit(f'fork-cleaner-install: cannot load its installer code ({e}): install again with the bootstrap, as root '
              '(fork-kit/cleaner/README.md, Install). An installer from before fork-kit/common/kit_install.py made '
@@ -78,9 +80,21 @@ class CleanerInstaller(kit_install.Installer):
         if timer and foreign:
             raise self.Refused(f'{foreign[0]} exists and was not written by this kit: remove it and run again, or '
                                'run with --no-timer to leave it alone')
+        self.check_daily_config()
         if timer:
             self.check_alert_channel()
         return {'timer': timer}
+
+    def check_daily_config(self):
+        """Checks cleaner.daily in the machine file when it is present, so a bad wholeRunWindow (or any other bad
+        cleaner.daily value) is refused at install with nothing changed."""
+        path = self.p(machine_file.default_path())
+        try:
+            section = machine_file.read_section(cleaner_config.KIT, path, self.ROOT_UID, optional=True)
+            if section is not None:
+                cleaner_config.check_daily(section, f'{path}: {cleaner_config.KIT}')
+        except machine_file.MachineFileError as ex:
+            raise self.Refused(f'the machine file\'s cleaner.daily: {ex}') from None
 
     def check_alert_channel(self):
         """The timer runs `fork-cleaner daily` as a user, and a failed run alerts through the machine file's alert

@@ -99,6 +99,7 @@ REGENERABLE = ('node_modules', '__pycache__', '.pytest_cache')
 UNIT_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9@._:-]*\.timer$')
 # `fork-cleaner daily` (daily.py): 'compare' plans, reports and compares and never deletes; 'run' deletes.
 DAILY_MODES = ('compare', 'run')
+TIME_RE = re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
 GITHUB_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$')
 
 
@@ -160,6 +161,15 @@ def _unit(value):
 
 def _mode(value):
     return None if value in DAILY_MODES else f'must be one of {", ".join(DAILY_MODES)} (not {value!r})'
+
+
+def _window(value):
+    if not value:
+        return None
+    parts = value.split('-')
+    if len(parts) != 2 or not all(TIME_RE.match(p) for p in parts) or parts[0] == parts[1]:
+        return 'must be "HH:MM-HH:MM" in UTC (two different 24-hour times; may cross midnight), or "" for off'
+    return None
 
 
 def _globs_rel(value):
@@ -283,6 +293,8 @@ DAILY_SPEC = {
     # lowFreePath has less than lowFreeGB free. 50 = twice t3-capacity's disk floor (heavy.disk.floorGb, 25). 0: once a day.
     'lowFreeGB': (int, 50, _at_least(0)),
     'lowFreePath': (str, '~/', lambda value: None if value == '~/' else _path(value)),   # ~/: the home folder
+    # Optional UTC window ("HH:MM-HH:MM", may cross midnight; "" off) for one whole run per UTC day on a healthy disk.
+    'wholeRunWindow': (str, '', _window),
 }
 # `compress-cold` (compress.py): files in these folders nobody changed or read for `days` are replaced by a checked
 # zstd copy. Without folders the rule does nothing.
@@ -385,7 +397,8 @@ KEY_KINDS = {
     'daily': 'picks', 'daily.mode': 'picks', 'daily.oldTimers': 'keeps more', 'daily.outDir': 'own file',
     'daily.keepDays': 'floor', 'daily.compare': 'compare only',
     # how often, not what: a run more takes nothing a run once a day would not (every check is made again).
-    'daily.lowFreeGB': 'picks', 'daily.lowFreePath': 'picks', 'compare.name': 'compare only',
+    'daily.lowFreeGB': 'picks', 'daily.lowFreePath': 'picks', 'daily.wholeRunWindow': 'picks',
+    'compare.name': 'compare only',
     'compare.command': 'compare only', 'compare.pattern': 'compare only',
     'compressCold': 'picks', 'compressCold.folders': 'picks', 'compressCold.keepFreeGB': 'floor',
     'folders.path': 'picks', 'folders.days': 'floor', 'folders.layered': 'loosens',
@@ -511,6 +524,14 @@ def _source(entry, at):
     if pattern.groups != 1:
         raise machine_file.MachineFileError(f'{at}.pattern: must have exactly one group, the path (has {pattern.groups})')
     return Source(values['name'], tuple(command), pattern)
+
+
+def check_daily(section, where=KIT):
+    """Validates the cleaner.daily section without touching the running user's home or uid, so the installer can
+    refuse a bad daily setting (such as wholeRunWindow) as root."""
+    daily = machine_file.fields({'daily': section['daily']} if 'daily' in section else {},
+                                {'daily': (dict, {}, None)}, where)['daily']
+    return machine_file.fields(daily, DAILY_SPEC, f'{where}.daily')
 
 
 class Config:
@@ -655,9 +676,10 @@ class Config:
                 checkpoint_repos.append(repo)
         self.checkpoint_repos = tuple(checkpoint_repos)
 
-        daily = machine_file.fields(values['daily'], DAILY_SPEC, f'{where}.daily')
+        daily = check_daily(values, where)
         self.daily_mode, self.old_timers, self.daily_keep_days = daily['mode'], tuple(daily['oldTimers']), daily['keepDays']
         self.low_free_gb, self.low_free_path = daily['lowFreeGB'], self._expand(daily['lowFreePath'])
+        self.whole_run_window = daily['wholeRunWindow']
         out = self._expand(daily['outDir'])
         self.daily_dir = os.path.join(os.path.realpath(os.path.dirname(out)), os.path.basename(out))
         self.sources = tuple(_source(entry, f'{where}.daily.compare[{i}]') for i, entry in enumerate(daily['compare']))
