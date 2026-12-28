@@ -28,21 +28,38 @@ finishes any delete an earlier run stopped half-way, and waits for a run that is
 A checkout is a folder with a `.git`, at most `depth` levels below a root, whose name matches one of the root's `match`
 patterns when it has them. It goes only when **all** of this holds; every other one is printed with the reason it stays.
 
-| Must hold         | How it is read                                                                                                                                                                                                                          |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| it is over        | every T3 thread that works in it was settled, archived or deleted, has no run under way and no enabled scheduled task. When no thread knows it: GitHub says a pull request of its branch ended (merged or closed) with its HEAD as head |
-| it is not in use  | no T3 project lives in it; no open pull request has its branch (asked when its origin is on GitHub and `gh` is here); no process has its working folder in it (on Windows: it can be renamed); no thread took it during the check       |
-| no changes        | `git status` is empty, no file is hidden from it, no merge or rebase is unfinished, and every ignored file is one a build makes again (`regenerable`): an ignored `.env` keeps it                                                       |
-| all pushed        | a remote on another machine has every commit of every branch and tag **right now** (`git ls-remote`, not the stale `origin/x`). GitHub's answer holds pull request heads, so a branch deleted after a squash merge counts               |
-| no stash          | clone: no stash entry. Worktree: none made on its branch                                                                                                                                                                                |
-| nobody needs it   | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                                  |
-| it may be deleted | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                                      |
+| Must hold         | How it is read                                                                                                                                                                                                                                                     |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| it is over        | every T3 thread that works in it was settled, archived or deleted, has no run under way and no enabled scheduled task. When no thread knows it: GitHub says a pull request of its branch ended (merged or closed) with its HEAD as head                            |
+| it is not in use  | no T3 project lives in it; no open pull request has its branch (asked when its origin is on GitHub and `gh` is here); no process works in it, runs from it, or has a file in it open or mapped (on Windows: it can be renamed); no thread took it during the check |
+| no changes        | `git status` is empty, no file is hidden from it, no merge or rebase is unfinished, and every ignored file is one a build makes again (`regenerable`): an ignored `.env` keeps it                                                                                  |
+| all pushed        | a remote on another machine has every commit of every branch and tag **right now** (`git ls-remote`, not the stale `origin/x`). GitHub's answer holds pull request heads, so a branch deleted after a squash merge counts                                          |
+| nothing dropped   | no commit that only a reflog has: a worktree's own `HEAD` reflog, in a clone all of them ([more](#commits-only-a-reflog-has))                                                                                                                                      |
+| no stash          | clone: no stash entry. Worktree: none made on its branch                                                                                                                                                                                                           |
+| nobody needs it   | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                                                             |
+| it may be deleted | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                                                                 |
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. **A partial clone** (`--filter`) lacks most commits a remote names; git, asked for a missing object,
 would start a fetch for each, so the check lists the repository's own objects once per run and compares with that list.
 **No answer means keep**: a T3 database, a remote or a folder that cannot be read keeps what it was
-asked about.
+asked about. The one exception is a process: one of another user, or one that ends during the check, shows none of its
+files and counts as using nothing.
+
+### Commits only a reflog has
+
+Work dropped by `git reset`, or a detached commit left behind, is on no branch and would go with the checkout. Such a
+commit keeps it, and the log names the commit and the file. But an amend, a rebase, a cherry-pick or a squash leaves
+such commits too, so one keeps nothing when **every file it changed** lives on in a commit that stays: one a remote
+has, or for a worktree one on a branch or tag of its repository. A file lives on when such a commit, made since the
+dropped one was written, changed the same file and
+
+- left it exactly the same (or deleted it too), or
+- has every line the dropped commit added and none it removed, in the file or in that commit's own change of it.
+
+Anything else keeps the checkout: a line an amend rewrote, a binary or a file over 4 MB that differs, lines that only
+changed places, a file whose name changed since, the result of a conflicted merge. An empty reflog names nothing (git
+has let go of those commits); a missing or damaged one keeps the checkout.
 
 ## Settings
 
@@ -76,9 +93,19 @@ when every file in it is at or below a listed path. With `.data/browser-tests` l
 checkout and is named in the log. Only listed paths count in there, not the names in `regenerable`. An ignored folder
 that holds no file keeps nothing, in any repository. A link or a folder that cannot be read keeps the checkout.
 
+Use `notRegenerableByRepository` for the opposite: names of the `regenerable` list that one repository does **not**
+make again, such as hand-packed files in an ignored `dist`. There an entry with that name keeps the checkout at any
+depth, also inside a folder that may go otherwise (`build/deep/out`, `node_modules/x/dist`), unless it holds no file or
+`regenerableByRepository` lists that very path. Each name must be in `regenerable`, so a misspelled one is refused. The
+repository is known by the end of its `origin` URL (`owner/repository`, on any host). While the setting is there, a
+checkout of any repository with no origin URL, or more than one, stays.
+
 The low-disk warning (`low-disk`) and what needs a person (`needs-a-person`) go to the log, and through the machine
 file's [alert channel](../common/README.md#the-alert-channel) when there is one (with `--config`: that file's own
 `alert` section).
+
+Before each delete the log gets a line `goes with <checkout>: node_modules/ (812.4 MB), dist/ (3.1 KB), ...`: the ignored
+entries that count as made again, as git names them, the 20 largest and a count of the rest. Names and sizes only.
 
 ## Install, and the events that run it
 
@@ -140,11 +167,14 @@ sparse or compacted.
 - **it runs again:** what went is gone; the rest is judged anew from what is there now. A second run at the same time
   waits for the first, so no event is dropped.
 - **it stops half-way:** a delete first writes a journal (`stateDir/deleting/`), renames the checkout to
-  `.checkout-cleanup-deleting-<name>` beside it, looks once more (git, files, T3's threads read again, processes) and
-  only then marks the journal and removes the folder. A change seen there, or a thread that took the folder, puts it
+  `.checkout-cleanup-deleting-<name>` beside it, looks once more (git, reflogs, files, T3's threads read again,
+  processes), logs which ignored paths go, and only then marks the journal and removes the folder. A change seen there, or a thread that took the folder, puts it
   back. The next run, of any event, finishes from the journal: renamed and not looked at again, it looks again first
   (and puts it back on a change); looked at, it removes the rest. The renamed folder is never read as a checkout. One
   with no journal (an older version's) is named and exits 1 until a person deletes it.
+- **a program opens a file in it during a run:** processes are listed anew right before the rename and right after it, so
+  the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
+- **a journal is from an older version:** renamed and not looked at again, the checkout is put back and judged anew.
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
 - **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
   folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
@@ -162,8 +192,9 @@ Exit 0: done. 1: something could not be read, failed, or is half deleted. 2: ref
 
 ## Limits
 
-- A commit that was amended, rebased or reset away and is on no branch does not keep a checkout; agents rewrite
-  commits all the time. A clone's copy of it goes with the clone.
+- A dropped commit's message, and the order in which it put its lines, count for nothing when its lines live on.
+- A commit no reflog names (`git reflog expire`, a deleted branch of a clone that `HEAD` was never on) is not seen.
+- Files a container has open are seen only under the same path, and only when the container's processes can be read.
 - T3's own snapshots of a thread's files (`refs/t3/`) go with a clone; its thread is over by then.
 - A clone outside the roots that borrows objects from one inside (`git clone --shared`) is not seen.
 - Agents that work in a folder T3 was not told about count as "no thread known": such a checkout goes only when GitHub

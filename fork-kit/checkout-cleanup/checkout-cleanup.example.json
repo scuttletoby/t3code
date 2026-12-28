@@ -13,6 +13,7 @@
         "next-env.d.ts"
       ]
     },
+    "notRegenerableByRepository": { "example/packs": ["dist", "out"] },
     "t3Databases": ["~/.t3/userdata/statev2.sqlite"],
     "minFreeGB": 50
   }
