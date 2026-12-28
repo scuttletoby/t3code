@@ -195,20 +195,22 @@ REST_BUDGET = ('remaining', 'reset')
 GRAPHQL_BUDGET = ('graphql_remaining', 'graphql_reset')     # a budget of its own: never written into the REST one
 
 
-def journal_response(status, headers, method, path):
+def journal_response(status, headers, method, path, route=None):
     """Fixed labels and numeric counters only. A missing or busy journal cannot block a request."""
     if not os.environ.get('JOURNAL_STREAM'):
         return
     try:
-        name = next(
-            (
-                name
-                for name in ('workflows', 'jobs', 'runs', 'permissions', 'branches')
-                if '/' + name in path.split('?', 1)[0]
-            ),
-            'other',
-        )
-        row = {'t': time.time(), 'k': 'rest', 'u': 'schedule-kick', 'route': method + ' ' + name, 'status': status}
+        if route is None:
+            name = next(
+                (
+                    name
+                    for name in ('workflows', 'jobs', 'runs', 'permissions', 'branches')
+                    if '/' + name in path.split('?', 1)[0]
+                ),
+                'other',
+            )
+            route = method + ' ' + name
+        row = {'t': time.time(), 'k': 'rest', 'u': 'schedule-kick', 'route': route, 'status': status}
         if (headers or {}).get('x-ratelimit-resource') == 'core':
             row['resource'] = 'core'
         for key in ('limit', 'remaining', 'used', 'reset'):
@@ -238,18 +240,18 @@ class TokenApi(_Deadline):
             raise ValueError(f'an answer larger than {MAX_REPLY} bytes')
         return data.decode('utf-8', 'replace')
 
-    def _call(self, method, path, body=None, budget=REST_BUDGET, again=True):
-        return self._request(method, path, body, budget, again=again)[1]
+    def _call(self, method, path, body=None, budget=REST_BUDGET, again=True, route=None):
+        return self._request(method, path, body, budget, again=again, route=route)[1]
 
-    def _request(self, method, path, body=None, budget=REST_BUDGET, etag=None, again=True):
+    def _request(self, method, path, body=None, budget=REST_BUDGET, etag=None, again=True, route=None):
         """(HTTP status, the answer's JSON, its headers). With `etag` it asks with If-None-Match, and GitHub's 304
         is (304, None, headers), not an error. `again`: a passing fault is tried again (retrying())."""
         if again:
-            return retrying(lambda: self._once(method, path, body, budget, etag), self.sleep, self.clock,
+            return retrying(lambda: self._once(method, path, body, budget, etag, route), self.sleep, self.clock,
                             until=self.until)
-        return self._once(method, path, body, budget, etag)
+        return self._once(method, path, body, budget, etag, route)
 
-    def _once(self, method, path, body, budget, etag):
+    def _once(self, method, path, body, budget, etag, route=None):
         timeout = self._time_left(f'{method} {path}')
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers={
@@ -260,14 +262,14 @@ class TokenApi(_Deadline):
         try:
             with self.opener.open(req, timeout=timeout) as r:
                 if budget == REST_BUDGET:
-                    journal_response(getattr(r, 'status', 200), r.headers, method, path)
+                    journal_response(getattr(r, 'status', 200), r.headers, method, path, route)
                 self._limits(r.headers, budget)
                 text = self._read(r)
                 return r.status if isinstance(getattr(r, 'status', None), int) else 200, \
                     json.loads(text) if text.strip() else None, r.headers or {}
         except urllib.error.HTTPError as e:
             if budget == REST_BUDGET:
-                journal_response(e.code, e.headers, method, path)
+                journal_response(e.code, e.headers, method, path, route)
             if e.code == 304 and etag is not None:      # urllib raises it; it is the answer asked for
                 self._limits(e.headers, budget)
                 return 304, None, e.headers or {}
@@ -324,9 +326,9 @@ class TokenApi(_Deadline):
             raise ApiError(f'run {run_id} of {repo}: not an object')
         return got
 
-    def dispatch(self, repo, workflow, ref, inputs):
+    def dispatch(self, repo, workflow, ref, inputs, probe=False):
         self._call('POST', f'/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow)}/dispatches',
-                   {'ref': ref, 'inputs': dict(inputs)}, again=False)
+                   {'ref': ref, 'inputs': dict(inputs)}, again=False, route='POST probe' if probe else None)
 
     def graphql(self, repo, query, variables):
         got = self._call('POST', '/graphql', {'query': query, 'variables': dict(variables)}, GRAPHQL_BUDGET)
@@ -429,7 +431,7 @@ class GhAsApi(_Deadline):
         except ValueError:
             raise ApiError(f'GET {path}: gh api did not print JSON') from None
 
-    def dispatch(self, repo, workflow, ref, inputs):
+    def dispatch(self, repo, workflow, ref, inputs, probe=False):
         args = ['workflow', 'run', workflow, '--ref', ref]
         for key, value in inputs.items():
             args += ['-f', f'{key}={value}']
