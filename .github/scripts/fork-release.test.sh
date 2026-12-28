@@ -930,7 +930,7 @@ else
   fail "draft: a pattern that matches no file fails before anything is written"
 fi
 for _ in {1..3000}; do echo "- one of many changes, long enough to pass the limit"; done > "$root/notes.md"
-if new_draft && (($(wc -c < "$root/api/notes") < 125000)) && tail -n 2 "$root/api/notes" | head -n 1 | grep -qx -- "- one of many.*limit"; then
+if new_draft && (($(wc -c < "$root/api/notes") < 125000)) && [[ "$(tail -n 2 "$root/api/notes")" == "- one of many changes, long enough to pass the limit"$'\n'"(The list is cut"* ]]; then
   pass "draft: notes over GitHub's limit are cut at a whole line"
 else
   fail "draft: notes over GitHub's limit are cut at a whole line"
