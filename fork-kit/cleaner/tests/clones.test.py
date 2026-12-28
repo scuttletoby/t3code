@@ -8,7 +8,7 @@ rows the test writes. RedCheck breaks each refusal in a copy of the code and sho
 
   python3 -I -B fork-kit/cleaner/tests/clones.test.py
 """
-import json, os, sqlite3, sys, unittest
+import json, os, sqlite3, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -418,6 +418,55 @@ class Clones(Case):
         for roots in ([{'root': self.trees}], [{'root': self.home}], [{'root': self.work}, {'root': self.work}]):
             with self.subTest(roots=roots), self.assertRaises(machine_file.MachineFileError):
                 self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO}]}, clones={'roots': roots})
+
+
+class WorkFolders(Case):
+    def inventory(self, *keep):
+        cfg, lines = self.cfg(), []
+        module = self.c.work_folders
+        code = module.listing(cfg, self.facts(cfg), module.WorkRoot(self.work, keep), lines.append)
+        self.assertFalse(os.path.exists(cfg.log_file))
+        self.assertFalse(os.path.exists(cfg.lock_file))
+        rows = [dict(zip(lines[0].split('\t'), line.split('\t'), strict=True)) for line in lines[1:]]
+        return code, {row['path']: row for row in rows}
+
+    def test_inventory_measures_files_and_retains_unknown_data_and_links(self):
+        data = self.mkdir('work', 'measure')
+        result = os.path.join(data, 'result.tsv')
+        self.file(result, 'one row')
+        self.age(data, 10)
+        os.utime(data, None)
+        outside = self.mkdir('outside')
+        self.file(os.path.join(outside, 'archive'))
+        link = self.mkdir('work', 'link')
+        os.symlink(outside, os.path.join(link, 'out'))
+        empty = self.age(self.mkdir('work', 'empty'), 9)
+        self.file(self.path('work', 'loose'))
+        code, rows = self.inventory()
+        self.assertEqual((code, set(rows)), (0, {data, link, empty}))
+        self.assertEqual(rows[data]['newest_file_utc'], time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(os.stat(result).st_mtime)))
+        self.assertEqual(rows[data]['class'], 'unclear')
+        self.assertEqual((rows[link]['files'], rows[link]['class']), ('1', 'keep'))
+        self.assertEqual(rows[empty]['class'], 'may go')
+        self.assertEqual(self.inventory('emp*')[1][empty]['class'], 'keep')
+        self.assertTrue(os.path.isfile(result))
+
+    def test_inventory_checks_git_and_keeps_unreadable_siblings(self):
+        clean = self.age(self.clone('clean', into=self.work), 8)
+        stash = self.clone('stash', into=self.work)
+        self.file(os.path.join(stash, 'README.md'), 'local')
+        self.git(stash, 'stash')
+        self.age(stash, 8)
+        unreadable = self.mkdir('work', 'private')
+        os.chmod(unreadable, 0)
+        try:
+            code, rows = self.inventory()
+        finally:
+            os.chmod(unreadable, 0o700)
+        self.assertEqual((code, rows[unreadable]['class']), (1, 'keep'))
+        self.assertIn('stash', rows[stash]['reason'])
+        self.assertEqual(rows[clean]['class'], 'may go', rows[clean])
+        self.assertEqual(rows[clean]['project'], fx.REPO)
 
 
 MUTATIONS = {
