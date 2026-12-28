@@ -5,7 +5,11 @@
 #   resolve                 Preflight: picks base tag, version and tag for HEAD (key=value lines):
 #                           <base>-fork.N on a stable base, <base>.fork.N on a nightly one.
 #   remove-drafts TAG       Refuses a published TAG, then deletes drafts with TAG left by earlier runs.
-#   publish ID TAG VERSION  Refuses a published TAG, a published release that is not below
+#   draft TAG SHA NOTES     Creates the draft release TAG of commit SHA (NOTES: a file) and uploads every
+#                           file of RELEASE_FILES to it (id=<the draft>). Each upload is tried again
+#                           after a server or connection error.
+#   publish ID TAG VERSION  Refuses a draft that does not hold every file of RELEASE_FILES as it is
+#                           here (uploaded, same size and sha256), a published TAG, a published release that is not below
 #                           VERSION, or an upstream base that is no longer released (a nightly
 #                           withdrawn during the build), then publishes draft ID as the latest release.
 #   check-bundle DIR        The server bundle DIR (apps/server/dist) outside DIR/client must name
@@ -25,7 +29,8 @@
 #   mac-add TAG VERSION DIR Adds macOS VERSION (DIR, or a swap a stopped run left) to release TAG while
 #                           it is the latest; does nothing once a newer release is.
 #
-# Environment: FORK_FOLLOW_CHANNEL (nightly or stable, default nightly: which upstream tags a base
+# Environment: RELEASE_FILES (draft and publish: the release's files, one path pattern a line, each of
+# which must match), FORK_FOLLOW_CHANNEL (nightly or stable, default nightly: which upstream tags a base
 # may be; fork-channel.sh), REPOSITORY (owner/name of this fork; GITHUB_REPOSITORY in a run), UPSTREAM
 # (owner/name; this fork's parent when unset; .github/fork-follow.json at HEAD may name it, and must
 # name the same repository when both are set, fork-follow-config.sh), UPSTREAM_URL (git URL of
@@ -51,6 +56,69 @@ die() {
   exit 1
 }
 
+# --- GitHub API calls that are tried again (#3165) ---------------------------------------------
+# One server error must not throw away a finished build. Bounds: 4 tries, waiting 5, 15 and 45 s
+# between them (GH_RETRY_WAITS), a try at most GH_TRY seconds (60; an upload 300), and no try starts or
+# goes on once this script has run GH_RETRY_TOTAL seconds (1800, well inside the callers' job limits).
+GH_RETRY_TOTAL="${GH_RETRY_TOTAL:-1800}"
+gh_out="" gh_err=""
+
+# gh_try ARGS...: one `gh api ARGS`; its stdout is in gh_out, its stderr in gh_err. Fails with 1 when
+# another try may help (a 5xx, an HTML page, no answer, a rate limit, a name a half upload still
+# holds), with 2 when it will not (any other 4xx, no time left).
+gh_try() {
+  local why code=0 limit=$((GH_RETRY_TOTAL - SECONDS))
+  why="$(fork_gh_refusal)" # timeout runs the gh program, not the guard's gh function
+  [[ -z "$why" ]] || die "Refusing to call gh: $why"
+  ((limit < ${GH_TRY:-60})) || limit=${GH_TRY:-60}
+  gh_out="" gh_err="no time left (GH_RETRY_TOTAL: $GH_RETRY_TOTAL s)"
+  ((limit > 0)) || return 2
+  # stdout, then a separator and stderr.
+  gh_out="$({
+    err="$(timeout -k 5 "$limit" gh api "$@" 2>&1 >&3 3>&-)" || code=$?
+    printf '\x1e%s' "$err"
+    exit "$code"
+  } 3>&1)" || code=$?
+  gh_err="${gh_out##*$'\x1e'}" gh_out="${gh_out%$'\x1e'*}"
+  gh_out="${gh_out%$'\n'}"
+  ((code)) || return 0
+  ((code != 124 && code != 137)) || gh_err="no answer in $limit s"
+  if [[ "$gh_err" == *"invalid character '<'"* ]]; then
+    gh_err="an HTML page instead of an answer" # gh with --jq says no more, not even the status
+  elif [[ "$gh_err" =~ HTTP\ 4[0-9][0-9] && ! "$gh_err" =~ HTTP\ (408|429) \
+    && ! "$gh_err $gh_out" =~ already_exists|rate\ limit ]]; then
+    return 2
+  fi
+  return 1
+}
+
+# gh_pause TRY WHAT: waits after failed try number TRY; fails when no tries or time are left.
+gh_pause() {
+  local waits
+  read -r -a waits <<< "${GH_RETRY_WAITS:-5 15 45}"
+  (($1 <= ${#waits[@]} && SECONDS + ${waits[$1 - 1]:-0} < GH_RETRY_TOTAL)) || return 1
+  echo "::warning::$2: try $1 failed (${gh_err%%$'\n'*}); trying again in ${waits[$1 - 1]} s" >&2
+  sleep "${waits[$1 - 1]}"
+}
+
+# gh_retry ARGS...: gh_try until it succeeds. Only for calls that may safely run twice.
+gh_retry() {
+  local try=1 code
+  while :; do
+    code=0
+    gh_try "$@" || code=$?
+    ((code)) || return 0
+    if ((code != 1)) || ! gh_pause "$try" "GitHub"; then
+      printf '%s\n' "$gh_err" >&2
+      return 1
+    fi
+    try=$((try + 1))
+  done
+}
+
+# A 404 is a delete whose answer was lost.
+gh_delete() { gh_retry -X DELETE "$1" || [[ "$gh_err" == *"HTTP 404"* ]]; }
+
 # The follow config at HEAD, before anything reads UPSTREAM or the channel. Resolve only: publish
 # gets resolve's upstream as UPSTREAM.
 follow_config() {
@@ -67,8 +135,9 @@ other_track_re='^v[^-+]+-(nightly|preview)\.[0-9]{8}\.[0-9]+$'
 
 # Prints the releases of this fork through a jq filter; a failed listing stops everything.
 releases() {
-  gh api "repos/$REPOSITORY/releases" --paginate --jq "$1" \
+  gh_retry "repos/$REPOSITORY/releases" --paginate --jq "$1" \
     || die "Could not list the releases of $REPOSITORY; nothing was changed."
+  [[ -z "$gh_out" ]] || printf '%s\n' "$gh_out"
 }
 
 # A published (non-draft) release or a tag with this name means the version is taken: "Re-run failed
@@ -295,15 +364,82 @@ cmd_resolve() {
 }
 
 cmd_remove_drafts() {
-  local tag="${1:?tag}" id
-  refuse_published "$tag"
-  local ids
+  refuse_published "${1:?tag}"
+  drop_drafts "$1"
+}
+
+drop_drafts() { # drop_drafts TAG
+  local tag="$1" id ids
   ids="$(releases ".[] | select(.draft and .tag_name == \"$tag\") | .id")"
   for id in $ids; do
-    gh api -X DELETE "repos/$REPOSITORY/releases/$id" > /dev/null
+    gh_delete "repos/$REPOSITORY/releases/$id" || die "Could not delete draft $id."
     echo "Removed leftover draft $id for $tag."
   done
   [[ -n "$ids" ]] || echo "No leftover draft for $tag."
+}
+
+# release_files: the files RELEASE_FILES names, in the array files. Every pattern has to match, and a
+# name is one GitHub keeps as it is.
+release_files() {
+  local pattern matches file
+  files=()
+  while IFS= read -r pattern; do
+    [[ -n "$pattern" ]] || continue
+    matches="$(compgen -G "$pattern")" || die "RELEASE_FILES: no file matches '$pattern'; nothing was changed."
+    mapfile -t -O "${#files[@]}" files <<< "$matches"
+  done <<< "${RELEASE_FILES:-}"
+  ((${#files[@]})) || die "RELEASE_FILES names no file; nothing was changed."
+  for file in "${files[@]}"; do
+    [[ -f "$file" && "${file##*/}" =~ ^[0-9A-Za-z._-]+$ ]] || die "'$file' is not a file with a plain name; nothing was changed."
+  done
+}
+
+cmd_draft() {
+  local tag="${1:?tag}" sha="${2:?commit}" notes="${3:?notes file}" try=1 code file files
+  release_files
+  mac_temp
+  # GitHub refuses notes over 125000 characters: a longer list of changes ends at its last whole line.
+  cp "$notes" "$mac_work/notes"
+  if (($(stat -c %s "$notes") > 124000)); then
+    head -c 124000 "$notes" | sed '$d' > "$mac_work/notes"
+    echo "(The list is cut here: too long for a release.)" >> "$mac_work/notes"
+  fi
+  while :; do
+    code=0
+    gh_try -X POST "repos/$REPOSITORY/releases" -f "tag_name=$tag" -f "target_commitish=$sha" \
+      -f "name=T3 Code $tag" -F "body=@$mac_work/notes" -F draft=true -F prerelease=false --jq .id || code=$?
+    ((code)) || break
+    if ((code != 1)) || ! gh_pause "$try" "Draft $tag"; then die "Could not create the draft of $tag: $gh_err"; fi
+    drop_drafts "$tag" # the failed try may have made one
+    try=$((try + 1))
+  done
+  rel_id="$gh_out"
+  [[ "$rel_id" =~ ^[0-9]+$ ]] || die "GitHub gave no id for the draft of $tag."
+  for file in "${files[@]}"; do
+    upload_asset "$file" "${file##*/}"
+    echo "Uploaded ${file##*/}."
+  done
+  echo "id=$rel_id" >> "$OUTPUT"
+}
+
+# require_whole ID: release ID holds every file of RELEASE_FILES as it is here.
+require_whole() {
+  local id state size digest name file files missing=0
+  local -A held=()
+  release_files
+  gh_retry "repos/$REPOSITORY/releases/$1/assets?per_page=100" --paginate --jq ".[] | $asset_line" \
+    || die "Could not list the files of draft $1; it stays a draft."
+  while IFS=$'\t' read -r id state size digest name; do
+    [[ -z "$name" ]] || held["$name"]="$state $size $digest"
+  done <<< "$gh_out"
+  for file in "${files[@]}"; do
+    name="${file##*/}"
+    # shellcheck disable=SC2086
+    asset_whole "$file" ${held[$name]:-missing 0 -} && continue
+    echo "::error::$name in the draft is not the file here (state, size, digest: ${held[$name]:-missing})." >&2
+    missing=1
+  done
+  ((missing == 0)) || die "Draft $1 does not hold every file; it stays a draft."
 }
 
 cmd_publish() {
@@ -318,7 +454,9 @@ cmd_publish() {
   # And upstream must still have released the base: a nightly withdrawn during the build (release
   # deleted or set back to draft) is not published to auto-updating installs.
   require_released "$upstream" "$(fork_base_tag "$version")"
-  gh api -X PATCH "repos/$REPOSITORY/releases/$id" -F draft=false -f make_latest=true > /dev/null
+  require_whole "$id"
+  gh_retry -X PATCH "repos/$REPOSITORY/releases/$id" -F draft=false -f make_latest=true --jq .id \
+    || die "Could not publish draft $id."
   echo "Published $tag (latest: true)."
   {
     echo "published=true"
@@ -486,10 +624,38 @@ remove_asset() { # remove_asset NAME
   unset 'asset_id[$1]'
 }
 
+asset_line='"\(.id)\t\(.state)\t\(.size)\t\(.digest // "-")\t\(.name)"'
+
+# asset_whole FILE STATE SIZE DIGEST: GitHub's copy is all of FILE (DIGEST is - where GitHub gives none).
+asset_whole() {
+  [[ "$2" == uploaded && "$3" == "$(stat -c %s -- "$1")" ]] || return 1
+  [[ "$4" == - || "$4" == "sha256:$(sha256sum < "$1" | cut -d' ' -f1)" ]]
+}
+
+# Uploads FILE to release rel_id as NAME. A failed try may leave NAME half uploaded (GitHub then
+# refuses the name: 422 already_exists) or, when only the answer was lost, whole: before the next
+# try a whole one is taken as it is, any other is deleted.
 upload_asset() { # upload_asset FILE NAME
-  local id
-  id="$(gh api -X POST "https://uploads.github.com/repos/$REPOSITORY/releases/$rel_id/assets?name=$2" \
-    -H 'Content-Type: application/octet-stream' --input "$1" --jq .id)" || die "Could not upload $2."
+  local try=1 code id state size digest name
+  while :; do
+    code=0
+    GH_TRY=300 gh_try -X POST "https://uploads.github.com/repos/$REPOSITORY/releases/$rel_id/assets?name=$2" \
+      -H 'Content-Type: application/octet-stream' --input "$1" --jq "$asset_line" || code=$?
+    if ((code == 0)); then
+      IFS=$'\t' read -r id state size digest name <<< "$gh_out"
+      if asset_whole "$1" "$state" "$size" "$digest"; then break; fi
+      code=1 gh_err="GitHub holds other bytes than were sent: $state, $size bytes, $digest"
+    fi
+    if ((code != 1)) || ! gh_pause "$try" "Upload of $2"; then die "Could not upload $2: $gh_err"; fi
+    gh_retry "repos/$REPOSITORY/releases/$rel_id/assets?per_page=100" --paginate --jq ".[] | $asset_line" \
+      || die "Could not list the uploaded files."
+    while IFS=$'\t' read -r id state size digest name; do
+      [[ "$name" == "$2" ]] || continue
+      if asset_whole "$1" "$state" "$size" "$digest"; then break 2; fi
+      gh_delete "repos/$REPOSITORY/releases/assets/$id" || die "Could not delete the half-uploaded $2."
+    done <<< "$gh_out"
+    try=$((try + 1))
+  done
   asset_id["$2"]="$id"
 }
 
@@ -650,6 +816,7 @@ shift || true
 case "$command" in
   resolve) cmd_resolve "$@" ;;
   remove-drafts) cmd_remove_drafts "$@" ;;
+  draft) cmd_draft "$@" ;;
   publish) cmd_publish "$@" ;;
   check-bundle) cmd_check_bundle "$@" ;;
   check-archives) cmd_check_archives "$@" ;;
@@ -660,5 +827,5 @@ case "$command" in
   mac-state) cmd_mac_state "$@" ;;
   mac-sums) cmd_mac_sums "$@" ;;
   mac-add) cmd_mac_add "$@" ;;
-  *) die "usage: $0 resolve | remove-drafts TAG | publish ID TAG VERSION | check-bundle DIR | check-archives DIR | on-main SHA | mac-lost | mac-carry DIR SUMS | mac-state TAG | mac-sums TAG DIR | mac-add TAG VERSION DIR" ;;
+  *) die "usage: $0 resolve | remove-drafts TAG | draft TAG SHA NOTES | publish ID TAG VERSION | check-bundle DIR | check-archives DIR | on-main SHA | mac-lost | mac-carry DIR SUMS | mac-state TAG | mac-sums TAG DIR | mac-add TAG VERSION DIR" ;;
 esac
