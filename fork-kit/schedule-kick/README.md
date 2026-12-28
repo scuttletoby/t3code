@@ -179,15 +179,17 @@ tick also logs one line per entry to the journal (`journalctl --user -u schedule
   than an hour ahead are dropped. Forward: one run for the new slot, as for a host that was off. A host clock a
   little ahead of GitHub's, with the state file lost: the grace puts the dispatch after the slot in GitHub's time
   too, so the run list still finds it (with `graceMinutes: 0` it may not, and the slot can run twice).
-- **Refused start (4xx):** a dispatch refusal that retrying the exact same request cannot fix (4xx other than a rate
-  limit, timeout, or a workflow or repository switched off at the moment, such as 400, 403 without rate limit, 404 or
-  422 for bad inputs, missing `workflow_dispatch` or missing ref) is logged with the repository, workflow and GitHub's
-  message, recorded in `state.json` for that slot and request (`ref` and `inputs`), exits 1 (`ok: false`) and raises
-  **one** `dispatch-refused` alert. Running again for the same slot and request makes no API call and sends no second
-  alert, while still logging the refusal and exiting 1; changing `ref` or `inputs` in the config tries again for the
-  same slot, and the next cron slot gets its own chance. Stopping half-way after the refusal is saved keeps it (no
-  second dispatch) and retries an unsent alert after an hour (`alertTriedAt`). An old or partial `refused` record
-  without `request` and `error` is ignored rather than treated as `done`, so it cannot hide work.
+- **Refused start (422):** a 422 dispatch refusal about the request itself (bad inputs, missing `workflow_dispatch`,
+  missing ref — not a workflow or repository switched off at the moment, and not 401/403/404/409, which keep the
+  retry backoff so a transient login or access fault can still rescue the same slot) is logged with the repository,
+  workflow and GitHub's message, recorded in `state.json` for that slot and request (`ref` and `inputs`), exits 1 on
+  the pass that got it (`status.json` `ok: false`) and raises **one** `dispatch-refused` alert. Running again for the
+  same slot and request makes no API call, exits 0 (so `unit-watch` does not fail the unit every 5 minutes) and sends
+  no second alert, while still logging the refusal and keeping `status.json` `ok: false`; changing `ref` or `inputs`
+  in the config tries again for the same slot, and the next cron slot gets its own chance. Stopping half-way after the
+  refusal is saved keeps it (no second dispatch) and retries an unsent alert after an hour (`alertTriedAt`). An old or
+  partial `refused` record without `request` and `error` is ignored rather than treated as `done`, so it cannot hide
+  work.
 - **GitHub errors:** one entry's error, or a fault in the tool, does not stop the others; it waits (5 minutes,
   doubling, at most an hour) before trying again. A tick that breaks outside one entry writes `ok: false` and the
   reason to the status file and exits 1. A rate limit (also GitHub's secondary limit: a 403 or 429 with

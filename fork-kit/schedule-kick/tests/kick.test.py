@@ -522,10 +522,11 @@ class Tick(Temp):
         message = 'HTTP 422 Unexpected inputs provided'
         self.api.fail['dispatch'] = github.ApiError(message, status=422)
         key = f'{R1} nightly.yml'
-        for minutes in (0, 5, 65):
-            self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(minutes=minutes)), 1)
+        for minutes, want_code in ((0, 1), (5, 0), (65, 0)):
+            self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(minutes=minutes)), want_code)
             self.assertIn(message, self.err)
             self.assertFalse(self.status()['ok'])
+            self.assertEqual(self.status()['entries'][key]['result'], 'refused')
         self.assertEqual(len(self.api.dispatches()), 1)
         self.assertEqual(len(self.alerts), 1)
         self.assertEqual(self.alerts[0][1], kick.REFUSED_EVENT)
@@ -539,22 +540,29 @@ class Tick(Temp):
         del self.api.fail['dispatch']
         self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=1)), 0)
         self.assertEqual(len(self.api.dispatches()), 3)
-        # A 422 about a temporarily disabled workflow still backs off and retries instead of holding the slot.
-        self.api.fail['dispatch'] = github.ApiError("HTTP 422 Cannot trigger a 'workflow_dispatch' on a disabled workflow",
-                                                    status=422)
-        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=2)), 1)
-        self.assertEqual(self.status()['entries'][key]['result'], 'error')
-        self.assertEqual(len(self.alerts), 2)
-        del self.api.fail['dispatch']
-        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=2, minutes=6)), 0)
-        self.assertEqual(len(self.api.dispatches()), 5)
+        # Non-422 4xx (e.g. expired 401) and temporary ENTRY_WIDE 422s keep retry backoff and rescue the same slot.
+        for day, err in ((2, github.ApiError('HTTP 401 Bad credentials', status=401)),
+                         (3, github.ApiError("HTTP 422 Cannot trigger a 'workflow_dispatch' on a disabled workflow",
+                                             status=422))):
+            before = len(self.api.dispatches())
+            self.api.fail['dispatch'] = err
+            self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=day)), 1)
+            self.assertEqual(self.status()['entries'][key]['result'], 'error')
+            self.assertEqual(len(self.alerts), 2)
+            del self.api.fail['dispatch']
+            self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(days=day, minutes=6)), 0)
+            self.assertEqual(self.status()['entries'][key]['result'], 'dispatched')
+            self.assertEqual(len(self.api.dispatches()), before + 2)
 
     def test_a_stop_before_the_alert_keeps_the_refusal_and_an_old_mark_cannot_hide_work(self):
-        self.api.fail['dispatch'] = github.ApiError('HTTP 400 Invalid request', status=400)
+        message = "HTTP 422 Workflow does not have 'workflow_dispatch' trigger"
+        self.api.fail['dispatch'] = github.ApiError(message, status=422)
         with self.assertRaises(KeyboardInterrupt):
             kick.tick(self.cfg, self.state_dir, self.api, NOW, io.StringIO(), io.StringIO(),
                       alert=mock.Mock(side_effect=KeyboardInterrupt))
-        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(hours=1)), 1)
+        self.assertEqual(self.tick(self.cfg, self.api, NOW + datetime.timedelta(hours=1)), 0)
+        self.assertIn(message, self.err)
+        self.assertFalse(self.status()['ok'])
         self.assertEqual((len(self.api.dispatches()), len(self.alerts)), (1, 1))
         entry = self.cfg.entries[0]
         old = {'slot': github.iso(entry.slot(NOW)), 'cron': entry.cron.line, 'result': 'refused'}
@@ -1453,6 +1461,14 @@ MUTATIONS = {
                            'AuthByOwner.test_a_bad_owner_login_refuses_the_whole_config'),
     'refused dispatch is not sent again': (
         'kick', '                if refused_dispatch(e):', '                if False:',
+        'Tick.test_a_refused_dispatch_alerts_once_and_only_holds_that_request'),
+    'only 422 request refusals are final': (
+        'kick', '    return e.status == 422 and not e.rate_limited',
+        '    return e.status is not None and 400 <= e.status < 500 and not e.rate_limited',
+        'Tick.test_a_refused_dispatch_alerts_once_and_only_holds_that_request'),
+    'recorded refusal exits 0 on later passes': (
+        'kick', "        failed |= result == 'error' or (result == 'refused' and changed)",
+        "        failed |= result in ('error', 'refused')",
         'Tick.test_a_refused_dispatch_alerts_once_and_only_holds_that_request'),
     'refused dispatch alerts once': (
         'kick', "if not isinstance(mark, dict) or mark.get('result') != 'refused' or mark.get('told') is True:",

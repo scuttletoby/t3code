@@ -702,10 +702,11 @@ def _request(entry):
 
 
 def refused_dispatch(e):
-    """True for a dispatch 4xx that retrying the exact same request will not fix (not a rate limit, timeout, or a
-    workflow or repository switched off at the moment)."""
-    return (e.status is not None and 400 <= e.status < 500 and e.status != 408
-            and not e.rate_limited and not any(p.search(str(e)) for p in headsmod.ENTRY_WIDE))
+    """True for a 422 refusal about the dispatch request itself (wrong inputs, no workflow_dispatch trigger, missing
+    ref): retrying the same request cannot fix it. A workflow or repository switched off at the moment (ENTRY_WIDE),
+    rate limits, and other 4xx/5xx (401, 403, 404, 409, ...) keep the retry backoff so a transient token or access
+    fault can still rescue the same slot."""
+    return e.status == 422 and not e.rate_limited and not any(p.search(str(e)) for p in headsmod.ENTRY_WIDE)
 
 
 def _same_refusal(old, entry, slot):
@@ -743,7 +744,7 @@ def kick_one(entry, api, state, now, folder):
                 api.dispatch(entry.repo, entry.workflow, entry.ref, entry.inputs)
             except ApiError as e:
                 if refused_dispatch(e):
-                    error = str(e)[:300]
+                    error = str(e)[:300] or f'HTTP {e.status}'
                     state['entries'][entry.key] = {
                         'cron': entry.cron.line, 'slot': iso(slot), 'result': 'refused', 'at': iso(now),
                         'request': _request(entry), 'error': error, 'told': False,
@@ -840,11 +841,12 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
             pause(state, now, max(resets) if resets else None)
             message += ''.join(f' (only {left} {"GraphQL " if n == "GraphQL" else ""}API calls left: pausing)'
                                for n, left, _ in low)
+        changed = json.dumps(state, sort_keys=True) != before
         status[key] = {'result': result, 'message': message}
         line = f'schedule-kick: {label}: {result}: {message}'
         print(line, file=err if result in ('error', 'refused') else out)
-        failed |= result in ('error', 'refused')
-        if json.dumps(state, sort_keys=True) != before:
+        failed |= result == 'error' or (result == 'refused' and changed)
+        if changed:
             write_json(state_path, state)       # after each entry: a stop half-way keeps what is done
         paused = waiting_until(state.get('pauseUntil'), now)
         if result == 'refused' and isinstance(item, Entry):
@@ -856,8 +858,9 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     else:
         state.pop('pauseUntil', None)           # over, or a time the clock jumped back from
     write_json(state_path, state)
-    tick_status = {'version': VERSION, 'at': iso(now), 'ok': not failed and paused is None, 'config': cfg.path,
-                   'entries': status}
+    refused = any(v['result'] == 'refused' for v in status.values())
+    tick_status = {'version': VERSION, 'at': iso(now), 'ok': not failed and paused is None and not refused,
+                   'config': cfg.path, 'entries': status}
     if paused is not None:
         tick_status['pausedUntil'] = iso(paused)
     write_json(os.path.join(folder, 'status.json'), tick_status)
