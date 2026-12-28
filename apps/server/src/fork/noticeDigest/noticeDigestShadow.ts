@@ -122,9 +122,8 @@ const inputsOf = Effect.fn("fork.noticeDigest.inputsOf")(function* (
     case "run.updated": {
       const run = event.payload;
       const started = run.startedAt !== null;
-      const known = state.runs[run.id];
-      // Most run updates change nothing here: skip the thread read for them.
-      if (known !== undefined && (known.started || !started)) return null;
+      // Skip the thread read for queued, cancelled-before-start and already counted runs.
+      if (!started || state.runs[run.id] !== undefined) return null;
       const place = yield* resolve(run.threadId);
       if (place === null) return null;
       return {

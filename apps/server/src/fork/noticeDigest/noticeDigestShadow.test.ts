@@ -74,6 +74,30 @@ const tempFile = () =>
 
 const read = (file: string) => JSON.parse(NodeFS.readFileSync(file, "utf8"));
 
+it.effect("only the first start after a notice counts, even across a restart", () =>
+  Effect.gen(function* () {
+    const filePath = tempFile();
+    const shadow = (events: Array<OrchestrationV2DomainEvent>) =>
+      runShadow(Stream.fromIterable(events), {
+        filePath,
+        resolve: resolveAt({ at: false }),
+        readOpenChildren: noChildren,
+      });
+    const queued = event("run.created", T0, {
+      id: "run-w1",
+      threadId: "orch",
+      userMessageId: "w1",
+      startedAt: null,
+    });
+    yield* shadow([queued, watchNotice("w1", T0, "a")]);
+    assert.strictEqual(read(filePath).compare.today, 0);
+    const started = runEvent("run.updated", "run-w1", T0 + MIN, "w1");
+    yield* shadow([started, started]);
+    assert.strictEqual(read(filePath).compare.today, 1);
+    assert.strictEqual(read(filePath).compare.pendingReceivers, 1);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "the file keeps counts and a pending digest's age through a restart and a role pass",
   () =>
@@ -137,7 +161,7 @@ it.effect("a file that is unreadable or from another version starts the counts a
         readOpenChildren: noChildren,
       });
       const state = read(filePath);
-      assert.strictEqual(state.version, 1);
+      assert.strictEqual(state.version, 2);
       assert.deepStrictEqual(state.totals.notices, { immediate: 0, routine: 1 });
     }
   }).pipe(Effect.provide(NodeServices.layer)),

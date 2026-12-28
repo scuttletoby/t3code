@@ -52,7 +52,7 @@ const Seen = Schema.Struct({
   lane: Schema.Literals(["immediate", "routine"]),
   reason: Schema.Literals(REASONS),
   receiver: Schema.String,
-  /** A run was created for it: a wake T3 started today. */
+  /** A run started for this notice. */
   woke: Schema.optionalKey(Schema.Boolean),
   /** When the digest would have delivered it (routine only). */
   ackedAt: Schema.optionalKey(Schema.Number),
@@ -66,7 +66,7 @@ const Totals = Schema.Struct({
   byReason: Schema.Record(Schema.String, Schema.Number),
   /** The same notice seen again (an update or a replay): counted once. */
   repeats: Schema.Number,
-  /** Runs T3 created for a notice, by the notice's lane. */
+  /** Runs T3 started for a notice, by the notice's lane. */
   actualWakes: Schema.Struct({ immediate: Schema.Number, routine: Schema.Number }),
   /** Digests the window closed: each would be a wake of its own. */
   flushes: Schema.Number,
@@ -82,7 +82,7 @@ const Totals = Schema.Struct({
 type Totals = typeof Totals.Type;
 
 export const DigestState = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(2),
   /** When counting began; a file that could not be read starts it again. */
   since: Schema.Number,
   /**
@@ -94,8 +94,8 @@ export const DigestState = Schema.Struct({
     Schema.Struct({ openedAt: Schema.Number, entries: Schema.Array(Entry) }),
   ),
   seen: Schema.Record(Schema.String, Seen),
-  /** Runs seen, by id: true once started. */
-  runs: Schema.Record(Schema.String, Schema.Struct({ at: Schema.Number, started: Schema.Boolean })),
+  /** Started runs by id. */
+  runs: Schema.Record(Schema.String, Schema.Struct({ at: Schema.Number })),
   /** Open delegated children by parent thread. */
   openChildren: Schema.Record(Schema.String, Schema.Array(Schema.String)),
   totals: Totals,
@@ -140,7 +140,7 @@ export type DigestInput =
   | { readonly type: "tick"; readonly at: number };
 
 export const emptyState = (since: number): DigestState => ({
-  version: 1,
+  version: 2,
   since,
   receivers: {},
   seen: {},
@@ -363,32 +363,30 @@ const promote = (state: DigestState, messageId: string, seen: Seen): DigestState
 };
 
 const onRun = (state: DigestState, input: Extract<DigestInput, { type: "run" }>) => {
+  // The server creates a run before its message. Only the start proves the notice
+  // woke the thread. A queued run may be cancelled without ever starting.
+  if (!input.started || state.runs[input.runId] !== undefined) return state;
   let next = state;
-  const known = next.runs[input.runId];
   let seen = next.seen[input.userMessageId];
-  if (known === undefined) {
-    if (seen !== undefined && seen.lane === "routine" && input.continuation) {
-      next = promote(next, input.userMessageId, seen);
-      seen = next.seen[input.userMessageId];
-    }
-    if (seen !== undefined && seen.woke !== true) {
-      const wakes = next.totals.actualWakes;
-      next = {
-        ...next,
-        seen: { ...next.seen, [input.userMessageId]: { ...seen, woke: true } },
-        totals: {
-          ...next.totals,
-          actualWakes: {
-            immediate: wakes.immediate + (seen.lane === "immediate" ? 1 : 0),
-            routine: wakes.routine + (seen.lane === "routine" ? 1 : 0),
-          },
-        },
-      };
-    }
-    next = { ...next, runs: { ...next.runs, [input.runId]: { at: input.at, started: false } } };
+  if (seen !== undefined && seen.lane === "routine" && input.continuation) {
+    next = promote(next, input.userMessageId, seen);
+    seen = next.seen[input.userMessageId];
   }
-  if (!input.started || next.runs[input.runId]?.started === true) return next;
-  next = { ...next, runs: { ...next.runs, [input.runId]: { at: input.at, started: true } } };
+  if (seen !== undefined && seen.woke !== true) {
+    const wakes = next.totals.actualWakes;
+    next = {
+      ...next,
+      seen: { ...next.seen, [input.userMessageId]: { ...seen, woke: true } },
+      totals: {
+        ...next.totals,
+        actualWakes: {
+          immediate: wakes.immediate + (seen.lane === "immediate" ? 1 : 0),
+          routine: wakes.routine + (seen.lane === "routine" ? 1 : 0),
+        },
+      },
+    };
+  }
+  next = { ...next, runs: { ...next.runs, [input.runId]: { at: input.at } } };
   // A routine notice's own run would not start under the digest, so it carries nothing.
   if (seen?.lane === "routine") return next;
   for (const receiver of receiversOfRun(input.place))
