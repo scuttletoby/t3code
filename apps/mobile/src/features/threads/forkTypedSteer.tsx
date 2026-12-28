@@ -2,9 +2,9 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { AppText as Text } from "../../components/ui/AppText";
 import type { ComposerSendPresentation } from "./composerSendPresentation";
-import type { UserMessageIntentBadgePresentation } from "./userMessageIntentBadge";
 
-export const readBadge: UserMessageIntentBadgePresentation = {
+// No type import from ./userMessageIntentBadge: that file imports this one, and its return type checks the shape.
+export const readBadge = {
   label: "Steer · read",
   accessibilityLabel: "The agent read this message",
 };
