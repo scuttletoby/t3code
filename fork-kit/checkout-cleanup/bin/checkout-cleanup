@@ -677,9 +677,10 @@ def goes_with(top, ignored):
     return ', '.join(shown) + (f', and {len(rest)} more ({amount(sum(size for size, _ in rest))})' if rest else '')
 
 
-def all_pushed(path, kind, git_dir, remotes, local):
+def all_pushed(path, kind, remotes, local):
     """Keep for a stash entry or a commit that no remote has. A worktree's removal leaves every branch, tag and stash
-    in its repository, so only its own HEAD and the stash entries made on its branch count."""
+    in its repository, so only its own HEAD and the stash entries made on its branch count. Returns the commits here that
+    a remote has."""
     stash_refs = git(path, 'for-each-ref', '--format=%(refname)', 'refs/stash').splitlines()
     stash = git(path, 'log', '-g', '--format=%gs', 'refs/stash', '--').splitlines() if 'refs/stash' in stash_refs else []
     if 'refs/stash' in stash_refs and not stash:
@@ -711,7 +712,7 @@ def all_pushed(path, kind, git_dir, remotes, local):
             oid, what, ref = line.split(' ', 2)
             if what == 'tag' and oid not in pushed:
                 raise Keep(f'a tag that is not pushed ({ref[len("refs/tags/"):]})')
-    only_in_a_reflog(path, kind, git_dir, here, local)
+    return here
 
 
 # --- who uses it ----------------------------------------------------------------------------------------------------
@@ -1110,8 +1111,9 @@ class Run:
             raise Keep('HEAD has no commit')
         checkout.state = git_state(path, checkout.kind, git_dir)
         no_changes(path, self.cfg)
-        all_pushed(path, checkout.kind, git_dir, self.remotes, self.local)
+        here = all_pushed(path, checkout.kind, self.remotes, self.local)
         pull = self.pulls.check(path, checkout.state[0], ended is not None)
+        only_in_a_reflog(path, checkout.kind, git_dir, here, self.local)        # last: it may read much history
         when = 'its threads ended' if ended is not None else f'no thread known, pull request #{pull} ended'
         checkout.why = f'{checkout.kind}, {when}, clean, pushed'
 

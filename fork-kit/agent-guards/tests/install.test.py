@@ -103,6 +103,7 @@ class Install(fx.FakeHost):
         for hook in wiring.HOOKS + ('agent-guards', 'facts', 'fork-lens-packet'):
             self.assertTrue(self.is_file(f'/usr/local/bin/{hook}'), hook)
         self.assertTrue(self.is_file('/usr/local/libexec/agent-guards/current/common/t3_codex_usage.py'))
+        self.assertTrue(self.is_file('/usr/local/libexec/agent-guards/current/common/t3_codex_usage_relay.py'))
         self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_the_copy_carries_the_bytecode_of_the_fast_path(self):

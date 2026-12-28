@@ -574,8 +574,8 @@ export function judgePrChecks(input: {
 export type WaitEvent =
   /** A judge's answer for a `waiting` wait. */
   | { readonly type: "judged"; readonly judgement: Judgement }
-  /** The sweep gave a `waiting` slot wait a free slot. */
-  | { readonly type: "slotGranted"; readonly detail: string }
+  /** The sweep gave a `waiting` slot wait a free slot (`reservedUntil`: when its hold ends). */
+  | { readonly type: "slotGranted"; readonly detail: string; readonly reservedUntil?: string }
   /** The slot gate let the wait's thread start an agent: its reservation is used up. */
   | { readonly type: "slotUsed" }
   | { readonly type: "cancel" }
@@ -584,8 +584,13 @@ export type WaitEvent =
    * that was never sent (see `DeliveryGroup.replaces`).
    */
   | { readonly type: "sendStarted"; readonly messageId: string; readonly replaces?: string }
-  /** The send was accepted or replayed, or the message was found in the thread. */
-  | { readonly type: "delivered" }
+  /**
+   * The send was accepted or replayed, or the message was found in the thread.
+   * `holdEnded`: the hold ended (or was lost on restart) before the wake was sent, so no
+   * `reservedUntil` is written. `reservedUntil`: remaining end of a live hold (never extended past
+   * `now + reserveSeconds`).
+   */
+  | { readonly type: "delivered"; readonly reservedUntil?: string; readonly holdEnded?: true }
   /** The command id was refused; the next try needs a new one. */
   | { readonly type: "rejected" }
   /**
@@ -677,7 +682,7 @@ function handOver(
       record: update(
         wait,
         { state: because === "gone" ? "thread_gone" : "thread_stopped", endedAt: iso(now) },
-        ["stoppedSince"],
+        ["stoppedSince", "reservedUntil"],
       ),
       log: {
         level: "error",
@@ -697,7 +702,7 @@ function handOver(
         handedOverBecause: because,
         attempt: 0,
       },
-      ["messageId", "stoppedSince", "parentThreadId", "errorSince", "lastError"],
+      ["messageId", "stoppedSince", "parentThreadId", "errorSince", "lastError", "reservedUntil"],
     ),
     log: {
       level: "warn",
@@ -771,10 +776,16 @@ export function nextWaitState(
         ? null
         : { record: update(wait, {}, ["errorSince", "lastError"]) };
     }
-    case "slotGranted":
-      return wait.state === "waiting" && wait.kind === "slot"
-        ? { record: freeze(wait, "free", event.detail, now) }
-        : null;
+    case "slotGranted": {
+      if (wait.state !== "waiting" || wait.kind !== "slot") return null;
+      const frozen = freeze(wait, "free", event.detail, now);
+      return {
+        record:
+          event.reservedUntil === undefined
+            ? frozen
+            : update(frozen, { reservedUntil: event.reservedUntil }),
+      };
+    }
     case "slotUsed":
       return wait.state === "delivered" && wait.reservedUntil !== undefined
         ? { record: update(wait, {}, ["reservedUntil"]) }
@@ -791,25 +802,35 @@ export function nextWaitState(
         : null;
     case "delivered": {
       if (wait.state !== "delivering") return null;
-      // Only a granted slot is held; a slot wait that timed out or was handed over holds none.
-      const reservation =
+      // Only a granted slot whose hold is still live is held; a timed-out, handed-over, expired,
+      // or restart-dropped hold writes no `reservedUntil`.
+      const maxUntil = now + settings.reserveSeconds * MS_PER_SECOND;
+      const candidate = event.reservedUntil ?? wait.reservedUntil;
+      const candidateMs = candidate === undefined ? maxUntil : Date.parse(candidate);
+      const untilMs = Number.isFinite(candidateMs) ? Math.min(candidateMs, maxUntil) : maxUntil;
+      const keepHold =
+        event.holdEnded !== true &&
         wait.kind === "slot" &&
         wait.result?.outcome === "free" &&
         wait.handedOverBecause === undefined &&
-        settings.reserveSeconds > 0
-          ? { reservedUntil: iso(now + settings.reserveSeconds * MS_PER_SECOND) }
-          : {};
+        settings.reserveSeconds > 0 &&
+        untilMs > now;
       return {
-        record: update(wait, { state: "delivered", endedAt: iso(now), ...reservation }, [
-          "stoppedSince",
-        ]),
+        record: keepHold
+          ? update(wait, { state: "delivered", endedAt: iso(now), reservedUntil: iso(untilMs) }, [
+              "stoppedSince",
+            ])
+          : update(wait, { state: "delivered", endedAt: iso(now) }, [
+              "stoppedSince",
+              "reservedUntil",
+            ]),
       };
     }
     case "rejected": {
       if (wait.state !== "delivering") return null;
       if (now >= deadline + settings.keepEndedHours * MS_PER_HOUR) {
         return {
-          record: update(wait, { state: "dropped", endedAt: iso(now) }),
+          record: update(wait, { state: "dropped", endedAt: iso(now) }, ["reservedUntil"]),
           log: {
             level: "error",
             message: `Wait ${wait.id}: thread ${wait.threadId} refused its message until long after the deadline.`,

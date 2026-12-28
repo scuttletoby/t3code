@@ -161,6 +161,31 @@ receives the target instance on stdin and returns the usage decision as JSON, wi
 hashed account, which only the [slot filler](../slot-filler/README.md#codex-queue-items) uses. It must complete
 within five seconds. The command can use any transport that passes stdin and stdout through.
 
+For a machine that accepts no inbound SSH and opens an outbound connection instead,
+[`t3_codex_usage_relay.py`](../common/t3_codex_usage_relay.py) (installed beside `t3_codex_usage.py` by
+`agent-guards-install`) provides both ends:
+
+- **Receiving host (the filler/guard machine):** pin each peer's SSH key in `~/.ssh/authorized_keys` to
+  `restrict,command="/usr/bin/python3 -I -B /usr/local/libexec/agent-guards/current/common/t3_codex_usage_relay.py serve <peer> --config ~/.config/usage-relay/bridge.json"`
+  and point `remoteCodexUsage` for that environment at
+  `["/usr/bin/python3", "-I", "-B", "/usr/local/libexec/agent-guards/current/common/t3_codex_usage_relay.py", "ask", "<peer>", "--config", "~/.config/usage-relay/bridge.json"]`.
+  `bridge.json` lists the allowed peer names (`{"peers": ["peer-a"], "stateDir": "~/.local/state/usage-reader"}`);
+  no peer name is hardcoded in the script.
+- **Outbound machine:** run `t3_codex_usage_relay.py connect --config <path/to/client.json>` (via systemd with
+  `Restart=always` on Linux, or with `"reconnectSeconds": 20` on Windows). `client.json` sets `"sshCommand"`,
+  `"allowedInstances"`, `"t3Home"`, and optionally `"readerUser"` / `"readerGroup"` on POSIX; `"reader"` defaults
+  to the sibling `t3_codex_usage.py`.
+
+Only valid UTF-8 JSON objects within 32 KiB cross. Both ends pass the reader's JSON object through whole without
+stripping or inventing fields, so new fields from `t3_codex_usage.py` arrive without a relay change, while an old
+peer that returns only `{"hold": ...}` still works. The outbound end never reads T3 caches or databases itself and
+never forwards reader stderr, so only what `t3_codex_usage.py` emits (hashed account IDs, never emails, tokens, or
+raw account IDs) can cross. Each peer gets a private `0700` state directory, a `0600` Unix socket, one server per
+peer name (`flock`), and bounded timeouts (`2 s` reader < `3 s` server < `4 s` caller < `5 s` filler). When no peer
+is connected, a server was killed leaving a stale socket, or the peer stalls or returns invalid data, `ask` exits
+non-zero with empty stdout so the caller records "no reading" (hold), never "no hold"; the next `serve` takes the
+released lock, replaces the stale socket, and resumes.
+
 Name the Codex `target.providerInstanceId` when starting work. The hook recognises the built-in
 `codex` ID and IDs beginning with `codex_`. A custom ID can be listed in `codexInstances` or identified
 by `target.driverKind: "codex"`. An instance that reports unsupported usage with no windows can

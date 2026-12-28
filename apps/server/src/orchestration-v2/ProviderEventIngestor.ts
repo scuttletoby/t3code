@@ -36,6 +36,7 @@ import {
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { endReportedTools } from "../fork/nativeToolCompletion.ts";
 import * as ProviderModelSwitch from "../fork/providerModelSwitch.ts"; // Fork: model policy
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -740,6 +741,7 @@ export const layer: Layer.Layer<
                   runId: input.event.node.runId,
                   nodeId: input.event.node.id,
                 }),
+                ...(yield* endReportedTools(input, projections, idAllocator)),
               ];
             case "subagent.updated":
               return [

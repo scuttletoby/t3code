@@ -33,6 +33,7 @@ delete with what they would, and deletes nothing.
 
 ```
 fork-cleaner plan    # prints what a run would delete and what it keeps; changes nothing
+fork-cleaner list-work /absolute/root --keep 'archive-*'  # read-only TSV, one direct folder per row
 fork-cleaner run     # deletes it; one log line per delete
 fork-cleaner report  # one line for the daily report: GB per class, and what runs freed; deletes nothing
 fork-cleaner report --out FILE   # the same, appended to FILE before the mark moves
@@ -40,6 +41,17 @@ fork-cleaner report --no-mark    # the same, and the mark stays: the next report
 fork-cleaner compare # its plan next to the old tools' dry runs; deletes nothing
 fork-cleaner daily   # what the timer runs (cleaner.daily.mode)
 ```
+
+`list-work` works without adding the root to the machine file. Repeat `--keep` for direct names or shell
+patterns. The TSV gives allocated bytes (hard links counted once per folder), newest file change in UTC
+(the later of content and inode time, blank for no files), GitHub project when known, type, file count,
+common extensions and top names, class and reason. Backslashes, tabs and line breaks are escaped.
+A link is counted without following it. An unreadable row stays, its measurements can be partial and the
+command exits 1. Treat the list as private because it contains local names.
+
+Only an empty folder or a verified clean clone unchanged for seven days can be `may go`. Folder changes also
+restart that wait. Linked worktrees stay with the worktree rule. Unexplained files are `unclear` and stay.
+Listing never writes a log or enables deletion.
 
 `plan` prints each checkout's result as it goes. It writes no file, takes no lock and makes no log. `run` takes
 a lock (one run at a time), plans, then checks each item **again** just before its delete. It rereads the files,
@@ -1121,6 +1133,7 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `daily.compare[]`                        | none                                      | the old tools' dry runs: `name`, `command` (absolute program, no shell), `pattern` (one group)            |
 | `daily.lowFreeGB`                        | 50                                        | run mode: threshold for whole runs (0 disables low-space starts)                                          |
 | `daily.lowFreePath`                      | `~/`                                      | the folder whose disk `lowFreeGB` is about                                                                |
+| `daily.wholeRunWindow`                   | `""` (off)                                | run mode: UTC `"HH:MM-HH:MM"` window (may cross midnight) for one whole run per UTC day on a healthy disk |
 | `report.warnFreeGB`                      | 60                                        | the report warns below this many GB free on the home folder's disk (0: never); see The report             |
 
 An empty section (`"cleaner": {}`) is valid and does nothing. An unknown key, a wrong type, a number below its
@@ -1139,9 +1152,27 @@ GitHub is read with the `gh` command of the user the cleaner runs as.
 ## The daily timer
 
 `fork-cleaner daily --hourly` is what the kit's one timer (`fork-cleaner.timer`, every hour) runs: the **low-disk
-safety net**. A start runs whole only in `run` mode and only while the disk of `lowFreePath` has less than
-`lowFreeGB` free (50: twice `t3-capacity`'s disk floor), or to go on after a run of the same UTC day that stopped
-early (below). On a healthy disk in `run` mode, the first successful pass each UTC day runs just the
+safety net**, plus an optional once-a-day whole run on a healthy disk. A start runs whole in `run` mode when the disk
+of `lowFreePath` has less than `lowFreeGB` free (50: twice `t3-capacity`'s disk floor), to go on after a run that
+stopped early (below), or once per UTC day inside `cleaner.daily.wholeRunWindow` on a healthy disk.
+
+**Daily whole run window (`wholeRunWindow`).** Off (`""`) by default: a config without it behaves as before. Set to a
+UTC `"HH:MM-HH:MM"` window (half-open `[start, end)`, two different 24-hour times; it may cross midnight, such as
+`"23:00-03:00"`, in which case both sides of midnight belong to the window's start UTC date and run once, not twice).
+A bad value is refused both by `fork-cleaner` and at `fork-cleaner-install install`. The first hourly start inside
+the window runs whole when `last.json` records no complete `run`-mode whole run for that window day (a missing,
+empty or unreadable `last.json`, or one from a prior day or from `compare` mode, runs once; an older `last.json`
+without `day`/`doneDay` is judged from `at`). It reuses the same whole-run path, lock, time budget, delete journal,
+`last.json` status file and early-stop continuation (`stoppedEarly`, including across midnight for a crossing window).
+Because the run's day is taken when it starts, the clock crossing midnight UTC during a run records it under its
+start day. A failed scheduled whole run tries at most once more that day (`failedTries` in `last.json`, 2 tries
+total), then stops repeating full reads for the rest of the window while keeping the existing alert. When
+[heavy](../heavy/README.md) is installed and configured (`/usr/local/libexec/heavy/current/bin/heavy` and
+`/etc/heavy/config.json`) and the command is not already in a `heavy` scope, a scheduled healthy-disk whole run runs
+through `heavy --kind cleaner --mb 512 --wait 300`; if `heavy` gives up waiting (exit 76), the start exits 0 without
+alerting or spending a try so the next hourly tick tries again.
+
+On other healthy-disk starts in `run` mode, the first successful pass each UTC day runs just the
 `checkpoints` rule when `checkpoints.repos` is configured. This uses the same old-timer check, lock, log, database
 recheck and atomic ref transaction as a full run. It leaves unfinished deletes from other rules
 and the whole-run status alone. A complete, successful run (including a full `run` or `daily` in run mode) records the day

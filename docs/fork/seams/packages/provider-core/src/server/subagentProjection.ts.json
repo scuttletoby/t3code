@@ -1,0 +1,8 @@
+{
+  "why": "Stop, session release and process loss settle native child roots here. Their unfinished calls are attached to separate tool nodes. Share the same cleanup with provider-reported completion. Tested in apps/server/src/fork/updateBarrier.test.ts.",
+  "added": [
+    "import { endRunlessToolCalls } from \"./forkRunlessTools.ts\";",
+    "export { endRunlessToolCalls };",
+    "events.push(...(yield* endRunlessToolCalls(input, node.id)));"
+  ]
+}
