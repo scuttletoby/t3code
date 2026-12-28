@@ -4,7 +4,12 @@
  * part 3 upstream's transcript selection with a smaller budget; part 4 the rules. Pure, but for
  * part 2's fence token.
  */
-import type { ModelSelection, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import {
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type ModelSelection,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts";
+import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   handoffCoverage,
   historicalMessage,
@@ -18,6 +23,7 @@ import {
 } from "../../orchestration-v2/ContextHandoffService.ts";
 import {
   stateLines,
+  stateList,
   type StateScheduledTasks,
   type StateWaits,
   unwatchedPullRequestsLine,
@@ -172,32 +178,38 @@ export function handoffMessageText(input: {
   const next = newer[0];
   const model = input.modelSelection;
   const effort = model.options?.find((option) => EFFORT_OPTION_IDS.includes(option.id))?.value;
-  const facts = [
-    `[T3 handoff ${input.number}] Thread ${thread.id}, made from run ${input.sourceRunId} at ${input.nowIso}.`,
-    `Model: ${model.instanceId} ${model.model}, ${effort === undefined ? "no effort set (warning)" : `effort ${String(effort)}`}.`,
-    ...(input.accountNote === undefined ? [] : [`Account order: ${input.accountNote}`]),
-    ...(input.modelNote === undefined ? [] : [`Model policy: ${input.modelNote}`]),
-    ...(input.pauseNote === undefined ? [] : [`Clean pause: ${input.pauseNote}`]),
-    ...(input.passed ?? []).map((blocker) =>
-      blocker.kind === "background-work"
-        ? `No longer waited for: background work ${blocker.detail}. It belonged to the old session, which has ended, and will not report here: check what it got done, and start it again if it is still needed.`
-        : `Not waited for: ${blocker.kind === "child-result-waiting" ? "a child result still landing; it arrives in this thread" : blocker.kind}.`,
-    ),
-    ...(input.stoppedAtLimit === undefined
-      ? []
-      : [
-          `Run ${input.sourceRunId} stopped at its account's usage limit before it finished: its request is not done.`,
-        ]),
-    ...stateLines({
-      subagents,
-      pullRequests: thread.pullRequests,
-      waits: input.waits ?? "unread",
-      scheduledTasks: input.scheduledTasks ?? "unread",
-    }),
-    unwatchedPullRequestsLine(thread.pullRequests),
-    queuedMessagesLine(newer),
-    ...(input.stateSources ?? []),
-  ].join("\n");
+  const facts = (listBudget: number) =>
+    [
+      `[T3 handoff ${input.number}] Thread ${thread.id}, made from run ${input.sourceRunId} at ${input.nowIso}.`,
+      `Model: ${model.instanceId} ${model.model}, ${effort === undefined ? "no effort set (warning)" : `effort ${String(effort)}`}.`,
+      ...(input.accountNote === undefined ? [] : [`Account order: ${input.accountNote}`]),
+      ...(input.modelNote === undefined ? [] : [`Model policy: ${input.modelNote}`]),
+      ...(input.pauseNote === undefined ? [] : [`Clean pause: ${input.pauseNote}`]),
+      ...stateList(
+        input.passed ?? [],
+        (blocker) =>
+          blocker.kind === "background-work"
+            ? `No longer waited for: background work ${blocker.detail}. It belonged to the old session, which has ended, and will not report here: check what it got done, and start it again if it is still needed.`
+            : `Not waited for: ${blocker.kind === "child-result-waiting" ? "a child result still landing; it arrives in this thread" : blocker.kind}.`,
+        "t3_thread_read",
+        listBudget,
+      ),
+      ...(input.stoppedAtLimit === undefined
+        ? []
+        : [
+            `Run ${input.sourceRunId} stopped at its account's usage limit before it finished: its request is not done.`,
+          ]),
+      ...stateLines({
+        listBudget,
+        subagents,
+        pullRequests: thread.pullRequests,
+        waits: input.waits ?? "unread",
+        scheduledTasks: input.scheduledTasks ?? "unread",
+      }),
+      unwatchedPullRequestsLine(thread.pullRequests, listBudget),
+      queuedMessagesLine(newer, listBudget),
+      ...stateList(input.stateSources ?? [], (line) => line, "state_now", listBudget),
+    ].join("\n");
 
   const items = visibleConversationItems(input.records, input.records.turnItems);
   const selected = selectHistory({
@@ -209,8 +221,7 @@ export function handoffMessageText(input: {
     }),
     budget: HANDOFF_TRANSCRIPT_BUDGET,
   });
-  return [
-    facts,
+  const notes =
     input.agent !== undefined
       ? input.agent === "writing"
         ? HANDOFF_NOTES_IN_THREAD
@@ -231,8 +242,9 @@ export function handoffMessageText(input: {
               input.command.text,
               newToken,
             )
-          : `The handoff command failed (${input.command.reason}), so this handoff has T3's state and the recent conversation only.`,
-    `Recent conversation:\n${renderHistory(selected.messages, selected.context)}`,
+          : `The handoff command failed (${input.command.reason}), so this handoff has T3's state and the recent conversation only.`;
+  const history = `Recent conversation:\n${renderHistory(selected.messages, selected.context)}`;
+  const rules =
     input.stoppedAtLimit === undefined
       ? input.newerMessages === undefined
         ? HANDOFF_RULES
@@ -243,6 +255,34 @@ export function handoffMessageText(input: {
             : handoffNewerRules(newer.length)
       : input.stoppedAtLimit.autoResume
         ? HANDOFF_LIMIT_RESUME_RULES
-        : HANDOFF_LIMIT_WAIT_RULES,
-  ].join("\n\n");
+        : HANDOFF_LIMIT_WAIT_RULES;
+
+  // Measure exactly what dispatch measures. Never split a fence, a queued request or a list entry.
+  const limit = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 2_000;
+  const fits = (text: string) =>
+    text.length <= limit && expandAssistantCitationsForProvider(text).length <= limit;
+  const shortRules =
+    next?.complete && input.stoppedAtLimit === undefined ? handoffNewerRules(newer.length) : rules;
+  const fallback =
+    input.command?.ok && input.agent === undefined
+      ? "The handoff command output was too large. Read earlier messages with t3_thread_read."
+      : HANDOFF_NOTES_IN_THREAD;
+  for (const source of [notes, fallback]) {
+    if (!fits(source)) continue;
+    const full = facts(limit);
+    const withHistory = [full, source, history, rules].join("\n\n");
+    if (fits(withHistory)) return withHistory;
+    for (const budget of [limit, 12_000, 4_000, 1_000, 0]) {
+      const text = [budget === limit ? full : facts(budget), source, rules].join("\n\n");
+      if (fits(text)) return text;
+    }
+    // Even fixed fields or the next message can be too large. The queue delivers it separately.
+    const minimal = [
+      `[T3 handoff ${input.number}] Read current state with state_now.`,
+      source,
+      shortRules,
+    ].join("\n\n");
+    if (fits(minimal)) return minimal;
+  }
+  return [fallback, shortRules].join("\n\n");
 }

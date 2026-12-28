@@ -1,3 +1,4 @@
+import { stateList } from "../orchestratorState.ts";
 /**
  * Fork: the messages that wait behind a handoff. The new session gets the next one in the handoff
  * message itself and acts on it in that turn. It stays queued and still arrives as its own turn, so
@@ -68,13 +69,16 @@ const firstLine = (text: string) => {
 };
 
 /** Part 1's line for them. */
-export const queuedMessagesLine = (messages: ReadonlyArray<NewerMessage>) =>
+export const queuedMessagesLine = (messages: ReadonlyArray<NewerMessage>, listBudget?: number) =>
   messages.length === 0
     ? "Queued messages: none."
     : [
         "Queued messages (newer than the notes; each arrives here in its own turn, in this order):",
-        ...messages.map(
+        ...stateList(
+          messages,
           (message) =>
             `- from ${message.from}: ${message.text.trim() === "" ? "text unread" : JSON.stringify(firstLine(message.text))}`,
+          "t3_queue",
+          listBudget,
         ),
       ].join("\n");
