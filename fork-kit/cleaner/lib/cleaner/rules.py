@@ -649,10 +649,10 @@ HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keybo
 # Only that case: a hidden process of the user in any other system service (cron, atd, vsftpd, smbd, an agent runner
 # with User=) may be an agent's and is judged as above.
 # Root daemons whose helper handed to the user (Proc.forked_by_root) runs only the daemon's own code and opens no
-# agent's files: sshd's session process (`sshd: <user>`; `sshd-session` from OpenSSH 9.8). Such a helper is that
-# daemon's, like the root processes whose open files the cleaner never sees. Another root service's session child
+# agent's files: OpenSSH's session process (`sshd-session` from OpenSSH 9.8) and Tailscale SSH's
+# `tailscaled be-child ssh`. The shell and its children are judged separately. Another root service's session child
 # (vsftpd, smbd, a root script's worker) acts on the user's files and stays unknown ("could not read").
-ROOT_HELPERS = ('sshd', 'sshd-session')
+ROOT_HELPERS = ('sshd', 'sshd-session', 'tailscaled')
 # The user's service manager (systemd --user): where an ancestor walk stops, as at pid 1. A hidden process started
 # by it, or by pid 1, has no agent above it to be judged by.
 USER_MANAGER = 'systemd'

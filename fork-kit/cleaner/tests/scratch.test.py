@@ -402,6 +402,8 @@ class Refusals(Case):
         priv = {'comm': 'sshd', 'cmdline': ['sshd: me [priv]'], 'uid': 0, 'start': self.now - 3 * DAY, 'parent': 1}
         sshd = {'comm': 'sshd', 'cmdline': ['sshd: me'], 'hidden': True, 'uid': os.getuid(),
                 'start': self.now - 2 * DAY, 'parent': 150}
+        tailscaled = {**priv, 'comm': 'tailscaled', 'cmdline': ['tailscaled'], 'start': sshd['start']}
+        helper = {**sshd, 'comm': 'tailscaled', 'cmdline': ['tailscaled', 'be-child', 'ssh']}
         cases = (
             # a Codex started by another session's tool: that session's, not this one's
             ('other session', {300: {**shell, 'environ': {'CLAUDE_CODE_SESSION_ID': OTHER}}, 200: {**codex, 'parent': 300}}, None),
@@ -425,6 +427,11 @@ class Refusals(Case):
             ('the parent started after it', {150: {**priv, 'start': self.now - 1 * DAY}, 200: sshd}, 'could not read'),
             ('OpenSSH 9.8 and later', {150: {**priv, 'comm': 'sshd-session'}, 200: {**sshd, 'comm': 'sshd-session'}},
              None),
+            ('Tailscale SSH', {150: tailscaled, 200: helper}, None),
+            ('Tailscale SSH shell in this session',
+             {150: tailscaled, 200: helper, 300: {**shell, 'parent': 200, 'start': self.now, 'cwd': path}}, 'in use'),
+            ('user-run tailscaled', {150: manager, 200: {**helper, 'cmdline': ['tailscaled', '--tun=userspace-networking']}},
+             'could not read'),
             # hidden for another reason than "not dumpable" (a root id or capability kept): it may have run a program
             ('it kept a root user id', {150: priv, 200: {**sshd, 'uid': (os.getuid(), os.getuid(), 0, os.getuid())}},
              'could not read'),
