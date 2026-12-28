@@ -17,10 +17,11 @@ import machine_file
 from . import config, rules
 from .facts import Facts, Unreadable, Untouched
 
-USAGE = ('usage: fork-cleaner plan | run | report [--out FILE] [--no-mark] | compare | daily [--hourly]   '
+USAGE = ('usage: fork-cleaner plan | run | list-work ROOT [--keep GLOB]... | report [--out FILE] [--no-mark] | compare | daily [--hourly]   '
          '(fork-cleaner --help says more)')
 HELP = '''fork-cleaner plan     print what a run would delete and what it keeps; changes nothing. It first checks that
                       this user can use the machine file's alert channel (exit 2 when not, saying what to fix)
+fork-cleaner list-work ROOT [--keep GLOB]...   list direct work folders as TSV without changing anything
 fork-cleaner run      delete it, one log line per delete
 fork-cleaner report   one line: GB per class on this host, and what runs freed since the last report
                       --out FILE: append the line to FILE first; the mark moves only once it is there
@@ -555,13 +556,22 @@ def main(argv, say=print):
     hourly = command == 'daily' and options == ['--hourly']
     if hourly:
         options = []
-    if command not in ('plan', 'run', 'report', 'compare', 'daily') or options:
+    if command == 'list-work' and options and len(options) % 2 and all(o == '--keep' for o in options[1::2]):
+        from . import work_folders
+        root = work_folders.WorkRoot(options[0], options[2::2])
+        options = []
+    elif command == 'list-work':
+        say(USAGE)
+        return 2
+    if command not in ('list-work', 'plan', 'run', 'report', 'compare', 'daily') or options:
         say(USAGE)
         return 2
     if os.geteuid() == 0:
         # As root `~` is root's home, so the must-keep paths would not name the user's agent folders.
         say('fork-cleaner: refuses to run as root; run it as the user whose files it cleans')
         return 2  # root
+    if command == 'list-work':
+        return _with_config(say, lambda cfg: work_folders.listing(cfg, Facts(cfg), root, say))
     if command == 'daily':
         from . import daily         # a failed daily run alerts, a machine file it cannot use too
         if os.environ.get(daily.QUEUED_ENV):
