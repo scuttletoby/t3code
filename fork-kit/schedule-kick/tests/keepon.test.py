@@ -139,8 +139,13 @@ class KeepOn(unittest.TestCase):
         # on a branch that does not exist: no run) tells it; one message; GitHub's usual answer ends it
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
         probes = lambda: [c for c in self.api.dispatches() if c[3] == keepon.PROBE_REF]      # noqa: E731
-        self.assertEqual(self.keep_on()[0], 0)
+        code, out = self.keep_on()
+        self.assertEqual(code, 0)
         self.assertEqual(len(probes()), 1)
+        self.assertEqual(self.api.probed, [(REPO, 'fork-follow.yml', keepon.PROBE_REF)])
+        self.assertIn(f'{REPO} fork-follow.yml', out)
+        self.assertIn(f'No ref found for: {keepon.PROBE_REF}', out)
+        self.assertEqual(self.alerts, [])
         self.assertEqual(self.status()['targets'][f'{REPO}#actions']['result'], 'on')
         self.api.blocked = True
         self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)    # no probe due yet
@@ -1584,7 +1589,8 @@ class RedCheck(unittest.TestCase):
                 'github', 'if not e.transient or clock() - start + wait > seconds or', 'if True or',
                 'Clients.test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never'),
             'a dispatch is never tried again': (
-                'github', "{'ref': ref, 'inputs': dict(inputs)}, again=False)", "{'ref': ref, 'inputs': dict(inputs)})",
+                'github', "{'ref': ref, 'inputs': dict(inputs)}, again=False, route='POST probe' if probe else None)",
+                "{'ref': ref, 'inputs': dict(inputs)}, route='POST probe' if probe else None)",
                 'Clients.test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never'),
             'the alert line': ('keepon', 'ALERT {label}', '{label}',
                                'KeepOn.test_a_switched_off_target_is_turned_back_on_with_an_alert_line'),
@@ -1743,6 +1749,13 @@ class RedCheck(unittest.TestCase):
                                              'KeepOn.test_a_call_without_the_etag_at_least_every_ten_minutes'),
             'status code kept': ('github', 'retry_after, e.code) from None', 'retry_after) from None',
                                  'Clients.test_token_api_keeps_the_status_of_a_refusal'),
+            'probe marks dispatch as probe': (
+                'keepon', 'api.dispatch(entry.repo, workflow, PROBE_REF, {}, probe=True)',
+                'api.dispatch(entry.repo, workflow, PROBE_REF, {})',
+                'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
+            'probe ok logs workflow and answer': (
+                'keepon', "print(f'schedule-kick keep-on: {entry.repo} {workflow}: Actions probe ok ({e})', file=out)",
+                'pass', 'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
         })
 
 
