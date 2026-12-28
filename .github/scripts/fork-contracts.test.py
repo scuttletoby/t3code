@@ -1096,8 +1096,9 @@ check("gh-guard: the scan finds the scripts that call gh",
       ", ".join(guarded_scripts))
 check("gh-guard: messages that only name a gh command are not calls",
       not gh_calls("fork-follow.sh", files["fork-follow.sh"]) and not gh_calls("fork-follow-push.sh", files["fork-follow-push.sh"]))
+gh_problems = gh_guard_problems(files)
 check("gh-guard: every fork script that calls gh sources fork-gh-guard.sh first",
-      not gh_guard_problems(files), "; ".join(gh_guard_problems(files)))
+      not gh_problems, "; ".join(gh_problems))
 for label, (name, text) in {
     "a new script calling gh without the guard": ("fork-new.sh", "#!/usr/bin/env bash\nset -euo pipefail\nx=\"$(gh api user)\"\n"),
     "the guard sourced after the first call": ("fork-new.sh", "gh api user\n" + GUARD_LINE + "\n"),
@@ -1125,9 +1126,10 @@ STUB_CALL = re.compile(r'fork_test_gh "\$root/[\w/-]+" <<-? ?\'?GH\'?')
 SPAWN = re.compile(r"spawnSync|execFileSync|execSync|\bspawn\(|\bexec\(|subprocess|os\.system|Popen")
 
 
-def test_problems(files):
+def test_problems(files, gh_scripts=None):
     problems = []
-    gh_scripts = [n for n, t in files.items() if n not in GH_SELF and ".test." not in n and gh_calls(n, t)]
+    if gh_scripts is None:
+        gh_scripts = [n for n, t in files.items() if n not in GH_SELF and ".test." not in n and gh_calls(n, t)]
     for name, text in sorted(files.items()):
         # This test runs only git and the checkout step, with its own refusing gh first on PATH.
         if ".test." not in name or name == pathlib.Path(__file__).name:
@@ -1152,8 +1154,9 @@ def test_problems(files):
     return problems
 
 
+gh_test_problems = test_problems(files, guarded_scripts)
 check("gh-guard: every fork shell test sets up the gh stub before anything else; no other test runs gh",
-      not test_problems(files), "; ".join(test_problems(files)))
+      not gh_test_problems, "; ".join(gh_test_problems))
 check("gh-guard: the shell tests found include the three that use the stub",
       {"fork-follow.test.sh", "fork-release.test.sh", "fork-secret-scan.test.sh"}
       <= {n for n in files if n.endswith(".test.sh")})
@@ -1164,11 +1167,12 @@ for label, text in {
     "a script run before the stub": stub_head + "root=\"$(mktemp -d)\"\nbash \"$here/fork-release.sh\" resolve\nfork_test_gh \"$root/bin\" <<'GH'\nGH\n",
     "the stub only inside a function": stub_head + "setup() {\nfork_test_gh \"$root/bin\" <<'GH'\nGH\n}\n",
 }.items():
-    check(f"gh-guard: a shell test with {label} fails", bool(test_problems({**files, "fork-new.test.sh": text})))
+    check(f"gh-guard: a shell test with {label} fails", bool(test_problems({"fork-new.test.sh": text}, guarded_scripts)))
 check("gh-guard: a node test spawning a gh script fails",
-      bool(test_problems({**files, "fork-new.test.cjs": 'spawnSync("bash", [".github/scripts/fork-release.sh", "resolve"]);\n'})))
+      bool(test_problems({"fork-new.test.cjs": 'spawnSync("bash", [".github/scripts/fork-release.sh", "resolve"]);\n'},
+                         guarded_scripts)))
 check("gh-guard: a node test spawning gh fails",
-      bool(test_problems({**files, "fork-new.test.cjs": 'execFileSync("gh", ["api", "x"]);\n'})))
+      bool(test_problems({"fork-new.test.cjs": 'execFileSync("gh", ["api", "x"]);\n'}, guarded_scripts)))
 
 # --- head-gate ---------------------------------------------------------------------------------
 GATE_FILE = "fork-head-gate.yml"
@@ -1244,12 +1248,15 @@ def head_gate_problems(wfs):
     return problems
 
 
+gate_problems = head_gate_problems(real)
 check("head-gate: fork-head-gate.yml keeps the App key and its token to the token, start and finish steps",
-      not head_gate_problems(real), "; ".join(head_gate_problems(real)))
+      not gate_problems, "; ".join(gate_problems))
 
 
-def gate_mutant(mutate):
-    wfs = copy.deepcopy(real)
+def gate_mutant(mutate, *, cross=False):
+    # Gate-only mutations touch only GATE_FILE; unrelated workflows are invariant and already checked above.
+    # Any new mutation touching another workflow must pass cross=True so the full set is copied and checked.
+    wfs = copy.deepcopy(real if cross else ({GATE_FILE: real[GATE_FILE]} if GATE_FILE in real else {}))
     try:
         mutate(wfs[GATE_FILE], wfs)
     except (KeyError, IndexError, TypeError, StopIteration):  # the shape is missing: the check above failed
@@ -1297,12 +1304,14 @@ gate_mutants = {
     "another secret": lambda wf, _: gate_step(wf, "gate", "Judge")["env"].__setitem__("T", "${{ secrets.OTHER }}"),
     "a git fetch in a run step": lambda wf, _: gate_step(wf, "gate", "Judge").__setitem__(
         "run", "git fetch origin\n" + gate_step(wf, "gate", "Judge")["run"]),
-    "another fork workflow naming the key": lambda _, wfs: next(
-        s for n, w in wfs.items() if n != GATE_FILE for _, s in steps(w) if "run" in s).__setitem__(
-        "env", {"K": "${{ secrets.HEAD_GATE_APP_KEY }}"}),
 }
 for label, mutate in gate_mutants.items():
     check(f"head-gate: {label} fails", gate_mutant(mutate))
+check("head-gate: another fork workflow naming the key fails", gate_mutant(
+    lambda _, wfs: next(
+        s for n, w in wfs.items() if n != GATE_FILE for _, s in steps(w) if "run" in s).__setitem__(
+        "env", {"K": "${{ secrets.HEAD_GATE_APP_KEY }}"}),
+    cross=True))
 
 # --- secret-scan -------------------------------------------------------------------------------
 SCAN_FILE = "fork-secret-scan.yml"
