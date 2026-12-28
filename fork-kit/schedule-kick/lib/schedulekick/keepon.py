@@ -592,7 +592,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         if workflow is not None:
             p['at'] = iso(now)
             try:
-                api.dispatch(entry.repo, workflow, PROBE_REF, {})
+                api.dispatch(entry.repo, workflow, PROBE_REF, {}, probe=True)
             except ApiError as e:
                 if actions_blocked(e):
                     p.setdefault('blockedSince', iso(now))
@@ -600,6 +600,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 elif e.status == 422 and not e.rate_limited and NO_REF.search(str(e)):
                     for k in ('blockedSince', 'error', 'told', 'tellTriedAt'):     # GitHub's usual answer: not blocked
                         p.pop(k, None)
+                    print(f'schedule-kick keep-on: {entry.repo} {workflow}: Actions probe ok ({e})', file=out)
                 else:
                     no_answer(e, 'the Actions probe')
             else:
