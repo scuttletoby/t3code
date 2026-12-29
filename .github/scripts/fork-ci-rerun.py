@@ -390,11 +390,27 @@ def scalar(v):
     return v if v and v[0] not in '|>&*!{["\'' else None
 
 
+# Keep the two dynamic forms verbatim for comparison with the workflow. Only limit_of can confirm minutes.
+EVENT_LIMIT = re.compile(r"\$\{\{ github\.event_name == '([a-z_]+)' && needs\.\w+\.outputs\.\w+ == 'true' "
+                         r"&& [0-9]{1,5} \|\| ([0-9]{1,5}) \}\}")
+
+
+def timeout_value(value):
+    if not value:
+        return None
+    if re.fullmatch(r'[0-9]{1,5}', value):
+        return int(value)
+    if EVENT_LIMIT.fullmatch(value) or re.fullmatch(r'\$\{\{ fromJSON\(steps\.\w+\.outputs\.minutes\) \}\}', value):
+        return value
+    return None
+
+
 def workflow_limits(text):
     """{job key: {'name', 'minutes', 'steps': [{'name', 'minutes'}]}} of a workflow file's timeout-minutes, read
     strictly in the layout CONFIG workflow is written in (jobs at 2 spaces, their keys at 4, a step's `- ` at 6 and
     its keys at 8). Whatever it cannot read gives no minutes, and a limit it cannot confirm leaves the run red."""
     jobs, job, section, cur, inside = {}, None, None, None, False
+    anchors = {}
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
@@ -412,17 +428,35 @@ def workflow_limits(text):
             if section in ('name', 'timeout-minutes'):
                 job['name' if section == 'name' else 'minutes'] = scalar(m[2] or '')
             continue
-        m = re.fullmatch(r'      (- |  )([A-Za-z_-]+):(?:\s+(.*))?', line) if job and section == 'steps' else None
-        if not m:
+        if not job or section != 'steps':
             continue
-        if m[1] == '- ':
+        # A whole step can be anchored, then reused in another job. An unresolved alias could hide a
+        # second step of the same name with a different timeout. Never confirm a limit from a partial list.
+        ref = re.fullmatch(r'      - ([&*])([A-Za-z_][A-Za-z0-9_-]*)', line)
+        if ref and ref[1] == '*':
+            if ref[2] not in anchors:
+                return {}
+            job['steps'].append(anchors[ref[2]].copy())
+            cur = None
+            continue
+        m = re.fullmatch(r'      (- |  )([A-Za-z_-]+):(?:\s+(.*))?', line)
+        if ref or (m and m[1] == '- '):
             cur = {'name': None, 'minutes': None}
             job['steps'].append(cur)
+            if ref:
+                if ref[2] in anchors:
+                    return {}
+                anchors[ref[2]] = cur
+                continue
+        if not m:
+            if line.startswith('      -'):
+                return {}
+            continue
         if cur is not None and m[2] in ('name', 'timeout-minutes'):
             cur['name' if m[2] == 'name' else 'minutes'] = scalar(m[3] or '')
     for j in jobs.values():
         for x in [j] + j['steps']:
-            x['minutes'] = int(x['minutes']) if re.fullmatch(r'[0-9]{1,5}', x['minutes'] or '') else None
+            x['minutes'] = timeout_value(x['minutes'])
     return jobs
 
 
@@ -434,7 +468,7 @@ def shown(template, text, matrix=False):
     return bool(re.fullmatch('.*'.join(map(re.escape, parts)) + tail, text, re.S))
 
 
-def limit_of(workflow, job_name, step=None):
+def limit_of(workflow, job_name, step=None, event=None):
     """The timeout-minutes the workflow gives the job shown as job_name (or its step named `step`), or None when it
     gives none, or when the name matches no job or more than one, or names steps with different limits."""
     keys = [k for k, j in workflow.items() if shown(j['name'] or k, job_name, matrix=True)]
@@ -442,9 +476,16 @@ def limit_of(workflow, job_name, step=None):
         return None
     j = workflow[keys[0]]
     if step is None:
-        return j['minutes']
-    got = {s['minutes'] for s in j['steps'] if s['name'] is not None and shown(s['name'], step)}
-    return got.pop() if len(got) == 1 else None
+        value = j['minutes']
+        # A different event proves the fallback. The jobs API does not expose needs or step outputs.
+        if isinstance(value, str) and re.fullmatch(r'[a-z_]+', event or ''):
+            match = EVENT_LIMIT.fullmatch(value)
+            if match and event != match[1]:
+                return int(match[2])
+    else:
+        got = {s['minutes'] for s in j['steps'] if s['name'] is not None and shown(s['name'], step)}
+        value = got.pop() if len(got) == 1 else None
+    return value if isinstance(value, int) else None
 
 
 def workflow_reader(cfg, gh, run):
@@ -460,7 +501,7 @@ def workflow_reader(cfg, gh, run):
             if reply.get('encoding') != 'base64':
                 raise ValueError(f'{cfg["workflow"]} at {sha[:12]}: not readable through the contents API')
             got.append(workflow_limits(base64.b64decode(reply['content']).decode('utf-8')))
-        return limit_of(got[0], job_name, step)
+        return limit_of(got[0], job_name, step, run.get('event'))
     return limits
 
 

@@ -574,6 +574,10 @@ class Signs(Rerun):
             with self.subTest(label):
                 gh = one([ann(message), note(cgroups=[box(full_share=50.0)])], kw)
                 self.assertLeft(gh, *sweep(gh)[:2], 'not GitHub\'s own')
+        with self.subTest('a stalled step prints the right words but its budget is unknown'):
+            gh = one([ann(STEP_LIMIT), STALLED], dict(steps=ran('failure', took=600)))
+            gh.workflow = WORKFLOW.replace('10   # the step\'s own', '${{ fromJSON(steps.clock.outputs.minutes) }}')
+            self.assertLeft(gh, *sweep(gh)[:2], "the workflow gives step 'Test' None min")
         with self.subTest('a job the workflow does not have'):
             gh = one([ann(STEP_LIMIT), STALLED], dict(name='Gone (1)', steps=ran('failure', took=600)))
             self.assertLeft(gh, *sweep(gh)[:2], 'the workflow gives step \'Test\' None min')
@@ -597,6 +601,15 @@ class Signs(Rerun):
         self.assertEqual(cr.limit_of(wf, 'Lint', CFG['probe_end_step']), 1)
         self.assertEqual(cr.limit_of(wf, 'Lint'), real['lint']['timeout-minutes'])
         self.assertIsNone(cr.limit_of(wf, 'Lint', 'Check'), 'a step without timeout-minutes has none of its own')
+        self.assertEqual(cr.limit_of(wf, 'Check record'), 15)
+        self.assertEqual(cr.limit_of(wf, FOLLOWER, 'Checkout record config'), 15)
+        self.assertEqual(cr.limit_of(wf, FOLLOWER, 'Checkout'), 10)
+        self.assertIsNone(cr.limit_of(wf, FOLLOWER, 'Upload the record'))
+        gh = Fake([run()])
+        gh.workflow = text
+        self.assertEqual(cr.workflow_reader(CFG, gh, run(event='push'))(FOLLOWER), 87)
+        # A PR's light output is unavailable. Neither branch of the expression is proof.
+        self.assertIsNone(cr.workflow_reader(CFG, gh, run(event='pull_request'))(FOLLOWER))
 
     def test_the_reader_takes_only_values_it_is_sure_of(self):
         cases = {
@@ -618,6 +631,9 @@ class Signs(Rerun):
                          (['lint', 'test'], None, 10))
         self.assertEqual([s['name'] for s in wf['test']['steps']],
                          ['Checkout', 'Note memory pressure at the start', 'Test', END_STEP])
+        # An unreadable alias could name another Test step with a different limit.
+        unknown = WORKFLOW.replace('      - name: Checkout', '      - *missing')
+        self.assertIsNone(cr.limit_of(cr.workflow_limits(unknown), 'Test', 'Test'))
 
     def test_a_name_matches_only_as_github_shows_it(self):
         wf = cr.workflow_limits(WORKFLOW)
