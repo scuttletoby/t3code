@@ -2097,6 +2097,7 @@ class Filler:
         self.q = cfg['queueDir']
         self.preview = preview    # add and status check items without writing rendered briefs or run logs
         self.preview_briefs = {}
+        self.unasked = {}  # owner questions to raise even when no slot or another dependency permits a start
         self.state = cfg['stateDir']
         self.started_dir = os.path.join(self.q, 'started')
         self.held_dir = os.path.join(self.q, 'held')    # queue items outside the focus (hold_unfocused)
@@ -2268,6 +2269,8 @@ class Filler:
         if not isinstance(it, dict):
             return None, 'not a JSON object'
         it, why = self.check_item(it, stem, backlog)
+        if not why and not self.preview and it.get('ownerChoices', {}).get('type') == 'ask-first':
+            self.unasked[owner_key(it)] = it
         if not why and not self.preview and it.get('ownerChoices', {}).get('type') == 'listed':
             try:
                 self.stage_choices(it)
@@ -2796,9 +2799,10 @@ class Filler:
         write_json(path, state)
         return state
 
-    def owner_wait(self, it):
+    def owner_wait(self, it, *, ask_only=False):
         c, repo = it['ownerChoices'], self.item_repo(it)
         key = owner_key(it)
+        self.unasked.pop(key, None)
         path = self.choice_path('questions', key)
         options = '\n'.join(f'{i}. {s}' for i, s in enumerate(c['options'], 1))
         body = (f'**Recommendation:** {c["pick"]}\n\n{c["question"]}\n\nJob `{it["id"]}`\n\n**Options:**\n\n{options}'
@@ -2807,7 +2811,7 @@ class Filler:
         try:
             state = self.owner_issue(path, repo, 'Owner question: ' + c['question'][:200], body, question=True)
             n = state['number']
-            if not self.young(state.get('checked'), OWNER_POLL_S):
+            if not ask_only and not self.young(state.get('checked'), OWNER_POLL_S):
                 write_json(path, dict(state, checked=iso(self.w.now())))
                 events = self.owner_rows(f'repos/{repo}/issues/{n}/timeline')
                 answer = owner_answer(events)
@@ -2876,6 +2880,8 @@ class Filler:
         write_json(path, dict(state, checked=iso(self.w.now())))
 
     def publish_choices(self):
+        for it in list(self.unasked.values()):
+            self.note('question/' + it['id'], self.owner_wait(it, ask_only=True))
         groups = {}
         for folder in ('lists', 'pending'):
             for _, entry, source in self.raw_items(os.path.join(self.state, 'owner-choices', folder)):

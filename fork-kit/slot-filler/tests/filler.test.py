@@ -3826,6 +3826,21 @@ class AddItem(Base):
         self.run_filler()
         self.assertEqual(self.owner_calls, [])
 
+    def test_owner_choices_asks_while_a_separate_pr_dependency_still_holds(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        it['readyWhen'] = {'type': 'pr-merged', 'pr': 7}
+        self.w.repos['example/lib'] = {7: green()}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertEqual(len(self.issues), 1)
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.w.repos['example/lib'][7]['state'] = 'MERGED'
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+
     def test_owner_choices_question_outage_keeps_job_and_backs_off(self):
         it = self.owner_project()
         it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
