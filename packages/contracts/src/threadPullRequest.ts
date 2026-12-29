@@ -1,6 +1,5 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { historyFields } from "./forkFinishedLink.ts";
 
 import {
   GitRefName,
@@ -150,7 +149,6 @@ export const ThreadPullRequestLink = Schema.Struct({
   snapshot: Schema.NullOr(ThreadPullRequestSnapshot),
   stack: Schema.NullOr(ThreadPullRequestStack),
   watch: Schema.optional(ThreadPullRequestWatch),
-  ...historyFields(ThreadPullRequestLinkSource, ThreadPullRequestSnapshot, ThreadPullRequestStack),
   /** Resume from the ended watch to avoid duplicate notifications. */
   endedWatch: Schema.optional(ThreadPullRequestWatch),
 });

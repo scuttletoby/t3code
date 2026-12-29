@@ -1,7 +1,0 @@
-{
-  "why": "#3168: An optional copy of the original link details lets settlement recognize hidden finished PRs.",
-  "added": [
-    "import { historyFields } from \"./forkFinishedLink.ts\";",
-    "...historyFields(ThreadPullRequestLinkSource, ThreadPullRequestSnapshot, ThreadPullRequestStack),"
-  ]
-}

@@ -5,7 +5,6 @@ import {
   EventId,
   MessageId,
   type OrchestrationV2DomainEvent,
-  type ThreadPullRequestLink,
   ThreadId,
   type ThreadPullRequestKey,
   type ThreadPullRequestWatch,
@@ -51,15 +50,7 @@ const waitForUnlink = Effect.fnUntraced(function* (threadId: ThreadId, afterSequ
   );
 });
 
-export function hiddenReview(review: ThreadPullRequestLink): ThreadPullRequestLink {
-  return {
-    ...review,
-    source: "stack-dismissed",
-    reviewTarget: undefined,
-    snapshot: null,
-    finishedLink: { ...review, snapshot: review.snapshot! },
-  };
-}
+export const hiddenReview = Finished.hideFinished;
 
 export const verifyMerged = Effect.fnUntraced(function* (
   events: Queue.Queue<OrchestrationV2DomainEvent>,
@@ -80,7 +71,7 @@ export const verifyMerged = Effect.fnUntraced(function* (
   yield* waitForUnlink(threadId, afterSequence);
   const hidden = (yield* projections.getThread(threadId)).pullRequests![0]!;
   assert.equal(hidden.source, "stack-dismissed");
-  assert.equal(hidden.finishedLink?.snapshot.state, "merged");
+  assert.equal(hidden.snapshot?.state, "merged");
 });
 
 export const verifyWake = Effect.fnUntraced(function* <E, R>(
@@ -187,6 +178,19 @@ export const verifyWake = Effect.fnUntraced(function* <E, R>(
   yield* Effect.forkScoped(cleanup.drain);
   yield* waitForUnlink(threadId, afterSequence);
   assert.equal(yield* source(), "stack-dismissed");
+  yield* orchestrator.dispatch({
+    type: "thread.pull-request.link",
+    commandId: CommandId.make("restore"),
+    threadId,
+    ...key,
+    source: "manual",
+    url: `https://${key.host}/${key.repository}/pull/${key.number}`,
+  });
+  const restored = (yield* orchestrator.getThreadProjection(threadId)).thread.pullRequests![0]!;
+  assert.equal(restored.source, "manual");
+  assert.isNull(restored.snapshot);
+  assert.isUndefined(restored.reviewTarget);
+  assert.isDefined(restored.endedWatch);
 });
 
 // More than one page with identical update times exercises the thread-id tie breaker.

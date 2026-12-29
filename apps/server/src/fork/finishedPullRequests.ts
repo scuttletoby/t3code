@@ -36,19 +36,27 @@ const eligible = (link: ThreadPullRequestLink) =>
   link.watch === undefined &&
   (link.snapshot?.state === "merged" || link.snapshot?.state === "closed");
 
-/** Keep branch ownership, link time and stack for settlement, without making a relink
- * inherit a stale snapshot. A manual dismissal has no such history. */
+// Keep the final snapshot and stack on an ordinary tombstone. Settlement distinguishes
+// owned links (manual, created or review target) from incidental agent and stack links.
+// A manual dismissal clears the snapshot and review flag.
+export const hideFinished = (link: ThreadPullRequestLink): ThreadPullRequestLink => ({
+  ...link,
+  source: "stack-dismissed",
+  reviewTarget: link.source === "manual" || link.source === "created" || link.reviewTarget === true,
+});
+
+const retained = (link: ThreadPullRequestLink) =>
+  link.source === "stack-dismissed" &&
+  link.reviewTarget !== undefined &&
+  (link.snapshot?.state === "merged" || link.snapshot?.state === "closed");
+
 export function settlementLinks(links: readonly ThreadPullRequestLink[]) {
-  if (!links.some((link) => link.finishedLink !== undefined)) return links;
-  return links.map((link) =>
-    link.source === "stack-dismissed" && link.finishedLink?.linkedAt === link.linkedAt
-      ? { ...link, ...link.finishedLink }
-      : link,
-  );
+  if (!links.some(retained)) return links;
+  return links.map((link) => (retained(link) ? { ...link, source: "agent" as const } : link));
 }
 
 export const settlementThread = (thread: ProjectionSettlementCandidate) =>
-  thread.pullRequests?.some((link) => link.finishedLink)
+  thread.pullRequests?.some(retained)
     ? { ...thread, pullRequests: settlementLinks(thread.pullRequests) }
     : thread;
 
@@ -102,17 +110,9 @@ export const make = Effect.gen(function* () {
         const pullRequests = links.map((link) => {
           if (!eligible(link) || !link.snapshot || pending.has(threadPullRequestKeyOf(link)))
             return link;
-          const { source, snapshot, stack, linkedAt, reviewTarget } = link;
           if (legacy && threadPullRequestKeysEqual(link, legacy)) linkedPullRequest = null;
           changed = true;
-          return {
-            ...link,
-            source: "stack-dismissed" as const,
-            snapshot: null,
-            stack: null,
-            reviewTarget: undefined,
-            finishedLink: { source, snapshot, stack, linkedAt, reviewTarget },
-          };
+          return hideFinished(link);
         });
         if (!changed) return;
         // One ordinary thread update for the whole batch. Cleanup is not thread activity.
