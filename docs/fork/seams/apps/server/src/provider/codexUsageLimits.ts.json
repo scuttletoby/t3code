@@ -1,0 +1,7 @@
+{
+  "why": "Send every window in a changed Codex answer so a probe or another session cannot leave an older weekly value in the merged reading. Keep suppressing cached repeats.",
+  "added": [
+    "// Another session or probe may have replaced even the windows unchanged in this session.",
+    "if (previous && windows.length > 0) return { windows: codexRateLimitsToWindows(snapshot) };"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "why": "Exercise the provider merge after an intervening probe and verify that an unchanged Codex answer still sends nothing.",
+  "added": [
+    "import { applyUsageLimitsUpdate } from \"@t3tools/provider-core/server/usageLimits\";",
+    "it(\"restores both windows after a probe when only session usage changes\", () => {",
+    "const weekly = { usedPercent: 1, resetsAt: 1_784_500_000 };",
+    "const first = { primary: { usedPercent: 4 }, secondary: weekly };",
+    "const oldWeekly = { usedPercent: 79, resetsAt: 1_784_000_000 };",
+    "const older = { primary: { usedPercent: 90 }, secondary: oldWeekly };",
+    "const probeTime = \"2026-07-18T09:59:00.000Z\";",
+    "const probe = codexRateLimitsToLimits({ checkedAt: probeTime, snapshot: older });",
+    "expect(codexRateLimitsToUpdate(first, first)).toBeUndefined();",
+    "const next = { ...first, primary: { usedPercent: 5 } };",
+    "const update = codexRateLimitsToUpdate(next, first);",
+    "const merged = applyUsageLimitsUpdate({ previous: probe, update: update!, checkedAt });",
+    "expect(merged).toEqual(codexRateLimitsToLimits({ snapshot: next, checkedAt }));",
+    "}); // The weekly reset must match the session's answer too."
+  ]
+}

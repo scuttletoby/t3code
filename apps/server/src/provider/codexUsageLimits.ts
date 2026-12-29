@@ -150,6 +150,8 @@ export function codexRateLimitsToUpdate(
       existing.windowDurationMins !== window.windowDurationMins
     );
   });
+  // Another session or probe may have replaced even the windows unchanged in this session.
+  if (previous && windows.length > 0) return { windows: codexRateLimitsToWindows(snapshot) };
   return windows.length > 0 ? { windows } : undefined;
 }
 
