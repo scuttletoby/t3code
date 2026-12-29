@@ -594,6 +594,10 @@ class Commands(Base):
         m = fx.FakeMachine(self.host, NOW)
         self.assertEqual(exposure.alert(m, lambda: s, self.cache, NOW + datetime.timedelta(minutes=1)), 0)
         self.assertEqual(m.alerts, [('exposure', '\n'.join(printed))])
+        for error in ('exit 7', None):
+            m.alert_error = error
+            self.assertEqual(exposure.alert(m, lambda: s, self.cache, NOW), int(bool(error)))
+            self.assertEqual(m.read_state('exposure')['lastAlertError'], error)
 
     def test_a_note_alone_is_no_finding_and_no_alert(self):
         self.host.release = '6.6.87.2-microsoft-standard-WSL2'

@@ -407,6 +407,18 @@ class Kits(Base):
     def downloads(self):
         return [c for c in self.env.calls if c[0] in ('archive', 'raw')]
 
+    def test_kits_requires_root_before_loading_the_machine_file(self):
+        with mock.patch.object(align.os, 'geteuid', return_value=123), mock.patch.object(align, 'load') as load:
+            for args in (['kits'], ['kits', '--apply']):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(align.main(args), 1)
+                self.assertIn('fork-align-kits.timer', err.getvalue())
+                self.assertIn('Agents must not run installers with sudo', err.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(align.main(['kits', '--help']), 0)
+            self.assertIn('fork-align-kits.timer', out.getvalue())
+            load.assert_not_called()
+
     def test_one_run_downloads_each_release_once_for_every_kit(self):
         """The fake GitHub refuses a second request. Neither of the two rollbacks needs a download."""
         for kit in ('cleaner', 'clock'):

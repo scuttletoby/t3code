@@ -7,7 +7,8 @@ is read or changed.
 
   python3 -I -B fork-kit/agent-guards/tests/wiring.test.py
 """
-import io, json, os, shutil, subprocess, sys, tempfile, unittest
+import io, json, os, shutil, stat, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -466,6 +467,9 @@ class Command(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='agent-guards-cli-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.cli.ROOT_UID = os.geteuid()
+        self.cli.subprocess = mock.Mock(SubprocessError=subprocess.SubprocessError)
+        self.sudo = self.cli.subprocess.run.return_value
+        self.sudo.returncode, self.sudo.stdout, self.sudo.stderr = 0, '(root) ALL', ''
         self.machine = fx.own_machine(self.tmp)   # not the machine's own pattern file
         fx.use_machine(self.machine)
 
@@ -502,6 +506,44 @@ class Command(unittest.TestCase):
             self.cli.read_settings(link)
         self.cli.ROOT_UID = os.geteuid() + 1          # not root: the user's own file, as it is
         self.assertEqual(self.cli.read_settings(os.path.join(self.tmp, 'w.json')), '{"hooks": {}}')
+
+    def test_sudo_warns_unless_every_passwordless_rule_is_narrow(self):
+        helper = '/usr/local/sbin/site-helper'
+        prefix = '(root) NOPASSWD: '
+        self.cli.grp = mock.Mock()
+        self.cli.grp.getgrnam.side_effect = KeyError
+        self.cli.pwd = mock.Mock()
+        self.cli.pwd.getpwnam.return_value.pw_uid = 99
+        modes = {helper: stat.S_IFREG | 0o755}
+
+        def entry(path):
+            kind = stat.S_IFREG if path.startswith('/usr/local/bin/') else stat.S_IFDIR
+            return mock.Mock(st_uid=self.cli.ROOT_UID, st_mode=modes.get(path, kind | 0o755))
+
+        with mock.patch.object(os, 'lstat', entry):
+            for args in (' status', ' ""', ' on, ' + helper + ' off'):
+                self.sudo.stdout = prefix + helper + args + '\n    (ghrun) NOPASSWD: /usr/local/libexec/gh-apps/gh-as'
+                self.assertEqual(self.cli.root_ways('agent'), [])
+            for command in ('ALL', '/bin/sh -i', '/usr/local/bin/python3.12 -', '/usr/local/bin/vim secret',
+                            helper, helper + ' *', helper + ' [a-z]', helper + ' on, ALL', 'ALIAS', 'SETENV: ' + helper):
+                with self.subTest(command=command):
+                    self.sudo.stdout = prefix + helper + ' on\n' + prefix + command
+                    self.assertTrue(self.cli.root_ways('agent'))
+            self.sudo.stdout = prefix + helper + ' secret'
+            for path, mode in ((helper, stat.S_IFREG | 0o775), (helper, stat.S_IFLNK | 0o777),
+                               ('/usr/local', stat.S_IFDIR | 0o777)):
+                with mock.patch.dict(modes, {path: mode}):
+                    warnings = self.cli.root_ways('agent')
+                    self.assertTrue(warnings)
+                    self.assertNotIn('secret', str(warnings))
+            with mock.patch.object(os, 'lstat', side_effect=OSError('secret')):
+                warnings = self.cli.root_ways('agent')
+                self.assertTrue(warnings)
+                self.assertNotIn('secret', str(warnings))
+            self.sudo.stdout = '(ALL : ALL) NOPASSWD: ALL'
+            self.assertTrue(self.cli.root_ways('agent'))
+            self.sudo.stdout, self.sudo.returncode = '', 1
+            self.assertTrue(self.cli.root_ways('agent'))
 
     def test_self_check_names_links_and_root_ways(self):
         self.cli.root_ways = lambda user: [f'{user} is in the docker group (a container can write any root file)']
