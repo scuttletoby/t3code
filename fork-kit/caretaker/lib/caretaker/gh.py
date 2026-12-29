@@ -13,6 +13,10 @@ class GhError(Exception):
         self.missing = missing
 
 
+class BudgetLow(GhError):
+    """Local pause before sending a request."""
+
+
 class Gh:
     def __init__(self, gh='gh', timeout=60, run=subprocess.run, actions_apps=(), reserve=0):
         self.gh = gh
@@ -32,11 +36,14 @@ class Gh:
             return ['gh-as', '--repo', match[1], 'gh']
         return [self.gh]
 
+    def check_budget(self, requests=1):
+        if self.core_left is not None and self.core_left - requests < self.reserve:
+            raise BudgetLow(f'GitHub budget low ({self.core_left} core left), pausing this pass')
+
     def run(self, cmd, **kwargs):
         # Prune and conditional snapshot reads share this transport. Stop the rest of
         # this pass before the next request, including writes based on partial reads.
-        if self.core_left is not None and self.core_left <= self.reserve:
-            raise GhError(f'GitHub budget low ({self.core_left} core left), pausing this pass')
+        self.check_budget()
         # Plain REST requests (including writes) must update the reserve too. Leave
         # GraphQL and redirected log downloads alone, and preserve the caller's body.
         strip = (

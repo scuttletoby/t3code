@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
 sys.dont_write_bytecode = True
 from caretaker import cli, prune  # noqa: E402
-from caretaker.gh import GhError  # noqa: E402
+from caretaker.gh import Gh, GhError  # noqa: E402
 
 NOW = 1_800_000_000.0
 REPO = 'o/r'
@@ -25,10 +25,11 @@ def rid(tag):
     return int(sha(tag)[:6], 16)
 
 
-class Hub:
+class Hub(Gh):
     """One repository: branches, tags, PRs, releases, active runs, pinned files; REST GETs (with ETags) and writes."""
 
     def __init__(self):
+        super().__init__(run=mock.Mock(side_effect=AssertionError('unexpected request')), reserve=1500)
         self.heads = {'main': sha('main'), 'merged': sha('m'), 'closed': sha('c'), 'lonely': sha('l'),
                      'protected-x': sha('p'), 'release': sha('rel'), 'open-head': sha('oh'), 'stack-base': sha('sb'),
                      'in-tree': sha('wt'), 'running': sha('run'), 'agent-branch': sha('ab'),
@@ -306,7 +307,7 @@ class Prune(unittest.TestCase):
         for n in (42, 43, 44):
             self.assertTrue(work.names(REPO, n))
         self.assertEqual(work.live_envs, {'linked'})
-        self.assertEqual(work.t3.c._call.call_count, 2)
+        self.assertEqual(work.t3.c._call.call_count, 4)  # two parents at planning and again after archive
 
     def test_tag_used_only_by_queue_or_live_title(self):
         self.run_pass()
@@ -321,25 +322,29 @@ class Prune(unittest.TestCase):
         self.run_pass(work=work)
         self.assertNotIn('v2', self.hub.tags)
 
-    def test_unreadable_work_keeps_tags(self):
+    def test_unreadable_work_keeps_branches_and_tags(self):
         self.run_pass()
         work = self.started_work((200, {'children': []}))
         job = os.path.join(work.queue_dir, 'job.json')
 
         def enqueue(*args):
             with open(job, 'w') as f:
-                json.dump({'title': 'pin v2'}, f)
+                json.dump({'title': 'use lonely and pin v2'}, f)
             return fake_archive(*args)
 
         s = self.run_pass(work=work, archive_fn=enqueue)
         self.assertIn('tags/v2', [x['ref'] for x in s['skipped']])
+        self.assertIn('lonely', self.hub.heads)
         for data in ('{', json.dumps({'brief': os.path.join(self.sd, 'missing')})):
             with open(job, 'w') as f:
                 f.write(data)
-            s = self.run_pass(work=work.refresh())
+            partial = work.refresh()
+            self.assertRegex(' '.join(partial.names(REPO, 44)), '^unknown:')
+            s = self.run_pass(work=partial)
             self.assertTrue(any('no tag is deleted' in e and ('job.json' in e or 'brief missing' in e)
                                 for e in s['errors']), s['errors'])
-            self.assertFalse(any(x['ref'].startswith('tags/') for x in s['planned']))
+            self.assertEqual(s['planned'], [])
+        self.assertEqual(partial.names('o/other', 44), [], 'the unreadable brief belongs to o/r')
         self.assertIn('v2', self.hub.tags)
         # a started record without a task id (made by hand): T3 cannot say it ended, so it holds only what it names
         os.remove(job)
@@ -414,6 +419,31 @@ class Prune(unittest.TestCase):
         self.assertIn('tags/v2', [x['ref'] for x in s['skipped']])
         self.assertIn('v2', self.hub.tags)
 
+    def test_post_archive_failure_is_local_to_one_repository(self):
+        cfg = self.cfg()
+        cfg['repos'][0]['prune']['branches'] = False
+        self.run_pass(cfg)
+        cfg['repos'].append(dict(cfg['repos'][0], name='other', repo='o/other'))
+        answer = self.hub.answer
+
+        def both(path):
+            if path == 'repos/o/other':
+                return dict(answer('repos/o/r'), full_name='o/other')
+            return answer(path.replace('repos/o/other/', 'repos/o/r/'))
+
+        self.hub.answer = both
+
+        def archive(*args):
+            self.hub.fail.add(f'repos/{REPO}/pulls?state=open&per_page=100&page=1')
+            return fake_archive(*args)
+
+        out = prune.run_pass(cfg, self.hub, Work(), NOW, True, run_cmd=tree_cmd(), archive_fn=archive,
+                             fetch=self.hub.fetch)
+        self.assertEqual(out['other']['errors'], [])
+        self.assertEqual([x['ref'] for x in out['other']['planned']], ['tags/v2'])
+        self.assertIn('HTTP 502', ' '.join(out['r']['errors']))
+        self.assertEqual(self.hub.deletes, [])
+
     def test_missing_parent_can_still_have_running_children(self):
         work = self.started_work(
             (
@@ -421,7 +451,7 @@ class Prune(unittest.TestCase):
                 {
                     'state': 'refused',
                     'code': 'parent_missing',
-                    'children': [{'taskId': 'job', 'live': True}, {'taskId': 'other', 'live': False}],
+                    'children': [{'taskId': 'job', 'live': True, 'title': 'job'}, {'taskId': 'other', 'live': False}],
                 },
             )
         )
@@ -432,12 +462,75 @@ class Prune(unittest.TestCase):
         refused = self.started_work((409, {'state': 'refused', 'code': 'request_rejected'}))
         self.assertIn('lonely', prune.agent_text(refused))
         self.assertIn('heads/merged', [x['ref'] for x in self.run_pass(work=refused)['planned']])
+        for parent, n in (('configured', 55), ('extra', 56)):
+            with open(os.path.join(work.queue_dir, 'started', parent + '.json'), 'w') as f:
+                json.dump({'parentThreadId': parent, 'pr': n}, f)
+        refused = refused.refresh()
+        self.assertEqual(refused.names(REPO, 55), [])
+        self.assertTrue(refused.names(REPO, 56))
         self.assertIsNone(self.started_work((503, {})).live)
 
         with mock.patch('caretaker.work.EXTRA_PARENTS', 0):
             capped = self.started_work((200, {'children': []}))
         self.assertEqual(capped.t3.c._call.call_count, 1)
         self.assertIn('lonely', prune.agent_text(capped))
+
+        work.t3.c._call.side_effect = lambda *a: (409, {'state': 'refused', 'code': 'request_rejected'})
+        blocked = work.refresh()
+        self.assertEqual(self.run_pass(work=blocked)['planned'], [])
+        self.assertRegex(' '.join(blocked.names(REPO, 99)), '^unknown:')
+
+    def test_backlog_and_queue_changes_without_a_launch(self):
+        queue, backlog = (os.path.join(self.sd, d) for d in ('queue', 'custom'))
+        held = os.path.join(queue, 'held')
+        os.makedirs(held)
+        os.mkdir(backlog)
+        cfg = config(self.sd)
+        cfg.update(mode='write', parents=['p'], server={'url': 'fake'}, filler={
+            'command': ['fake'], 'queueDir': queue, 'stateDir': self.sd, 'backlogDir': '~/custom',
+            'defaultRepo': REPO})
+        path = os.path.join(self.sd, 'config.json')
+        with open(path, 'w') as f:
+            json.dump(cfg, f)
+        with mock.patch.dict(os.environ, HOME=self.sd), mock.patch.object(cli, 'Gh') as gh, \
+                mock.patch.object(cli, 'T3') as server, mock.patch.object(prune, 'run_pass', return_value={}) as run:
+            gh.return_value.remaining.return_value = {}
+            server.return_value.children.return_value = {'children': []}
+            self.assertEqual(cli.main(['--config', path, 'prune']), 0)
+            cfg, _, work = run.call_args.args[:3]
+        self.run_pass(cfg, work=work)
+        real = self.hub.rest
+        for folder in (backlog, held, queue):
+            job = os.path.join(folder, 'job.json')
+
+            def enqueue(method, path, body=None):
+                if '/git/ref/' in path and not os.path.exists(job):
+                    with open(job, 'w') as f:
+                        json.dump({'title': 'use lonely and v2 for PR #44'}, f)
+                    os.utime(folder, (NOW, NOW))
+                return real(method, path, body)
+
+            self.hub.rest = enqueue
+            self.run_pass(cfg, work=work.refresh())
+            self.assertEqual(self.hub.deletes, [], folder)
+            self.assertTrue(work.refresh().names(REPO, 44))
+            os.unlink(job)
+
+        def lose_access(method, path, body=None):
+            if '/git/ref/' in path and os.path.isdir(held):
+                os.rmdir(held)
+            return real(method, path, body)
+
+        self.hub.rest = lose_access
+        self.run_pass(cfg, work=work.refresh())
+        self.assertEqual(self.hub.deletes, [])
+        self.hub.rest = real
+        with open(os.path.join(backlog, 'job.json'), 'w') as f:
+            json.dump({'title': 'use lonely and v2'}, f)
+        kept = self.run_pass(cfg, work=work.refresh())['kept']
+        self.assertIn('lonely', kept)
+        self.assertIn('tag v2', kept)
+        self.assertIn('heads/merged', self.hub.deletes)
 
     def test_start_during_archive_stops_branch_deletion(self):
         work = self.started_work((200, {'children': []}))
@@ -668,6 +761,53 @@ class Prune(unittest.TestCase):
         self.run_pass(max_n=2)
         self.assertEqual(self.hub.deletes[4:], ['tags/v2'])
         self.assertEqual(self.run_pass(max_n=2)['skipped'], [])
+
+    def test_quota_pause_does_not_count_as_a_refusal(self):
+        self.run_pass()
+        real, attempts = self.hub.rest, []
+
+        def pause(method, path, body=None):
+            if '/git/ref/' in path:
+                attempts.append(path)
+                self.hub.core_left = self.hub.reserve
+                return Gh.rest(self.hub, method, path)
+            return real(method, path, body)
+
+        self.hub.rest = pause
+        for _ in range(prune.FAIL_LIMIT):
+            self.hub.core_left = None
+            self.run_pass()
+        self.assertEqual(self.held()['failed'][REPO], {})
+        self.assertEqual(len(attempts), prune.FAIL_LIMIT)
+        self.assertFalse(os.path.exists(os.path.join(self.sd, 'prune.jsonl')))
+        self.hub.rest, self.hub.core_left = real, None
+        self.run_pass()
+        self.assertIn('heads/lonely', self.hub.deletes)
+        self.assertIn('tags/v2', self.hub.deletes)
+
+        # A concurrent user can still consume the spare request after the Release DELETE.
+        cfg = config(self.sd)
+        cfg['prune']['pins'].append({'name': 'deploy', 'command': ['pins'], 'repos': [REPO]})
+        cfg['repos'][0]['prune']['tags'][0].update(releases='delete', liveSource='deploy')
+        prune.check_config(cfg, cfg['repos'])
+        self.run_pass(cfg)
+
+        def drain(method, path, body=None):
+            if method == 'DELETE' and '/releases/' in path:
+                self.hub.core_left = self.hub.reserve
+                return real(method, path, body)
+            if method == 'DELETE':
+                return Gh.rest(self.hub, method, path)
+            return real(method, path, body)
+
+        self.hub.rest, self.hub.core_left = drain, self.hub.reserve + 2
+        self.run_pass(cfg)
+        self.assertEqual(self.held()['gone'][REPO]['tags/v1'][-1], 'deleting')
+        self.assertNotIn('tags/v1', self.held()['failed'][REPO])
+        self.assertEqual(self.log()[-1]['releases'][0]['body'], 'notes')
+        self.hub.rest, self.hub.core_left = real, None
+        self.run_pass(cfg)
+        self.assertEqual(self.hub.deletes[-2:], ['release/v1', 'tags/v1'])
 
     def test_dry_run_and_archive(self):
         self.run_pass(write=False)                                   # a dry run plans (arms) and writes nothing
@@ -927,6 +1067,12 @@ class Prune(unittest.TestCase):
         # first, then the tag, both in the log line
         other = {'name': 'other', 'command': ['ssh-fails'], 'repos': ['x/y']}
         self.run_pass(cfg=cfg(here, other), run_cmd=fails)
+        # One request left above the reserve would strand the tag without its Release.
+        self.hub.core_left = self.hub.reserve + 1
+        self.run_pass(cfg=cfg(here, other), run_cmd=fails)
+        self.assertIn('v1', self.hub.released)
+        self.assertNotIn('tags/v1', self.held()['failed'][REPO])
+        self.hub.core_left = None
         s = self.run_pass(cfg=cfg(here, other, {'name': 'off', 'globs': [conf + '/none/*'], 'required': False}),
                           run_cmd=fails)
         self.assertEqual(self.hub.deletes[3:], ['release/v1', 'tags/v1'])

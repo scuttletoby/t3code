@@ -156,6 +156,10 @@ def load_config(path):
         if not isinstance(f.get('command'), list) or not f.get('queueDir') or not f.get('stateDir'):
             raise ConfigError('"filler" needs command (a list), queueDir and stateDir')
         f['queueDir'], f['stateDir'] = expand(f['queueDir']), expand(f['stateDir'])
+        if 'backlogDir' in f:
+            if not isinstance(f['backlogDir'], str) or not f['backlogDir'].strip():
+                raise ConfigError('"filler.backlogDir" must be a non-empty path')
+            f['backlogDir'] = expand(f['backlogDir'])
     cfg['filler'] = f
     try:
         prune.check_config(cfg, repos)
@@ -743,7 +747,7 @@ def main(argv=None):
                 print(f'caretaker: T3 client: {e}', file=sys.stderr)
         f = cfg['filler']
         parents = cfg.get('parents') or []
-        work = Work(f.get('queueDir'), f.get('defaultRepo'), parents, t3).load()
+        work = Work(f.get('queueDir'), f.get('defaultRepo'), parents, t3, f.get('backlogDir')).load()
         if a.command == 'prune':
             if not cfg.get('prune'):
                 print('caretaker: no "prune" in the config', file=sys.stderr)

@@ -27,14 +27,16 @@ files and parent threads; nothing about a project or machine lives in this kit.
 
 "Nobody works on it" is read the way the slot filler reads it: a queue, held, parked or backlog item that names
 the PR (its `pr` field, id, title or brief), a started item whose T3 task is live, or a live T3 child whose title
-names it. When T3 cannot be asked, nobody is known to be free and no writer is queued (fail closed). A conflict
+names it. Set `filler.backlogDir` if the backlog lives outside the default `backlog/` next to the queue.
+If the work needed to rule out a duplicate cannot be read, the writer waits for the next pass. A conflict
 resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
 fallback.
 
 The caretaker asks T3 once per configured parent and once per additional parent found in started items,
 up to 32 additional parents per pass, newest start first. It reads all retained starts, including long runs.
-A deleted or archived parent can still list running children. A parent refused without a usable list, or
-beyond the limit, keeps its own items in use. A server or authentication failure leaves all work unknown.
+A deleted or archived parent can still list running children. An extra parent refused without a usable list, or
+beyond the limit, keeps its own items in use. A configured parent refused without a usable list leaves work
+unknown, as does a server or authentication failure.
 
 Each queued writer names its PR and head (`pr`, `head`): the slot filler reads the PR again right before it starts it
 and drops it when the PR merged, closed or got a new head in the meantime, or holds it while someone else works on it
@@ -255,12 +257,13 @@ How a delete happens:
 4. Each ready ref is first copied into a local bare archive (`<archiveDir>/<owner>__<name>.git`, ref
    `refs/caretaker/<heads|tags>/<sha>`, fetched from `gitUrl`, default `https://github.com/{repo}.git`); a ref
    that did not arrive is not deleted and counts like a refused delete (step 5). After archiving, the caretaker
-   checks worktrees again for branches. For tags it reads pinned files, open PRs, slot-filler work and live titles
-   again. A new use keeps the tag and an unreadable source keeps every tag it covers.
+   reads slot-filler work and live titles again for both branches and tags. Incomplete work reads defer both.
+   It also checks branch worktrees again and rereads pinned files and open PRs for tags.
 5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
    (here or in the parent or `prRepos`) and no Actions run that is not completed. When the slot filler is
    configured, the caretaker holds its lock through each branch or tag delete. A busy lock, an unresolved launch or
-   a change in the started directory since the work read defers the delete to a later pass.
+   a change in the queue, backlog, held, parked or started directories since the work read defers the delete.
+   A local quota pause leaves the remaining refs planned for a later pass without counting a refusal.
    A delete GitHub refuses (or an
    archive miss) three times at one commit is held until the ref moves or its entry leaves `prune-held.json`. For a tag: no Release in the list read again (a `/` in the
    name is safe) and no Actions run on it that is not completed; in a `"releases": "delete"` family, the same

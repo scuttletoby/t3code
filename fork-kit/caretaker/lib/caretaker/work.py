@@ -24,23 +24,31 @@ def _same(a, b):
 
 
 class Work:
-    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None):
+    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None, backlog_dir=None):
         self.queue_dir = queue_dir
+        self.backlog_dir = backlog_dir
+        self.folders = {}
+        if queue_dir:
+            self.folders = {sub or 'queue': os.path.join(queue_dir, sub) if sub else queue_dir for sub in QUEUE_DIRS}
+            self.folders['backlog'] = backlog_dir or os.path.join(os.path.dirname(queue_dir.rstrip('/')), 'backlog')
+            self.folders['started'] = os.path.join(queue_dir, 'started')
         self.default_repo = default_repo
         self.parents = list(parents)
         self.t3 = t3
         self.items = []        # (where, item)
         self.started = []
-        self.starts = None
+        self.uncertain = set()
+        self.stamps = None
         self.live = None       # {taskId}: None = T3 could not be asked
         self.live_titles = []
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
         self.error = None
         self._briefs = {}
-        self.gaps = []     # what was not read (pruning tells unreadable work from an empty queue: no tag goes)
+        self.gaps = []     # what was not read, including briefs read later
+        self._brief_errors = {}
 
     def refresh(self):
-        return Work(self.queue_dir, self.default_repo, self.parents, self.t3).load()
+        return Work(self.queue_dir, self.default_repo, self.parents, self.t3, self.backlog_dir).load()
 
     def _entries(self, folder):
         try:
@@ -62,25 +70,33 @@ class Work:
             else:
                 self.gaps.append(f'{name} not read')
 
-    def start_stamp(self):
-        """The filler publishes a start by atomic rename into started/, even when reusing an item id."""
-        try:
-            st = os.stat(os.path.join(self.queue_dir, 'started'))
-        except FileNotFoundError:
-            return None
-        return st.st_ino, st.st_mtime_ns
+    def work_stamps(self):
+        """The filler publishes items by rename. Include missing folders so their creation counts too."""
+        stamps = {}
+        for folder in self.folders.values():
+            try:
+                st = os.stat(folder)
+            except FileNotFoundError:
+                continue
+            if not os.access(folder, os.R_OK | os.X_OK):
+                raise PermissionError(f'cannot read {folder}')
+            stamps[folder] = st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+        return stamps
 
     def load(self):
-        if self.queue_dir and os.path.isdir(self.queue_dir):
-            self.starts = self.start_stamp()
-            for sub in QUEUE_DIRS:
-                for path, item in self._entries(os.path.join(self.queue_dir, sub) if sub else self.queue_dir):
-                    self.items.append((sub or 'queue', path, item))
-            back = os.path.join(os.path.dirname(self.queue_dir.rstrip('/')), 'backlog')
-            self.items.extend(('backlog', path, item) for path, item in self._entries(back))
-            self.started.extend(item for _, item in self._entries(os.path.join(self.queue_dir, 'started')))
-        elif self.queue_dir:
-            self.gaps.append('the queue folder is missing')
+        if self.queue_dir:
+            try:
+                self.stamps = self.work_stamps()
+                for where, folder in self.folders.items():
+                    for path, item in self._entries(folder):
+                        if where == 'started':
+                            self.started.append(item)
+                        else:
+                            self.items.append((where, path, item))
+                if self.stamps != self.work_stamps():
+                    self.gaps.append('slot filler work changed during the read')
+            except OSError as e:
+                self.gaps.append(f'slot filler work unreadable: {e}')
         if self.t3 is None:
             self.live = None
             self.error = 'no T3 server configured'
@@ -96,13 +112,13 @@ class Work:
                     latest[parent] = max(latest.get(parent, ''), str(it.get('startedAt') or ''))
             extra = sorted(latest, key=latest.get, reverse=True)
             parents.extend(extra[:EXTRA_PARENTS])
-            uncertain = set(extra[EXTRA_PARENTS:])     # only their started items are known: they are held below
+            self.uncertain.update(extra[EXTRA_PARENTS:])  # only their started items are known
             for parent in parents:
                 data = self.t3.children(parent)
                 if data.get('state') == 'refused' and (
                     data.get('code') != 'parent_missing' or not isinstance(data.get('children'), list)
                 ):
-                    uncertain.add(parent)
+                    self.uncertain.add(parent)
                     if parent in self.parents:     # children started by hand under it are unknown
                         self.gaps.append(f'T3 refused the children of parent {parent[:24]}')
                     continue
@@ -121,35 +137,43 @@ class Work:
             # No answer for one parent: hold its own items without stopping unrelated work.
             for it in self.started:
                 parent = it.get('parentThreadId')
-                if isinstance(parent, str) and parent in uncertain:
-                    live.add(it.get('taskId'))
-                    titles.append(it.get('title') or '')
+                if isinstance(parent, str) and parent in self.uncertain:
+                    if it.get('taskId'):
+                        live.add(it['taskId'])
+                    titles.append(str(it.get('title') or ''))
         except Exception as e:  # T3 down, a token it refuses: nothing is known
             self.error = f'T3 not readable: {e}'
             self.live = None
             return self
         self.live, self.live_titles, self.live_envs = live, titles, envs
+        if not self.parents:
+            self.gaps.append('no T3 parents configured')
+        # A queue or parent gap affects every repo. Brief errors only affect writers in the item's repo.
+        self._load_gap = self.gaps[0] if self.gaps else None
         return self
 
-    def _brief(self, path):
+    def _brief(self, path, errors=None):
+        errors = self.gaps if errors is None else errors
         if not path:
             return ''
         if not isinstance(path, str):
-            self.gaps.append('a brief path is not text')
+            errors.append('a brief path is not text')
             return ''
         if path not in self._briefs:
             try:
-                with open(path, encoding='utf-8', errors='replace') as f:
+                with open(path, encoding='utf-8') as f:
                     text = f.read(BRIEF_MAX + 1)
                     if len(text) > BRIEF_MAX:
-                        self.gaps.append(f'brief {os.path.basename(path)} is over {BRIEF_MAX} characters')
+                        self._brief_errors[path] = f'brief {os.path.basename(path)} is over {BRIEF_MAX} characters'
                     self._briefs[path] = text[:BRIEF_MAX]
             except (OSError, ValueError) as e:
-                self.gaps.append(f'brief {os.path.basename(path)}: {getattr(e, "strerror", None) or e}')
+                self._brief_errors[path] = f'brief {os.path.basename(path)}: {getattr(e, "strerror", None) or e}'
                 self._briefs[path] = ''
+        if path in self._brief_errors:
+            errors.append(self._brief_errors[path])
         return self._briefs[path]
 
-    def _item_names(self, it, repo, n):
+    def _item_names(self, it, repo, n, errors):
         if not _same(it.get('repo') or self.default_repo, repo):
             return False
         ready = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
@@ -165,26 +189,29 @@ class Work:
         rx = _num_re(n)
         if rx.search(str(it.get('title') or '')):
             return True
-        return bool(rx.search(self._brief(it.get('brief')) + str(it.get('prompt') or '')))
+        return bool(rx.search(self._brief(it.get('brief'), errors) + str(it.get('prompt') or '')))
 
     def names(self, repo, n):
-        """Why somebody works on repo#n: a list of short reasons ([] = nobody); ['unknown: ...'] when T3 could
-        not be asked."""
+        """Why somebody works on repo#n, [] if nobody does, or ['unknown: ...'] on incomplete reads."""
         if self.live is None:
             return [f'unknown: {self.error}']
-        why = []
+        why, errors = [], []
         for where, _p, it in self.items:
             if it.get('kind') == 'lens':
                 continue
-            if self._item_names(it, repo, n):
+            if self._item_names(it, repo, n, errors):
                 why.append(f'{where} item {it.get("id")}')
         for it in self.started:
-            if it.get('taskId') in self.live and it.get('kind') != 'lens' and self._item_names(it, repo, n):
+            parent = it.get('parentThreadId')
+            active = it.get('taskId') in self.live or (isinstance(parent, str) and parent in self.uncertain)
+            if active and it.get('kind') != 'lens' and self._item_names(it, repo, n, errors):
                 why.append(f'live task {it.get("id")}')
         rx = _num_re(n)
         for t in self.live_titles:
             if rx.search(t):
                 why.append(f'live child "{t[:60]}"')
+        if not why and (self._load_gap or errors):
+            return [f'unknown: {self._load_gap or errors[0]}']
         return why
 
     def queued_for_closed(self, repo):
