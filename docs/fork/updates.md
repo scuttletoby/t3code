@@ -421,9 +421,11 @@ ones of the first patch that stopped. Then:
    line `<branch head> <main commit the branch is up to date with> <note>` to
    `.github/fork-follow-approved.txt` and goes through review like any other (that pull request shows
    one line: the review reads the branch itself, at that head). Only a merged pull request changes the
-   file; that is the fork's rule, kept by the merge queue, not one main's ruleset enforces. Once it
-   merged, hold the merge queue (each merge to main during the run makes the move refuse, after the
-   release published) and start fork-follow with it:
+   file; that is the fork's rule, kept by the merge queue, not one main's ruleset enforces. Merging a
+   new approval starts fork-follow with the reviewed head. Hold the merge queue as it merges because
+   a later merge can stop the move after publication. The run takes the branch from a `branch=<branch>`
+   note or finds the only branch at that head. If the choice is ambiguous (several new approvals in one
+   push or no unique branch), or to retry, start the landing by hand with
    `gh workflow run fork-follow.yml -f series_ref=<branch> -f series_sha=<branch head>`. Never push it
    to main: the run does that. A branch head other than series_sha, or one the file on main does not
    approve, stops the run with nothing moved. Start the note with `branch=<branch>` to approve the
