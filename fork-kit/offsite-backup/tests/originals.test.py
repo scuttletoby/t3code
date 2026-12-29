@@ -1,7 +1,6 @@
 """Focused synthetic tests. Run directly with python3 -IB."""
 
 import hmac
-from contextlib import closing
 import json
 import os
 import shutil
@@ -10,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,7 +23,7 @@ LINE = json.dumps({"sessionId": ID}).encode() + b"\n"
 
 class Archive(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=Path.home() if WINDOWS else None)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.archive = self.root / "private"
@@ -79,9 +79,17 @@ class Archive(unittest.TestCase):
 
         def windows(action):
             return subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
-                 kit / "windows/provider-archive.ps1", action, self.archive, config,
-                 sys.executable],
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    kit / "windows/provider-archive.ps1",
+                    action,
+                    self.archive,
+                    config,
+                    sys.executable,
+                ],
                 capture_output=True,
             )
 
@@ -102,6 +110,10 @@ class Archive(unittest.TestCase):
             monitor = windows("Monitor")
             self.assertEqual(monitor.returncode, 1)
             self.assertIn(b"RED", monitor.stdout)
+            config.write_bytes(vault.encode(dict(self.cfg, deferWhileRunning=["powershell"])))
+            deferred = windows("Capture")
+            self.assertEqual(json.loads(deferred.stdout), {"deferred": 1})
+            config.write_bytes(vault.encode(self.cfg))
         else:
             self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
@@ -227,6 +239,7 @@ class Archive(unittest.TestCase):
             path = active / f"{stem}{suffix}.jsonl.zst"
             if WINDOWS:
                 from compression import zstd
+
                 path.write_bytes(zstd.compress(data))
             else:
                 path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data))
@@ -348,18 +361,23 @@ class Archive(unittest.TestCase):
             with vault.sources.opened(file.parent, file.name):
                 rotated = file.rename(file.with_suffix(".old"))
                 rotated.rename(file)
-            lock = _winapi.CreateFile(str(file), _winapi.GENERIC_READ, 0, 0,
-                                      _winapi.OPEN_EXISTING, 0, 0)
+            lock = _winapi.CreateFile(
+                str(file), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0
+            )
             try:
-                self.assertEqual(self.capture()["unverified"], 1)
+                locked, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                self.assertEqual(code, 1)
+                self.assertEqual(locked["capture"]["unverified"], 1)
+                self.assertEqual(locked["capture"]["locked"], 1)
             finally:
                 _winapi.CloseHandle(lock)
             read = vault.sources.session_valid
 
             def append(*args):
                 valid = read(*args)
-                with file.open("ab") as writer:
-                    writer.write(LINE)
+                if file.stat().st_size == len(LINE):
+                    with file.open("ab") as writer:
+                        writer.write(LINE)
                 return valid
 
             with patch.object(vault.sources, "session_valid", append):
@@ -453,7 +471,7 @@ class Archive(unittest.TestCase):
         db = sqlite3.connect(conv / f"{ID}.db")
         self.addCleanup(db.close)
         db.executescript(
-            "PRAGMA journal_mode=WAL; CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data); PRAGMA user_version=11; PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO steps VALUES(7);"
+            "PRAGMA journal_mode=WAL; CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO steps VALUES(7);"
         )
         self.assertGreater((conv / f"{ID}.db-wal").stat().st_size, 0)
         if WINDOWS:
@@ -483,7 +501,9 @@ class Archive(unittest.TestCase):
             db.execute("INSERT INTO steps VALUES(8)")
             db.commit()
             changed = self.check()
-            self.assertEqual((changed["filesRead"], changed["pending"]), (4 if WINDOWS else 1, 1))
+            self.assertEqual(
+                (changed["filesRead"], changed["pending"]), (4 if WINDOWS else 1, 1)
+            )
         media.rename(root / "old-media")
         self.assertEqual(self.check()["missing"], 1)
         result = self.restored()
@@ -493,7 +513,9 @@ class Archive(unittest.TestCase):
             if item["path"].endswith(".db"):
                 if WINDOWS:
                     self.assertEqual(p.read_bytes(), committed)
-                with closing(sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)) as restored:
+                with closing(
+                    sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)
+                ) as restored:
                     self.assertEqual(
                         restored.execute("SELECT * FROM steps").fetchall(), [(7,)]
                     )

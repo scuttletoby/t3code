@@ -116,8 +116,8 @@ Tests: `python3 -I -B fork-kit/offsite-backup/tests/offsite.test.py` (fake resti
 
 ## Private provider originals
 
-Run `bin/provider-archive` from this kit as the data owner on a POSIX host. This opt-in
-export uses Python 3.11+ and SQLite. It reads registered roots locally. It never uses a
+Run `bin/provider-archive` as the data owner. This opt-in export uses SQLite and
+Python 3.11+ on POSIX or Python 3.14+ on native Windows. It reads registered roots locally. It never uses a
 provider login or the T3 CLI. There is no automatic install, transfer or expiry.
 
 Keep the configuration private, outside the checkout. For example, with invented aliases:
@@ -176,11 +176,11 @@ Keep the configuration private, outside the checkout. For example, with invented
 - Claude includes project session JSONL, subagents, titles and supported tool results.
   Markdown documents directly in project memory folders are outside that inventory.
   Codex includes dated rollouts and flat archived rollouts. A move changes the restore
-  path and retains a single identity. Compressed rollouts require the `zstd` executable
-  and temporary space for one decoded file. They restore as the original JSONL.
+  path and retains a single identity. Compressed rollouts require temporary space
+  for one decoded file and, on POSIX, the `zstd` executable. They restore as the original JSONL.
   A second UUID suffix identifies a separate file for the same session. Neon reads only UUID conversation databases
   and digest-named media in `media_cas`. The folder is optional. Previously observed
-  media that disappears still fails the check. A stable database and WAL pair is recovered
+  media that disappears still fails the check. On POSIX a stable database and WAL pair is recovered
   in a private temporary directory and exported through SQLite backup. A changed
   pair, unexpected schema or unknown media layout leaves coverage incomplete.
 - T3 reads version 2 user `message.updated` payloads from `orchestration_events`
@@ -279,9 +279,55 @@ before publication leaves the previous receipt due. Repeating a committed captur
 keeps all revisions. To stop scheduling, remove the wrapper or hook and its
 monitor check, keeping the store intact.
 
+### Native Windows capture
+
+Keep the released kit in a stable private directory. Use the same private JSON
+config and account aliases as above. Python expands `~` to the user profile.
+Register only real directories, including each separate profile in use.
+
+| Kind | Root |
+| --- | --- |
+| `codex` | `~/.codex` (both `sessions` and `archived_sessions`) |
+| `claude` | `~/.claude/projects` |
+| `neon` | `~/.gemini/antigravity` and each `~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp` |
+| `t3` | `~/.t3/userdata` when running a local server. Map its instances in `accounts`. |
+
+Run these commands from the kit in Windows PowerShell as the signed-in user.
+Choose an owner-only folder under the profile on a private volume. Keep the
+config there, outside the store. Run `init` only once for a **new** store.
+For an existing store, keep the key and database together and check its ACL
+before reuse. The tasks never initialize a store.
+
+```powershell
+$python = (Get-Command python.exe).Source  # CPython 3.14+ with compression.zstd
+$store = Join-Path $env:LOCALAPPDATA 'agent-history\originals'
+$config = Join-Path $env:LOCALAPPDATA 'agent-history\provider-archive.json'
+& $python -IB .\bin\provider-archive init $store
+.\windows\provider-archive.ps1 Install $store $config $python -WhatIf
+.\windows\provider-archive.ps1 Install $store $config $python
+```
+
+Install registers or updates two limited, below-normal Task Scheduler jobs for
+this user. Both start at logon and repeat while signed in. Capture checks every
+15 minutes using the same daily and prune-mark rules as macOS. Optionally list
+game process names without `.exe` in the config's `deferWhileRunning` array.
+A deferral leaves the receipt untouched. Monitor checks every five minutes.
+Missing, stale or incomplete coverage gives exit 1 and a timed RED popup.
+Run the same script with `Monitor` instead of `Install` for a console check.
+Disable both Provider archive tasks to pause them. Keep the private store.
+
+Each Windows scan checks the relative path, size and modification time and
+hashes the content again. Neither inode nor creation time establishes identity
+on Windows. Python decodes zstd before hashing. Readers share read, write and
+delete access so the provider can append or rotate. An exclusive lock or a
+change during reading leaves coverage red and triggers a retry at the next
+wake. SQLite serializes a read-only transaction with committed WAL pages,
+preserving the database header. Allow memory for one conversation database.
+The POSIX backup command and its mount jobs remain separate.
+
 ### Short and full scans
 
-- A short scan walks the roots again. It reuses a verified revision only at the
+- On POSIX a short scan walks the roots again. It reuses a verified revision only at the
   same relative path with matching device, inode, size, ctime and mtime. Neon checks
   the database and WAL together. Changes, missing signatures, a clock rollback and
   files modified within two seconds of the previous read force a reread. T3 and
@@ -305,7 +351,7 @@ still fail. Returning files are read again.
 
 `filesRead` and `filesUnchanged` count provider files read and reused respectively
 (a Neon database with its WAL counts once). Reuse contributes no `sourceBytes`.
-`changedWhileRead` counts files that changed during a completed read. Capture keeps
+`changedWhileRead` counts files that changed during a completed read. On POSIX capture keeps
 the bytes and the next scan reads the file again. The third consecutive change and
 each further change also count as `unverified`, as does disappearance before a
 verified read. Other gaps such as torn records, pending bytes or an unstable database
