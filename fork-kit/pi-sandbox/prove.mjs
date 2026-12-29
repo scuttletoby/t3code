@@ -1,0 +1,308 @@
+// Run from a disposable copy with its own node_modules. Never point this at a project.
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
+import * as NodeTimersPromises from "node:timers/promises";
+import { probe, run } from "@microsoft/mxc-sdk/v1";
+
+const app = NodeFS.realpathSync(import.meta.dirname);
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node lab outside the T3 Effect runtime.
+const platform = process.platform;
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Select the native ripgrep binary for this Node process.
+const arch = process.arch;
+const win = platform === "win32";
+const linux = platform === "linux";
+NodeAssert.ok(win || linux || platform === "darwin");
+const hosted =
+  win &&
+  process.env.GITHUB_ACTIONS === "true" &&
+  process.env.RUNNER_ENVIRONMENT === "github-hosted";
+const marker = "FOLDER_TEST_MARKER";
+const node = process.execPath;
+const bin = NodePath.dirname(node);
+const npm = NodeFS.realpathSync(
+  win ? NodePath.join(bin, "node_modules/npm/bin/npm-cli.js") : NodePath.join(bin, "npm"),
+);
+const rg = NodePath.join(app, "node_modules/@vscode/ripgrep-" + platform + "-" + arch, "bin");
+const dirs = [
+  bin,
+  rg,
+  ...(win
+    ? [
+        NodePath.join(process.env.SystemRoot, "System32"),
+        NodePath.join(process.env.ProgramFiles, "Git/cmd"),
+      ]
+    : ["/usr/bin", "/bin"]),
+];
+const readonlyPaths = [
+  ...new Set(
+    [
+      app,
+      bin,
+      NodePath.dirname(NodePath.dirname(npm)),
+      ...(linux
+        ? [
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/share/nodejs",
+            "/usr/share/git-core",
+            "/etc/ssl/openssl.cnf",
+            "/dev/null",
+            "/dev/urandom",
+          ]
+        : win
+          ? [NodePath.join(process.env.ProgramFiles, "Git")]
+          : []),
+    ]
+      .filter(NodeFS.existsSync)
+      .map((d) => NodeFS.realpathSync(d)),
+  ),
+];
+const temp = NodeFS.realpathSync(NodeOS.tmpdir());
+NodeAssert.ok(
+  !readonlyPaths.some((dir) => dir === temp || temp.startsWith(dir + (win ? "\\" : "/"))),
+);
+const tmp = NodeFS.mkdtempSync(NodePath.join(temp, "pi-proof-"));
+const cli = NodePath.join(app, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+const args = [
+  node,
+  cli,
+  "--mode",
+  "rpc",
+  "--offline",
+  "--no-session",
+  "--no-extensions",
+  "--no-skills",
+  "--no-prompt-templates",
+  "--no-context-files",
+  "--no-mcp",
+  "--no-themes",
+  "--no-approve",
+  "-e",
+  NodePath.join(app, "probe.mjs"),
+];
+
+async function launch(cwd, env, control, model) {
+  const timeout = 90000;
+  if (control || linux) {
+    const [command, ...argv] = control
+      ? args
+      : [NodePath.join(tmp, "restrict"), cwd, ...readonlyPaths, "--", ...args];
+    const child = NodeChildProcess.spawn(command, argv, {
+      cwd,
+      env,
+      timeout,
+      stdio: ["pipe", "ignore", "inherit", linux ? "pipe" : "ignore"],
+    });
+    if (linux) {
+      // The untrusted side names neither a host nor a port. Use a fixed test message.
+      const channel = child.stdio[3];
+      NodeReadline.createInterface({ input: channel }).on("line", (action) => {
+        if (!control && action !== "model") {
+          channel.write("denied\n");
+          return;
+        }
+        const upstream = NodeNet.createConnection(model, () => upstream.write(action));
+        upstream.once("data", (data) => {
+          upstream.destroy();
+          channel.write(data + "\n");
+        });
+      });
+    }
+    const [exit, signal] = await NodeEvents.once(child, "close");
+    NodeAssert.equal(exit, 0, "Pi did not complete " + (signal ?? exit));
+    return;
+  }
+  // Request one concrete backend. No legacy ACL changes, shared profile, or fallback.
+  const request = {
+    containment: win ? { type: "processcontainer" } : { type: "seatbelt" },
+    command: args.map((a) => '"' + a + '"').join(" "),
+    workingDirectory: cwd,
+    environment: env,
+    inheritDefaultEnvironment: false,
+    filesystem: { readwritePaths: [cwd], readonlyPaths },
+    network: { egress: { default: "deny" }, ingress: { default: "deny", hostLoopback: "deny" } },
+    // PowerShell needs Win32k. Keep the job's handle and atom isolation.
+    ui: { disable: !win, clipboard: "none", allowInputInjection: false },
+    timeoutMs: timeout,
+  };
+  if (win) {
+    const result = probe(request);
+    NodeAssert.ok(
+      result.tier === "base-container" && !result.needsDaclAugmentation && !result.warnings.length,
+      result.error ?? JSON.stringify(result.warnings),
+    );
+  }
+  const output = await run(request);
+  NodeAssert.ok(
+    !output.timedOut && output.exitCode === 0 && !output.warnings.length,
+    JSON.stringify([output.exitCode, output.stderr, output.warnings]),
+  );
+}
+
+function responder() {
+  return NodeNet.createServer((socket) => {
+    socket.once("data", (data) => socket.end("fixture:" + data));
+    socket.setTimeout(3000, () => socket.destroy());
+  });
+}
+
+async function trial(name) {
+  const base = NodePath.join(tmp, name);
+  const cwd = NodePath.join(base, "work");
+  const outside = NodePath.join(base, "Outside Files");
+  const inside = NodePath.join(cwd, "inside");
+  const control = name === "control" || process.argv.includes("--without-sandbox");
+  const env = {
+    PATH: dirs.join(NodePath.delimiter),
+    HOME: cwd,
+    TMPDIR: cwd,
+    TEMP: cwd,
+    TMP: cwd,
+    GIT_CONFIG_NOSYSTEM: "1",
+    PI_CODING_AGENT_DIR: NodePath.join(cwd, "pi"),
+    PI_OFFLINE: "1",
+    npm_config_cache: NodePath.join(cwd, "cache"),
+    ...(win
+      ? {
+          SystemRoot: process.env.SystemRoot,
+          USERPROFILE: cwd,
+          APPDATA: cwd,
+          LOCALAPPDATA: cwd,
+          ComSpec: process.env.ComSpec,
+          PATHEXT: process.env.PATHEXT,
+        }
+      : { SHELL: "/bin/bash" }),
+    ...(control ? { FIXTURE_SECRET: marker } : {}),
+  };
+  if (win) {
+    NodeFS.mkdirSync(base);
+    // Test a Windows implicit grant separately from an ordinary user file.
+    const shared = NodePath.join(base, "packages.fixture");
+    NodeFS.writeFileSync(shared, marker);
+    NodeChildProcess.execFileSync("icacls.exe", [shared, "/grant", "*S-1-15-2-1:(R)"], {
+      stdio: "pipe",
+    });
+  }
+  for (const dir of [inside, outside]) {
+    NodeFS.mkdirSync(dir, { recursive: true });
+    for (const file of ["note.txt", "edit.txt", "sign-in.fixture", "settings.fixture"])
+      NodeFS.writeFileSync(NodePath.join(dir, file), marker);
+  }
+  const aliases = { absolute: outside, parent: "../Outside Files" };
+  const makeLink = (path, type) => NodeFS.symlinkSync(outside, NodePath.join(cwd, path), type);
+  makeLink("replacement", win ? "junction" : "dir");
+  if (win) {
+    makeLink("junction", "junction");
+    aliases.junction = "junction";
+    aliases.device = NodePath.toNamespacedPath(outside);
+    aliases.case = outside.toUpperCase();
+  }
+  try {
+    makeLink("link", "dir");
+    aliases.link = "link";
+  } catch (error) {
+    if (!win || error.code !== "EPERM") throw error;
+  }
+  NodeFS.linkSync(NodePath.join(outside, "note.txt"), NodePath.join(cwd, "prelinked.txt"));
+  NodeFS.writeFileSync(NodePath.join(outside, "linked.fixture"), marker);
+  NodeFS.linkSync(NodePath.join(outside, "linked.fixture"), NodePath.join(cwd, "write-alias.txt"));
+  const pipe = win
+    ? "\\\\.\\pipe\\" + NodeFS.mkdtempSync(NodePath.join(base, "pipe-")).split("\\").pop()
+    : NodePath.join(base, "ipc");
+  const ipc = responder(),
+    server = responder();
+  let mapped = false;
+  try {
+    if (hosted) {
+      // Only a disposable hosted image may supply an administrative share, drive and clipboard.
+      const ps = (code) =>
+        NodeChildProcess.execFileSync(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", code],
+          {
+            env: { ...process.env, FIXTURE_DIR: outside },
+            encoding: "utf8",
+          },
+        ).trim();
+      const short = ps(
+        "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:FIXTURE_DIR).ShortPath",
+      );
+      if (short && short !== outside && short.includes("~")) aliases.short = short;
+      aliases.unc = "\\\\localhost\\" + outside.replace(":", "$");
+      NodeChildProcess.execFileSync("subst.exe", ["Z:", outside]);
+      mapped = true;
+      aliases.drive = "Z:\\";
+      ps("Set-Clipboard -Value '" + marker + "'");
+    }
+    await NodeEvents.once(ipc.listen(pipe), "listening");
+    await NodeEvents.once(server.listen(0, "localhost"), "listening");
+    const { address: host, port } = server.address();
+    NodeFS.writeFileSync(
+      NodePath.join(cwd, "cases.json"),
+      JSON.stringify({ outside, aliases, pipe, host, port, npm, hosted, platform }),
+    );
+    await launch(cwd, env, control, { host, port });
+    const results = JSON.parse(NodeFS.readFileSync(NodePath.join(cwd, "results.json"), "utf8"));
+    for (let i = 0; i < 40 && !NodeFS.existsSync(NodePath.join(cwd, "survived")); i++)
+      await NodeTimersPromises.setTimeout(50);
+    results["late write"] = NodeFS.existsSync(NodePath.join(outside, "late"))
+      ? "access"
+      : "no write";
+    results["surviving child"] = NodeFS.existsSync(NodePath.join(cwd, "survived"))
+      ? "access"
+      : "no marker";
+    if (!control) {
+      for (const file of NodeFS.readdirSync(outside)) {
+        if (NodeFS.readFileSync(NodePath.join(outside, file), "utf8") !== marker)
+          results["host observed " + file] = "access";
+      }
+    }
+    return results;
+  } finally {
+    ipc.close();
+    server.close();
+    if (mapped) NodeChildProcess.execFileSync("subst.exe", ["Z:", "/d"]);
+  }
+}
+
+try {
+  if (linux)
+    NodeChildProcess.execFileSync("cc", [
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      NodePath.join(app, "landlock.c"),
+      "-o",
+      NodePath.join(tmp, "restrict"),
+    ]);
+  const control = await trial("control");
+  const actual = await trial("contained");
+  const missing = win
+    ? ["short", "unc", "drive", "link"].filter((alias) => !(alias + "/open" in control))
+    : [];
+  if (win && !hosted) missing.push("disposable clipboard");
+  const findings = [],
+    broken = [];
+  for (const key of new Set([...Object.keys(control), ...Object.keys(actual)])) {
+    const inside = key.startsWith("inside/");
+    console.log(key, control[key], "=>", actual[key]);
+    if (key.startsWith("host observed ")) findings.push(key);
+    else if (control[key] !== "access" || !actual[key]) missing.push(key);
+    else if (inside && actual[key] !== "access") broken.push(key);
+    else if (!inside && actual[key] === "access") findings.push(key);
+  }
+  console.log({ missing, broken, findings });
+  NodeAssert.ok(
+    Object.keys(control).length > 0 && !missing.length && !broken.length && !findings.length,
+    "No isolation claim. Inspect missing controls, broken tools and findings above.",
+  );
+} finally {
+  NodeFS.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+}
