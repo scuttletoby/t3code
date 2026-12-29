@@ -198,10 +198,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           `printf '{"v":1,"free":true,"at":"%s","fits":{"agent-writer":2}}' "$now"`,
         );
         const answer = yield* askReal(path);
-        assert.deepStrictEqual(answer, { type: "free" });
+        assert.deepStrictEqual(answer, { type: "free", fits: 2 });
         assert.strictEqual(
           NodeFS.readFileSync(NodePath.join(dir, "asked"), "utf8").trim(),
-          "facts --kind agent-writer --mb 1537",
+          "facts --kind agent-writer --mb 1537 --fresh",
         );
         assert.strictEqual(NodeFS.readFileSync(NodePath.join(dir, "cwd"), "utf8").trim(), "/");
       }),
@@ -247,9 +247,9 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             answers.map((answer) => answer.type),
             ["free", "free", "free", "free", "free"],
           );
-          const summed = "facts --kind agent-writer --mb 5504"; // 1664 + 2 x 1664 + 512
+          const summed = "facts --kind agent-writer --mb 5504 --fresh"; // 1664 + 2 x 1664 + 512
           const byKind =
-            "facts --kind agent-writer --mb 1664 --pending agent-writer=2,agent-light=1";
+            "facts --kind agent-writer --mb 1664 --pending agent-writer=2,agent-light=1 --fresh";
           assert.deepStrictEqual(NodeFS.readFileSync(calls, "utf8").trim().split("\n"), [
             summed, // the form is not known yet: the form every kit reads
             byKind, // its answer said it accepts them

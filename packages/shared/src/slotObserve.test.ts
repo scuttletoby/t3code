@@ -766,16 +766,17 @@ describe("enforce: ceilings and floors", () => {
   });
 
   it("an unmeasured agent owes its full writer cost until settled, then is not counted twice", () => {
-    // Just started (unsettled): owes its full writer cost so bursts never hide behind inUseMb.
-    const unread = decide({ running: [{ kind: LIGHT_KIND, demandMb: null }] });
-    expect(unread.owedMb).toBe(WRITER_MB);
-    expect(decide({ running: [{ kind: WRITER_KIND, demandMb: null }] }).owedMb).toBe(WRITER_MB);
-    // Settled (no agent scopes, or a shared scope running past UNREAD_SETTLE_MS): its startup memory
+    // Just started: owes its full writer cost so bursts never hide behind inUseMb.
+    for (const kind of [LIGHT_KIND, WRITER_KIND]) {
+      const starting = [{ kind, demandMb: null, starting: true }];
+      expect(decide({ running: starting }).owedMb).toBe(WRITER_MB);
+    }
+    // Settled (no agent scopes, or a shared scope running past AGENT_SETTLE_MS): its startup memory
     // is out of available already, so it is taken to use a light start and owes the rest of a writer's.
-    expect(decide({ running: [{ kind: LIGHT_KIND, demandMb: null, settled: true }] }).owedMb).toBe(
+    expect(decide({ running: [{ kind: LIGHT_KIND, demandMb: null }] }).owedMb).toBe(
       WRITER_MB - LIGHT_MB,
     );
-    expect(decide({ running: [{ kind: WRITER_KIND, demandMb: null, settled: true }] }).owedMb).toBe(
+    expect(decide({ running: [{ kind: WRITER_KIND, demandMb: null }] }).owedMb).toBe(
       WRITER_MB - LIGHT_MB,
     );
   });
@@ -785,7 +786,7 @@ describe("enforce: ceilings and floors", () => {
     // kept (2 x 384): a light agent fits in the 1200 MB above the margin, read or settled.
     const facts = machine({ availableMb: 1639 + 1200 });
     const read = Array.from({ length: 6 }, () => ({ kind: WRITER_KIND, demandMb: LIGHT_MB }));
-    const settled = read.map(({ kind }) => ({ kind, demandMb: null, settled: true }));
+    const settled = read.map(({ kind }) => ({ kind, demandMb: null }));
     const growths = 2 * (WRITER_MB - LIGHT_MB);
     expect(decide({ facts, running: settled })).toMatchObject({ admit: true, owedMb: growths });
     expect(decide({ facts, running: read })).toMatchObject({ admit: true, owedMb: growths });
@@ -801,11 +802,20 @@ describe("enforce: ceilings and floors", () => {
       { agents: 11, mb: 3400 },
     ];
     const kitCosts = { [WRITER_KIND]: 1664 };
-    const running = Array.from({ length: 12 }, () => ({ kind: WRITER_KIND, demandMb: null }));
+    const running = Array.from({ length: 12 }, () => ({
+      kind: WRITER_KIND,
+      demandMb: null,
+      starting: true,
+    }));
     const decision = decide({ facts, running, ask: WRITER_KIND, kitCosts, agentGrowth });
     expect(decision.owedMb).toBe(12 * 1664);
     expect(decision.admit).toBe(false);
     expect(decision.reason).toBe("budget");
+    // Read at once at a small size: still outside the pool, less what it uses.
+    const measured = running.map((agent) => ({ ...agent, demandMb: 150 }));
+    const small = { facts, running: measured, ask: WRITER_KIND, kitCosts };
+    expect(decide({ ...small, agentGrowth }).owedMb).toBe(12 * (1664 - 150));
+    expect(decide(small).owedMb).toBe(12 * (1664 - 150));
     // Even with zero agentGrowth, unmeasured agents still owe their full cost outside the pool.
     const zeroGrowth = decide({
       facts,
@@ -827,7 +837,6 @@ describe("enforce: ceilings and floors", () => {
     const tenSettled = Array.from({ length: 10 }, () => ({
       kind: WRITER_KIND,
       demandMb: null,
-      settled: true,
     }));
     const settledDecision = decide({
       facts: normalDay,
@@ -848,8 +857,9 @@ describe("enforce: ceilings and floors", () => {
   });
 
   it("where growth cannot be seen, a light role owes as a writer", () => {
-    expect(decide({ running: lights(1, null) }).owedMb).toBe(WRITER_MB);
-    expect(decide({ running: [{ kind: LIGHT_KIND, demandMb: null, settled: true }] }).owedMb).toBe(
+    const starting = lights(1, null).map((agent) => ({ ...agent, starting: true }));
+    expect(decide({ running: starting }).owedMb).toBe(WRITER_MB);
+    expect(decide({ running: [{ kind: LIGHT_KIND, demandMb: null }] }).owedMb).toBe(
       WRITER_MB - LIGHT_MB,
     );
     expect(runningKind(CAPACITY_RULE, LIGHT_KIND, null, enforceCosts(CAPACITY_RULE, 0))).toBe(

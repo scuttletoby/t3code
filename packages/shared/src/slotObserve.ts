@@ -895,10 +895,10 @@ export function enforceStep(
 }
 
 /**
- * How long an unread running agent (shared scope or basic tier) owes its full cost outside
- * `agentGrowth` before settling to `LIGHT_KIND.startMb` in use (`elevatedClearSeconds`, 60 s).
+ * How long a new agent counts as `starting`: it owes its cost less its use, outside the amount all
+ * agents share (capacity/README.md). The kit's `AGENT_SETTLE_SECONDS` is the same time.
  */
-export const UNREAD_SETTLE_MS = 60 * 1000;
+export const AGENT_SETTLE_MS = 10 * 60 * 1000;
 
 /** Readings failed for `UNREADABLE_FIXED_MS`: decide by count alone (fixed ceilings). */
 export const unreadFixed = (state: EnforceState, nowMs: number): boolean =>
@@ -909,15 +909,13 @@ export interface EnforceInput {
   readonly facts: CapacityFacts | null;
   readonly tier: EnforceTier;
   /**
-   * Agents that show a run: their kind and memory demand now (`null`: unread). `settled`: true
-   * only when an unmeasured agent has already run for at least `UNREAD_SETTLE_MS` (so its startup
-   * memory is already reflected in `availableMb`); absent or false keeps `demandMb: null`, owing
-   * its full cost outside `agentGrowth`.
+   * Agents that show a run: their kind and memory demand now (`null`: unread). `starting`:
+   * it runs for less than `AGENT_SETTLE_MS`, read or not.
    */
   readonly running: ReadonlyArray<{
     readonly kind: string;
     readonly demandMb: number | null;
-    readonly settled?: boolean;
+    readonly starting?: boolean;
   }>;
   /**
    * Kinds of the agents allowed but not running yet (starts, held slots, wake-ups, waiters ahead):
@@ -943,9 +941,9 @@ export interface EnforceInput {
 }
 
 /**
- * The rule's answer for one more agent of kind `ask`. An unread running agent owes its full cost
- * outside `agentGrowth` until measured or settled (`UNREAD_SETTLE_MS`), then `LIGHT_KIND.startMb`
- * in use inside the pool. After `UNREADABLE_FIXED_MS` unreadable, fixed ceilings count alone.
+ * The rule's answer for one more agent of kind `ask`. A `starting` agent owes its cost less
+ * its use outside what all agents share (unread: all of it); an older unread one counts as using a
+ * light start. After `UNREADABLE_FIXED_MS` unreadable, fixed ceilings count alone.
  */
 export function enforceDecision(rule: CapacityRule, input: EnforceInput): CapacityDecision {
   const learned = enforceCosts(
@@ -961,10 +959,11 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
       const kind = runningKind(rule, piece.kind, piece.demandMb, learned);
       return {
         kind,
-        demandMb: piece.demandMb ?? (piece.settled === true ? inUseMb : null),
+        demandMb: piece.demandMb ?? (piece.starting === true ? null : inUseMb),
+        starting: piece.starting === true,
       };
     }),
-    ...input.starting.map((kind) => ({ kind, demandMb: null })),
+    ...input.starting.map((kind) => ({ kind, demandMb: null, starting: true })),
   ];
   const facts = input.facts;
   const ceilings = enforceCeilings(rule, facts?.cpuCores, input.state.fallback.on, input.tier);

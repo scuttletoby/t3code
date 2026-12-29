@@ -38,7 +38,8 @@ const KIT_FACTS_TIMEOUT = Duration.seconds(5);
 export type KitAnswer =
   /** No kit here: the gate's own rule alone decides, as before. */
   | { readonly type: "absent" }
-  | { readonly type: "free" }
+  /** `fits`: how many more of the asked kind the kit admits, the pending ones not taken off. */
+  | { readonly type: "free"; readonly fits?: number }
   /** `said`: the reason and the kit's own numbers, for the observe log. */
   | { readonly type: "busy"; readonly reason: string; readonly said?: SlotKitObservation }
   /** A kit that gave no answer (unsafe path, timeout, a broken answer): the gate's rule decides. */
@@ -193,8 +194,9 @@ const wholeAskMb = (mb: number) =>
   Math.min(CAPACITY_RULE.readingBounds.maxTotalMb, Math.max(0, Math.ceil(mb)));
 
 /**
- * `heavy facts --kind K --mb MB [--pending KIND=N,...]` from the kit at `heavyPath`, judged; never
- * fails. `form` (`KitForm`) picks `--pending` or one `--mb` sum; a kit that refuses `--pending` (an
+ * `heavy facts --kind K --mb MB [--pending KIND=N,...] --fresh` from the kit at `heavyPath`, judged;
+ * never fails. `--fresh`: the kit reads now, never from its 5 s cache, so an agent whose scope the
+ * gate has read is in the answer and is never also pending. `form` (`KitForm`) picks `--pending` or one `--mb` sum; a kit that refuses `--pending` (an
  * older one put back) is asked again at once by sum, so no pending start goes uncounted.
  */
 export const askKit = Effect.fn("KitFacts.askKit")(function* (
@@ -216,6 +218,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
     input.kind,
     "--mb",
     String(wholeAskMb(pending.reduce((sum, entry) => sum + entry.count * entry.mb, input.mb))),
+    "--fresh",
   ];
   const byKind =
     pending.length > 0 &&
@@ -235,6 +238,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
           String(wholeAskMb(input.mb)),
           "--pending",
           pending.map((entry) => `${entry.kind}=${entry.count}`).join(","),
+          "--fresh",
         ]
       : null;
   const run = (args: ReadonlyArray<string>) =>
@@ -288,8 +292,10 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
   const judged = judgeFree(code, stdout, nowMs);
   if (judged.verdict !== "unavailable") form.pending = acceptsPending(judged.facts);
   switch (judged.verdict) {
-    case "free":
-      return { type: "free" } satisfies KitAnswer;
+    case "free": {
+      const fits = count(objectAt(judged.facts, "fits")?.[input.kind]);
+      return { type: "free", ...(fits === null ? {} : { fits }) } satisfies KitAnswer;
+    }
     case "busy":
       return {
         type: "busy",

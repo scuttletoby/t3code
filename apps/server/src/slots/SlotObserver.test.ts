@@ -18,7 +18,7 @@ import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import type { CapacityFileRead, CapacityHost } from "@t3tools/shared/capacityReadings";
 import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { UNREAD_SETTLE_MS, type AgentPeaks } from "@t3tools/shared/slotObserve";
+import { AGENT_SETTLE_MS, type AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -78,6 +78,10 @@ interface World {
   windowsFreeMb?: number;
   /** The next this many scope lookups crash (a defect, not a failure). */
   scopeDies?: number;
+  /** When each unit's scope folder was made (wall clock); absent: not known. */
+  madeAtMs?: Record<string, number>;
+  /** Threads with a scope but no run shown yet. */
+  early?: Array<{ readonly id: string; readonly unit: string }>;
   /** What the gate told the agent scopes (`markKind`), in order. */
   marks?: Array<readonly [string, string | undefined]>;
 }
@@ -120,6 +124,10 @@ const hostOf = (world: World): CapacityHost => ({
     const text = world.files.get(path);
     return Promise.resolve(text === undefined ? { error: "missing" } : { text });
   },
+  folderAtMs: (path) => {
+    const unit = path.split("/").at(-1)!;
+    return Promise.resolve(world.madeAtMs?.[unit] ?? (unit === OLD_UNIT ? -86_400_000 : null));
+  },
   run: () => Promise.resolve(null),
   totalMemBytes: () => 16 * 1024 * MB,
   freeMemBytes: () => (world.windowsFreeMb ?? 8 * 1024) * MB,
@@ -148,7 +156,9 @@ const scopesOf = (world: World): AgentScopeShape => ({
                 return Effect.die(new Error("a crash in a reading"));
               })
             : Effect.sync(() => {
-                const unit = world.threads.find((thread) => thread.id === threadId)?.unit;
+                const unit = [...world.threads, ...(world.early ?? [])].find(
+                  (thread) => thread.id === threadId,
+                )?.unit;
                 return unit === undefined ? undefined : { unit, slice: SLICE };
               }),
       }),
@@ -299,7 +309,12 @@ const observe = (patch: Record<string, unknown> = {}) => ({
 });
 
 /** Two running agents without scopes of their own: past the rule's floor of two. */
-const TWO_RUNNING = [{ id: "a" }, { id: "b" }];
+/** A unit whose memory cannot be read and whose folder is hours old: an agent long past its start. */
+const OLD_UNIT = "old.scope";
+const TWO_RUNNING = [
+  { id: "a", unit: OLD_UNIT },
+  { id: "b", unit: OLD_UNIT },
+];
 
 /** The calm wait after a (re)start: the level is "elevated" until this much calm has passed. */
 const CALM_WAIT = Duration.seconds(61);
@@ -1619,7 +1634,7 @@ describe("SlotGate enforce mode", () => {
   it.effect("two starts in one second: the second counts the first", () =>
     Effect.gen(function* () {
       // Margin 2458 MB; two running agents with no reading owe a writer's growth each (2 x 384):
-      // 574 MB left, one agent. Beside it the first start owes its usual use (352): 222.
+      // 574 MB left, one agent. Beside it the first start owes its whole cost (384): 190.
       const world = enforceWorld(3_800);
       world.threads = TWO_RUNNING;
       const [first, second, shown] = yield* run(
@@ -1635,10 +1650,10 @@ describe("SlotGate enforce mode", () => {
       assert.strictEqual(first.type, "allow");
       assert.strictEqual(second.type, "refuse");
       if (second.type === "refuse") {
-        assert.include(second.message, "only 222 MB of memory is free for new work");
+        assert.include(second.message, "only 190 MB of memory is free for new work");
         assert.deepInclude(second.refusal, { type: "full" });
       }
-      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", owedMb: 1120 });
+      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", owedMb: 1152 });
     }),
   );
 
@@ -1667,11 +1682,11 @@ describe("SlotGate enforce mode", () => {
             return [yield* ask(WRITER_KIND), yield* status] as const;
           }),
         );
-        // Light at 200 MB: each lacks 152 to its usual use, two growths of 32 kept.
+        // Light at 200 MB, just started: each owes the rest of its cost (184).
         assert.strictEqual(before[0].type, "allow");
-        assert.deepInclude(before[1]?.last, { pieces: 4, owedMb: 4 * 152 + 2 * 32 });
+        assert.deepInclude(before[1]?.last, { pieces: 4, owedMb: 4 * 184 });
         // A new gate (a server restart, the four still running) knows no kinds: four writers, each
-        // 184 MB short of a writer's usual use, two growths of 384 kept. Memory decides, no count.
+        // new to it, so 568 MB short of a writer's cost. Memory decides, no count.
         const after = yield* run(
           world,
           {},
@@ -1684,7 +1699,7 @@ describe("SlotGate enforce mode", () => {
         assert.deepInclude(after[1]?.last, {
           reason: "fits",
           pieces: 4,
-          owedMb: 4 * 184 + 2 * 384,
+          owedMb: 4 * 568,
         });
         assert.strictEqual(after[1]?.fallback, true);
       }),
@@ -2223,8 +2238,8 @@ describe("SlotGate enforce mode", () => {
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
     Effect.gen(function* () {
       // Four agents started as light, with no scopes to read (growth unseen): while fresh each
-      // owes its full unread writer cost (4 x 384 usual + 2 x 384 growths = 2304); once settled
-      // (after UNREAD_SETTLE_MS), four writers at a light start with two growths (768).
+      // owes its full unread writer cost (4 x 768); once settled
+      // (after AGENT_SETTLE_MS), four writers at a light start with two growths (768).
       const world = enforceWorld(12_000);
       world.threads = [];
       const [light, freshShown, settledShown] = yield* run(
@@ -2242,13 +2257,13 @@ describe("SlotGate enforce mode", () => {
           const light = yield* ask(LIGHT_KIND);
           const freshShown = yield* status;
           yield* release(light);
-          yield* TestClock.adjust(Duration.seconds(60));
+          yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
           yield* ask(LIGHT_KIND);
           return [light, freshShown, yield* status] as const;
         }),
       );
       assert.strictEqual(light.type, "allow");
-      assert.deepInclude(freshShown?.last, { pieces: 4, owedMb: 4 * 384 + 2 * 384 });
+      assert.deepInclude(freshShown?.last, { pieces: 4, owedMb: 4 * 768 });
       assert.deepInclude(settledShown?.last, { pieces: 4, owedMb: 2 * 384 });
     }),
   );
@@ -2334,6 +2349,7 @@ describe("SlotGate enforce mode", () => {
           yield* SlotGate.SlotGate.pipe(
             Effect.flatMap((gate) => gate.release(roomy.type === "allow" ? roomy.token : null)),
           );
+          yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS)); // the two are past their start
           world.windowsFreeMb = 3_800; // as "two starts in one second", on Windows
           const first = yield* ask(LIGHT_KIND);
           const second = yield* ask(LIGHT_KIND);
@@ -2524,14 +2540,14 @@ describe("SlotGate enforce mode", () => {
 
   it.effect("a held slot owes as a writer: a start that fits only without it is refused", () =>
     Effect.gen(function* () {
-      // Margin 2458 MB; two running agents with no reading owe 768 MB, 600 MB more is free: a
-      // light start (384) fits, not beside a held slot (a writer's usual use, 384).
+      // Margin 2458 MB; two running agents with no reading owe 768 MB, 968 MB more is free: a
+      // light start (384) fits, not beside a held slot (a writer's cost, 768).
       const results: Array<string> = [];
       for (const holds of [
         [],
         [{ key: "w_held", threadId: ThreadId.make("waiter"), untilMs: 600_000 }],
       ]) {
-        const world = enforceWorld(2458 + 768 + 600);
+        const world = enforceWorld(2458 + 768 + 968);
         world.threads = TWO_RUNNING;
         const answer = yield* run(
           world,
@@ -2551,7 +2567,7 @@ describe("SlotGate enforce mode", () => {
         );
       }
       assert.strictEqual(results[0], "allow (0)");
-      assert.include(results[1], "only 216 MB of memory is free for new work");
+      assert.include(results[1], "only 200 MB of memory is free for new work");
     }),
   );
 
@@ -2817,7 +2833,7 @@ describe("SlotGate enforce mode", () => {
     );
 
     it.effect(
-      "pending starts go to the kit by kind, stay until the kit's reading has them, and leave once past the cache overlap",
+      "pending starts go to the kit by kind and leave as soon as their scope is there, run shown or not",
       () =>
         Effect.gen(function* () {
           const world = enforceWorld(12_000);
@@ -2836,16 +2852,14 @@ describe("SlotGate enforce mode", () => {
               const named = (yield* status)?.last?.pieces;
               yield* ask(); // two light starts that show no run yet
               const both = (yield* status)?.last?.pieces;
-              // c1 shows activeRunId and its own scope reads live: still in --pending during the
-              // 5 s kit cache overlap, and never counted twice in T3's own pieces count.
-              world.threads = [...TWO_RUNNING, { id: "c1", unit: c1Unit }];
+              // c1's scope reads live, its run does not show yet: the kit's fresh reading has it.
+              world.early = [{ id: "c1", unit: c1Unit }];
               scopeFiles(world, c1Unit, 200);
               yield* ask();
-              const overlapping = (yield* status)?.last?.pieces;
-              // Past KIT_CACHE_OVERLAP (6 s): the kit's own reading now has c1, so it leaves --pending.
-              yield* TestClock.adjust(SlotGate.KIT_CACHE_OVERLAP);
+              const early = (yield* status)?.last?.pieces;
+              world.threads = [...TWO_RUNNING, { id: "c1", unit: c1Unit }];
               yield* ask();
-              return [named, both, overlapping] as const;
+              return [named, both, early, (yield* status)?.last?.pieces] as const;
             }),
             null,
             kit.layer,
@@ -2856,17 +2870,15 @@ describe("SlotGate enforce mode", () => {
             [
               [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }],
               [{ kind: LIGHT_KIND, count: 2, mb: LIGHT_MB }],
-              // c1 is in DB and measured now, but stays in --pending until the kit's 5 s cache turns over.
-              [{ kind: LIGHT_KIND, count: 2, mb: LIGHT_MB }, writer],
-              // Past KIT_CACHE_OVERLAP: c1 left --pending; the unmeasured light start and the two writers stay.
+              [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }, writer],
               [
                 { kind: LIGHT_KIND, count: 1, mb: LIGHT_MB },
                 { kind: WRITER_KIND, count: 2, mb: WRITER_MB },
               ],
             ],
           );
-          // The gate's own count: c1 once, pending before and running after (2 + 1, 2 + 2, 3 + 2).
-          assert.deepStrictEqual(pieces, [3, 4, 5]);
+          // The gate's own count: c1 once, pending before and running after (2 + 1, 2 + 2, 2 + 3, 3 + 3).
+          assert.deepStrictEqual(pieces, [3, 4, 5, 6]);
         }),
     );
 
@@ -3068,7 +3080,7 @@ describe("SlotGate enforce mode", () => {
         assert.strictEqual(first.type, "allow");
         assert.strictEqual(second.type, "refuse");
         if (second.type === "refuse")
-          assert.include(second.message, "only 222 MB of memory is free");
+          assert.include(second.message, "only 190 MB of memory is free");
         assert.strictEqual(kit.asked.length, 1);
       }),
     );
@@ -3079,9 +3091,11 @@ describe("SlotGate enforce mode", () => {
         Effect.gen(function* () {
           const kit = kitSaying(BUSY);
           kit.costs.of = (read) => ({ [WRITER_KIND]: 2048 + read });
+          // `observe`: only `kitReading` asks here, no sample.
+          const byHand = { agentSlots: { enabled: true, mode: "observe" } } as const;
           const [first, read, fresh, stale, again] = yield* run(
             enforceWorld(12_000),
-            {},
+            byHand,
             Effect.gen(function* () {
               const gate = yield* SlotGate.SlotGate;
               const first = yield* gate.kitReading; // none read yet: the read starts behind it
@@ -3139,7 +3153,7 @@ describe("SlotGate enforce mode", () => {
           failing.costs.tier = (read) => turns[read - 1]!.tier;
           const said = yield* run(
             enforceWorld(12_000),
-            {},
+            byHand,
             Effect.gen(function* () {
               const gate = yield* SlotGate.SlotGate;
               const said: Array<KitFacts.KitReading> = [];
@@ -3175,6 +3189,18 @@ describe("SlotGate enforce mode", () => {
             { costs: {}, tier: "none" },
           ]);
           assert.strictEqual(failing.costsAsked.length, turns.length);
+
+          // `enforce`: the sample keeps it read, so the first ask after a quiet time has the costs.
+          const quiet = kitSaying(BUSY);
+          quiet.costs.of = () => ({ [WRITER_KIND]: 2048 });
+          yield* run(
+            enforceWorld(12_000),
+            {},
+            Effect.andThen(TestClock.adjust(Duration.minutes(10)), settle),
+            null,
+            quiet.layer,
+          );
+          assert.isAtLeast(quiet.costsAsked.length, 2);
         }),
     );
 
@@ -3312,107 +3338,222 @@ describe("SlotGate enforce mode", () => {
         }),
     );
 
-    it.effect(
-      "burst: 12 and 48 starts within 3 s (own scopes and shared scopes, 24 GB free) never take available minus owed under the margin",
-      () =>
+    describe("burst: every admitted agent has room for all it will grow to", () => {
+      const AVAILABLE_MB = 24_576;
+      const MARGIN_MB = 3277;
+      const GROWN_MB = 1400;
+      const agentsBox = BOX.slice(0, BOX.lastIndexOf("/"));
+      const peaks = Layer.succeed(AgentPeaksFile.AgentPeaksFile, {
+        load: () =>
+          Effect.succeed({ [WRITER_KIND]: [1, 2].map(() => ({ mb: GROWN_MB, atMs: 0 })) }),
+        save: () => Effect.succeed(true),
+      });
+      /** `count` starts within 3 s, then 12 more at each later wave; how many got in. */
+      const burst = (count: number, own: boolean, kit: ReturnType<typeof kitSaying> | null) =>
         Effect.gen(function* () {
-          const TOTAL_MB = 32_768;
-          const AVAIL_MB = 24_576;
-          const MARGIN_MB = Math.ceil((TOTAL_MB * CAPACITY_RULE.margin.totalPercent) / 100);
-          const GROWTH = [
-            { agents: 6, mb: 2100 },
-            { agents: 11, mb: 3400 },
-          ];
-          const WRITER_LEARNED = 1664;
-          for (const count of [12, 48] as const) {
-            for (const scopeKind of ["own", "shared"] as const) {
-              const world = enforceWorld(AVAIL_MB);
-              // 32 GB host with pieceCaps (box memory.max below total -> 10% margin = 3277 MB).
-              world.files.set(
-                "/proc/meminfo",
-                `MemTotal:       ${TOTAL_MB * 1024} kB\nMemFree:         ${AVAIL_MB * 1024} kB\nMemAvailable:   ${AVAIL_MB * 1024} kB\nSwapCached:            0 kB\nSwapTotal:       4194304 kB\nSwapFree:        4194304 kB\n`,
-              );
-              const agentsRoot = `/sys/fs/cgroup/user.slice/user-${UID}.slice/user@${UID}.service/app.slice/app-t3code.slice/app-t3code-agents.slice`;
-              world.files.set(`${agentsRoot}/memory.max`, `${28 * 1024 * MB}\n`);
-              world.files.set(`${agentsRoot}/memory.current`, `${1024 * MB}\n`);
-              world.threads = [];
-              const kit = kitSaying({ type: "free" });
-              kit.costs.of = () => ({ [WRITER_KIND]: WRITER_LEARNED });
-              kit.costs.growth = () => GROWTH;
-              const spacingMs = Math.floor(3000 / count);
-              const result = yield* run(
-                world,
-                {},
-                Effect.gen(function* () {
-                  const gate = yield* SlotGate.SlotGate;
-                  yield* warmUp;
-                  // Pick up kit costs + agentGrowth (mode real).
-                  yield* gate.kitReading;
-                  yield* settle;
-                  let admitted = 0;
-                  let minHeadroom = Number.POSITIVE_INFINITY;
-                  for (let i = 0; i < count; i += 1) {
-                    if (i > 0) yield* TestClock.adjust(Duration.millis(spacingMs));
-                    const answer = yield* ask(WRITER_KIND);
-                    const last = (yield* status)?.last;
-                    if (answer.type === "allow") {
-                      admitted += 1;
-                      const id = `burst-${scopeKind}-${count}-${i}`;
-                      yield* gate.started(answer.token, ThreadId.make(id));
-                      // Immediately shows activeRunId in DB while scope is not yet measured (own
-                      // scope still creating, or shared scope which never has ownScope).
-                      world.threads.push(
-                        scopeKind === "own"
-                          ? { id, unit: `t3code-claude-writer-${String(i).padStart(8, "0")}.scope` }
-                          : { id },
-                      );
-                      if (last !== null && last !== undefined && last.owedMb !== null) {
-                        minHeadroom = Math.min(minHeadroom, AVAIL_MB - (last.owedMb + last.costMb));
-                      }
-                    }
-                  }
-                  const finalAsk = yield* ask(WRITER_KIND);
-                  const last = (yield* status)?.last;
-                  return {
-                    admitted,
-                    minHeadroom,
-                    finalType: finalAsk.type,
-                    lastOwed: last?.owedMb ?? null,
-                    lastMargin: last?.marginMb ?? null,
-                    maxPendingSeen: Math.max(
-                      0,
-                      ...kit.asked.map((a) =>
-                        (a.pending ?? []).reduce((sum, entry) => sum + entry.count, 0),
-                      ),
-                    ),
-                  };
-                }),
-                null,
-                kit.layer,
-              );
-              const maxFit = Math.floor((AVAIL_MB - MARGIN_MB) / WRITER_LEARNED);
-              assert.isAtMost(
-                result.admitted,
-                maxFit,
-                `${scopeKind} ${count}: admitted ${result.admitted} > ${maxFit}`,
-              );
-              assert.isAtLeast(
-                result.minHeadroom,
-                MARGIN_MB,
-                `${scopeKind} ${count}: headroom ${result.minHeadroom} < margin ${MARGIN_MB}`,
-              );
-              if (count === 48) {
-                assert.strictEqual(result.finalType, "refuse", `${scopeKind} 48 must stop`);
-              }
-              // Even after activeRunId entered DB, earlier starts in the 3 s burst stayed in --pending.
-              assert.isAtLeast(
-                result.maxPendingSeen,
-                result.admitted - 1,
-                `${scopeKind} ${count}: kit must hear of recent starts in --pending`,
-              );
+          const world = enforceWorld(AVAILABLE_MB);
+          world.threads = [];
+          const starts: Array<number> = [];
+          // Each agent: 150 MB from its first reading, 1400 MB five minutes later.
+          const measure = (atMs: number) => {
+            let usedMb = 0;
+            for (const [index, startedAtMs] of starts.entries()) {
+              const demandMb = atMs - startedAtMs >= 300_000 ? GROWN_MB : 150;
+              usedMb += demandMb;
+              const unit = world.threads[index]?.unit;
+              if (unit !== undefined) scopeFiles(world, unit, demandMb);
             }
+            world.files.set(
+              "/proc/meminfo",
+              `MemTotal: ${32_768 * 1024} kB\nMemFree: 1024000 kB\nMemAvailable: ${(AVAILABLE_MB - usedMb) * 1024} kB\nSwapCached: 0 kB\nSwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n`,
+            );
+            world.files.set(`${agentsBox}/memory.max`, `${32_767 * MB}\n`);
+            world.files.set(`${agentsBox}/memory.current`, `${usedMb * MB}\n`);
+            world.files.set(`${agentsBox}/memory.stat`, `anon ${usedMb * MB}\ninactive_file 0\n`);
+          };
+          measure(0);
+          yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              yield* TestClock.adjust(Duration.minutes(10));
+              yield* settle;
+              assert.isFalse((yield* status)?.fallback);
+              let lastMs = 0;
+              for (const waveMs of [0, 6100, 14_000, 60_000, 180_000, 400_000, 604_000]) {
+                const asks = waveMs === 0 ? count : 12;
+                for (let index = 0; index < asks; index++) {
+                  const atMs = waveMs + Math.floor((index * 3000) / asks);
+                  yield* TestClock.adjust(Duration.millis(atMs - lastMs));
+                  lastMs = atMs;
+                  measure(atMs);
+                  const answer = yield* ask(WRITER_KIND);
+                  const last = (yield* status)?.last;
+                  assert.strictEqual(last?.marginMb, MARGIN_MB);
+                  assert.isNumber(last?.owedMb);
+                  if (answer.type === "allow") {
+                    const id = `burst-${starts.length}`;
+                    yield* gate.started(answer.token, ThreadId.make(id));
+                    const unit = `t3code-claude-writer-${String(starts.length).padStart(8, "0")}.scope`;
+                    world.threads.push(own ? { id, unit } : { id });
+                    starts.push(atMs);
+                  }
+                  assert.isAtLeast(
+                    AVAILABLE_MB - starts.length * GROWN_MB,
+                    MARGIN_MB,
+                    `${starts.length} admitted at ${atMs} ms`,
+                  );
+                }
+              }
+            }),
+            peaks,
+            kit?.layer ?? null,
+          );
+          return starts.length;
+        });
+      it.effect.each([
+        { name: "own scopes, a kit", own: true, withKit: true },
+        { name: "own scopes, no kit", own: true, withKit: false },
+        { name: "shared scopes, a kit", own: false, withKit: true },
+        { name: "shared scopes, no kit", own: false, withKit: false },
+      ])("$name", ({ own, withKit }) =>
+        Effect.gen(function* () {
+          for (const count of [12, 48]) {
+            const kit = kitSaying({ type: "free" });
+            kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
+            kit.costs.growth = () => [
+              { agents: 6, mb: 2100 },
+              { agents: 11, mb: 3400 },
+            ];
+            const admitted = yield* burst(count, own, withKit ? kit : null);
+            assert.isAtLeast(admitted, 10);
           }
         }),
+      );
+    });
+
+    it.effect("an agent's age is its scope's, so a restarted server knows it at once", () =>
+      Effect.gen(function* () {
+        const owed = (madeAtMs: number) =>
+          Effect.gen(function* () {
+            const world = enforceWorld(12_000);
+            const units = [1, 2].map((n) => `t3code-claude-writer-0000000${n}.scope`);
+            world.threads = units.map((unit, index) => ({ id: `t${index}`, unit }));
+            for (const unit of units) scopeFiles(world, unit, 150);
+            world.madeAtMs = Object.fromEntries(units.map((unit) => [unit, madeAtMs]));
+            const kit = kitSaying({ type: "free" });
+            kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
+            kit.costs.growth = () => [{ agents: 2, mb: 500 }];
+            return yield* run(
+              world,
+              {},
+              Effect.gen(function* () {
+                yield* warmUp;
+                yield* release(yield* ask());
+                const fresh = (yield* status)?.last?.owedMb;
+                yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
+                yield* release(yield* ask());
+                return [fresh, (yield* status)?.last?.owedMb];
+              }),
+              null,
+              kit.layer,
+            );
+          });
+        assert.deepStrictEqual(yield* owed(0), [2 * (1664 - 150), 500]);
+        assert.deepStrictEqual(yield* owed(-AGENT_SETTLE_MS), [500, 500]);
+      }),
+    );
+
+    it.effect("a refused writer keeps its turn before and after a local refusal on retry", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = [...TWO_RUNNING];
+        const kit = kitSaying(BUSY, { type: "free" });
+        const answers = yield* run(
+          world,
+          { agentSlots: { enabled: true, maxPerMachine: 3 } },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            yield* warmUp;
+            const older = gate.acquire({
+              callerThreadId: null,
+              targetInstanceId: MAIN,
+              intoThreadId: ThreadId.make("older"),
+              kind: WRITER_KIND,
+              place: { key: "wake:older" },
+            });
+            const first = yield* older;
+            const young = yield* ask(WRITER_KIND);
+            yield* release(young);
+            world.threads.push({ id: "third" });
+            const retry = yield* older;
+            world.threads.pop();
+            const again = yield* ask(WRITER_KIND);
+            yield* release(again);
+            return [first, young, retry, again, yield* older].map((answer) => answer.type);
+          }),
+          null,
+          kit.layer,
+        );
+        assert.deepStrictEqual(answers, ["refuse", "refuse", "refuse", "refuse", "allow"]);
+      }),
+    );
+
+    it.effect("grant: the one writer that fits goes to the awake wait behind an idle one", () =>
+      Effect.gen(function* () {
+        const idle = { key: "idle", threadId: ThreadId.make("idle"), sinceMs: 1 };
+        const awake = { key: "awake", threadId: ThreadId.make("awake"), sinceMs: 2, awake: true };
+        for (const waits of [
+          [idle, awake],
+          [awake, idle],
+        ]) {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying({ type: "free", fits: 1 });
+          const grants = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              return yield* gate.grant(waits);
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(
+            grants.map((grant) => grant.type),
+            waits.map((wait) => (wait === awake ? "granted" : "full")),
+          );
+          assert.strictEqual(kit.asked.length, 1);
+        }
+      }),
+    );
+
+    it.effect("fixed mode forgets the starts whose runs ended", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = [];
+        yield* run(
+          world,
+          { agentSlots: { enabled: true, mode: "fixed", maxPerMachine: 500 } },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            for (let index = 0; index < 120; index++) {
+              const answer = yield* ask(LIGHT_KIND);
+              const token = answer.type === "allow" ? answer.token : null;
+              yield* gate.started(token, ThreadId.make(`ended-${index}`));
+              yield* gate.release(token);
+            }
+            yield* TestClock.adjust(Duration.minutes(5));
+            yield* settle;
+          }),
+        );
+        const forgotten = (world.marks ?? []).filter(([, kind]) => kind === undefined);
+        assert.strictEqual(forgotten.length, 120);
+      }),
     );
 
     it.effect(
@@ -3539,7 +3680,7 @@ describe("SlotGate enforce mode", () => {
           assert.strictEqual(busyKit.asked.length, 1);
 
           // When kit allows a single waiter, only 1 kit question runs.
-          const singleFreeKit = kitSaying({ type: "free" });
+          const singleFreeKit = kitSaying({ type: "free", fits: 2 });
           const singleGranted = yield* run(
             world,
             { waitFor: { enabled: true } },
@@ -3556,14 +3697,14 @@ describe("SlotGate enforce mode", () => {
             ["granted"],
           );
           assert.strictEqual(singleFreeKit.asked.length, 1);
-          // 1 idle waiter = 2 writers (1 asked + 1 pending).
+          // 1 idle waiter = 2 writers, which `fits` allows.
           assert.deepStrictEqual(singleFreeKit.asked[0], {
             kind: WRITER_KIND,
             mb: WRITER_MB,
-            pending: [{ kind: WRITER_KIND, count: 1, mb: WRITER_MB }],
+            pending: [],
           });
 
-          // Partial grant: kit fits 1 idle waiter (2 writers) but not 2 (4 writers).
+          // Partial grant: three writers fit, one idle waiter (2 writers) and not a second.
           const partialAsked: Array<KitFacts.KitAsk> = [];
           const partialKit = Layer.succeed(
             KitFacts.KitFacts,
@@ -3572,7 +3713,7 @@ describe("SlotGate enforce mode", () => {
                 Effect.sync(() => {
                   partialAsked.push(input);
                   const pendingCount = (input.pending ?? []).reduce((s, e) => s + e.count, 0);
-                  return pendingCount <= 1 ? { type: "free" } : BUSY;
+                  return pendingCount <= 1 ? { type: "free", fits: 3 } : BUSY;
                 }),
               reading: () => Effect.succeed({ costs: {}, tier: "full" }),
             }),
@@ -3595,7 +3736,7 @@ describe("SlotGate enforce mode", () => {
             partial.map((g) => g.type),
             ["granted", "full"],
           );
-          assert.strictEqual(partialAsked.length, 2);
+          assert.strictEqual(partialAsked.length, 1);
 
           // Kit-refused slotWait in line must also not block a light agent.
           const lightAfterKitRefusedWait = yield* run(
@@ -3637,15 +3778,15 @@ describe("SlotGate enforce mode", () => {
       "observe mode decides strictly by today's typed limits (never blocked by capacity rule, kit, or idle-waiter doubling)",
       () =>
         Effect.gen(function* () {
-          // Very tight memory + busy kit, but maxPerMachine: 2 with 0 running -> observe must allow & grant.
+          // Very tight memory + busy kit, but maxPerMachine: 16 with 14 running -> observe must allow & grant.
           const world = enforceWorld(1_000);
-          world.threads = [];
+          world.threads = Array.from({ length: 14 }, (_, i) => ({ id: `observe-${i}` }));
           const busyKit = kitSaying(BUSY);
           const waiter = ThreadId.make("thread:observe-waiter");
           const result = yield* run(
             world,
             {
-              agentSlots: { enabled: true, mode: "observe", maxPerMachine: 2, reserveSeconds: 60 },
+              agentSlots: { enabled: true, mode: "observe", maxPerMachine: 16, reserveSeconds: 60 },
               waitFor: { enabled: true },
             },
             Effect.gen(function* () {
@@ -3671,7 +3812,7 @@ describe("SlotGate enforce mode", () => {
     );
 
     it.effect(
-      "burst lifecycle & restart: pending clears after overlap, shared scopes settle at UNREAD_SETTLE_MS, and pre-existing runs after restart stay out of --pending",
+      "lifecycle and restart: a shared scope is pending and owes in full until AGENT_SETTLE_MS, one that ran before the restart is never pending",
       () =>
         Effect.gen(function* () {
           const TOTAL_MB = 32_768;
@@ -3697,6 +3838,8 @@ describe("SlotGate enforce mode", () => {
             Effect.gen(function* () {
               const gate = yield* SlotGate.SlotGate;
               yield* warmUp;
+              // Seen since the start, so settled by now.
+              yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
               yield* gate.kitReading;
               yield* settle;
               // Start 1 shared-scope agent through the gate; pre-existing must NOT be in --pending.
@@ -3714,15 +3857,7 @@ describe("SlotGate enforce mode", () => {
               if (second.type !== "allow") return assert.fail("expected allow");
               yield* gate.release(second.token, { unused: true });
               const owedBeforeSettle = (yield* status)?.last?.owedMb ?? null;
-              // After KIT_PENDING_UNMEASURED (30 s): gate-shared leaves --pending so it is not double-counted.
-              yield* TestClock.adjust(SlotGate.KIT_PENDING_UNMEASURED);
-              const third = yield* ask(WRITER_KIND);
-              const pendingAfter30s = kit.asked[kit.asked.length - 1]?.pending ?? [];
-              assert.strictEqual(third.type, "allow");
-              if (third.type !== "allow") return assert.fail("expected allow");
-              yield* gate.release(third.token, { unused: true });
-              // After UNREAD_SETTLE_MS (60 s total): shared-scope agents settle into the agentGrowth pool (500 MB).
-              yield* TestClock.adjust(Duration.millis(UNREAD_SETTLE_MS));
+              yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
               const fourth = yield* ask(WRITER_KIND);
               assert.strictEqual(fourth.type, "allow");
               if (fourth.type !== "allow") return assert.fail("expected allow");
@@ -3731,7 +3866,7 @@ describe("SlotGate enforce mode", () => {
               return {
                 pendingOnFirst,
                 pendingAt1s,
-                pendingAfter30s,
+                pendingAfterSettle: kit.asked.at(-1)?.pending,
                 owedBeforeSettle,
                 owedAfterSettle,
               };
@@ -3743,10 +3878,10 @@ describe("SlotGate enforce mode", () => {
           assert.deepStrictEqual(out.pendingAt1s, [
             { kind: WRITER_KIND, count: 1, mb: WRITER_LEARNED },
           ]);
-          assert.deepStrictEqual(out.pendingAfter30s, []);
-          // pre-existing settled during warmUp (60 s -> 500 MB pool), gate-shared owes full 1664 MB outside pool.
+          assert.deepStrictEqual(out.pendingAfterSettle, []);
+          // pre-existing is settled (500 MB pool), gate-shared owes full 1664 MB outside pool.
           assert.strictEqual(out.owedBeforeSettle, WRITER_LEARNED + 500);
-          // After UNREAD_SETTLE_MS both are settled inside the 500 MB pool.
+          // After AGENT_SETTLE_MS both are settled inside the 500 MB pool.
           assert.strictEqual(out.owedAfterSettle, 500);
         }),
     );
