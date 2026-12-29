@@ -38,6 +38,10 @@ import * as Stream from "effect/Stream";
  * not here (`null`), answers `unavailable`.
  */
 export interface OwnerViewParts {
+  readonly agentMemory: Effect.Effect<{
+    readonly takenBytes: number;
+    readonly floorBytes: number;
+  } | null>;
   readonly mirror: (threadId: ThreadId) => Effect.Effect<PromptMirror | null | "failed">;
   readonly index: Effect.Effect<PromptIndex | "failed">;
   readonly steps: Effect.Effect<NeedsYouSteps>;
@@ -113,6 +117,14 @@ const orUnavailable = (read: Effect.Effect<ForkOwnerReadAnswer>) =>
 export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnswer> =>
   Effect.flatMap(partsNow, (parts) => {
     switch (input.view) {
+      case "agentMemory":
+        return parts.agentMemory === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(
+              Effect.map(parts.agentMemory, (sample): ForkOwnerReadAnswer =>
+                sample === null ? unavailableRead("failed") : { view: "agentMemory", ...sample },
+              ),
+            );
       case "mirror":
         return parts.mirror === undefined
           ? Effect.succeed(unavailableRead("not_run"))

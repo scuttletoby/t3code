@@ -329,6 +329,7 @@
       "default": "./src/state/revisionedQuery.ts"
     },
     "./state/thread-roles": "./src/state/threadRoles.ts",
+    "./fork/agent-memory": "./src/fork/agentMemory.ts",
     "./fork/mcp-profile-pick": "./src/fork/mcpProfilePick.ts",
     "./fork/update-pause": "./src/fork/updatePause.ts",
     "./state/auth": {

@@ -1,4 +1,5 @@
 // Fork (issue 1531): the fleet Machine load card's pieces, totals and legend.
+import { summarizeAgentMemory } from "@t3tools/client-runtime/fork/agent-memory";
 import { describe, expect, it } from "vite-plus/test";
 
 import { MACHINE_COLORS, showsFleet, summarizeFleetLoad } from "./fleetLoad.logic";
@@ -57,4 +58,14 @@ describe("fleet machine load", () => {
     ]);
     expect([silent.cpu, silent.memory, showsFleet(silent)]).toEqual([null, null, false]);
   });
+});
+
+it("sums agent memory above each floor, keeping missing machines out of both figures", () => {
+  const summary = summarizeAgentMemory([
+    { id: "a", label: "A", reading: { takenBytes: 12, availableBytes: 21, floorBytes: 4 } },
+    { id: "b", label: "B", reading: { takenBytes: 9, availableBytes: 1, floorBytes: 4 } },
+    { id: "c", label: "C", reading: "offline" },
+  ]);
+  expect(summary).toMatchObject({ taken: 21, whole: 38, counted: 2 });
+  expect(summary.rows[2]).toMatchObject({ label: "C", status: "offline" });
 });
