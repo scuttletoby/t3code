@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -13,7 +14,8 @@ from pathlib import Path
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 CLAUDE = re.compile(rf"[^/]+/({UUID})\.jsonl")
 CODEX = re.compile(
-    rf"(?:sessions/\d{{4}}/\d{{2}}/\d{{2}}|archived_sessions)/rollout-[0-9T:-]+-({UUID})\.jsonl"
+    rf"(?:sessions/\d{{4}}/\d{{2}}/\d{{2}}|archived_sessions)/"
+    rf"rollout-[0-9T:-]+-({UUID})(?:_({UUID}))?\.jsonl(?:\.zst)?"
 )
 CONVERSATION = re.compile(rf"conversations/({UUID})\.db")
 MEDIA = re.compile(
@@ -124,6 +126,27 @@ def session_valid(stream, kind, key, counts):
     return valid
 
 
+@contextmanager
+def decoded(stream, compressed):
+    if not compressed:
+        yield stream
+        return
+    # launchd omits Homebrew from PATH. Feed the already checked descriptor to zstd.
+    paths = [p for p in os.get_exec_path() if os.path.isabs(p)]
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    zstd = shutil.which("zstd", path=os.pathsep.join(paths))
+    if not zstd:
+        raise ValueError("missing zstd")
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(
+            [zstd, "-qdc"], stdin=stream, stdout=output, stderr=subprocess.DEVNULL
+        )
+        if result.returncode:
+            raise ValueError("invalid zstd")
+        output.seek(0)
+        yield output
+
+
 def collect_file(directory, name, identity, path, archive):
     kind, _, _, _, category, key = identity
     database = kind == "neon" and category == "session"
@@ -136,13 +159,14 @@ def collect_file(directory, name, identity, path, archive):
         return
 
     source = snapshot(directory, names, before) if database else opened(directory, name)
-    with source as stream:
+    compressed = kind == "codex" and name.endswith(".zst")
+    with source as stream, decoded(stream, compressed) as data:
         valid = (
             database
-            or category != "session"
-            or session_valid(stream, kind, key, archive.counts)
+            or (category != "session" and kind != "codex")
+            or session_valid(data, kind, key.split("_", 1)[0], archive.counts)
         )
-        matched = archive.add(identity, path, stream)
+        matched = archive.add(identity, path, data)
         after = [stamp(directory, n) for n in names]
         if not database and before == after:
             after = [signature(os.fstat(stream.fileno()))]
@@ -164,6 +188,11 @@ def collect(root, sub, scope, archive):
         ].fullmatch(path)
         if match:
             category, key = "session", match[1]
+            if kind == "codex":
+                path = path.removesuffix(".zst")
+                if match[2]:
+                    # A second UUID names a separate rollout sharing the session ID.
+                    category, key = "sidecar", f"{key}_{match[2]}"
         elif kind == "claude" and SIDECAR.fullmatch(path) and not SECRET.search(name):
             category, key = "sidecar", path
         elif kind == "neon" and MEDIA.fullmatch(path):
@@ -180,7 +209,7 @@ def collect(root, sub, scope, archive):
         identity = (*scope, category, key)
         try:
             collect_file(directory, name, identity, path, archive)
-            if match:
+            if category == "session":
                 sessions += 1
                 archive.native.add((kind, origin, owner, account, key))
         except ERRORS:

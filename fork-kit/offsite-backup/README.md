@@ -175,7 +175,9 @@ Keep the configuration private, outside the checkout. For example, with invented
   substitute for the originals. Omit a root to declare unavailable coverage.
 - Claude includes project session JSONL, subagents, titles and supported tool results.
   Codex includes dated rollouts and flat archived rollouts. A move changes the restore
-  path and retains a single identity. Neon reads only UUID conversation databases
+  path and retains a single identity. Compressed rollouts require the `zstd` executable
+  and temporary space for one decoded file. They restore as the original JSONL.
+  A second UUID suffix identifies a separate file for the same session. Neon reads only UUID conversation databases
   and digest-named media in `media_cas`. A stable database and WAL pair is recovered
   in a private temporary directory and exported through SQLite backup. A changed
   pair, unexpected schema or unknown media layout leaves coverage incomplete.
