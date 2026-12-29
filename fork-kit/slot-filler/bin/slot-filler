@@ -6305,6 +6305,23 @@ class Filler:
             return list(dict.fromkeys(b for b in (run_as(amap, a) for a in defaults) if b))
         return []
 
+    def tier_families(self, it):
+        """Ordered families with lens accounts. Only dispatch decides when an account has room."""
+        pool = it.get('machines') or self.cfg['machines']
+        machines = [m for m in pool if m in self.cfg['machines'] and self.takes(m, 'lens')
+                    and not self.project_on(m, it)[1]]
+        families = {}
+        for kind, tier in self.model_tiers.items():
+            families[kind] = []
+            for entry in tier['models']:
+                if tier['soleReviewer'] and not entry.get('soleReviewer', True):
+                    continue
+                family = entry['family']
+                if family not in families[kind] and any(
+                        self.provider_instances_on(m, entry['provider'], entry) for m in machines):
+                    families[kind].append(family)
+        return families
+
     def tier_candidates(self, it):
         """(allowed model entries in preference order, reasons skipped by seat rules) for a tiered item."""
         jk = job_kind_of(it)
@@ -9497,8 +9514,8 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'tier-families', 'record-finding', 'add', 'probe-workflows', 'restore', 'make-room',
-                             'give-back'))
+                    choices=('run', 'status', 'tier-families', 'record-finding', 'add', 'probe-workflows', 'restore',
+                             'make-room', 'give-back'))
     ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id; make-room '
                                             'and give-back: the host')
     ap.add_argument('--floor-mb', type=int, help='make-room: the MB that must be free (default: the host\'s '
@@ -9538,7 +9555,9 @@ def main(argv=None):
         ap.error(f'{a.command} takes one host')
     if a.floor_mb is not None and a.command != 'make-room':
         ap.error('--floor-mb is for make-room')
-    if ((a.command == 'add' or rooms) != (a.file is not None)
+    if a.command == 'tier-families' and a.file not in (None, '-'):
+        ap.error('tier-families takes only - for lens item fields on stdin')
+    if ((a.command != 'tier-families' and (a.command == 'add' or rooms) != (a.file is not None))
             or (a.command != 'add' and (a.backlog or a.check or a.json))):
         ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog, --check or '
                  '--json')
@@ -9563,12 +9582,14 @@ def main(argv=None):
         if f.model_tiers_error:
             print(f.model_tiers_error, file=sys.stderr)
             return 2
-        # A full account is still a candidate. Only dispatch decides when it has room.
-        print(json.dumps({kind: list(dict.fromkeys(
-            entry['family'] for entry in tier['models']
-            if (not tier['soleReviewer'] or entry.get('soleReviewer', True))
-            and any(f.takes(m, 'lens') and f.provider_instances_on(m, entry['provider'], entry)
-                    for m in cfg['machines']))) for kind, tier in f.model_tiers.items()}))
+        try:
+            item = json.load(sys.stdin) if a.file else {}
+        except ValueError as e:
+            ap.error(f'invalid lens item: {e}')
+        if (not isinstance(item, dict) or not isinstance(item.get('machines', []), list)
+                or not all(isinstance(m, str) for m in item.get('machines', []))):
+            ap.error('expected lens item fields with an optional list of machine names')
+        print(json.dumps(f.tier_families(item)))
         return 0
     if a.command == 'make-room':
         return make_room(cfg, a.file, a.floor_mb)

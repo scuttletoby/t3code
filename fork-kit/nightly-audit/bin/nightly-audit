@@ -554,7 +554,8 @@ class Audit:
         cfg.update({k: p[k] for k in keys if k in p})
         if not any(k in cfg for k in keys):
             return {}
-        result = subprocess.run(self.filler + ['tier-families'], capture_output=True, text=True, timeout=60)
+        result = subprocess.run(self.filler + ['tier-families', '-'], input=json.dumps(p.get('item', {})),
+                                capture_output=True, text=True, timeout=60)
         if result.returncode:
             raise Problem(f'slot-filler tier-families failed: {result.stderr.strip()[:300]}')
         try:

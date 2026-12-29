@@ -25,7 +25,7 @@ installer = load('nightly_audit_install', 'nightly-audit-user-install')
 REPO = 'o/demo'
 FILLER = r'''
 import json, os, sys
-if sys.argv[1:] == ['tier-families']:
+if sys.argv[1:] == ['tier-families', '-']:
     print(json.dumps({'audit-first': ['openai'], 'audit-second': ['google'], 'both': ['openai', 'google'],
                       'audit-write': ['openai'], 'mixed': ['claude', 'google']}))
     sys.exit(0)

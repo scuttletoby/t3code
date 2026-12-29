@@ -9833,6 +9833,17 @@ class ModelTiers(Base):
         self.assertNotIn('bad', tiers)
         self.assertEqual(os.listdir(self.q), [])
 
+    def test_family_choices_respect_the_lens_machine_list(self):
+        self.cfg['machines']['north']['providers'] = {'codex': ['codex_c']}
+        self.cfg['modelTiers'] = {'audit': [
+            {'provider': 'antigravity', 'model': 'gemini-4-neon'},
+            {'provider': 'codex', 'model': 'gpt-6.3-astra'},
+        ]}
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdin', io.StringIO('{"machines":["north"]}')), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['tier-families', '-', '--config', cfg]), 0)
+        self.assertEqual(json.loads(out.getvalue())['audit'], ['openai'])
+
     def test_full_audit_tiers_wait_then_name_the_launch_model_in_the_lens_task(self):
         self.cfg['modelTiers'] = {
             'audit-first': [{'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}],

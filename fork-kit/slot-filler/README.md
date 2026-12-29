@@ -1224,8 +1224,9 @@ pass when usage returns — it is never downgraded to an unallowed model. Items 
 existing behavior unchanged.
 
 `slot-filler tier-families` prints a JSON object mapping valid job kinds to their ordered, distinct model families
-with accounts on machines that take lenses. The [nightly audit](../nightly-audit/README.md) uses it before
-queueing critical pairs. It reads no usage meters and starts no work.
+with accounts on machines that take lenses. The [nightly audit](../nightly-audit/README.md) runs
+`slot-filler tier-families -` with its `item` JSON on stdin to restrict that list to machines that can take
+the project's lenses. It reads no usage meters and starts no work.
 
 Default kinds in the fork kit (`normal-review`, `critical-review-second`, `writer`, `mechanical`, `design`,
 `claude-refused`) match existing defaults. Projects override or add kinds in `modelTiers` in the filler config:
