@@ -96,6 +96,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   AuthOrchestrationOperateScope,
+  LOCAL_MODEL_INSTANCE,
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
@@ -1292,6 +1293,9 @@ export default function ChatView(props: ChatViewProps) {
   const runtimeMode =
     composerRuntimeMode ??
     (isServerThread ? activeThread?.runtimeMode : undefined) ??
+    ((composerActiveProvider ?? activeThread?.modelSelection.instanceId) === LOCAL_MODEL_INSTANCE
+      ? "approval-required"
+      : undefined) ?? // Fork (local model)
     defaultRuntimeMode;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;

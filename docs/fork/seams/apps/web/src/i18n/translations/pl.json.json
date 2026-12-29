@@ -1,0 +1,25 @@
+{
+  "why": "#3226: Local model setup messages in the web translation catalog.",
+  "added": [
+    "\"a135458db20815f8\": \"Model lokalny\",",
+    "\"2ff1149c36eb04b0\": \"Uruchom na tym komputerze\",",
+    "\"82e59da116392485\": \"Konto nie jest potrzebne. Model sprawdza się przy drobnych zmianach i tworzeniu wstępnych wersji testów. Sprawdź wyniki jego pracy. W trybie „Nadzorowany” model prosi o zgodę przed edycją plików i wykonywaniem poleceń. Może czytać pliki spoza projektu.\",",
+    "\"127540e8e949aea8\": \"Sprawdzanie tego komputera…\",",
+    "\"881e6b17fe70e515\": \"Użyj modelu lokalnego\",",
+    "\"5a434015b78192cd\": \"Pliki lokalne\",",
+    "\"aa64f9cd61775d8d\": \"W nowym wątku wybierz „Model lokalny”. Model uruchamia się po wysłaniu pierwszej wiadomości i zatrzymuje się po pięciu minutach bezczynności.\",",
+    "\"6e8664b1ce8d4d21\": \"Pliki zostaną zachowane, aby można było wznowić pobieranie.\",",
+    "\"688280f8a1e75025\": \"Wyłącz\",",
+    "\"ad96fcad1726dc15\": \"Wróć do konfiguracji\",",
+    "\"7373239d167131b6\": \"Wstrzymaj pobieranie\",",
+    "\"06bbe08ee549a58f\": \"Użyj wszystkich zasobów tego komputera\",",
+    "\"88b3992cf2bb2f40\": \"Ta opcja jest domyślnie wyłączona, aby zostawić zasoby dla innych programów. Jej włączenie może spowodować pobranie większego modelu.\",",
+    "\"1ef7bfd4242b038b\": \"Nie udało się sprawdzić tego komputera. Upewnij się, że serwer obsługuje modele lokalne.\",",
+    "\"b33170f529f000d0\": \"Ten komputer\",",
+    "\"d33fc53d4d29bd0a\": [\"Do pobrania pozostało \", [\"size\"], \" GB.\"],",
+    "\"201d23b39a70d0df\": \"Wznów\",",
+    "\"0ba7023dd9ccd3b7\": \"Model lokalny\",",
+    "\"0eb81519071c2973\": \"Zatrzymaj model\",",
+    "\"abe3c1a5956168f0\": \"Zalecany dla tego komputera. \","
+  ]
+}
