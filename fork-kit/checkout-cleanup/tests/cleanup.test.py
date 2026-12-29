@@ -123,6 +123,22 @@ class Case(unittest.TestCase):
             self.thread(path, self.now - 3 * DAY)
         return path
 
+    def drops(self, folder, earlier):
+        path = self.clone(folder)
+        branch = f'HEAD:refs/heads/drop-{folder}'
+        for day, (name, value) in enumerate(
+            (('side', 'a'), ('side', 'a'), ('mode', earlier), ('mode', 'off\n'), ('mode', 'on\n')), 1
+        ):
+            date = f'2025-01-{day:02d}T12:00:00Z'
+            with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date):
+                self.write(os.path.join(path, name), value)
+                self.git(path, 'add', name)
+                self.git(path, 'commit', '-qm', name)
+            if day in (1, 5):
+                self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+        self.git(path, 'push', '-q', 'origin', branch)
+        return path
+
     def github(self, path, pulls):
         """Its origin as written is a GitHub repository (git still reaches the test's own), and `pulls` is what a
         fake gh says GitHub has for its branch."""
@@ -753,18 +769,7 @@ class Keeps(Case):
     def test_an_earlier_drop_does_not_widen_a_later_drops_history(self):
         for earlier in ('on\n', 'on\nextra\n'):
             with self.subTest(earlier):
-                path = self.clone(f'drops-{len(earlier)}')
-                for day, (name, value) in enumerate((('side', 'a'), ('side', 'a'), ('mode', earlier),
-                                                     ('mode', 'off\n'), ('mode', 'on\n')), 1):
-                    date = f'2025-01-{day:02d}T12:00:00Z'
-                    with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date):
-                        self.write(os.path.join(path, name), value)
-                        self.git(path, 'add', name)
-                        self.git(path, 'commit', '-qm', name)
-                    if day in (1, 5):
-                        self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
-                self.git(path, 'push', '-q', 'origin', f'HEAD:refs/heads/drop-{len(earlier)}')
-                self.stays(path, 'mode: mode)')
+                self.stays(self.drops(f'drops-{len(earlier)}', earlier), 'mode: mode)')
 
     def test_a_changed_an_untracked_and_a_precious_ignored_file(self):
         for name, why in (('a.txt', 'uncommitted'), ('new.txt', 'uncommitted or untracked'), ('.env', 'only here')):
@@ -922,6 +927,48 @@ class Keeps(Case):
             self.stays(lender, 'borrows its objects')
             self.assertEqual(self.git(borrower, 'rev-parse', '--verify', 'HEAD^{commit}'),
                              self.git(lender, 'rev-parse', 'HEAD'))
+        self.section['roots'][0]['depth'] = 2
+        outer = self.clone('outer')
+        for case in ('nested', 'separate', 'quoted', 'info', 'subtree', 'root'):
+            with self.subTest(case):
+                lender = self.clone('lender-' + case)
+                self.section['roots'][0]['match'] = [os.path.basename(lender)]
+                base = outer if case == 'nested' else self.root
+                other = os.path.join(base, case)
+                extra = ['--separate-git-dir', self.at('store')] if case == 'separate' else []
+                self.git(self.top, 'clone', '-q', '--shared', *extra, lender, other)
+                info = os.path.join(other, '.git', 'objects', 'info')
+                if case == 'quoted':
+                    quoted = json.dumps(os.path.join(lender, '.git', 'objects'))
+                    self.write(os.path.join(info, 'alternates'), quoted + '\n')
+                blocked = None
+                if case in ('subtree', 'root'):
+                    blocked = self.at('hidden') if case == 'root' else os.path.join(self.root, 'hidden')
+                    os.mkdir(blocked)
+                    parent = blocked
+                    if case == 'root':
+                        parent = os.path.join(blocked, 'agents')
+                        os.mkdir(parent)
+                        self.section['roots'].append({'path': parent})
+                    os.rename(other, os.path.join(parent, case))
+                    other = os.path.join(parent, case)
+                elif case == 'info':
+                    blocked = info
+                self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+                if blocked:
+                    os.chmod(blocked, 0)
+                try:
+                    code, text = self.event(path=[lender])
+                finally:
+                    if blocked:
+                        os.chmod(blocked, 0o700)
+                self.assertEqual((code, os.path.isdir(lender)), (int(bool(blocked)), True), text)
+                self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+        # A nested repository is visible to the dependency walk only.
+        child = self.clone('outer/child')
+        self.section['roots'][0]['match'] = ['child']
+        self.assertIn('total: deleted 0, kept 0', self.event(path=[child])[1])
+        self.assertTrue(os.path.isdir(child))
         del self.section['roots'][0]['match']
         owner = self.clone('owner')
         tree = self.at('home', 'elsewhere')
@@ -1055,6 +1102,94 @@ class Roots(Case):
 
 
 class Stops(Case):
+    def interrupt(self, path, checked):
+        stop = mock.patch.object(tool, 'remove_tree') if checked else mock.patch.object(tool.Run, 'finish_one')
+        with stop as interrupted, self.assertRaises(KeyboardInterrupt):
+            interrupted.side_effect = KeyboardInterrupt
+            self.event(path=[path])
+        half = os.path.join(os.path.dirname(path), tool.DELETING + os.path.basename(path))
+        record = tool.Run(self.settings(), True, self.lines.append).record(half)
+        with open(record, encoding='utf-8') as f:
+            self.assertIs(json.load(f)['checked'], checked)
+        return half, record
+
+    def test_a_borrower_appearing_during_a_delete_keeps_its_object_store(self):
+        for stage in ('judge', 'checked', 'before', 'after', 'original', 'checked-original'):
+            with self.subTest(stage):
+                self.root = self.at('home', stage)
+                os.mkdir(self.root)
+                self.section.update(roots=[{'path': self.root}], stateDir=self.at('state-' + stage))
+                self.late_borrower(stage)
+
+    def late_borrower(self, stage):
+        path, other = self.clone(stage), os.path.join(self.root, 'uses-' + stage)
+        judge, write = tool.Run.judge, tool.write_json
+
+        def borrow(source):
+            self.git(self.top, 'clone', '-q', '--shared', source, other)
+
+        def late(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            if stage == 'judge':
+                borrow(path)
+
+        def mark(record, entry):
+            write(record, entry)
+            if stage == 'checked' and entry['checked']:
+                borrow(entry['gone'])
+
+        if stage in ('judge', 'checked'):
+            with mock.patch.object(tool.Run, 'judge', late), mock.patch.object(tool, 'write_json', mark):
+                code, text = self.event(path=[path])
+        else:
+            half, _ = self.interrupt(path, stage in ('after', 'checked-original'))
+            borrow(half)
+            if stage.endswith('original'):
+                self.write(
+                    os.path.join(other, '.git', 'objects', 'info', 'alternates'),
+                    os.path.join(path, '.git', 'objects') + '\n',
+                )
+            code, text = self.event(thread=['unrelated'])
+        restored = stage in ('judge', 'original')
+        self.assertEqual((code, os.path.isdir(path)), (int(not restored), restored), text)
+        if stage == 'checked-original':
+            self.assertTrue(os.path.isdir(half), text)
+        else:
+            self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+
+    def test_a_reused_worktree_registration_keeps_its_own_history(self):
+        for checked in (False, True):
+            with self.subTest(checked=checked):
+                owner = self.clone('owner-' + str(checked))
+                name = 'tree-' + str(checked)
+                path, replacement = os.path.join(self.root, name), self.at(name)
+                self.git(owner, 'worktree', 'add', '-q', '--detach', path)
+                self.thread(path, self.now)
+                self.interrupt(path, checked)
+                self.git(owner, 'worktree', 'prune', '--expire=now')
+                self.git(owner, 'worktree', 'add', '-q', '--detach', replacement)
+                self.commit(replacement, 'private')
+                private = self.git(replacement, 'rev-parse', 'HEAD')
+                self.git(replacement, 'reset', '-q', '--hard', 'HEAD~1')
+                shutil.rmtree(replacement)
+                self.event(path=[owner])
+                log = os.path.join(owner, '.git', 'worktrees', name, 'logs', 'HEAD')
+                self.assertTrue(os.path.isfile(log), self.lines)
+                with open(log, encoding='utf-8') as f:
+                    self.assertIn(private, f.read())
+                self.git(owner, 'cat-file', '-e', private)
+
+        # Even with identical files and backlinks, a new directory is a different registration. This time
+        # the interruption left only the admin step to do.
+        path = self.worktree()
+        half, _ = self.interrupt(path, True)
+        admin = self.at('home', 'main', '.git', 'worktrees', 'tree')
+        shutil.rmtree(half)
+        os.rename(admin, self.at('saved'))
+        shutil.copytree(self.at('saved'), admin)
+        code, text = self.event(thread=['unrelated'])
+        self.assertEqual((code, os.path.isdir(admin)), (1, True), text)
+
     def test_a_delete_stopped_half_way_is_finished_or_put_back_by_the_next_run(self):
         path, half = self.clone(), os.path.join(self.root, tool.DELETING + 'one')
 
@@ -1144,12 +1279,7 @@ class Stops(Case):
         for stopped in ('before', 'after'):
             with self.subTest(stopped):
                 path = self.clone(stopped)
-                half = os.path.join(self.root, tool.DELETING + stopped)
-                stop = mock.patch.object(tool.Run, 'finish_one') if stopped == 'before' else mock.patch.object(
-                    tool, 'remove_tree')
-                with stop as interrupted, self.assertRaises(KeyboardInterrupt):
-                    interrupted.side_effect = KeyboardInterrupt
-                    self.event(path=[path])
+                half, _ = self.interrupt(path, stopped == 'after')
                 tree = self.at('home', stopped)
                 self.git(half, 'worktree', 'add', '-q', '--detach', tree)
                 shutil.rmtree(tree)
@@ -1166,11 +1296,32 @@ class Stops(Case):
         record = os.path.join(folder, os.listdir(folder)[0])
         with open(record, encoding='utf-8') as f:
             entry = json.load(f)
+        entry['version'] = 1
         entry['state'] = entry['state'][:2]                             # it did not know about reflogs
         self.write(record, json.dumps(entry))
         code, text = self.run_tool()
         self.assertEqual((code, os.listdir(self.root)), (0, []), text)
         self.assertIn(f'put back {path}', text)
+
+        for stage in ('unchecked', 'checked', 'partial', 'damaged'):
+            with self.subTest(stage):
+                self.section['stateDir'] = self.at('state-' + stage)
+                path = self.drops(stage, 'on\n')
+                # Simulate the former approval, interrupt the actual delete and persist just the v1 fields.
+                with mock.patch.object(tool, 'only_in_a_reflog'):
+                    half, record = self.interrupt(path, stage in ('checked', 'partial'))
+                with open(record, encoding='utf-8') as f:
+                    entry = json.load(f)
+                keys = ('path', 'gone', 'root', 'kind', 'gitDir', 'state', 'checked')
+                self.write(record, json.dumps(dict({k: entry[k] for k in keys}, version=1, common='')))
+                if stage in ('partial', 'damaged'):
+                    os.unlink(os.path.join(half, 'a.txt'))
+                code, text = self.event(thread=['unrelated'])
+                if stage == 'unchecked':
+                    self.assertEqual((code, os.path.isdir(path), os.path.exists(record)), (0, True, False), text)
+                    self.stays(path, 'mode: mode)')
+                else:
+                    self.assertEqual((code, os.path.isdir(half), os.path.isfile(record)), (1, True, True), text)
 
     def test_a_checkout_another_job_removes_during_the_scan_is_no_failure(self):
         judge, away = tool.Run.judge, self.at('away')

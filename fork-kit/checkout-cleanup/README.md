@@ -39,6 +39,10 @@ patterns when it has them. It goes only when **all** of this holds; every other 
 | nobody needs it   | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                                                             |
 | it may be deleted | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                                                                 |
 
+The search for borrowers also checks excluded names and nested checkouts within each root's depth. It skips
+links and Git internals when walking folders. Only the outer checkout is a deletion candidate. If the search
+cannot read a folder or determine which object store a checkout uses, it keeps the clones.
+
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. **A partial clone** (`--filter`) lacks most commits a remote names; git, asked for a missing object,
 would start a fetch for each, so the check lists the repository's own objects once per run and compares with that list.
@@ -168,13 +172,15 @@ sparse or compacted.
   waits for the first, so no event is dropped.
 - **it stops half-way:** a delete first writes a journal (`stateDir/deleting/`), renames the checkout to
   `.checkout-cleanup-deleting-<name>` beside it, looks once more (git, reflogs, files, T3's threads read again,
-  processes), logs which ignored paths go, and only then marks the journal and removes the folder. A change seen there, or a thread that took the folder, puts it
-  back. The next run, of any event, finishes from the journal: renamed and not looked at again, it looks again first
-  (and puts it back on a change); looked at, it removes the rest. The renamed folder is never read as a checkout. One
-  with no journal (an older version's) is named and exits 1 until a person deletes it.
+  processes and borrowers), logs which ignored paths go, then marks the journal and removes the folder.
+  Any event can resume the delete. Before removal it checks again for borrowers of both names and verifies
+  that any worktree registration still belongs to this checkout and has the same history. A borrower of the
+  renamed folder prevents even a move back. An uncertain or changed registration, or a renamed folder with
+  no journal, needs inspection and gives exit 1.
 - **a program opens a file in it during a run:** processes are listed anew right before the rename and right after it, so
   the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
-- **a journal is from an older version:** renamed and not looked at again, the checkout is put back and judged anew.
+- **a journal is from an older version:** an intact, unchecked move is put back for fresh judgment. A checked
+  move may already be partly deleted. It and its journal stay in place for inspection, with exit 1.
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
 - **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
   folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
