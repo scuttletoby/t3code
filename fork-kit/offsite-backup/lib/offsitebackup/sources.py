@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
@@ -139,7 +140,11 @@ def decoded(stream, compressed):
         raise ValueError("missing zstd")
     with tempfile.TemporaryFile() as output:
         result = subprocess.run(
-            [zstd, "-qdc"], stdin=stream, stdout=output, stderr=subprocess.DEVNULL
+            [zstd, "-qdc"],
+            stdin=stream,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+            check=False,
         )
         if result.returncode:
             raise ValueError("invalid zstd")
@@ -226,17 +231,42 @@ def collect(root, sub, scope, archive):
     return sessions
 
 
-def readonly(path):
+def readonly(path, *, timeout=5.0):
     for suffix in ("", "-wal", "-shm", "-journal"):
         try:
             signature(Path(str(path) + suffix).lstat())
         except FileNotFoundError:
             if not suffix:
                 raise
-    db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    db = sqlite3.connect(
+        path.absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout
+    )
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("BEGIN")
     return db
+
+
+def new_prune_mark(config, started, now):
+    # A mark schedules the next deletion. A busy or old source must not
+    # delay a drain or hide a newer mark on another registered source.
+    for source in config["sources"]:
+        if source["kind"] != "t3" or not source.get("root"):
+            continue
+        try:
+            root = Path(source["root"]).expanduser()
+            if root.resolve(strict=True) != root.absolute():
+                continue
+            with closing(readonly(root / "statev2.sqlite", timeout=0)) as db:
+                row = db.execute("""
+                    SELECT updated_at FROM orchestration_v2_projection_metadata
+                    WHERE projection_name='event-log-prune-mark'""").fetchone()
+            if row:
+                mark = datetime.fromisoformat(row[0])
+                if mark.tzinfo is not None and started < mark.timestamp() <= now:
+                    return True
+        except ERRORS:
+            continue
+    return False
 
 
 def prune_candidates(db, scope, archive, fingerprint):

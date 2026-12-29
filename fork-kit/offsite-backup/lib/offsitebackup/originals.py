@@ -81,7 +81,9 @@ class Inventory:
             self.index(record)
         require(hmac.compare_digest(self.seal(state), seal))
         self.state = json.loads(state) if state is not None else {}
-        self.accepted = {tuple(k): v for k, v in self.state.get("acceptedPromptGaps", [])}
+        self.accepted = {
+            tuple(k): v for k, v in self.state.get("acceptedPromptGaps", [])
+        }
         require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
         registry = self.latest.get(("registry", "", "", "", "sources", ""))
         if registry:
@@ -412,8 +414,9 @@ def receipt_status(receipt, max_age):
         return {"failed": 1}
     if not 0 < started <= receipt["finished"] <= time.time() <= started + max_age:
         return {"stale": 1}
-    for phase in ("capture", "check"):
-        counts = receipt[phase]
+    # A completed scan with gaps waits for its next due time. A partial
+    # receipt missing either phase cannot establish that the job finished.
+    for counts in (receipt["capture"], receipt["check"]):
         if incomplete(counts) or not counts.get("verifiedRevisions"):
             return {"incomplete": 1}
     return {"ok": 1}
@@ -440,14 +443,21 @@ def scheduled(action, folder, config):
     # the two SQLite transactions. A process exit releases the lock.
     with (folder / "inventory.key").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        started = int(time.time())
+        # T3 marks include milliseconds. Keep subsecond precision so another
+        # drain in the same second can tell which marks this run covered.
+        started = time.time()
         try:
             last = json.loads(path.read_bytes())
-        except (FileNotFoundError, ValueError):
-            last = None
-        if last and not last.get("failed") and 0 <= started - last["started"] < period:
             report = receipt_status(last, max_age)
-            if "stale" not in report:
+        except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # No complete receipt to justify skipping this run.
+        else:
+            if (
+                "failed" not in report
+                and "stale" not in report
+                and 0 <= started - last["started"] < period
+                and not sources.new_prune_mark(config, last["started"], started)
+            ):
                 return {"skipped": 1, **report}, int("ok" not in report)
 
         receipt = {"started": started}
@@ -457,7 +467,7 @@ def scheduled(action, folder, config):
         except Exception:
             publish(path, {**receipt, "failed": 1})
             raise
-        receipt["finished"] = int(time.time())
+        receipt["finished"] = time.time()
         publish(path, receipt)
         return receipt, int("ok" not in receipt_status(receipt, max_age))
 
@@ -468,7 +478,14 @@ def main():
     parser.add_argument(
         "action",
         choices=(
-            "init", "accept-gaps", "capture", "check", "verify", "restore", "after-drain", "status"
+            "init",
+            "accept-gaps",
+            "capture",
+            "check",
+            "verify",
+            "restore",
+            "after-drain",
+            "status",
         ),
     )
     parser.add_argument("folder", type=Path)
@@ -477,7 +494,8 @@ def main():
     try:
         config = (
             json.loads(args.argument.read_bytes())
-            if args.action in ("accept-gaps", "capture", "check", "after-drain", "status")
+            if args.action
+            in ("accept-gaps", "capture", "check", "after-drain", "status")
             else None
         )
         if args.action in ("after-drain", "status"):
