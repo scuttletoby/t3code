@@ -72,7 +72,7 @@ class TurnEndGuardInstaller(kit_install.Installer):
                     'common/kit_install.py', 'common/t3_api.py') + tuple(f'systemd/{u}' for u in UNITS)
     EXECUTABLE = frozenset({'bin/turn-end-guard', 'sbin/turn-end-guard-install'})
     PACKAGE = 'turn_end_guard'
-    MODULES = ('__init__', 'guard', 'owed', 'watchdog')
+    MODULES = ('__init__', 'archive', 'guard', 'owed', 'watchdog')
     HELP = ('bin/turn-end-guard', 'Stop hook')
     HAS_CONFIG = True
     KIT_STEPS = ('settings',)

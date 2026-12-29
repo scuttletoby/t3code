@@ -4,6 +4,8 @@ wait list a JSON file read by cat, real processes for arm and bg refs. No networ
   python3 -I -B fork-kit/turn-end-guard/tests/guard.test.py
 """
 import fcntl, hashlib, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+from pathlib import Path
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(KIT, 'bin', 'turn-end-guard')
@@ -533,11 +535,56 @@ class Guard(unittest.TestCase):
         with open(self.calls) as f:
             self.assertEqual(len(f.readlines()), 2)
 
-    def test_a_ledger_over_the_size_cap_warns(self):
+    def test_an_oversized_ledger_that_cannot_shrink_blocks_with_the_size_in_the_reason(self):
         self.ledger('note\n' * 60000 + '- [ ] late item\n')
-        out = self.stop()
-        self.assertNotIn('decision', out)
-        self.assertIn('larger than 256 KiB', out['systemMessage'])
+        self.assertIn('256 KiB', self.blocked())
+
+    def test_archiving_brings_the_last_wake_and_pr_back_into_view(self):
+        self.prs([42])
+        self.ledger('- [x] old work\n' * 20000 + '- [ ] merge #42 | wake: owner\n- [ ] late | wake: typo\n')
+        reason = self.blocked()
+        self.assertIn('ledger line 20002 "late"', reason)
+        self.assertNotIn('#42', reason)
+        self.assertNotIn('256 KiB', reason)
+
+    def test_archiving_before_the_cap_preserves_open_lines_notes_and_line_numbers(self):
+        path = Path(self.state, THREAD + '.md')
+        self.ledger('')
+        closed = b'- [x] ' + b'a' * (210 << 10) + b'\r\n'
+        first, last = b'  - [ ] one | wake: owner  \r\n', b'\xff note\n- [ ] two | wake: owner'
+        path.write_bytes(first + closed + last)
+        self.assertIsNone(self.stop())
+        self.assertEqual(path.read_bytes(), first + b'- [x]\r\n' + last)
+        self.assertIsNone(self.stop())
+        archive, = Path(str(path) + '.archive').glob('*.md')
+        self.assertRegex(archive.name, r'^\d{4}-\d{2}-\d{2}-')
+        self.assertEqual(archive.read_bytes(), b'2: ' + closed)
+
+    def test_an_archived_acknowledgement_still_covers_a_silent_wait(self):
+        self.waits([self.wait('w_cccccccccc', 'dropped')])
+        self.ledger('- [x] handled w_cccccccccc\n' + '- [x] old work\n' * 20000)
+        self.assertIsNone(self.stop())
+        self.assertIsNone(self.stop())
+
+    def test_an_open_appender_defers_archiving_without_orphaning_its_write(self):
+        self.ledger('- [x] old work\n' * 20000)
+        with open(os.path.join(self.state, THREAD + '.md'), 'a') as writer:
+            self.assertIn('256 KiB', self.blocked())
+            writer.write('- [ ] appended\n')
+        self.assertIn('ledger line 20001 "appended"', self.blocked())
+
+    def test_interrupted_archive_recovers_with_an_append_and_no_duplicate_history(self):
+        self.ledger('- [x] old work\n' * 20000 + '- [ ] original\n')
+        path = Path(self.state, THREAD + '.md')
+        with mock.patch.object(os, 'ftruncate', side_effect=OSError('interrupted')):
+            self.assertIn('interrupted', guard.archive.compact(str(path)))
+        with path.open('a') as writer:
+            writer.write('- [ ] appended\n')
+        reason = self.blocked()
+        self.assertIn('ledger line 20001 "original"', reason)
+        self.assertIn('ledger line 20002 "appended"', reason)
+        self.assertEqual(path.read_text(), '- [x]\n' * 20000 + '- [ ] original\n- [ ] appended\n')
+        self.assertEqual(len(list(Path(str(path) + '.archive').glob('*.md'))), 1)
 
     def test_removing_a_registered_thread_leaves_a_trace(self):
         self.assertIsNone(self.stop())                         # the registered set is recorded

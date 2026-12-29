@@ -278,9 +278,21 @@ T3's own user service needs), then `turn-end-guard watchdog --dry-run`. `turn-en
 
 - **No config, no ledger yet:** the thread is not registered, or has nothing open; nothing blocks, and an
   unregistered thread writes nothing (a read-only or full state folder never shows it an error).
-- **A malformed ledger:** bytes that are not UTF-8 are read as replacement characters; lines that are not
-  `- [ ] ...` or `- [x] ...` are notes. Only the first 256 KiB is read, up to its last whole line, and a larger
-  ledger gets a visible warning that the rest is not checked.
+- **A growing ledger.** At 192 KiB a Stop moves the text of each completed `- [x]` item to
+  `<thread>.md.archive/YYYY-MM-DD-<digest>.md` (UTC), numbered by its original line. A bare `- [x]` stays in
+  its place. Open lines and notes keep their bytes and line numbers. Archived lines still acknowledge silent
+  waits. Status and the watchdog never compact the ledger.
+- **An oversized ledger.** If the ledger still exceeds 256 KiB, the Stop blocks with the limit in its reason.
+  Only whole lines within that limit are checked. Move old notes out and try again. Automatic compaction reads
+  at most 4 MiB plus one byte, so a much larger file needs manual trimming. The loop guard still applies.
+- **An interrupted archive.** A Linux write lease defers compaction if another writer already has the file open.
+  A new appender waits for the same file to close. On filesystems without leases the ledger stays untouched.
+  The guard saves the archive and both versions of the ledger in a temporary recovery file (`pending`) before
+  rewriting in place. The next Stop finishes a partial write and keeps later appends. If an unrelated edit
+  prevents recovery, compare the ledger with `pending` before removing that file. A completed run removes
+  `pending` and skips the bare stubs on later runs.
+- **A malformed ledger.** Bytes that are not UTF-8 are read as replacement characters. Lines that are neither
+  open nor completed checklist items are notes.
 - **A malformed config:** a warning, only in the threads whose id appears in the file as a JSON string.
 - **State files** (`<thread>.loop.json`, `pr-cache-*.json`, `bg-cache.json`, `registrations.json`,
   `escalations.log`) are written whole through a temporary file and a rename; a missing or broken one is read as
