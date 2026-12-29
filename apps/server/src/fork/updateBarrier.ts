@@ -11,6 +11,7 @@ import {
   ThreadId,
   type UpdatePause,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Context from "effect/Context";
@@ -23,6 +24,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { timingSafeEqualBase64Url } from "../auth/utils.ts";
@@ -30,14 +32,20 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
 import {
   type BarrierRun,
   type UpdateBarrier,
   WorkAdmission,
   type WorkAdmissionGate,
 } from "../workAdmission.ts";
-import { isLocalProbeRequest } from "./activityProbe.ts";
-import { heldAtUpdateBarrier, registerUpdateBarrierWait } from "./cleanPauseGate.ts";
+import { isLocalProbeRequest, readInterfaceAddresses } from "./activityProbe.ts";
+import { trackTerminalCommands, type RunningCommand } from "./terminalActivity.ts";
+import {
+  drainBackgroundCalls,
+  heldAtUpdateBarrier,
+  registerUpdateBarrierWait,
+} from "./cleanPauseGate.ts";
 import { codexHasSafePoint } from "./codexSafePoint.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 
@@ -135,7 +143,8 @@ type BarrierProviderThread = BarrierProjection["providerThreads"][number];
  */
 const holdsAtSafePoint = (providerThread: BarrierProviderThread | undefined, threadId: string) =>
   providerThread?.driver === "claudeAgent" ||
-  (providerThread?.driver === "codex" && codexHasSafePoint(threadId));
+  (providerThread?.driver === "codex" &&
+    codexHasSafePoint(threadId, providerThread.nativeThreadRef?.nativeId ?? undefined));
 
 /**
  * Why a stop now would cut this thread's work, or null at a safe point. `holds`: a live turn's next call is held.
@@ -174,16 +183,19 @@ export function whyNotPaused(
   );
   // A call whose approval or answer is still open has not started. The barrier holds the answer too.
   const asking = new Set(requests.map((entry) => entry.nativeRequestRef?.nativeId));
+  const onLiveRun = (item: TurnItem) => item.runId != null && liveRunIds.has(String(item.runId));
   const working = projection.turnItems.filter(
     (item) =>
       SESSION_WORK_TYPES.has(item.type) &&
       isOrchestrationV2WorkActive(item.status) &&
       !(item.runId != null && rolledBack.has(String(item.runId))) &&
-      (BACKGROUND_TYPES.has(item.type) ||
-        (item.runId != null && liveRunIds.has(String(item.runId)))) &&
+      (BACKGROUND_TYPES.has(item.type) || onLiveRun(item)) &&
       !survivesStop(item) &&
-      !heldNativeIds.has(item.nativeItemRef?.nativeId ?? "") &&
-      !(item.nativeItemRef != null && asking.has(item.nativeItemRef.nativeId)),
+      !(
+        onLiveRun(item) &&
+        item.nativeItemRef?.nativeId != null &&
+        (heldNativeIds.has(item.nativeItemRef.nativeId) || asking.has(item.nativeItemRef.nativeId))
+      ),
   );
   const itemIds = new Set(
     projection.turnItems.flatMap((item) => [String(item.id), item.nativeItemRef?.nativeId ?? ""]),
@@ -219,8 +231,7 @@ export function whyNotPaused(
   const first = working[0];
   if (first !== undefined) {
     const label = first.title?.trim() || first.type.replace(/_/g, " ");
-    const kind =
-      first.runId != null && liveRunIds.has(String(first.runId)) ? "tool call" : "background work";
+    const kind = onLiveRun(first) ? "tool call" : "background work";
     const since = working
       .map((item) => item.startedAt)
       .filter(Predicate.isNotNull)
@@ -311,21 +322,35 @@ export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop
   startsHeld = false,
 ) {
   const threadIds = yield* projections.getRecoveryThreadIds("runtime");
-  const { nativeIds } = heldAtUpdateBarrier();
+  const held = heldAtUpdateBarrier();
   return yield* Effect.forEach(
     threadIds,
     (threadId) =>
       projections.getRuntimeRecoveryProjection(threadId).pipe(
         Effect.map((projection) => {
+          const live = projection.runs.filter((run) => LIVE_RUN_STATUSES.has(run.status));
+          const nativeIds = held.nativeIdsFor(threadId);
+          if (nativeIds.size > 0) {
+            const liveIds = new Set(live.map((run) => run.id));
+            const background = new Set(
+              projection.turnItems.flatMap((item) =>
+                BACKGROUND_TYPES.has(item.type) &&
+                isOrchestrationV2WorkActive(item.status) &&
+                (item.runId == null || !liveIds.has(item.runId)) &&
+                item.nativeItemRef?.nativeId != null
+                  ? [item.nativeItemRef.nativeId]
+                  : [],
+              ),
+            );
+            drainBackgroundCalls(threadId, background);
+          }
           const why = whyNotPaused(projection, nativeIds, holds, asksBlock, startsHeld);
           return {
             notPaused:
               why === null
                 ? []
                 : [{ threadId: String(threadId), title: projection.thread.title, ...why }],
-            live: projection.runs
-              .filter((run) => LIVE_RUN_STATUSES.has(run.status))
-              .map((run) => ({ threadId: String(threadId), runId: String(run.id) })),
+            live: live.map((run) => ({ threadId: String(threadId), runId: String(run.id) })),
           };
         }),
       ),
@@ -362,6 +387,8 @@ export class UpdateBarrierService extends Context.Service<
      * pause (`endPause`). Fails when thread state cannot be read: a reader must never take that for
      * paused. */
     readonly status: Effect.Effect<UpdateBarrierStatus, ProjectionStore.ProjectionStoreV2Error>;
+    /** The built-in updater uses the same terminal subscription before staging. */
+    readonly terminalCommands: Effect.Effect<number>;
     readonly lift: Effect.Effect<LiftAnswer>;
     /** Returns once none of that work runs any more, woken by its own events: when an update that ran
      * out of time tries again. Work the threads start later does not count. */
@@ -381,6 +408,7 @@ export class UpdateBarrierService extends Context.Service<
 
 export const makeUpdateBarrier = (deps: {
   readonly gate: WorkAdmissionGate;
+  readonly commands?: SubscriptionRef.SubscriptionRef<Map<string, RunningCommand>>;
   readonly projections: Pick<
     ProjectionStore.ProjectionStoreV2["Service"],
     "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
@@ -390,7 +418,7 @@ export const makeUpdateBarrier = (deps: {
   /** The barrier this process booted behind, and when it did. */
   readonly bootedBehind?: { readonly raisedAt: string; readonly atMs: number } | undefined;
 }) => {
-  const { gate, projections, outbox, events, bootedBehind } = deps;
+  const { gate, commands, projections, outbox, events, bootedBehind } = deps;
   /** The barrier whose raiser is about to stop T3. */
   const stopping = Ref.makeUnsafe<{ readonly raisedAt: string; readonly untilMs: number } | null>(
     null,
@@ -477,10 +505,24 @@ export const makeUpdateBarrier = (deps: {
         }),
       );
     }
+    const notPaused = threads.flatMap((thread) => thread.notPaused);
+    if (commands) {
+      const named = new Set(notPaused.map((thread) => thread.threadId));
+      for (const { threadId, since } of (yield* SubscriptionRef.get(commands)).values()) {
+        if (named.has(threadId)) continue;
+        named.add(threadId);
+        notPaused.push({
+          threadId,
+          title: "Terminal",
+          why: "terminal command running",
+          since: iso(since),
+        });
+      }
+    }
     return barrierStatus({
       barrier: (yield* gate.barrier) ?? barrier,
       startingWork,
-      notPaused: threads.flatMap((thread) => thread.notPaused),
+      notPaused,
     });
   });
   const status = readStatus.pipe(
@@ -607,21 +649,40 @@ export const makeUpdateBarrier = (deps: {
     const named = new Set(busy.threadIds);
     // The event number first: an end between the look and the stream is replayed, never missed.
     const afterSequence = yield* events.latestSequence();
-    if (yield* ended) return;
-    yield* events.stream({ afterSequence, reactor: "withTurnItems" }).pipe(
-      Stream.filter(
-        ({ event }) =>
-          mayEndWork(event) &&
-          (named.size === 0 || eventThreads(event).some((threadId) => named.has(threadId))),
-      ),
-      Stream.mapEffect(() => ended),
-      Stream.takeUntil((done) => done),
-      Stream.runDrain,
-    );
+    if (!(yield* ended)) {
+      yield* events.stream({ afterSequence, reactor: "withTurnItems" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            mayEndWork(event) &&
+            (named.size === 0 || eventThreads(event).some((threadId) => named.has(threadId))),
+        ),
+        Stream.mapEffect(() => ended),
+        Stream.takeUntil((done) => done),
+        Stream.runDrain,
+      );
+    }
+    // Terminal exits do not produce orchestration events. The subscription replays
+    // its current value, including any completion while waiting for the threads.
+    if (commands) {
+      yield* SubscriptionRef.changes(commands).pipe(
+        Stream.takeUntil(
+          (current) =>
+            ![...current.values()].some(
+              (command) =>
+                named.has(command.threadId) &&
+                DateTime.isLessThanOrEqualTo(command.since, busy.before),
+            ),
+        ),
+        Stream.runDrain,
+      );
+    }
   });
   return UpdateBarrierService.of({
     raise,
     status,
+    terminalCommands: commands
+      ? SubscriptionRef.get(commands).pipe(Effect.map((current) => current.size))
+      : Effect.succeed(0),
     lift,
     whenEnded,
     stopIsComing,
@@ -639,6 +700,7 @@ export const layer = Layer.effect(
     const atMs = DateTime.toEpochMillis(yield* DateTime.now);
     return makeUpdateBarrier({
       gate,
+      commands: yield* trackTerminalCommands(yield* TerminalManager.TerminalManager),
       bootedBehind: booted === undefined ? undefined : { raisedAt: booted.raisedAt, atMs },
       projections: yield* ProjectionStore.ProjectionStoreV2,
       outbox: yield* EffectOutbox.EffectOutboxV2,
@@ -732,12 +794,15 @@ const decodeEndedBody = Schema.decodeUnknownOption(EndedBody);
  * (no proxy, browser or remote caller learns the route is here), a local one without it a 401.
  */
 export const handleLocalWithToken = Effect.fn("fork.updateBarrier.handle")(function* <R>(
-  name: string,
+  name: "update barrier" | "machine drain",
   readToken: Effect.Effect<string, ServerSecretStore.SecretStoreError>,
   answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
-  if (!isLocalProbeRequest(request.peerAddress, request.headers)) {
+  // The updater also connects over the server's own bound interface.
+  const ownAddresses =
+    name === "update barrier" ? readInterfaceAddresses(yield* HostProcess.NetworkInterfaces) : [];
+  if (!isLocalProbeRequest(request.peerAddress, request.headers, ownAddresses)) {
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
   const token = yield* readToken.pipe(Effect.option);

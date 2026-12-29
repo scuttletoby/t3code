@@ -59,7 +59,7 @@ import {
   withCodexMcpProfiles,
   type ProfileById,
 } from "./codexMcpProfile.ts";
-import { codexSafePointConfig } from "./codexSafePoint.ts";
+import { codexSafePointConfig, codexHasSafePoint, safePointCall } from "./codexSafePoint.ts";
 import type { McpProfileResolved, McpProfileSet } from "./mcpProfile.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
@@ -376,10 +376,17 @@ const threadConfig = (threadId: string) => ({
   "mcp_servers.t3-code-direct": { ...T3_SERVER, enabled_tools: ["t3_thread_wait"] },
 });
 
+const hookLoad = (config: Json) =>
+  (config["hooks.PreToolUse"] as [{ hooks: [{ input: { loadId: string } }] }])[0].hooks[0].input
+    .loadId;
+
 /** What the wrapper sends for that thread when its profile turns nothing off. */
-const sentConfig = (threadId: string) => {
+const sentConfig = (threadId: string, sent: Json): Json => {
   const config = threadConfig(threadId);
-  return { ...config, ...codexSafePointConfig(config, HostProcess.Platform.defaultValue()) };
+  return {
+    ...config,
+    ...codexSafePointConfig(config, HostProcess.Platform.defaultValue(), hookLoad(sent)),
+  };
 };
 
 /** `ok`, or the message the user reads for the failure (as a turn's error shows it). */
@@ -571,12 +578,12 @@ describe("withCodexMcpProfiles", () => {
         ]);
         assert.isFalse(narrowSent!["mcp_servers.beta.enabled"]);
         // Everything the adapter sent is still there, unchanged.
-        for (const [key, value] of Object.entries(sentConfig("narrow"))) {
+        for (const [key, value] of Object.entries(sentConfig("narrow", narrowSent!))) {
           assert.deepStrictEqual(narrowSent![key], value);
         }
         // The other thread on the same app-server is sent exactly what the adapter sent.
-        assert.deepStrictEqual(wideSent, sentConfig("wide"));
-        assert.deepStrictEqual(fake.threads.get(wide)!.config, sentConfig("wide"));
+        assert.deepStrictEqual(wideSent, sentConfig("wide", wideSent!));
+        assert.deepStrictEqual(fake.threads.get(wide)!.config, sentConfig("wide", wideSent!));
         assert.strictEqual(yield* outcome(turn(client, narrow)), "ok");
         assert.strictEqual(yield* outcome(turn(client, wide)), "ok");
         assert.strictEqual(fake.sent("turn/start").length, 2);
@@ -779,7 +786,10 @@ describe("withCodexMcpProfiles", () => {
         fake.calls.map((call) => call.method),
         ["thread/start", "turn/start", "thread/resume", "thread/goal/set"],
       );
-      assert.deepStrictEqual(fake.calls[0]!.params.config, sentConfig("old"));
+      assert.deepStrictEqual(
+        fake.calls[0]!.params.config,
+        sentConfig("old", fake.calls[0]!.params.config as Json),
+      );
     }),
   );
 
@@ -799,23 +809,38 @@ describe("withCodexMcpProfiles", () => {
               type: "mcp_tool",
               server: "t3-code",
               tool: "update_barrier_safe_point",
-              input: {},
+              input: { loadId: hookLoad(sent) },
               timeout: 7500,
             },
           ],
         },
       ]);
-      // Codex 0.179's hooks/list reads this hook as "trusted" with this state, "untrusted" without.
-      assert.deepStrictEqual(sent["hooks.state"], {
-        "/<session-flags>/config.toml:pre_tool_use:0:0": {
-          trusted_hash: "sha256:5f1c41cda8b0f03f938ada337a77ab56751737b1a2d388b23e54deb244f94ac2",
+      // The trust hash includes the per-load hook input. Pin the format with a fixed load.
+      assert.deepStrictEqual(sent["hooks.state"], sentConfig("hooked", sent)["hooks.state"]);
+      assert.deepStrictEqual(
+        codexSafePointConfig(threadConfig("hooked"), "linux", "fixture")!["hooks.state"],
+        {
+          "/<session-flags>/config.toml:pre_tool_use:0:0": {
+            trusted_hash: "sha256:40a41007f45011d562fdba120269f743548a75856ce854f4024fb86508cdaa70",
+          },
         },
-      });
+      );
       // Codex ends a call at the server's own tool timeout too, an hour and five minutes here.
       assert.deepStrictEqual(sent["mcp_servers.t3-code"], {
         ...threadConfig("hooked")["mcp_servers.t3-code"],
         tool_timeout_sec: 7500,
       });
+      const caller = Effect.succeed(ThreadId.make("hooked"));
+      const previous = hookLoad(sent);
+      yield* safePointCall(caller, previous);
+      assert.isTrue(codexHasSafePoint("hooked", id));
+      fake.unload(id);
+      yield* resume(client, id, "hooked");
+      const fresh = hookLoad(fake.threads.get(id)!.config);
+      yield* safePointCall(caller, previous);
+      assert.isFalse(codexHasSafePoint("hooked", id));
+      yield* safePointCall(caller, fresh);
+      assert.isTrue(codexHasSafePoint("hooked", id));
       const bare = (yield* client.request("thread/start", {
         cwd: "/workspace",
         config: { [THREAD_KEY]: "bare" },
@@ -833,7 +858,7 @@ describe("withCodexMcpProfiles", () => {
       );
       const id = (yield* start(client, "t")).thread.id;
       assert.deepStrictEqual(fake.threads.get(id)!.config, {
-        ...sentConfig("t"),
+        ...sentConfig("t", fake.threads.get(id)!.config),
         "features.apps": false,
       });
       assert.strictEqual(yield* outcome(turn(client, id)), "ok");
@@ -849,11 +874,15 @@ describe("withCodexMcpProfiles", () => {
       );
       const first = (yield* start(client, "t")).thread.id;
       const second = (yield* start(client, "t")).thread.id;
-      assert.deepStrictEqual(fake.threads.get(first)!.config, fake.threads.get(second)!.config);
+      const profile = ({ "hooks.PreToolUse": _, "hooks.state": _trust, ...rest }: Json) => rest;
+      assert.deepStrictEqual(
+        profile(fake.threads.get(first)!.config),
+        profile(fake.threads.get(second)!.config),
+      );
       fake.unload(first);
       yield* resume(client, first, "t");
       yield* resume(client, first, "t");
-      const resumes = fake.sent("thread/resume").map((call) => call.params.config);
+      const resumes = fake.sent("thread/resume").map((call) => profile(call.params.config as Json));
       assert.deepStrictEqual(resumes[0], resumes[1]);
       assert.deepStrictEqual(offKeys(fake.threads.get(first)!.config), [
         "mcp_servers.beta.enabled",
@@ -1127,7 +1156,7 @@ describe("withCodexMcpProfiles", () => {
         const id = (yield* start(client, "t")).thread.id;
         // What T3 sends at load is what a child copies: the off keys sit in the thread's config.
         assert.deepStrictEqual(fake.sent("thread/start")[0]!.params.config, {
-          ...sentConfig("t"),
+          ...sentConfig("t", fake.threads.get(id)!.config),
           "mcp_servers.beta.enabled": false,
           "features.apps": false,
         });
@@ -1819,7 +1848,10 @@ describe("profiledClientFactory (settings and thread store)", () => {
             assert.deepStrictEqual(offKeys(fake.threads.get(picked)!.config), [
               "mcp_servers.beta.enabled",
             ]);
-            assert.deepStrictEqual(fake.threads.get(plain)!.config, sentConfig("plain"));
+            assert.deepStrictEqual(
+              fake.threads.get(plain)!.config,
+              sentConfig("plain", fake.threads.get(plain)!.config),
+            );
             assert.strictEqual(yield* outcome(turn(client, picked)), "ok");
           }),
       ),

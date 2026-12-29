@@ -167,7 +167,7 @@ export const collectOwnIps = (addresses: Iterable<string>): ReadonlySet<string> 
   return own;
 };
 
-const readInterfaceAddresses = (
+export const readInterfaceAddresses = (
   networkInterfaces: () => Readonly<
     Record<string, ReadonlyArray<{ readonly address: string }> | undefined>
   >,

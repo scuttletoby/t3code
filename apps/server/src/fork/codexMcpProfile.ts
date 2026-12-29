@@ -37,7 +37,7 @@ import {
 } from "./mcpT3ToolSets.ts";
 import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
-import { codexSafePointConfig } from "./codexSafePoint.ts";
+import { beginCodexLoad, codexSafePointConfig, forgetCodexClient } from "./codexSafePoint.ts";
 import { noteCodexSession } from "./overseerCodexSessions.ts";
 import { overseerSessionNote, roleByPointer } from "./overseerThreads.ts";
 
@@ -204,6 +204,8 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
   roleNote: RoleNote = () => Effect.undefined,
 ) {
   const scope = yield* Effect.scope;
+  const clientId = Symbol();
+  yield* Effect.addFinalizer(() => Effect.sync(() => forgetCodexClient(clientId)));
   /**
    * Codex thread id to T3 thread id, for each thread loaded through this client with one and for
    * each Codex sub-agent of such a thread (its parent's T3 thread).
@@ -340,10 +342,14 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     );
     // Beside the thread id T3 put in the env: the guard approvals folder (issue 1824) and the
     // update barrier's safe point on T3's own server (issue 886).
-    const safePoint =
-      fromConfig === undefined
+    const loading =
+      fromConfig === undefined && nativeId !== undefined && children.has(nativeId)
         ? undefined
-        : codexSafePointConfig(config, yield* HostProcess.Platform);
+        : beginCodexLoad(threadId, clientId);
+    const safePoint =
+      fromConfig === undefined || loading === undefined
+        ? undefined
+        : codexSafePointConfig(config, yield* HostProcess.Platform, loading.loadId);
     const set = {
       ...off,
       ...(fromConfig === undefined || guardApprovalsDir === null
@@ -358,6 +364,7 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     refusedResumes.delete(threadId);
     const loaded = stringField(isRecord(response) ? response.thread : undefined, "id");
     if (loaded !== undefined) {
+      if (loading && safePoint) loading.nativeId = loaded;
       known.set(loaded, threadId);
       carried.set(loaded, carriedHere);
       noteCodexSession(loaded, threadId); // overseer threads file (issue 1510 S4)

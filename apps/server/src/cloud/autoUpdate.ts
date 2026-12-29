@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -32,7 +33,8 @@ import { managedUpdateMirror } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as TerminalManager from "../terminal/Manager.ts";
+import { trackTerminalCommands } from "../fork/terminalActivity.ts";
+import type * as TerminalManager from "../terminal/Manager.ts";
 import {
   type BusyAtTimeout,
   type NotPaused,
@@ -934,28 +936,11 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
   return { tick, state: Ref.get(state) };
 });
 
-/** How many terminals have a command running, kept current from the metadata stream the UI uses. */
+/** How many terminals have a command running, from the metadata stream the UI uses. */
 export const runningTerminalCommands = Effect.fn("cloud.auto_update.runningTerminalCommands")(
   function* (terminals: Pick<TerminalManager.TerminalManager["Service"], "subscribeMetadata">) {
-    const running = yield* Ref.make(new Map<string, boolean>());
-    const terminalKey = (terminal: { readonly threadId: string; readonly terminalId: string }) =>
-      `${terminal.threadId}\u0000${terminal.terminalId}`;
-    const unsubscribe = yield* terminals.subscribeMetadata((event) =>
-      Ref.update(running, (current) => {
-        const next = event.type === "snapshot" ? new Map<string, boolean>() : new Map(current);
-        if (event.type === "remove") next.delete(terminalKey(event));
-        else {
-          for (const terminal of event.type === "snapshot" ? event.terminals : [event.terminal]) {
-            next.set(terminalKey(terminal), terminal.hasRunningSubprocess);
-          }
-        }
-        return next;
-      }),
-    );
-    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
-    return Ref.get(running).pipe(
-      Effect.map((current) => [...current.values()].filter(Boolean).length),
-    );
+    const running = yield* trackTerminalCommands(terminals);
+    return SubscriptionRef.get(running).pipe(Effect.map((current) => current.size));
   },
 );
 
@@ -1013,7 +998,6 @@ const make = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const terminalCommands = yield* runningTerminalCommands(yield* TerminalManager.TerminalManager);
   const barrier = yield* UpdateBarrierService;
   const gate = yield* WorkAdmission;
   const releaseContext = yield* Effect.context<HttpClient.HttpClient>();
@@ -1060,7 +1044,7 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.provideContext(releaseContext)),
     launcherRecord: readLauncherRecord(fs, statePath),
     barrier,
-    terminals: terminalCommands.pipe(
+    terminals: barrier.terminalCommands.pipe(
       Effect.map((running) => activityReason({ ...noActivity, terminalCommands: running })),
     ),
     askHook,

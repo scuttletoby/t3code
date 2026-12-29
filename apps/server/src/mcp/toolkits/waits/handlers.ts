@@ -161,8 +161,8 @@ const handlers = {
     }).pipe(Effect.map(asListResult)),
   ),
   // Fork (update barrier, issue 886 B6): Codex's hook, for the caller's own thread only.
-  update_barrier_safe_point: McpToolAccess.readsAsCaller(() =>
-    safePointCall(callingThread().pipe(Effect.map(({ caller }) => caller.id))),
+  update_barrier_safe_point: McpToolAccess.readsAsCaller(({ loadId }) =>
+    safePointCall(callingThread().pipe(Effect.map(({ caller }) => caller.id)), loadId),
   ),
 } satisfies Omit<
   McpToolAccess.Handlers<typeof WaitsToolkit.tools>,

@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
@@ -37,6 +38,7 @@ import {
   layerRoute,
   layerSafePoint,
   makeUpdateBarrier,
+  pauseRuns,
   UPDATE_STOP_WINDOW_MS,
   UPDATE_BARRIER_ENDED_PATH,
   UPDATE_BARRIER_LIFT_PATH,
@@ -47,7 +49,7 @@ import {
   whyNotPaused,
 } from "./updateBarrier.ts";
 import { cleanPauseHook, heldAtUpdateBarrier } from "./cleanPauseGate.ts";
-import { safePointCall } from "./codexSafePoint.ts";
+import { beginCodexLoad, safePointCall } from "./codexSafePoint.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 const run = (id: string, status: string) => ({
@@ -297,13 +299,65 @@ describe("whyNotPaused", () => {
         // Codex: only once its hook has reached T3, the proof Codex runs it.
         const codex = projection({ providerThreads: [session("codex")] });
         expect(whyNotPaused(codex)?.why).toContain("codex has no safe-point hook");
-        yield* safePointCall(Effect.succeed(ThreadId.make("thread-a")));
+        const load = beginCodexLoad(ThreadId.make("thread-a"), Symbol());
+        load.nativeId = "native-1";
+        yield* safePointCall(Effect.succeed(ThreadId.make("thread-a")), load.loadId);
         expect(whyNotPaused(codex)).toBeNull();
+        const replacement = projection({ providerThreads: [session("codex", "native-2")] });
+        expect(whyNotPaused(replacement)?.why).toContain("codex has no safe-point hook");
       }),
   );
 });
 
 describe("update barrier service", () => {
+  it.effect("rechecks terminals before stopping and follows them after a timeout", () =>
+    Effect.gen(function* () {
+      const gate = yield* startedGate;
+      const commands = yield* SubscriptionRef.make(
+        new Map<string, { threadId: string; since: DateTime.Utc }>(),
+      );
+      const barrier = makeUpdateBarrier({
+        gate,
+        commands,
+        projections: fakeProjections(
+          yield* Ref.make<Record<string, never>>({
+            "thread-a": projection({ runs: [] }),
+          }),
+        ),
+        outbox: fakeOutbox(),
+        events: noEvents,
+      });
+      const update = { by: "golive", targetVersion: "2" };
+      yield* barrier.raise(update);
+      expect((yield* barrier.status).paused).toBe(true);
+      const running = new Map([["terminal", { threadId: "thread-a", since: yield* DateTime.now }]]);
+      yield* SubscriptionRef.set(commands, running);
+      expect(yield* barrier.terminalCommands).toBe(1);
+      expect(yield* barrier.status).toMatchObject({
+        paused: false,
+        notPaused: [{ threadId: "thread-a", why: "terminal command running" }],
+      });
+      yield* barrier.lift;
+      const result = yield* pauseRuns(barrier, { ...update, waitMs: 0 });
+      if (result.paused || !result.busy) throw new Error("expected a timeout");
+      expect(yield* gate.isHeld).toBe(false);
+      const retry = yield* Effect.forkChild(barrier.whenEnded(result.busy));
+      yield* TestClock.adjust("1 second");
+      expect(retry.pollUnsafe()).toBeUndefined();
+      // A new command on that thread must block the next stop, without extending this wait.
+      yield* SubscriptionRef.set(
+        commands,
+        new Map([["new", { threadId: "thread-a", since: yield* DateTime.now }]]),
+      );
+      yield* Fiber.join(retry);
+      yield* barrier.raise(update);
+      expect((yield* barrier.status).paused).toBe(false);
+      yield* SubscriptionRef.set(commands, new Map());
+      expect(yield* barrier.terminalCommands).toBe(0);
+      expect((yield* barrier.status).paused).toBe(true);
+    }),
+  );
+
   it.effect("names a running tool call, reads paused once it ends, and only while raised", () =>
     Effect.gen(function* () {
       const gate = yield* startedGate;
@@ -416,9 +470,25 @@ describe("update barrier service", () => {
         expect(yield* barrier.status).toMatchObject({ paused: true, notPaused: [] });
         // The supervisor reads no progress sample for it, so it never reads silent.
         expect([...heldAtUpdateBarrier().threadIds]).toEqual(["thread-a"]);
+        // Once the parent finishes there is no restart continuation. Let the worker drain.
+        yield* Ref.set(threads, {
+          "thread-a": projection({
+            runs: [run("run-1", "completed")],
+            turnItems: [
+              item({
+                type: "subagent",
+                origin: "provider_native",
+                nativeItemRef: native("agent-1"),
+                title: "Explore",
+              }),
+            ],
+          }),
+        });
+        expect((yield* barrier.status).notPaused[0]?.why).toBe("background work running: Explore");
+        expect(yield* Fiber.join(sub)).toEqual({});
+        expect(yield* gate.isHeld).toBe(true);
         expect((yield* barrier.lift).state).toBe("lifted");
         expect(yield* Fiber.join(main)).toEqual({});
-        expect(yield* Fiber.join(sub)).toEqual({});
         expect(heldAtUpdateBarrier().threadIds.size).toBe(0);
       }),
     ),
@@ -455,8 +525,10 @@ describe("update barrier service", () => {
         // Not proven yet: its turn could start a call nothing holds.
         expect((yield* barrier.status).notPaused[0]?.why).toContain("codex has no safe-point hook");
         const waiting = new Promise<void>((resolve) => (reached = resolve));
+        const load = beginCodexLoad(ThreadId.make("thread-c"), Symbol());
+        load.nativeId = "native-1";
         const hook = yield* Effect.forkChild(
-          safePointCall(Effect.succeed(ThreadId.make("thread-c"))),
+          safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId),
         );
         yield* Effect.promise(() => waiting);
         expect(hook.pollUnsafe()).toBeUndefined();
@@ -466,7 +538,9 @@ describe("update barrier service", () => {
         expect(yield* Fiber.join(hook)).toEqual({});
         expect(heldAtUpdateBarrier().threadIds.size).toBe(0);
         // No barrier: the hook answers at once.
-        expect(yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")))).toEqual({});
+        expect(
+          yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId),
+        ).toEqual({});
       }),
     ),
   );
