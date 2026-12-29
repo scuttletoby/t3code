@@ -581,6 +581,16 @@ def main(argv, gh_factory=report.GitHub):
     sub.add_parser('check')
     b = sub.add_parser('brief')
     b.add_argument('--project', required=True)
+    lg = sub.add_parser('ledger').add_subparsers(dest='action', required=True)
+    imp = lg.add_parser('import-rescued')
+    imp.add_argument('--dir', required=True, help='folder containing the rescued measured files')
+    imp.add_argument('--host', default='rescued', help='host label for imported rows')
+    imp.add_argument('--ledger', default='~/.local/state/measurement-history', help='target ledger directory')
+    imp.add_argument('--apply', action='store_true', help='write into --ledger (default is dry-run in memory)')
+    imp.add_argument('--json', action='store_true')
+    st = lg.add_parser('status')
+    st.add_argument('--ledger', default='~/.local/state/measurement-history')
+    st.add_argument('--json', action='store_true')
     acts = sub.add_parser('repair').add_subparsers(dest='what', required=True)
     for what in ('ask', 'list', 'set', 'fixed', 'release'):
         a = acts.add_parser(what)
@@ -599,6 +609,39 @@ def main(argv, gh_factory=report.GitHub):
             a.add_argument('--owner')
             a.add_argument('--issue', type=int)
     args = parser.parse_args(argv)
+    if args.cmd == 'ledger':
+        from gardener import ledger, ledger_collect
+        if args.action == 'import-rescued':
+            try:
+                res = ledger_collect.import_rescued_measured(
+                    args.dir, host=args.host, ledger_dir=args.ledger, dry_run=not args.apply,
+                )
+            except (FileNotFoundError, ValueError, OSError) as e:
+                print(f'gardener ledger: {e}', file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                mode = 'dry-run' if res['dryRun'] else 'imported'
+                say(f'{mode}: {res["rowsAdded"]} rows from {len(res["files"])} files '
+                    f'({res["duplicateLinesPreserved"]} duplicate lines preserved, {res["invalidRows"]} invalid, '
+                    f'{res["summary"]["hours"]} hour buckets, ~{res["estimatedDbBytes"]} B, {res["cpuSeconds"]:.3f}s CPU)')
+            return 0
+        try:
+            db = ledger.database(os.path.expanduser(args.ledger), read_only=True)
+            try:
+                res = ledger.summarize(db)
+            finally:
+                db.close()
+        except (FileNotFoundError, ValueError, OSError) as e:
+            print(f'gardener ledger: {e}', file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            say(f'ledger: {res["expected"]} expected sources, {res["hours"]} hours, {res["rows"]} rows, '
+                f'{res["jobs"]["total"]} jobs, {res["agents"]["total"]} agents, {res["gaps"]} gaps')
+        return 0
     try:
         cfg = config.load()
     except config.MachineFileError as e:

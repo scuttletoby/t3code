@@ -1,0 +1,713 @@
+"""Tests for the common measurement ledger, outbox drainer, bounded sysstat/snapshot samplers,
+Gardener measurement-ledger check, and rescued-data dry-run importer.
+
+  python3 -I -B fork-kit/gardener/tests/ledger.test.py
+"""
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+from unittest import mock
+
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+COMMON = os.path.join(os.path.dirname(KIT), 'common')
+HEAVY_LIB = os.path.join(os.path.dirname(KIT), 'heavy', 'lib')
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+sys.path.insert(0, COMMON)
+
+import measurement  # noqa: E402
+from gardener import cli, ledger, ledger_collect  # noqa: E402
+
+
+def _epoch(iso_str):
+    return int(dt.datetime.fromisoformat(iso_str.replace('Z', '+00:00')).timestamp())
+
+
+class LedgerCoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='ledger-test-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ledger_dir = Path(self.tmp) / 'ledger'
+        self.outbox_parent = Path(self.tmp) / 'heavy'
+        self.outbox_parent.mkdir(mode=0o700)
+        self.outbox = self.outbox_parent / '.measurements'
+        self.outbox.mkdir(mode=0o700)
+        os.chmod(self.outbox, 0o700)
+
+    def _write_segment(self, name, rows):
+        path = self.outbox / name
+        with path.open('wb') as f:
+            for row in rows:
+                f.write((json.dumps(row, separators=(',', ':')) + '\n').encode())
+        return path
+
+    def _row(self, gen, seq, first, at_s, data):
+        return {'v': 1, 'gen': gen, 'seq': seq, 'first': first, 'time': at_s, 'data': data}
+
+    def test_duplicate_delivery_and_crash_before_and_after_commit(self):
+        gen = 'a' * 32
+        t0 = _epoch('2026-12-27T10:00:00Z')
+        p1 = self._write_segment(f'runs.0.{gen}.1.2.ready', [
+            self._row(gen, 1, 1, t0, {'at': t0, 'kind': 'build', 'call': '0123456789abcdef', 'peakMb': 500, 'seconds': 10}),
+            self._row(gen, 2, 1, t0 + 5, {'at': t0 + 5, 'kind': 'build', 'call': 'fedcba9876543210', 'peakMb': 700, 'seconds': 20}),
+        ])
+        # Copy segment to simulate duplicate delivery under a second filename.
+        p1_dup = Path(self.outbox / f'runs.0.{gen}.dup.2.ready')
+        shutil.copyfile(p1, p1_dup)
+
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+
+        # 1) Crash BEFORE commit: SQLite rolls back AND segment stays on disk.
+        def boom_before(stage):
+            if stage == 'before':
+                raise RuntimeError('crash before commit')
+
+        with self.assertRaises(RuntimeError):
+            ledger.drain(db, 'host-a', 'runs', [p1], t0 + 60, hook=boom_before)
+        self.assertTrue(p1.exists())
+        self.assertEqual(ledger.summarize(db)['rows'], 0)
+
+        # 2) Crash AFTER commit (before unlink): SQLite commits, segment stays un-unlinked.
+        def boom_after(stage):
+            if stage == 'after':
+                raise RuntimeError('crash after commit')
+
+        with self.assertRaises(RuntimeError):
+            ledger.drain(db, 'host-a', 'runs', [p1], t0 + 60, hook=boom_after)
+        self.assertTrue(p1.exists())
+        self.assertEqual(ledger.summarize(db)['rows'], 2)
+
+        # 3) Re-run with both original and duplicate delivery: 0 new rows, both .ready files acknowledged & removed.
+        res = ledger.drain(db, 'host-a', 'runs', [p1, p1_dup], t0 + 120)
+        self.assertEqual(res['ingested'], 0)
+        self.assertEqual(res['acked'], 2)
+        self.assertFalse(p1.exists())
+        self.assertFalse(p1_dup.exists())
+        self.assertEqual(ledger.summarize(db)['rows'], 2)
+
+    def test_torn_write_commits_valid_prefix_preserves_file_and_records_gap(self):
+        gen = 'b' * 32
+        t0 = _epoch('2026-12-27T11:00:00Z')
+        p = self.outbox / f'waits.0.{gen}.1.2.ready'
+        good = json.dumps(self._row(gen, 1, 1, t0, {
+            'at': t0, 'kind': 'build', 'call': '1111222233334444', 'mb': 1024, 'waitedS': 1.5, 'outcome': 'admitted',
+        })).encode() + b'\n'
+        p.write_bytes(good + b'{"v":1,"gen":"' + gen.encode() + b'","seq":2,"first":1')
+
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+
+        res1 = ledger.drain(db, 'host-a', 'waits', [p], t0 + 30)
+        self.assertEqual(res1['ingested'], 1)
+        self.assertEqual(res1['acked'], 0)
+        self.assertEqual(res1['gaps'], 1)
+        self.assertTrue(p.exists())
+        gaps = db.execute('SELECT reason FROM gaps WHERE host=? AND source=?', ('host-a', 'waits')).fetchall()
+        self.assertEqual(gaps, [('torn-or-invalid',)])
+
+        # Re-running against the preserved torn file does not double-count row 1.
+        res2 = ledger.drain(db, 'host-a', 'waits', [p], t0 + 60)
+        self.assertEqual(res2['ingested'], 0)
+        self.assertEqual(ledger.summarize(db)['rows'], 1)
+
+    def test_rotation_twice_between_passes_with_clock_skew(self):
+        gen = 'c' * 32
+        t0 = _epoch('2026-12-27T12:00:10Z')
+        # Segment 2 has a slightly earlier timestamp than segment 1 (clock step), yet sequence order 1..6 must hold.
+        seg1 = self._write_segment(f'runs.0.{gen}.1.2.ready', [
+            self._row(gen, 1, 1, t0, {'at': t0, 'kind': 'test', 'peakMb': 100, 'seconds': 1}),
+            self._row(gen, 2, 1, t0 + 1, {'at': t0 + 1, 'kind': 'test', 'peakMb': 120, 'seconds': 2}),
+        ])
+        seg2 = self._write_segment(f'runs.0.{gen}.2.4.ready', [
+            self._row(gen, 3, 3, t0 - 2, {'at': t0 + 2, 'kind': 'test', 'peakMb': 140, 'seconds': 3}),
+            self._row(gen, 4, 3, t0 - 1, {'at': t0 + 3, 'kind': 'test', 'peakMb': 160, 'seconds': 4}),
+        ])
+        active = self._write_segment('runs.0.open', [
+            self._row(gen, 5, 5, t0 + 4, {'at': t0 + 4, 'kind': 'test', 'peakMb': 180, 'seconds': 5}),
+            self._row(gen, 6, 5, t0 + 5, {'at': t0 + 5, 'kind': 'test', 'peakMb': 200, 'seconds': 6}),
+        ])
+
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+
+        res = ledger.drain(db, 'host-a', 'runs', [active, seg2, seg1], t0 + 30)
+        self.assertEqual(res, {'ingested': 6, 'acked': 2, 'gaps': 0})
+        self.assertFalse(seg1.exists())
+        self.assertFalse(seg2.exists())
+        self.assertTrue(active.exists())
+        self.assertEqual(ledger.summarize(db)['rows'], 6)
+
+        # Sequence hole: segment starting at 10 when cursor is at 6 must not skip past hole.
+        hole = self._write_segment(f'runs.0.{gen}.3.10.ready', [
+            self._row(gen, 10, 10, t0 + 20, {'at': t0 + 20, 'kind': 'test', 'peakMb': 300, 'seconds': 7}),
+        ])
+        res_hole = ledger.drain(db, 'host-a', 'runs', [hole], t0 + 40)
+        self.assertEqual(res_hole['ingested'], 0)
+        self.assertEqual(res_hole['gaps'], 1)
+        self.assertTrue(hole.exists())
+        self.assertEqual(
+            db.execute('SELECT reason FROM gaps WHERE host=? AND source=?', ('host-a', 'runs')).fetchall(),
+            [('sequence-hole',)],
+        )
+
+    def test_empty_old_format_and_unknown_schema_rejected(self):
+        t0 = _epoch('2026-12-27T13:00:00Z')
+        empty = self.outbox / 'runs.0.empty.ready'
+        empty.write_bytes(b'')
+        old_raw = self.outbox / 'runs.0.legacy.ready'
+        old_raw.write_text('{"at":"2026-12-27T13:00:00Z","kind":"test","peakMb":10}\n', encoding='utf-8')
+        future_v2 = self.outbox / 'runs.0.v2.ready'
+        future_v2.write_text(json.dumps({'v': 2, 'gen': 'd' * 32, 'seq': 1, 'first': 1, 'time': t0, 'data': {'at': t0}}) + '\n', encoding='utf-8')
+
+        db = ledger.database(self.ledger_dir)
+        res = ledger.drain(db, 'host-a', 'runs', [empty, old_raw, future_v2], t0 + 60)
+        self.assertEqual(res['ingested'], 0)
+        self.assertEqual(res['acked'], 0)
+        self.assertEqual(res['gaps'], 3)
+        db.close()
+
+        # Unknown future SQLite schema version is refused cleanly.
+        raw_conn = sqlite3.connect(self.ledger_dir / 'ledger.sqlite')
+        raw_conn.execute('PRAGMA user_version=99')
+        raw_conn.commit()
+        raw_conn.close()
+        with self.assertRaises(ValueError):
+            ledger.database(self.ledger_dir)
+        with self.assertRaises(ValueError):
+            ledger.database(self.ledger_dir, read_only=True)
+
+    def test_missed_week_and_utc_rollover_oldest_first(self):
+        gen = 'e' * 32
+        base = _epoch('2026-12-20T23:30:00Z')
+        # 8 UTC days, 2 segments per day spanning UTC midnight rollover.
+        paths = []
+        seq = 0
+        for day in range(8):
+            t_late = base + day * 86400
+            t_early = t_late + 3600  # 00:30 next UTC day
+            seq += 1
+            p = self._write_segment(f'runs.0.{gen}.{day:02d}a.{seq}.ready', [
+                self._row(gen, seq, seq, t_late, {'at': t_late, 'kind': 'build', 'peakMb': 400 + day, 'seconds': 15}),
+            ])
+            os.utime(p, (t_late, t_late))
+            paths.append(p)
+            seq += 1
+            p2 = self._write_segment(f'runs.0.{gen}.{day:02d}b.{seq}.ready', [
+                self._row(gen, seq, seq, t_early, {'at': t_early, 'kind': 'build', 'peakMb': 450 + day, 'seconds': 18}),
+            ])
+            os.utime(p2, (t_early, t_early))
+            paths.append(p2)
+
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+
+        # Drain in bounded chunks of 5 files per pass -> catches up oldest first with zero holes.
+        hosts_cfg = [{'host': 'host-a', 'outboxes': [{'dir': str(self.outbox), 'sources': ['runs']}]}]
+        passes = 0
+        while True:
+            passes += 1
+            res = ledger_collect.collect_outboxes(db, hosts_cfg, base + 9 * 86400, max_files=5)
+            self.assertEqual(res['gaps'], 0)
+            if res['ingested'] == 0:
+                break
+            self.assertLess(passes, 10)
+        self.assertEqual(passes, 5)  # 5 + 5 + 5 + 1 + 0
+        summary = ledger.summarize(db)
+        self.assertEqual(summary['rows'], 16)
+        self.assertEqual(summary['hours'], 16)
+        # Verify UTC days span 9 distinct UTC dates (Dec 20 23:00 .. Dec 28 00:00).
+        days = {
+            dt.datetime.fromtimestamp(h, tz=dt.timezone.utc).strftime('%Y-%m-%d')
+            for (h,) in db.execute('SELECT hour FROM hour')
+        }
+        self.assertEqual(len(days), 9)
+
+    def test_simultaneous_readers_in_wal_mode(self):
+        gen = 'f' * 32
+        t0 = _epoch('2026-12-27T14:00:00Z')
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+        # Seed initial row so DB file and WAL exist before readers start.
+        p0 = self._write_segment(f'runs.0.{gen}.0.1.ready', [
+            self._row(gen, 1, 1, t0, {'at': t0, 'kind': 'test', 'peakMb': 100, 'seconds': 1}),
+        ])
+        ledger.drain(db, 'host-a', 'runs', [p0], t0 + 1)
+
+        segments = []
+        for i in range(2, 22):
+            segments.append(self._write_segment(f'runs.0.{gen}.{i}.{i}.ready', [
+                self._row(gen, i, i, t0 + i, {'at': t0 + i, 'kind': 'test', 'peakMb': 100 + i, 'seconds': 2}),
+            ]))
+
+        def reader_loop():
+            seen = []
+            for _ in range(30):
+                r = ledger.database(self.ledger_dir, read_only=True)
+                try:
+                    seen.append(ledger.summarize(r)['rows'])
+                finally:
+                    r.close()
+            return seen
+
+        def writer_loop():
+            w = ledger.database(self.ledger_dir)
+            try:
+                for i, seg in enumerate(segments):
+                    ledger.drain(w, 'host-a', 'runs', [seg], t0 + 100 + i)
+            finally:
+                w.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            f_w = pool.submit(writer_loop)
+            f_rs = [pool.submit(reader_loop) for _ in range(3)]
+            f_w.result()
+            for fr in f_rs:
+                counts = fr.result()
+                self.assertTrue(all(1 <= c <= 21 for c in counts))
+                self.assertEqual(counts, sorted(counts))  # monotonic snapshots, never shrank
+        self.assertEqual(ledger.summarize(db)['rows'], 21)
+
+    def test_scorecard_coverage_rule_refuses_shrinking_hour(self):
+        t0 = _epoch('2026-12-27T15:00:00Z')
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            self.assertTrue(ledger.replace_hour(db, 'host-a', 'runs', t0, 'build', {'rows': 10}, t0 + 60))
+            self.assertFalse(ledger.replace_hour(db, 'host-a', 'runs', t0, 'build', {'rows': 4}, t0 + 120))
+        rows, blob = db.execute('SELECT rows, stats FROM hour WHERE host=? AND source=?', ('host-a', 'runs')).fetchone()
+        self.assertEqual(rows, 10)
+        self.assertEqual(json.loads(zlib.decompress(blob))['rows'], 10)
+        gaps = db.execute('SELECT reason FROM gaps WHERE host=? AND source=?', ('host-a', 'runs')).fetchall()
+        self.assertEqual(gaps, [('coverage-shrank',)])
+
+    def test_all_adapter_joins_and_metrics(self):
+        t0 = _epoch('2026-12-27T16:00:00Z')
+        call_id = 'a1b2c3d4e5f60718'
+        # Write via common/measurement.py outbox for heavy + slot-filler sources.
+        measurement.record(str(self.outbox_parent / 'waits.log'), {
+            'at': '2026-12-27T16:00:00Z', 'id': call_id, 'attempt': 1, 'kind': 'build.gradle',
+            'mb': 2048, 'waitedS': 3.5, 'outcome': 'admitted', 'refused': {'memory': {'n': 1, 's': 3.5}},
+        })
+        measurement.record(str(self.outbox_parent / 'measured.jsonl'), {
+            'at': '2026-12-27T16:01:00Z', 'id': call_id, 'attempt': 1, 'kind': 'build.gradle',
+            'peakMb': 1500, 'needMb': 1400, 'usedMb': 1350, 'seconds': 55.2, 'code': 0, 'end': 'exited',
+            'project': 'owner/repo', 'commit': 'b' * 40,
+        })
+        measurement.record(str(self.outbox_parent / 'capacity-shadow.jsonl'), {
+            'atS': t0 + 10, 'callId': call_id, 'attempt': 1, 'kind': 'build.gradle', 'mode': 'shadow',
+            'reserveAdmit': False, 'realAdmit': True, 'reserveOwedMb': 4000, 'realOwedMb': 2000,
+        })
+        measurement.record(str(self.outbox_parent / 'growth-decisions.jsonl'), {
+            'atS': t0 + 12, 'callId': call_id, 'attempt': 1, 'kind': 'build.gradle',
+            'admit': True, 'otherAdmit': False, 'costMb': 2048, 'owedMb': 6000,
+        })
+        measurement.record(str(self.outbox_parent / 'agent-growth.jsonl'), {
+            'atS': t0, 'agents': 4, 'tagged': 3, 'untagged': 1, 'growMb': [300, 100], 'otherGrowMb': [50],
+            'availableMb': 8000, 'level': 'ok', 'waiting': 1,
+        })
+        measurement.record(str(self.outbox_parent / 'agent-growth.jsonl'), {
+            'atS': t0 + 30, 'agents': 4, 'tagged': 3, 'untagged': 1, 'growMb': [400], 'otherGrowMb': [],
+            'availableMb': 7000, 'level': 'elevated', 'waiting': 2,
+        })
+        measurement.record(str(self.outbox_parent / 'tier-runs.jsonl'), {
+            'type': 'run', 'at': '2026-12-27T16:02:00Z', 'id': 'item-1', 'taskId': 'task-1',
+            'requestId': 'req-1', 'childThreadId': 'thread-1', 'machine': 'host-a', 'kind': 'writer',
+            'jobKind': 'writer', 'provider': 'claude', 'model': 'claude-opus', 'effort': 'high',
+            'repo': 'owner/repo', 'head': 'c' * 40,
+        })
+        measurement.record(str(self.outbox_parent / 'tier-runs.jsonl'), {
+            'at': '2026-12-27T16:03:00Z', 'id': 'item-2', 'kind': 'writer', 'jobKind': 'writer', 'model': 'claude-opus',
+        }, source='expiry')
+        measurement.record(str(self.outbox_parent / 'link-latency.jsonl'), {
+            'at': '2026-12-27T16:03:10Z', 'ms': {'peer-a': 45, 'peer-b': 900}, 'failed': ['peer-b'],
+        })
+        # Also write server slots & stalls segments in measurement.ts format.
+        gen_s = '1' * 32
+        self._write_segment(f'slots.{gen_s}.1.ready', [
+            self._row(gen_s, 1, 1, t0 + 20, {
+                'at': '2026-12-27T16:00:20Z', 'today': 'admit', 'rule': 'refuse', 'reason': 'memory',
+                'level': 'elevated', 'costMb': 1024, 'owedMb': 5000, 'freeMb': 200, 'marginMb': 512, 'kind': 'writer',
+            }),
+        ])
+        self._write_segment(f'stalls.{gen_s}.1.ready', [
+            self._row(gen_s, 1, 1, t0 + 25, {
+                'at': '2026-12-27T16:00:25Z', 'delayMaxMs': 6500, 'utilization': 0.92, 'rssMb': 640,
+            }),
+        ])
+
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+        hosts_cfg = [{
+            'host': 'host-a',
+            'outboxes': [{
+                'dir': str(self.outbox),
+                'sources': ['waits', 'runs', 'shadow', 'decisions', 'growth', 'starts', 'expiry', 'links', 'slots', 'stalls'],
+            }],
+        }]
+        res = ledger_collect.collect_outboxes(db, hosts_cfg, t0 + 300)
+        self.assertEqual(res['gaps'], 0)
+        self.assertEqual(res['ingested'], 11)
+
+        # Verify waits + runs joined into one jobs row on (host, call, attempt).
+        job = db.execute(
+            'SELECT kind, reserved, peak, waited, seconds, outcome, code, revision FROM jobs WHERE host=? AND job=? AND attempt=?',
+            ('host-a', call_id, 1),
+        ).fetchone()
+        self.assertEqual(job, ('build.gradle', 2048, 1500, 3.5, 55.2, 'admitted', 0, 'b' * 40))
+
+        # Verify agents table recorded both start (with child/request/project/commit) and expiry (with unknown joins counted).
+        self.assertEqual(db.execute('SELECT count(*) FROM agents').fetchone()[0], 2)
+        exp_blob = db.execute('SELECT stats FROM hour WHERE source=? AND kind=?', ('expiry', 'writer')).fetchone()[0]
+        exp_stats = json.loads(zlib.decompress(exp_blob))
+        self.assertEqual(exp_stats['unknown.child'], 1)
+        self.assertEqual(exp_stats['tier.writer'], 1)
+
+        # Verify growth interval covered 30s at okS, plus percentile calculation.
+        g_blob = db.execute('SELECT stats FROM hour WHERE source=?', ('growth',)).fetchone()[0]
+        g_stats = json.loads(zlib.decompress(g_blob))
+        self.assertEqual(g_stats['coveredS'], 30)
+        self.assertEqual(g_stats['okS'], 30)
+        p50 = ledger.percentile(g_stats['growthMb'], 0.5)
+        self.assertTrue(400 <= p50 <= 450)
+
+        # Verify shadow, decisions and slots counted disagree, and stalls recorded noticeableMs.
+        for src in ('shadow', 'decisions', 'slots'):
+            blob = db.execute('SELECT stats FROM hour WHERE source=?', (src,)).fetchone()[0]
+            self.assertEqual(json.loads(zlib.decompress(blob))['disagree'], 1)
+        st_blob = db.execute('SELECT stats FROM hour WHERE source=?', ('stalls',)).fetchone()[0]
+        self.assertEqual(json.loads(zlib.decompress(st_blob))['noticeableMs'], 6500)
+
+
+class SamplerAndCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='ledger-sampler-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ledger_dir = Path(self.tmp) / 'ledger'
+
+    def test_snapshot_sampler_thresholds_reset_and_unsampled_gaps(self):
+        proc = Path(self.tmp) / 'proc'
+        cg = Path(self.tmp) / 'cgroup'
+        (proc / 'sys' / 'kernel' / 'random').mkdir(parents=True)
+        (proc / 'pressure').mkdir(parents=True)
+        cg.mkdir(parents=True)
+        db_file = Path(self.tmp) / 'app.sqlite'
+        wal_file = Path(self.tmp) / 'app.sqlite-wal'
+        db_file.write_bytes(b'x' * 4096)
+        wal_file.write_bytes(b'y' * 1024)
+
+        def write_host(boot, psi_some, psi_full, mem, oom, oom_kill, cpu_usec, rbytes):
+            (proc / 'sys' / 'kernel' / 'random' / 'boot_id').write_text(boot + '\n')
+            (proc / 'pressure' / 'memory').write_text(
+                f'some avg10={psi_some:.2f} avg60=0.00 avg300=0.00 total=1\n'
+                f'full avg10={psi_full:.2f} avg60=0.00 avg300=0.00 total=1\n'
+            )
+            (cg / 'memory.current').write_text(str(mem) + '\n')
+            (cg / 'memory.stat').write_text(f'anon {mem // 2}\n')
+            (cg / 'memory.events').write_text(f'oom {oom}\noom_kill {oom_kill}\n')
+            (cg / 'io.stat').write_text(f'8:0 rbytes={rbytes} wbytes=500\n')
+            (cg / 'cpu.stat').write_text(f'usage_usec {cpu_usec}\n')
+
+        t0 = _epoch('2026-12-27T17:00:00Z')
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+
+        write_host('boot-1', 15.0, 2.5, 1000, 1, 0, 10000, 2000)
+        s1 = ledger_collect.read_snapshot(t0, [self.tmp], [db_file], cg, proc, self.tmp)
+        write_host('boot-1', 1.0, 0.0, 2000, 2, 1, 50000, 9000)
+        s2 = ledger_collect.read_snapshot(t0 + 120, [self.tmp], [db_file], cg, proc, self.tmp)
+        # Boot reset after 60s.
+        write_host('boot-2', 0.0, 0.0, 500, 0, 0, 100, 100)
+        s3 = ledger_collect.read_snapshot(t0 + 180, [self.tmp], [db_file], cg, proc, self.tmp)
+        # Unsampled gap > 450s.
+        write_host('boot-2', 0.0, 0.0, 600, 0, 0, 200, 200)
+        s4 = ledger_collect.read_snapshot(t0 + 900, [self.tmp], [db_file], cg, proc, self.tmp)
+
+        res = ledger.ingest_samples(db, 'host-a', 'snapshot', 'snapshot', [s1, s2, s3, s4], t0 + 900)
+        self.assertEqual(res['ingested'], 4)
+        # Re-ingesting the same samples is idempotent.
+        self.assertEqual(ledger.ingest_samples(db, 'host-a', 'snapshot', 'snapshot', [s1, s2, s3, s4], t0 + 905)['ingested'], 0)
+
+        blob = db.execute('SELECT stats FROM hour WHERE source=?', ('snapshot',)).fetchone()[0]
+        stats = json.loads(zlib.decompress(blob))
+        self.assertEqual(stats['coveredS'], 120)
+        self.assertEqual(stats['psiSomePctHighS'], 120)
+        self.assertEqual(stats['psiFullPctHighS'], 120)
+        self.assertEqual(stats['dbBytes'][3], 4096)
+        self.assertEqual(stats['walBytes'][3], 1024)
+        self.assertEqual(stats['oomKillDelta'][3], 1)
+        reasons = {r for (r,) in db.execute('SELECT reason FROM gaps WHERE source=?', ('snapshot',))}
+        self.assertEqual(reasons, {'reset', 'unsampled'})
+
+    def test_sysstat_bounded_pass_restarts_and_idempotency(self):
+        sa_dir = Path(self.tmp) / 'sysstat'
+        sa_dir.mkdir()
+        (sa_dir / 'sa27').write_bytes(b'dummy')
+        fake_sadf = Path(self.tmp) / 'fake-sadf'
+        sample_json = {
+            'sysstat': {
+                'hosts': [{
+                    'nodename': 'host-a',
+                    'restarts': [{'boot': {'date': '2026-12-27', 'time': '00:25:00', 'utc': 1}}],
+                    'statistics': [
+                        {
+                            'timestamp': {'date': '2026-12-27', 'time': '00:10:00', 'utc': 1, 'interval': 600},
+                            'cpu-load': [{'cpu': 'all', 'user': 70.0, 'system': 25.0, 'iowait': 12.0, 'idle': 5.0}],
+                            'io': {'tps': 500.0, 'io-reads': {'bread': 1000.0}, 'io-writes': {'bwrtn': 2000.0}},
+                        },
+                        {
+                            'timestamp': {'date': '2026-12-27', 'time': '00:20:00', 'utc': 1, 'interval': 600},
+                            'cpu-load': [{'cpu': 'all', 'user': 20.0, 'system': 10.0, 'iowait': 2.0, 'idle': 70.0}],
+                            'io': {'tps': 100.0, 'io-reads': {'bread': 200.0}, 'io-writes': {'bwrtn': 300.0}},
+                        },
+                        {
+                            'timestamp': {'date': '2026-12-27', 'time': '00:30:00', 'utc': 1, 'interval': 600},
+                            'cpu-load': [{'cpu': 'all', 'user': 10.0, 'system': 5.0, 'iowait': 1.0, 'idle': 84.0}],
+                            'io': {'tps': 50.0, 'io-reads': {'bread': 100.0}, 'io-writes': {'bwrtn': 150.0}},
+                        },
+                    ],
+                }],
+            },
+        }
+        fake_sadf.write_text(f'#!{sys.executable}\nimport json\nprint(json.dumps({sample_json!r}))\n')
+        fake_sadf.chmod(0o755)
+
+        t0 = _epoch('2026-12-27T01:00:00Z')
+        db = ledger.database(self.ledger_dir)
+        self.addCleanup(db.close)
+        r1 = ledger_collect.collect_sysstat(db, 'host-a', sa_dir, t0, sadf=str(fake_sadf))
+        self.assertEqual(r1, {'ingested': 3, 'files': 1, 'error': None})
+        # Re-run skips already-ingested timestamps.
+        r2 = ledger_collect.collect_sysstat(db, 'host-a', sa_dir, t0 + 60, sadf=str(fake_sadf))
+        self.assertEqual(r2['ingested'], 0)
+
+        blob = db.execute('SELECT stats FROM hour WHERE source=?', ('sysstat',)).fetchone()[0]
+        stats = json.loads(zlib.decompress(blob))
+        self.assertEqual(stats['cpuPctHighS'], 600)
+        self.assertEqual(stats['ioWaitPctHighS'], 600)
+        self.assertEqual(
+            db.execute('SELECT reason FROM gaps WHERE source=?', ('sysstat',)).fetchall(),
+            [('reset',)],
+        )
+
+    def test_missing_host_expected_register_disk_full_and_gardener_check(self):
+        t0 = _epoch('2026-12-27T18:00:00Z')
+        ob_dir = Path(self.tmp) / 'ob' / '.measurements'
+        ob_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(ob_dir, 0o700)
+
+        # Dry-run on non-existent ledger creates nothing.
+        check_path = os.path.join(KIT, 'checks', 'measurement-ledger')
+        ctx = {
+            'version': 1,
+            'project': {'name': 'p', 'repo': '', 'root': self.tmp},
+            'check': 'measurement-ledger',
+            'options': {
+                'ledgerDir': str(self.ledger_dir),
+                'host': 'host-a',
+                'hosts': [
+                    {'host': 'host-a', 'outboxes': [{'dir': str(ob_dir), 'sources': ['runs']}]},
+                    {'host': 'host-b', 'missing': True, 'outboxes': [{'dir': str(ob_dir), 'sources': ['runs']}]},
+                ],
+                'minFreeMb': 0,
+            },
+            'fix': False,
+            'today': '2026-12-27',
+            'gh': 'gh',
+            'dryRun': True,
+        }
+        proc = subprocess.run([sys.executable, '-I', '-B', check_path], input=json.dumps(ctx),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.ledger_dir.exists())
+
+        # Live check run drains live empty outbox (zero_confirmed=1) and flags missing host-b.
+        ctx['dryRun'] = False
+        proc = subprocess.run([sys.executable, '-I', '-B', check_path], input=json.dumps(ctx),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        findings = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        ids = {f['id'] for f in findings}
+        self.assertIn('measurement-ledger.summary', ids)
+        self.assertIn('measurement-ledger.gap.host-missing', ids)
+        self.assertEqual(stat.S_IMODE((self.ledger_dir / 'ledger.sqlite').stat().st_mode), 0o600)
+
+        # Dropping host-a from config still keeps it in `expected` and flags `unconfigured`.
+        db = ledger.database(self.ledger_dir)
+        ledger_collect.collect_outboxes(db, [], t0 + 100)
+        self.assertIn(
+            ('host-a', 'runs', 'unconfigured'),
+            db.execute('SELECT host, source, reason FROM gaps').fetchall(),
+        )
+        db.close()
+
+        # Disk-full floor halts writes and emits error finding without unlinking pending segments.
+        gen = '2' * 32
+        seg = ob_dir / f'runs.0.{gen}.1.1.ready'
+        seg.write_text(json.dumps({'v': 1, 'gen': gen, 'seq': 1, 'first': 1, 'time': t0, 'data': {'at': t0, 'kind': 't'}}) + '\n')
+        findings_full, rep_full = ledger_collect.run_pass(
+            self.ledger_dir,
+            host='host-a',
+            hosts_cfg=[{'host': 'host-a', 'outboxes': [{'dir': str(ob_dir), 'sources': ['runs']}]}],
+            now=t0 + 200,
+            min_free_mb=1 << 20,  # 1 TiB floor triggers disk-full guard cleanly on test host
+        )
+        self.assertTrue(rep_full.get('diskFull'))
+        self.assertEqual(findings_full[0]['id'], 'measurement-ledger.disk-full')
+        self.assertEqual(findings_full[0]['severity'], 'error')
+        self.assertTrue(seg.exists())
+
+
+class RescuedImporterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='ledger-rescued-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.rescued = Path(self.tmp) / 'rescued'
+        self.rescued.mkdir()
+        self.ledger_dir = Path(self.tmp) / 'ledger'
+
+        # Exact four rescued files + the excluded overlapping offsite-186563b0-measured.jsonl file.
+        dup_line = '{"at":"2026-12-20T01:00:00Z","code":0,"end":"exited","kind":"test","needMb":100,"peakMb":120,"seconds":1.0,"usedMb":95,"v":1}\n'
+        (self.rescued / 'offsite-186563b0-measured.jsonl.1').write_text(dup_line + dup_line, encoding='utf-8')
+        # Overlapping file must be ignored by default and refused if explicitly requested.
+        (self.rescued / 'offsite-186563b0-measured.jsonl').write_text(
+            '{"at":"2026-12-21T03:01:46Z","code":0,"end":"exited","kind":"gradle","needMb":999,"peakMb":999,"seconds":9.9,"usedMb":999,"v":1}\n',
+            encoding='utf-8',
+        )
+        (self.rescued / 'measured-from-20261221.jsonl').write_text(
+            '{"at":"2026-12-21T03:01:46Z","code":0,"end":"exited","kind":"gradle","needMb":1212,"peakMb":1527,"seconds":31.4,"usedMb":1144,"v":1}\n',
+            encoding='utf-8',
+        )
+        (self.rescued / 'measured.jsonl.1').write_text(
+            '{"at":"2026-12-23T11:16:42Z","code":1,"end":"exited","kind":"test","needMb":77,"peakMb":97,"seconds":145.2,"usedMb":75,"v":1}\n',
+            encoding='utf-8',
+        )
+        (self.rescued / 'measured.jsonl').write_text(
+            '{"at":"2026-12-26T08:58:49Z","code":0,"end":"exited","kind":"test","needMb":47,"peakMb":49,"seconds":2.2,"usedMb":45,"v":1}\n',
+            encoding='utf-8',
+        )
+
+    def test_dry_run_reads_exact_four_files_preserves_multiplicity_and_tags_legacy(self):
+        res = ledger_collect.import_rescued_measured(self.rescued, host='host-a', ledger_dir=self.ledger_dir, dry_run=True)
+        self.assertTrue(res['dryRun'])
+        self.assertFalse(self.ledger_dir.exists())  # dry-run writes nothing to disk
+        self.assertEqual([f['file'] for f in res['files']], list(ledger_collect.RESCUED_MEASURED_FILES))
+        self.assertEqual(res['rowsAdded'], 5)  # 2 identical + 1 + 1 + 1; excluded overlapping file not read
+        self.assertEqual(res['duplicateLinesPreserved'], 1)
+        self.assertEqual(res['summary']['rows'], 5)
+
+        # Explicitly passing overlapping file is refused.
+        with self.assertRaises(ValueError):
+            ledger_collect.import_rescued_measured(
+                self.rescued, files=['offsite-186563b0-measured.jsonl'], dry_run=True,
+            )
+
+    def test_resumable_import_survives_crash_and_cli_works(self):
+        # Crash before committing the 3rd file: first 2 committed, 3rd rolled back.
+        def crash_third(stage):
+            if stage == 'before:measured.jsonl.1':
+                raise RuntimeError('mid-import crash')
+
+        with self.assertRaises(RuntimeError):
+            ledger_collect.import_rescued_measured(
+                self.rescued, host='host-a', ledger_dir=self.ledger_dir, dry_run=False, hook=crash_third,
+            )
+        db = ledger.database(self.ledger_dir, read_only=True)
+        self.assertEqual(ledger.summarize(db)['rows'], 3)  # 2 + 1 from first two files
+        db.close()
+
+        # Resume completes remaining 2 files without double-counting the first 2.
+        res = ledger_collect.import_rescued_measured(
+            self.rescued, host='host-a', ledger_dir=self.ledger_dir, dry_run=False,
+        )
+        self.assertEqual(res['rowsAdded'], 2)
+        self.assertEqual(res['summary']['rows'], 5)
+
+        # Verify legacy uncertainty tags on disk.
+        db = ledger.database(self.ledger_dir, read_only=True)
+        blob = db.execute(
+            'SELECT stats FROM hour WHERE host=? AND source=? AND kind=? ORDER BY hour LIMIT 1',
+            ('host-a', 'runs', 'test'),
+        ).fetchone()[0]
+        stats = json.loads(zlib.decompress(blob))
+        self.assertEqual(stats['rows'], 2)
+        self.assertEqual(stats['legacy.yes'], 2)
+        self.assertEqual(stats['unknown.call'], 2)
+        self.assertEqual(
+            db.execute('SELECT reason FROM gaps WHERE host=? AND source=?', ('host-a', 'runs')).fetchall(),
+            [('legacy-no-producer-counter',)],
+        )
+        db.close()
+
+        # CLI dry-run and status commands work without a machine config file.
+        with mock.patch('sys.stdout'):
+            rc1 = cli.main(['ledger', 'import-rescued', '--dir', str(self.rescued), '--json'])
+            rc2 = cli.main(['ledger', 'status', '--ledger', str(self.ledger_dir), '--json'])
+        self.assertEqual((rc1, rc2), (0, 0))
+
+
+class AdapterIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='ledger-adapters-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_heavy_history_and_facts_call_id_end_to_end(self):
+        sys.path.insert(0, HEAVY_LIB)
+        import heavy_facts  # noqa: E402
+        import heavy_history  # noqa: E402
+
+        state = Path(self.tmp) / 'heavy-state'
+        state.mkdir(mode=0o700)
+        ob = state / '.measurements'
+        ob.mkdir(mode=0o700)
+        os.chmod(ob, 0o700)
+
+        call_id = '0123456789abcdef'
+        # Verify measurement_fields parses env safely and record_decision mirrors callId/attempt into outbox.
+        with mock.patch.dict(os.environ, {'HEAVY_MEASUREMENT_CALL': f'{call_id}:2'}):
+            self.assertEqual(heavy_facts.measurement_fields(), {'callId': call_id, 'attempt': 2})
+        with mock.patch.dict(os.environ, {'HEAVY_MEASUREMENT_CALL': 'bad-value'}):
+            self.assertEqual(heavy_facts.measurement_fields(), {})
+
+        with mock.patch.object(heavy_facts, 'measurement_call', (call_id, 2)), \
+             mock.patch.object(heavy_facts, 'writable_state_home', return_value=True):
+            heavy_facts.record_decision(str(state), 'build', {
+                'level': 'ok',
+                'free': True,
+                'memory': {'costMb': 1024, 'owedMb': 2048},
+                'growth': {'on': False, 'otherAdmit': True, 'otherOwedMb': 1500},
+            })
+        heavy_history.append(str(state / 'waits.log'), {
+            'at': '2026-12-27T19:00:00Z', 'id': call_id, 'attempt': 2, 'kind': 'build',
+            'mb': 1024, 'waitedS': 0.5, 'outcome': 'admitted',
+        })
+        heavy_history.append(str(state / 'measured.jsonl'), {
+            'at': '2026-12-27T19:01:00Z', 'id': call_id, 'attempt': 2, 'kind': 'build',
+            'peakMb': 900, 'needMb': 850, 'usedMb': 800, 'seconds': 40.0, 'code': 0, 'end': 'exited',
+        })
+
+        db = ledger.database(Path(self.tmp) / 'ledger')
+        self.addCleanup(db.close)
+        res = ledger_collect.collect_outboxes(
+            db,
+            [{'host': 'host-a', 'outboxes': [{'dir': str(ob), 'sources': ['waits', 'runs', 'decisions']}]}],
+            _epoch('2026-12-27T19:05:00Z'),
+        )
+        self.assertEqual(res['ingested'], 3)
+        self.assertEqual(res['gaps'], 0)
+        job = db.execute('SELECT reserved, peak, outcome FROM jobs WHERE job=? AND attempt=?', (call_id, 2)).fetchone()
+        self.assertEqual(job, (1024, 900, 'admitted'))
+
+
+if __name__ == '__main__':
+    unittest.main()

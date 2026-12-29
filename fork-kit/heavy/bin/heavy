@@ -1651,8 +1651,11 @@ def run_once(argv, cfg, job, attempt=0, call=None):
                 say(f'--next does not count for --kind {job["kind"]!r} (see heavy.queue.nextKinds): '
                     'it waits as an ordinary job')
         if settings['capacityCheck']:
+            if call:
+                facts_module().measurement_call = (call, attempt)
             capacity = checker(argv, cfg['slice'])
             if capacity is None:
+                facts_module().measurement_call = None
                 return 1
         try:
             queue = queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=capacity, settings=settings)
@@ -1688,6 +1691,9 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             else:
                 say(f'{signal.Signals(e.sig).name} while waiting for memory; not running {argv[0]}')
             return finish(e.sig, None)
+        finally:
+            if settings['capacityCheck']:
+                facts_module().measurement_call = None
         if not hold:
             sampler = hq.Sampler(queue, ticket)
             sampler.old_step = None if job.get('step') is not None else hq.old_step_key(argv)
