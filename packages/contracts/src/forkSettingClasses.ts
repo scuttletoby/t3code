@@ -272,7 +272,6 @@ export const CLIENT_SETTING_CLASSES = {
   calmSidebarEnabled: fleet(),
   ownerQuestionsPage: fleet(),
   assistantChatView: fleet(),
-  sidebarMemoryEnabled: fleet(),
   desktopUpdatesOncePerDay: fleet(),
   notificationMode: fleet(),
   hostRequestNotificationsEnabled: fleet(),

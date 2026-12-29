@@ -281,7 +281,6 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.sharedPanelWidth`                 | fleet  | harmless | none (#2400)   |
 | `client.showSkillsInSlashMenu`            | fleet  | harmless | none (#2400)   |
 | `client.sideThreadOpenTarget`             | fleet  | harmless | none (#2400)   |
-| `client.sidebarMemoryEnabled`             | fleet  | harmless | none (#2400)   |
 | `client.sidebarProjectGroupingMode`       | fleet  | harmless | none (#2400)   |
 | `client.sidebarProjectGroupingOverrides`  | fleet  | harmless | none (#2400)   |
 | `client.sidebarProjectSortOrder`          | fleet  | harmless | none (#2400)   |
