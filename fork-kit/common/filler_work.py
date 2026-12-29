@@ -9,6 +9,19 @@ import stat
 ROOM_FILE = 'room.json'
 MAX_INLINE = 100_000
 TEMPLATE_FIELD_RE = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
+ITEM_REPO_RE = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
+
+
+def inline_path(start):
+    # Derive from the actual record, never a path or id supplied by a queue item.
+    return os.path.join(os.path.dirname(os.path.dirname(start)), 'inline', os.path.basename(start)[:-5] + '.txt')
+
+
+def launch_pending(state):
+    folder = os.path.join(state, 'inflight')
+    if version(folder, directory=True) is None:
+        return False
+    return any(n.endswith('.json') for n in os.listdir(folder))
 
 
 def stamp(st):
@@ -39,13 +52,13 @@ def unchanged(folders, files):
     )
 
 
-def read_input(path, versions, *, optional=False, as_json=False):
+def read_input(path, versions, *, optional=False, as_json=False, limit=MAX_INLINE, newline=None):
     old = version(path)
     if versions is not None and versions.setdefault(path, old) != old:
         raise OSError(f'{path} changed while reading')
     if optional and old is None:
         return {} if as_json else None
-    with open(path, encoding='utf-8') as f:
+    with open(path, encoding='utf-8', newline=newline) as f:
         if stamp(os.fstat(f.fileno())) != old:
             raise OSError(f'{path} changed while reading')
         if as_json:
@@ -53,7 +66,16 @@ def read_input(path, versions, *, optional=False, as_json=False):
                 return json.load(f)
             except RecursionError as e:
                 raise ValueError('JSON is nested too deeply') from e
-        return f.read(MAX_INLINE + 1)
+        return f.read(limit + 1)
+
+
+def read_inline(start, digest, versions=None):
+    # Allow room for the launch wrapper and owner instructions beyond the inline brief limit.
+    limit = 2 * MAX_INLINE
+    text = read_input(inline_path(start), versions, limit=limit, newline='')
+    if not text or len(text) > limit or hashlib.sha256(text.encode()).hexdigest() != digest:
+        raise ValueError('missing or changed inline instructions')
+    return text
 
 
 def read_rooms(path, versions=None):

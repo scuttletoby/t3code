@@ -209,6 +209,11 @@ the queued item starts again under a new run id (`<id>.r<n>`, with `retryOf: <id
 removing the queue file once started; otherwise (live, completed, unknown, or unreadable) it is refused, logged once,
 and told to its parent.
 
+For inline launches the filler saves the sent instructions from the launch marker in a private
+`<queueDir>/inline/<id>.txt` file before retiring the marker. The start records its SHA-256 digest.
+Retries use the original sent text even if the brief or machine settings change. Keep the private files
+with their starts when moving a queue. Repeating jobs discard old copies with their old start records.
+
 If a queued task fails, the filler asks the child's machine whether a turn ever began. Only a confirmed failure
 before the first turn puts the original item back automatically. The failed account on that machine waits 15 minutes
 for this item. Other allowed accounts and machines can take it immediately. Three consecutive failures trigger one

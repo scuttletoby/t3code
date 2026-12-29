@@ -37,8 +37,16 @@ A conflict resolver from the merge conveyor or catch-up-rebase is a queue item, 
 fallback.
 
 Before submitting a PR writer the caretaker reads work again for that candidate. The filler checks the
-snapshot under its add lock. Update both kits together, including `common/filler_work.py`. An older filler
-will refuse the conditional add.
+snapshot under its add lock after syncing the proposed item and just before linking it into the queue.
+It needs a writable location on the queue filesystem outside the watched directories (the filler state
+folder, the queue's parent or an existing queue `briefs/` folder). Update both kits together, including
+`common/filler_work.py`. An older filler without conditional add support will refuse the request.
+
+For inline starts, the caretaker checks the original sent text as well as the current brief. A missing or
+changed private copy defers work. Older starts without a copy still use their recorded brief and metadata.
+The caretaker watches the local Linux `started/` directory for in-place edits while pruning. If that watch
+is unavailable or reports any change or overflow, pruning with discarded starts waits. A conditional add
+checks those starts' file stamps once per writer. Neither path reads ended tasks' briefs.
 
 For each snapshot the caretaker asks T3 once per configured parent and once per additional parent found in started items,
 up to 32 additional parents per snapshot, newest start first. It reads all retained starts, including long runs.
@@ -272,6 +280,10 @@ How a delete happens:
    configured, the caretaker holds its lock through each branch or tag delete. A busy lock, an unresolved launch or
    a change in the queue, backlog, held, parked or started directories since the work read defers the delete.
    The same check covers edits to active job files, briefs and templates, including files outside the queue.
+   The caretaker checks again after syncing the journal and before every Release and ref delete. If it
+   pauses midway, the next pass reconciles the journal with GitHub. The filler lock is advisory. External
+   editors can still race the last check and a link or remote request, and filesystem notifications do
+   not cover every change through remote mounts or memory maps. Use the same lock for local edits.
    A local quota pause leaves the remaining refs planned for a later pass without counting a refusal.
    A delete GitHub refuses (or an
    archive miss) three times at one commit is held until the ref moves or its entry leaves `prune-held.json`. For a tag: no Release in the list read again (a `/` in the

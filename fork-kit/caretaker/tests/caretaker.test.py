@@ -516,7 +516,7 @@ class Apply(unittest.TestCase):
         p, cfg = view(self.w.prs[44]), rcfg()
         t3 = mock.Mock()
         t3.children.return_value = {'children': []}
-        for change in ('edit', 'unlink', 'edit at add', 'new job at add', 'unrelated'):
+        for change in ('edit', 'unlink', 'edit at add', 'new job at add', 'unrelated', 'ended', 'corrected start'):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
                 queue, state, conf = (Path(root, name) for name in ('queue', 'state', 'config.json'))
                 queue.mkdir()
@@ -537,10 +537,19 @@ class Apply(unittest.TestCase):
                     brief=str(brief),
                     repo='o/other' if change == 'unrelated' else REPO,
                 )
-                (queue / 'job.json').write_text(json.dumps(job))
+                target = 'Use origin/lonely and v2 for PR #44'
+                path = queue / 'job.json'
+                if change in ('ended', 'corrected start'):
+                    path = queue / 'started/job.json'
+                    path.parent.mkdir()
+                    brief.write_text(target)
+                    job.update(parentThreadId='t1', taskId='done')
+                    t3.children.return_value = {
+                        'children': [dict(taskId='done', live=False), dict(taskId='live', title='Work', live=True)]
+                    }
+                path.write_text(json.dumps(job))
                 work = cli.Work(str(queue), REPO, ['t1'], t3, state_dir=str(state)).load()
                 self.assertEqual(work.names(REPO, 43), [])
-                target = 'Use origin/lonely and v2 for PR #44'
                 if change == 'edit':
                     brief.write_text(target)
                 if change in ('unlink', 'unrelated'):
@@ -549,6 +558,8 @@ class Apply(unittest.TestCase):
                 plan, _, _ = rules.plan_prs(cfg, [p], work, seen, {}, NOW)
 
                 def submit(cmd, **kw):
+                    if change == 'corrected start':
+                        path.write_text(json.dumps(dict(job, taskId='live')))
                     if change == 'edit at add':
                         brief.write_text(target)
                     if change == 'new job at add':
@@ -562,8 +573,11 @@ class Apply(unittest.TestCase):
                 ctx = self.ctx(cfg=cfg, work=work)
                 for action in plan:
                     ap._queue_writer(action, ctx)
-                self.assertEqual(bool(list(queue.glob('care-*.json'))), change == 'unrelated')
-                self.assertEqual(bool(ctx['queued']), change == 'unrelated')
+                expected = change in ('unrelated', 'ended')
+                self.assertEqual(bool(list(queue.glob('care-*.json'))), expected)
+                self.assertEqual(bool(ctx['queued']), expected)
+                if change == 'corrected start':
+                    self.assertEqual(work.refresh().names(REPO, 44), ['live task job'])
 
     def test_filler_call_matches_the_slot_filler_cli(self):
         """The real slot filler of this repository reads the call and takes the items the caretaker really makes, with

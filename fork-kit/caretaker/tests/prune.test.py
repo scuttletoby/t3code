@@ -4,7 +4,7 @@ state question (it runs again, it stops half-way, it meets old, empty or unknown
 REST paths the pass reads; the archive and worktree tests use real git.
 
   python3 -I -B fork-kit/caretaker/tests/prune.test.py"""
-import hashlib, json, os, subprocess, sys, tempfile, unittest
+import datetime, hashlib, json, os, runpy, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -348,6 +348,16 @@ class Prune(unittest.TestCase):
                                 for e in s['errors']), s['errors'])
             self.assertEqual(s['planned'], [])
         self.assertEqual(partial.names('o/other', 44), [], 'the unreadable brief belongs to o/r')
+        for field, value in (('repo', 42), ('repo', 'bad'), ('prs', 42), ('prs', ['44'])):
+            with self.subTest(field=field, value=value):
+                item = dict(kind='writer', repo=REPO, pr=45)
+                item[field] = value
+                Path(job).write_text(json.dumps(item))
+                partial = work.refresh()
+                self.assertRegex(' '.join(partial.names(REPO, 44)), '^unknown:')
+                self.assertEqual(bool(partial.names('o/other', 44)), field == 'repo')
+                self.assertEqual(partial.queued_for_closed(REPO), [])
+                self.assertIsNone(prune.agent_text(partial))
         self.assertIn('v2', self.hub.tags)
         # a started record without a task id (made by hand): T3 cannot say it ended, so it holds only what it names
         os.remove(job)
@@ -542,8 +552,21 @@ class Prune(unittest.TestCase):
         self.assertIn('heads/merged', self.hub.deletes)
 
     def test_active_files_change_after_archive(self):
-        for target in ('job', 'brief', 'template', 'lost brief', 'started', 'saved', 'new saved', 'lost saved',
-                       'unreadable saved', 'new room', 'changed room', 'lost room'):
+        for target in (
+            'job',
+            'brief',
+            'template',
+            'lost brief',
+            'started',
+            'saved',
+            'new saved',
+            'lost saved',
+            'unreadable saved',
+            'new room',
+            'changed room',
+            'lost room',
+            'ended',
+        ):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as self.sd:
                 self.check_active_change(target)
 
@@ -564,11 +587,18 @@ class Prune(unittest.TestCase):
                 saved.write_text(brief.read_text())
             del item['brief']
             item['template'] = 'do'
-        if target == 'started':
+        if target in ('started', 'ended'):
             queue /= 'started'
             queue.mkdir()
-            item['taskId'] = 'live'
-            work.t3.children.return_value = {'children': [{'taskId': 'live', 'title': 'Work', 'live': True}]}
+            item.update(taskId='done' if target == 'ended' else 'live', parentThreadId='p')
+            work.t3.children.return_value = {
+                'children': [
+                    dict(taskId='live', title='Work', live=True),
+                    dict(taskId='done', title='Work', live=False),
+                ]
+            }
+            if target == 'ended':
+                brief.write_text('Use origin/lonely and v2 for PR #44')
         job = queue / 'job.json'
         job.write_text(json.dumps(item))
         planned = self.run_pass(cfg, work=work.refresh())['planned']
@@ -578,7 +608,9 @@ class Prune(unittest.TestCase):
         def change(method, path, body=None):
             if path.endswith('/git/ref/heads/lonely'):
                 text = 'Use origin/lonely and v2 for PR #44'
-                if target in ('job', 'started'):
+                if target == 'ended':
+                    job.write_text(json.dumps(dict(item, taskId='live')))
+                elif target in ('job', 'started'):
                     job.write_text(json.dumps(dict(item, title=text)))
                 elif target.endswith('room'):
                     if target == 'lost room':
@@ -605,6 +637,64 @@ class Prune(unittest.TestCase):
         if not target.startswith('lost ') or target == 'lost brief':
             self.assertTrue(work.refresh().names(REPO, 44))
 
+    def test_inline_start_keeps_the_sent_instructions(self):
+        cfg, work = self.queue_work()
+        filler = runpy.run_path(str(Path(HERE).parents[1] / 'slot-filler/bin/slot-filler'))
+        world = mock.Mock()
+        world.now.return_value = datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc)
+        settings = dict(
+            cfg['filler'],
+            parentThreadId='p',
+            repo=REPO,
+            log=os.path.join(self.sd, 'log'),
+            machines={'here': {'inlineBrief': True}},
+        )
+        f = filler['Filler'](settings, world)
+        brief = Path(self.sd, 'brief')
+        brief.write_text('Use origin/lonely and v2 for PR #44')
+        job = Path(work.queue_dir, 'job.json')
+        job.write_text(
+            json.dumps(
+                dict(
+                    id='job', kind='writer', title='Work', brief=str(brief), inlineSha256='forged', prompt='Other work'
+                )
+            )
+        )
+        it, why = f.read_item(str(job))
+        self.assertIsNone(why)
+        intent = dict(
+            item=it,
+            machine='here',
+            parentThreadId='p',
+            requestId='request',
+            target={'providerInstanceId': 'test'},
+            prompt=f.new_prompt(it, 'here'),
+        )
+        marker = Path(f.marker('job'))
+        filler['write_marker'](str(marker), intent)
+        brief.write_text('Other work')
+        f.finish(json.loads(marker.read_text()), {'taskId': 'live'})
+        self.assertFalse(marker.exists())
+        work.t3.children.return_value = {'children': [dict(taskId='live', title='Work', live=True)]}
+        current = work.refresh()
+        self.assertEqual(current.names(REPO, 44), ['live task job'])
+        self.assertEqual(current.names(REPO, 45), [])
+        self.run_pass(cfg, work=current)
+        self.run_pass(cfg, work=work.refresh())
+        self.assertFalse({'heads/lonely', 'tags/v2'} & set(self.hub.deletes))
+        copy = Path(work.queue_dir, 'inline', 'job.txt')
+        self.assertEqual(copy.stat().st_mode & 0o077, 0)
+        self.assertEqual(copy.read_text(), intent['prompt'])
+        self.assertNotIn('lonely', Path(f.ledger_path).read_text())
+        self.assertNotIn('lonely', Path(f.started_dir, 'job.json').read_text())
+        brief.unlink()
+        self.assertIsNone(prune.agent_text(work.refresh()))
+        brief.write_text('Other work')
+        copy.write_text('Other work')
+        self.assertRegex(' '.join(work.refresh().names(REPO, 44)), '^unknown:')
+        copy.unlink()
+        self.assertIsNone(prune.agent_text(work.refresh()))
+
     def test_paused_resumed_and_ended_work(self):
         cfg, work = self.queue_work()
         self.run_pass(cfg, work=work)
@@ -629,6 +719,18 @@ class Prune(unittest.TestCase):
         self.assertTrue(work.refresh().names(REPO, 44))
         child.update(live=False)
         self.assertEqual(work.refresh().names(REPO, 44), [])
+        with mock.patch('caretaker.work._watch_starts', return_value=None):
+            uncertain = work.refresh()
+            self.assertFalse(uncertain.unchanged())
+        # A normal pass checks the directory monitor, without reopening or restatting old work per ref.
+        with mock.patch.object(filler_work, 'version', wraps=filler_work.version) as check:
+            ended = work.refresh()
+            self.assertNotIn('lonely', prune.agent_text(ended))
+            self.assertTrue(ended.unchanged())
+            self.assertNotIn(str(job), [call.args[0] for call in check.call_args_list])
+        ended._watch = mock.Mock()
+        ended._watch.poll.return_value = [(1, 1)]
+        self.assertFalse(ended.unchanged())
         for bad in ('{', '{"host": {"held": true, "floorMb": 0, "release": [], "stopped": {}}}'):
             room.write_text(bad)
             self.assertIsNone(prune.agent_text(work.refresh()))
@@ -1013,6 +1115,52 @@ class Prune(unittest.TestCase):
         self.hub.rest, self.hub.core_left = real, None
         self.run_pass(cfg)
         self.assertEqual(self.hub.deletes[-2:], ['release/v1', 'tags/v1'])
+
+    def test_work_changes_during_delete(self):
+        cfg, work = self.queue_work()
+        cfg['prune']['pins'].append({'name': 'deploy', 'command': ['pins'], 'repos': [REPO]})
+        cfg['repos'][0]['prune']['tags'][0].update(releases='delete', liveSource='deploy')
+        prune.check_config(cfg, cfg['repos'])
+        brief = Path(self.sd, 'brief')
+        brief.write_text('Other work')
+        Path(work.queue_dir, 'job.json').write_text(json.dumps(dict(brief=str(brief))))
+        self.run_pass(cfg, work=work.refresh())
+        marker = Path(self.sd, 'inflight', '.job.json')
+        marker.parent.mkdir()
+        log = prune._log
+
+        def launching(path, rec):
+            log(path, rec)
+            if rec['result'] == 'deleting':
+                marker.write_text('{}')
+
+        with self.subTest(stage='journal'), mock.patch.object(prune, '_log', launching):
+            self.run_pass(cfg, work=work.refresh(), max_n=1)
+            self.assertEqual(self.hub.deletes, [])
+        marker.unlink()
+        real = self.hub.rest
+
+        def protect(method, path, body=None):
+            ans = real(method, path, body)
+            if method == 'DELETE' and '/releases/' in path:
+                brief.write_text('Use v1 and v2')
+            return ans
+
+        self.hub.rest = protect
+        self.run_pass(cfg, work=work.refresh())
+        self.assertIn('release/v1', self.hub.deletes)
+        self.assertNotIn('tags/v1', self.hub.deletes)
+        self.assertEqual(self.held()['gone'][REPO]['tags/v1'][-1], 'deleting')
+        self.assertEqual(self.log()[-1]['releases'][0]['body'], 'notes')
+        self.run_pass(cfg, work=work.refresh())
+        self.assertNotIn('tags/v1', self.held()['gone'][REPO])
+        self.assertEqual(self.held()['failed'][REPO], {})
+        self.assertIn('v1', self.hub.tags)
+        brief.write_text('Other work')
+        for _ in range(2):
+            self.run_pass(cfg, work=work.refresh())
+        self.assertEqual(self.hub.deletes.count('release/v1'), 1)
+        self.assertEqual(self.hub.deletes.count('tags/v1'), 1)
 
     def test_dry_run_and_archive(self):
         self.run_pass(write=False)                                   # a dry run plans (arms) and writes nothing

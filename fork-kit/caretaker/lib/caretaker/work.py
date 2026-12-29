@@ -4,7 +4,7 @@ children whose title names the pull request. Read the same way catch-up-rebase a
 
 When T3 cannot be asked, nothing is known: `names()` answers "unknown", and the caretaker starts no writer for
 anybody (fail closed)."""
-import json, os, re
+import ctypes, json, os, re, select, weakref
 
 import filler_work
 
@@ -22,7 +22,38 @@ def _id_names(iid, n):
 
 
 def _same(a, b):
-    return (a or '').lower() == (b or '').lower()
+    return isinstance(a, str) and isinstance(b, str) and a.lower() == b.lower()
+
+
+def _valid_pr_fields(item):
+    prs = item.get('prs', [])
+    if not isinstance(prs, list) or any(type(n) is not int or n <= 0 for n in prs):
+        return False
+    for row in (item, item.get('readyWhen', {}), item.get('autostep', {})):
+        if not isinstance(row, dict) or ('pr' in row and (type(row['pr']) is not int or row['pr'] <= 0)):
+            return False
+    return True
+
+
+def _watch_starts(work, folder):
+    """Watch before listing. Never drain the queue: edits, overflow and watch loss all invalidate the read."""
+    try:
+        libc = ctypes.CDLL(None)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return None
+        weakref.finalize(work, os.close, fd)
+        # Linux inotify.h. Directory stamps cover membership changes as well.
+        modify, attrib, close_write = 0x02, 0x04, 0x08
+        delete_self, move_self, only_dir = 0x400, 0x800, 0x01000000
+        mask = modify | attrib | close_write | delete_self | move_self | only_dir
+        if libc.inotify_add_watch(fd, os.fsencode(folder), mask) < 0:
+            return None
+        events = select.poll()
+        events.register(fd, select.POLLIN)
+        return events
+    except (AttributeError, OSError):
+        return None
 
 
 class Work:
@@ -45,6 +76,10 @@ class Work:
         self.uncertain = set()
         self.stamps = None
         self._files = {}
+        self._ended = {}
+        self._watch = None
+        self._inline = {}
+        self._bad_prs = set()
         self.live = None       # {taskId}: None = T3 could not be asked
         self.live_titles = []
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
@@ -60,7 +95,8 @@ class Work:
 
     def _entries(self, folder):
         try:
-            names = sorted(os.listdir(folder))
+            with os.scandir(folder) as entries:
+                names = sorted((e.name, e.is_symlink()) for e in entries if e.name.endswith('.json'))
         except FileNotFoundError:
             if folder == self.queue_dir:
                 self.gaps.append('the queue folder is missing')
@@ -68,20 +104,35 @@ class Work:
         except OSError as e:
             self.gaps.append(f'{os.path.basename(folder)}: {e.strerror or e}')
             return
-        for name in names:
-            if not name.endswith('.json'):
-                continue
+        for name, symlink in names:
             path = os.path.join(folder, name)
             try:
                 with open(path, encoding='utf-8') as f:
-                    stamp = filler_work.stamp(os.fstat(f.fileno()))
+                    st = os.fstat(f.fileno())
+                    stamp = filler_work.stamp(st)
+                    # A directory watch cannot see edits through another name for the same file.
+                    if folder == self.folders['started'] and (st.st_nlink != 1 or symlink):
+                        self._files[path] = stamp
                     item = json.load(f)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 item = None
             if isinstance(item, dict):
                 yield path, item, stamp
             else:
                 self.gaps.append(f'{name} not read')
+
+    def _routable(self, item):
+        # Bad repository data affects everyone. Bad PR metadata affects pruning and that repo's writers.
+        repo = item.get('repo', self.default_repo)
+        if ('repo' in item or repo is not None) and not (
+            isinstance(repo, str) and filler_work.ITEM_REPO_RE.fullmatch(repo)
+        ):
+            self.gaps.append('invalid work repository')
+            return False
+        if not _valid_pr_fields(item):
+            self._bad_prs.add(repo.lower() if repo else None)
+            return False
+        return True
 
     def work_stamps(self):
         """The filler publishes items by rename. Include missing folders so their creation counts too."""
@@ -90,29 +141,40 @@ class Work:
     def unchanged(self, planned=None):
         """Under the filler lock, check membership and the files behind the active work we actually read."""
         # A branch also needs the pre-archive view, even if a new start has already ended.
-        if planned and (planned.stamps != self.stamps or planned._files != self._files):
+        if planned and (planned.stamps != self.stamps or planned._files != self._files or not planned._history_ok()):
             return False
-        return filler_work.unchanged(self.stamps, self._files)
+        return filler_work.unchanged(self.stamps, self._files) and self._history_ok()
+
+    def _history_ok(self):
+        # Never rescan all ended starts per ref. If we could not monitor them, defer pruning.
+        return not self._ended or (self._watch is not None and not self._watch.poll(0))
 
     def writer_condition(self):
-        """Pass only this candidate's active inputs to add. Historical starts never enter the lock."""
-        return {'folders': self.stamps, 'files': self._files}
+        """A separate add process can check identity stamps once per writer, without reading ended briefs."""
+        return {'folders': self.stamps, 'files': self._files, 'ended': self._ended}
 
     def load(self):
         starts, stopped = [], {}
         if self.queue_dir:
             try:
                 self.stamps = self.work_stamps()
+                started = self.folders['started']
+                if self.stamps[started] is not None:
+                    self._watch = _watch_starts(self, started)
                 if self.state_dir:
                     room = os.path.join(self.state_dir, filler_work.ROOM_FILE)
                     stopped = filler_work.stopped_tasks(filler_work.read_rooms(room, self._files))
                 for where, folder in self.folders.items():
                     for path, item, stamp in self._entries(folder):
                         if where == 'started':
+                            if 'taskId' in item and not isinstance(item['taskId'], str):
+                                self.gaps.append('invalid started task id')
+                                continue
                             starts.append((path, item, stamp))
                         else:
                             self._files[path] = stamp
-                            self.items.append((where, path, item))
+                            if self._routable(item):
+                                self.items.append((where, path, item))
                 if self.stamps != self.work_stamps():
                     self.gaps.append('slot filler work changed during the read')
             except (OSError, ValueError) as e:
@@ -170,12 +232,19 @@ class Work:
         # Only live or uncertain tasks contribute briefs. Do not stat the entire history for every ref.
         for path, item, stamp in starts:
             if not item.get('taskId') or item['taskId'] in live:
-                self.started.append(item)
                 self._files[path] = stamp
+                if not self._routable(item):
+                    continue
+                self.started.append(item)
+                if 'inlineSha256' in item:
+                    self._inline[id(item)] = path
+            elif path not in self._files:
+                self._ended[path] = stamp
         if not self.parents:
             self.gaps.append('no T3 parents configured')
-        # A queue or parent gap affects every repo. Brief errors only affect writers in the item's repo.
         self._load_gap = self.gaps[0] if self.gaps else None
+        if self._bad_prs:
+            self.gaps.append('invalid work PR metadata')
         return self
 
     def _read_brief(self, path, errors):
@@ -229,6 +298,13 @@ class Work:
         if key not in self._instructions:
             gaps = []
             text = self._brief(it, gaps, started) + '\n' + str(it.get('prompt') or '')
+            if started and key in self._inline:
+                if not it.get('brief'):
+                    gaps.append('missing original brief')
+                try:
+                    text += '\n' + filler_work.read_inline(self._inline[key], it['inlineSha256'], self._files)
+                except (OSError, ValueError):
+                    gaps.append('missing or changed inline instructions')
             try:
                 text += filler_work.owner_instructions(it)
                 if not started and self.state_dir and it.get('ownerChoices', {}).get('type') == 'ask-first':
@@ -263,6 +339,8 @@ class Work:
         """Why somebody works on repo#n, [] if nobody does, or ['unknown: ...'] on incomplete reads."""
         if self.live is None:
             return [f'unknown: {self.error}']
+        if None in self._bad_prs or (isinstance(repo, str) and repo.lower() in self._bad_prs):
+            return ['unknown: invalid work PR metadata']
         why, errors = [], []
         for where, _p, it in self.items:
             if it.get('kind') == 'lens':

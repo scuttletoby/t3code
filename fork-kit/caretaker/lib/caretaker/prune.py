@@ -22,6 +22,8 @@ import urllib.parse
 from contextlib import ExitStack
 from time import monotonic
 
+import filler_work
+
 from .gh import BudgetLow, GhError
 
 ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
@@ -1586,19 +1588,29 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
             try:
                 lock = stack.enter_context(open(os.path.join(filler['stateDir'], 'filler.lock'), 'a'))
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                try:
-                    inflight = os.listdir(os.path.join(filler['stateDir'], 'inflight'))
-                except FileNotFoundError:
-                    inflight = []
-                if not work.unchanged(plan_work) or any(n.endswith('.json') for n in inflight):
-                    return 'slot filler work changed or has a launch in flight since the plan'
             except OSError:
                 return 'slot filler busy or work unreadable'
+
+        def changed():
+            try:
+                if filler and (not work.unchanged(plan_work) or filler_work.launch_pending(filler['stateDir'])):
+                    return 'slot filler work changed or has a launch in flight since the plan'
+            except OSError:
+                return 'slot filler work unreadable'
+            return None
+
+        if why := changed():
+            return why
         gh.check_budget(len(rels) + 1)  # leave enough for the tag before taking its Releases
         before_write(gone)  # the log line comes first: no delete is ever missing from prune.jsonl
-        for rid in rels:  # a pass that stops between the two: next pass sees a tag with no Release, same plan
-            gh.rest('DELETE', f'repos/{repo}/releases/{rid}')
-        gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
+        paths = [f'repos/{repo}/releases/{rid}' for rid in rels]
+        paths.append(f'repos/{repo}/git/refs/{kind}/{q(name)}')
+        for path in paths:
+            # Journal sync and each network call can outlast an external edit. Leave 'deleting'
+            # intact on a pause so the next pass reconciles any partial progress without a refusal.
+            if why := changed():
+                return why
+            gh.rest('DELETE', path)
     return 'done'
 
 

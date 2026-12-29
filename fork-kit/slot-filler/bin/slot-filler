@@ -424,7 +424,7 @@ def refusal_case(code, msg):
 # owner has no '.', so the first '.' parts owner from name, and the PR number and head close the id).
 FIX_RED_RE = re.compile(r'^fix-red-(?:([A-Za-z0-9-]+)\.([A-Za-z0-9_.-]+)-)?([0-9]+)-[0-9a-f]{7}$')
 # An item's own `repo`: owner/name as GitHub allows them (an owner is letters, digits and '-').
-ITEM_REPO_RE = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
+ITEM_REPO_RE = filler_work.ITEM_REPO_RE
 FIX_RED_KEYS = re.compile(r'\{(pr|head|head7|repo|check|conclusion|waiting|runs)\}')
 FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed in status instead
 FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
@@ -823,6 +823,26 @@ def iso(dt):
 
 def iso_ts(ts):
     return iso(datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)) if isinstance(ts, (int, float)) else '?'
+
+
+def write_private(path, data):
+    """The launch marker and saved inline text contain private task instructions."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=f'.json.tmp-{os.getpid()}')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def write_marker(path, intent):
+    write_private(path, json.dumps(intent, sort_keys=True).encode())
 
 
 def write_json(path, data, *, exclusive=False):
@@ -4151,7 +4171,7 @@ class Filler:
         for m in it.get('batch') or []:
             with_task = {k: rec[k] for k in ('taskId', 'childThreadId', 'machine', 'requestId', 'parentThreadId',
                                              'startedAt', 'chosenModel') if k in rec}
-            m_rec = {k: v for k, v in m.items() if k != 'from'}
+            m_rec = {k: v for k, v in m.items() if k not in ('from', 'inlineSha256')}
             write_json(os.path.join(self.started_dir, m['id'] + '.json'), dict(m_rec, **with_task, batchOf=it['id']))
             src_path = m.get('from') if isinstance(m.get('from'), str) and m.get('from') else os.path.join(
                 self.q, (m.get('retryOf') or m['id']) + '.json')
@@ -4255,12 +4275,25 @@ class Filler:
             if names_pr(it, iid, n, self.brief_of(it.get('brief'), briefs)):
                 busy.append(f'queued {iid}')
         ours = set()
-        for iid, rec, _ in started:
+        for iid, rec, path in started:
             if not rec.get('taskId'):
                 continue
             ours.add(rec['taskId'])
-            if self.item_repo(rec) == repo and rec.get('kind') != 'lens' and \
-                    names_pr(rec, iid, n, self.brief_of(rec.get('brief'), briefs)) and self.run_live(rec):
+            if self.item_repo(rec) != repo or rec.get('kind') == 'lens' or rec['taskId'] not in self.live_tasks:
+                continue
+            text = self.brief_of(rec.get('brief'), briefs)
+            if 'inlineSha256' in rec:
+                key = ('inline', path)
+                if key not in briefs:
+                    try:
+                        briefs[key] = filler_work.read_inline(path, rec['inlineSha256'])
+                    except (OSError, ValueError):
+                        briefs[key] = None
+                if briefs[key] is None:
+                    busy.append(f'started {iid}')
+                    continue
+                text += '\n' + briefs[key]
+            if names_pr(rec, iid, n, text):
                 busy.append(f'started {iid}')
         other = repo != self.cfg.get('repo')
         known = self.known_repos()
@@ -7265,7 +7298,11 @@ class Filler:
             intent['askedAt'] = iso(self.w.now())
             if kept is None:
                 intent['prompt'] = body['task']['task']
-            write_json(mk, intent)
+                m = self.cfg['machines'][machine]
+                intent['inlineBrief'] = bool(it.get('template') or m.get('inlineBrief', bool(m.get('environmentId'))))
+                if retry:
+                    intent['unknownOriginal'] = True  # a legacy marker may already have started with different text
+            write_marker(mk, intent)
         try:
             ans = self.w.api.start(body)
         except ApiError as e:
@@ -7313,7 +7350,7 @@ class Filler:
             # The server checks the body before it looks the request id up, so the first try's task may exist:
             # the marker stays, pinned to that machine, and is not asked again until someone looks.
             intent['stopped'] = {'code': code, 'message': msg, 'at': iso(self.w.now())}
-            write_json(mk, intent)
+            write_marker(mk, intent)
             self.note(f'inflight/{it["id"]}', self.stopped_line(it['id'], intent, mk))
             return 'unknown'
         if code in DEFINITE:
@@ -7339,7 +7376,7 @@ class Filler:
             # Offline, a marker from before askedAt, or a clock set back: the claim counts from now.
             asked = self.w.now()
             intent['askedAt'] = iso(asked)
-            write_json(mk, intent)
+            write_marker(mk, intent)
         ends = asked.timestamp() + CLAIM_S
         if now < ends:
             self.wakes.append((ends, f'the claim of {os.path.basename(mk)[:-5]} on {intent["machine"]} ends'))
@@ -7353,7 +7390,7 @@ class Filler:
         if isinstance(intent.get('stopped'), dict) or (
                 intent['machine'] in self.cfg['machines'] and self.claimed(mk, intent)):
             return
-        write_json(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
+        write_marker(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
 
     @staticmethod
     def stop_words(st):
@@ -7372,6 +7409,22 @@ class Filler:
                 f'{str(st.get("message"))[:200]}; the server checks that before it looks request '
                 f'{intent["requestId"]} up, so its first try may have started it: check that machine\'s children, '
                 f'then delete {mk} (the item then starts again with the same request id)')
+
+    def save_inline(self, intent, rec, start):
+        # A retry may have a different config and a different brief. Use the actual marker text,
+        # including the machine preamble, even for an old marker recovered after the start was written.
+        rec.pop('inlineSha256', None)
+        prompt = intent.get('prompt')
+        item = intent['item']
+        if intent.get('unknownOriginal') or not isinstance(prompt, str) or not prompt:
+            rec['inlineSha256'] = None  # a lookup without the original instructions
+            return
+        prefix = INLINE_TASK.partition('{brief}')[0].format(kind=item.get('kind'))
+        if not (intent.get('inlineBrief') or item.get('template') or prompt.startswith(prefix)):
+            return
+        data = prompt.encode('utf-8')
+        write_private(filler_work.inline_path(start), data)
+        rec['inlineSha256'] = hashlib.sha256(data).hexdigest()
 
     def finish(self, intent, ans):
         it = intent['item']
@@ -7453,7 +7506,9 @@ class Filler:
                 rec['effort'] = effort
             elif ans_options is not None:
                 rec.pop('effort', None)
-        write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
+        start = os.path.join(self.started_dir, it['id'] + '.json')
+        self.save_inline(intent, rec, start)
+        write_json(start, rec)
         self.began.add(it['id'])
         record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
         self.finish_batch(it, rec, self.source(intent))
@@ -7538,7 +7593,10 @@ class Filler:
         for n, rec in self.backlog_runs(bid)[:-KEEP_RUNS]:
             if rec.get('backlog') == bid:     # never a queue item's record that happens to share the name
                 try:
-                    os.remove(os.path.join(self.started_dir, f'{bid}.r{n}.json'))
+                    start = os.path.join(self.started_dir, f'{bid}.r{n}.json')
+                    os.remove(start)
+                    if 'inlineSha256' in rec:
+                        os.remove(filler_work.inline_path(start))
                 except FileNotFoundError:
                     pass
 
@@ -7633,6 +7691,11 @@ class Filler:
                 except (OSError, ValueError):
                     done_rec = None
                 if isinstance(done_rec, dict) and done_rec.get('requestId') == intent.get('requestId'):
+                    # A stop between writing started/ and retiring the marker (including an upgrade).
+                    old = done_rec.copy()
+                    self.save_inline(intent, done_rec, done)
+                    if done_rec != old:
+                        write_json(done, done_rec)
                     record_run_ledger(self.ledger_path, build_run_ledger_entry(done_rec))
                     self.finish_batch(intent['item'], done_rec, src)
                     if intent.get('keep') and intent['item'].get('backlog'):
@@ -9797,50 +9860,75 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
-    # A replay above publishes nothing. For a new caretaker writer, check the exact inputs of its
-    # last read here, under the same exclusive lock as publication and before changing the directory.
-    if condition is not None:
+    # Replays above publish nothing. Stage new conditional adds off the watched directories.
+    if condition is None:
+        os.makedirs(folder, exist_ok=True)
+        clean_stale_tmp(folder)
+        tmp = f'{path}.tmp-{os.getpid()}'
+        staged = open(tmp, 'w')
+    else:
         try:
             snapshot = json.loads(condition)
             folders, files = snapshot['folders'], snapshot['files']
+            ended = snapshot.get('ended', {})
             if (
                 not isinstance(folders, dict)
                 or not isinstance(files, dict)
+                or not isinstance(ended, dict)
                 or not folders.get(f.q)
                 or f.backlog_dir not in folders
                 or f.started_dir not in folders
+                or (folders[f.started_dir] and 'ended' not in snapshot)
                 or f.room_path not in files
-                or not filler_work.unchanged(folders, files)
             ):
-                return refuse('work changed since the caretaker checked')
-            try:
-                if any(n.endswith('.json') for n in os.listdir(f.inflight_dir)):
-                    return refuse('a launch is in flight')
-            except FileNotFoundError:
-                pass
+                return refuse('cannot verify the caretaker work snapshot')
+            staged = stage_add(folder, f.state, folders)
+            tmp = staged.name
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
-            return refuse('cannot verify the caretaker work snapshot')
-    os.makedirs(folder, exist_ok=True)
-    clean_stale_tmp(folder)
-    tmp = f'{path}.tmp-{os.getpid()}'
+            return refuse('cannot stage or verify the caretaker work snapshot')
     try:
-        with open(tmp, 'w') as fh:
+        with staged as fh:
             json.dump(raw, fh, indent=1, sort_keys=True)
             fh.write('\n')
             fh.flush()
             os.fsync(fh.fileno())
+        if condition is not None:
+            try:
+                if not filler_work.unchanged({}, ended) or not filler_work.unchanged(folders, files):
+                    return refuse('work changed since the caretaker checked')
+                if filler_work.launch_pending(f.state):
+                    return refuse('a launch is in flight')
+            except (OSError, ValueError, TypeError, RecursionError):
+                return refuse('cannot verify the caretaker work snapshot')
         try:
             os.link(tmp, path)       # never over a file: a writer that got there first wins
         except FileExistsError:
             if same_item(path, raw, retry=True):
                 return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
             return refuse(f'{iid}: {path} was written meanwhile with other content: use a new id')
+    except OSError:
+        if condition is None:
+            raise
+        return refuse('cannot stage or publish the caretaker item')
     finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
     return answer('queued', f'added to the {where} ({path})', path=path, where=where)
+
+
+def stage_add(folder, state, folders):
+    """The queue must already exist. A mounted queue may have no usable sibling on its device."""
+    device = os.stat(folder).st_dev
+    watched = {os.path.realpath(p) for p in folders}
+    for parent in (state, os.path.dirname(os.path.realpath(folder)), os.path.join(folder, 'briefs')):
+        try:
+            if os.path.realpath(parent) not in watched and os.stat(parent).st_dev == device:
+                return tempfile.NamedTemporaryFile('w', dir=parent, prefix='.add-', delete=False)
+        except OSError:
+            continue
+    raise OSError('no staging directory on the queue filesystem')
 
 
 def clean_stale_tmp(folder):
