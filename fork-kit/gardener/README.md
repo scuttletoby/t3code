@@ -81,7 +81,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                                                                                                                              |
 | `reportLabels`            | `[]`                       | the report issue's labels: set when it is opened, a missing one added back on each update                                                                                                                 |
 | `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                                                                                                                         |
-| `pull`                    | `false`                    | `git pull --ff-only` in `root` before the checks (below)                                                                                                                                                  |
+| `pull`                    | `false`                    | Follow the remote default branch in `root` before the checks (below)                                                                                                                                      |
 | `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                                                                                                                                 |
 | `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                                                                                                                                |
 | `timeZone`                | the machine's              | for the day and the window                                                                                                                                                                                |
@@ -114,18 +114,19 @@ Paths starting with `~/` are in the home of the user that runs the gardener.
 refuses a key it does not know (the whole section). Upgrade the gardener before the machine file sets it, and take
 the key out before rolling the gardener back to an older release. Leaving the key out gives the same default.
 
-`pull`: for a root that is a clone kept only for the gardener (nothing else brings it up to date), so the checks
-read the repository as it is now. A root with uncommitted changes to tracked files (`git status --porcelain
---untracked-files=no`) is never pulled: not even moved under edits a new commit does not touch. Untracked files do
-not count: git refuses a pull that would overwrite one (the warning names the file), but an ignored file (in
-`.gitignore` or `.git/info/exclude`) at a path the new commit adds is replaced, as a plain `git pull` does. Then
-`git pull --ff-only --no-rebase --no-autostash` with `merge.autoStash` and `rebase.autoStash` off, whatever the
-user's git config says, and without a prompt. A root that is not a folder or not a git checkout, a dirty root,
-local commits, a change git would have to merge over, no upstream branch, a lock file or a remote that wants a
-login: the root is left as it is, and the report gets one warning `gardener.root-not-pulled` (what git said, and
-the reason, go to the local report only); the checks still run, on the root as it was. A dry run never pulls. The
-service's umask makes files the pull writes private to the user, so give `pull` a clone of its own, not a checkout
-people work in.
+`pull` is for a dedicated clone. The service writes files private to its user. Before the checks, the gardener
+fetches the upstream and verifies that the local branch and its upstream both match the remote's current default.
+It fast-forwards without merging, rebasing or stashing. As with a plain Git fast-forward, an untracked file in
+the way stops the update unless it is ignored.
+
+After a rewrite, the gardener uses `git reset --keep` only if a branch or `fork-follow/pre-*` tag still advertised
+by that remote contains the old HEAD. Any such tag can prove this, even after several rewrites. A local tag left
+after a remote deletion cannot. The gardener checks for tracked edits before and after fetching. A detached HEAD,
+wrong branch, missing upstream, empty clone, local-only commit or Git error gives one `gardener.root-not-pulled`
+warning. The reason stays in the local report. Checks still run on the checkout as it stands. A dry run never pulls.
+
+A run interrupted after fetch can try again from the same checkout. Git locks are never removed automatically.
+Resolve a leftover lock or any partial checkout before retrying. Once HEAD matches the upstream, no checkout is needed.
 
 ## Checks
 
@@ -318,7 +319,9 @@ All report only, and none needs root. Options as in each script's header.
   `fork-kit/common/` counting as every kit) that is installed here on a release that has the merge (its `current`
   link in `<etc>/<kit>/installed.tsv`; `kitEtc` maps a folder to its etc name where they differ, e.g. `{"cleaner":
   "fork-cleaner"}`), else `efficiency-done.not-installed` (warn). A release commit does not descend from main: the
-  merge must be in the main commit its `Fork-CI-Source:` line names. Each machine's gardener checks its own installs,
+  check uses the source named by `Fork-CI-Source:`. After a rewrite it also accepts the original closing PR's
+  exact merge or squash subject in that source's first-parent history. This distinguishes a replay from a mention,
+  a revert or an unrelated upstream PR with the same number. Each machine's gardener checks its own installs,
   so list it on every machine. A change to no kit is counted in `efficiency-done.summary` (info), not checked here;
   one closed as not planned is `efficiency-done.not-planned` (info). What the clone cannot tell (a commit
   not in it, a release that names no source) is `efficiency-done.unknown` (warn). One GraphQL search; nothing kept between runs. Never fixes.
