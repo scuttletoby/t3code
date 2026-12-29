@@ -14,7 +14,7 @@
     "// Keep appending until the archive can seal the whole tail.",
     "currentSize += yield* writePinned(buffer);",
     "return;",
-    "}",
+    "} // Fork archive rotation deferred",
     "if (writePinned) {",
     "currentSize += yield* writePinned(buffer);",
     "return; // The pinned append already wrote the active file.",

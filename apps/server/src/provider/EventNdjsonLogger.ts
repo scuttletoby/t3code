@@ -770,7 +770,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   if (archive) {
     writerState.lastRetentionAt = Number.NEGATIVE_INFINITY;
     yield* Effect.forkIn(writer.withPermit(flush([])), timerScope);
-  }
+  } // Fork archive startup sweep
 
   // Detach only after acquiring the writer so at most one batch waits behind the active append.
   const flushPending = writer.withPermit(

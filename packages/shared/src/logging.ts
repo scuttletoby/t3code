@@ -400,7 +400,7 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
               // Keep appending until the archive can seal the whole tail.
               currentSize += yield* writePinned(buffer);
               return;
-            }
+            } // Fork archive rotation deferred
             needsRecovery = !(yield* runRotation(rotation.rotate));
             currentSize = 0;
           }

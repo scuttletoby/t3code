@@ -20,7 +20,7 @@
     "if (archive) {",
     "writerState.lastRetentionAt = Number.NEGATIVE_INFINITY;",
     "yield* Effect.forkIn(writer.withPermit(flush([])), timerScope);",
-    "}",
+    "} // Fork archive startup sweep",
     "archive?.gap(\"buffer\");",
     "const sealed = archive && (yield* archive.afterDrain(shutdown));",
     "if (sealed) return { filePath, logger, close: () => sealed };"
