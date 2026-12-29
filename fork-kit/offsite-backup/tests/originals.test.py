@@ -363,10 +363,12 @@ class Archive(unittest.TestCase):
                 return valid
 
             with patch.object(vault.sources, "session_valid", append):
-                changed = self.capture()
+                receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 1)
+            changed = receipt["capture"]
             self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 1))
             self.assertEqual(changed["destinationItems"], 0)
-            self.assertFalse(vault.incomplete(self.capture()))
+            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
             self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE * 2])
             return
         add = vault.Inventory.add
@@ -451,9 +453,11 @@ class Archive(unittest.TestCase):
         db = sqlite3.connect(conv / f"{ID}.db")
         self.addCleanup(db.close)
         db.executescript(
-            "PRAGMA journal_mode=WAL; CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO steps VALUES(7);"
+            "PRAGMA journal_mode=WAL; CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data); PRAGMA user_version=11; PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO steps VALUES(7);"
         )
         self.assertGreater((conv / f"{ID}.db-wal").stat().st_size, 0)
+        if WINDOWS:
+            committed = db.serialize()
         media = root / "media_cas"
         self.assertFalse(vault.incomplete(self.capture()))
         media.mkdir()
@@ -487,6 +491,8 @@ class Archive(unittest.TestCase):
         for item, p in result:
             self.assertNotIn(b"excluded", p.read_bytes())
             if item["path"].endswith(".db"):
+                if WINDOWS:
+                    self.assertEqual(p.read_bytes(), committed)
                 with closing(sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)) as restored:
                     self.assertEqual(
                         restored.execute("SELECT * FROM steps").fetchall(), [(7,)]
