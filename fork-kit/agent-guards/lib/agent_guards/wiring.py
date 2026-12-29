@@ -120,8 +120,13 @@ ENTRIES = (
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
     ('PostToolUse', None, ['overseer-guard']),
     ('PostToolUseFailure', None, ['overseer-guard']),
+    ('PostToolUseFailure', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
+    ('PermissionDenied', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
+    ('PostToolBatch', None, ['budgeted-files-guard']),
     ('UserPromptSubmit', None, ['agent-slots', 'overseer-guard']),
     ('Stop', None, ['agent-slots', 'bg-guard', 'overseer-guard']),
+    ('Stop', None, ['budgeted-files-guard']),
+    ('SessionEnd', None, ['budgeted-files-guard']),
     ('SessionStart', None, ['facts-hook', 'budgeted-files-guard']),
     ('SessionStart', None, ['overseer-guard']),   # its own entry: provider-hooks carries it (Antigravity's role note)
     ('PreCompact', None, ['facts-hook']),
