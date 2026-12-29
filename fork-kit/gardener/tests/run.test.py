@@ -617,7 +617,7 @@ class Window(gf.Temp):
 
 
 class Pull(gf.Temp):
-    """"pull": true brings the root up to date before the checks, fast-forward only; a root it cannot pull is one
+    """"pull": true brings the root up to date before the checks; a root it cannot pull is one
     warning and the checks still run. Local git repositories only (a bare origin in the temporary folder)."""
 
     def setUp(self):
@@ -672,6 +672,49 @@ class Pull(gf.Temp):
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), new)
         self.assertNotIn('could not be pulled', out)
         self.assertEqual(len(self.gh.issues), 1)                         # updated in place, not a second issue
+
+    def test_rewritten_main_needs_a_remote_copy_of_the_old_head(self):
+        old = self.commit(self.other, 'old.txt')
+        self.git(self.other, 'push', '-q', 'origin', 'main')
+        self.git(self.root, 'pull', '--ff-only')
+        self.commit(self.other, 'later.txt')                      # root is inside the tag, not at its tip
+        tag = 'fork-follow/pre-first'
+        self.git(self.other, 'tag', tag)
+        self.git(self.other, 'push', '-q', 'origin', tag)
+        self.git(self.root, 'fetch', 'origin', 'tag', tag)
+        self.git(self.other, 'push', '-q', 'origin', '--delete', tag)
+        self.git(self.other, 'reset', '--hard', 'HEAD~2')
+        self.commit(self.other, 'intermediate.txt')
+        self.git(self.other, 'push', '-q', '--force', 'origin', 'main')
+        self.run_cli('run')
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), old)  # a stale local tag is no proof
+        self.assertTrue(self.warnings())
+        self.git(self.other, 'push', '-q', 'origin', tag)
+        self.git(self.other, 'tag', 'fork-follow/pre-second')
+        self.git(self.other, 'reset', '--hard', 'HEAD^')
+        new = self.commit(self.other, 'new.txt')
+        self.git(self.other, 'push', '-q', '--force', 'origin', 'main', 'fork-follow/pre-second')
+        lock = os.path.join(self.root, '.git', 'refs', 'heads', 'main.lock')
+        open(lock, 'w').close()
+        self.run_cli('run', '--force')
+        self.assertIn('main.lock', self.warnings()[0])
+        self.assertEqual(self.seen(), ['first.txt', 'old.txt'])
+        os.remove(lock)
+        self.run_cli('run', '--force')
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), new)
+        self.assertEqual(self.warnings(), [])
+        self.assertEqual(self.seen(), ['first.txt', 'new.txt'])
+
+    def test_only_the_default_branch_can_move(self):
+        old = self.git(self.root, 'rev-parse', 'HEAD')
+        self.git(self.root, 'checkout', '-qb', 'topic', '--track', 'origin/main')
+        self.push_new('new.txt')
+        for branch in ('topic', 'detached'):
+            if branch == 'detached':
+                self.git(self.root, 'checkout', '--detach')
+            self.run_cli('run', '--force')
+            self.assertTrue(self.warnings())
+            self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), old)
 
     def test_local_commits_are_kept_and_named_never_merged(self):
         self.git(self.root, 'config', 'pull.rebase', 'false')            # a plain pull would merge
@@ -1135,15 +1178,14 @@ MUTATIONS = {
     'the day of a window past midnight is its start': (
         'cli', "    day = (lt - datetime.timedelta(minutes=pos)).date().isoformat()", "    day = lt.date().isoformat()",
         'Window.test_a_window_past_midnight_is_one_day_and_runs_once'),
-    'pull is fast-forward only': (
-        'cli', "'pull', '--ff-only', '--no-rebase'", "'pull', '--no-rebase'",
+    'a rewrite needs proof that the old head is on the remote': (
+        'cli', "if _git(root, 'rev-list', 'rev-list', '-1', old, '--not', *tips):", 'if False:',
         'Pull.test_local_commits_are_kept_and_named_never_merged'),
     'a dirty root is not pulled': (
         'cli', '        if dirty:\n            return _not_pulled(dirty)\n', '',
         'Pull.test_a_dirty_root_whose_edits_do_not_touch_the_new_commit_is_not_moved_under_them'),
     'the pull never stashes, whatever the git config': (
-        'cli', "'-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false',\n             'pull', '--ff-only', '--no-rebase', '--no-autostash',",
-        "\n             'pull', '--ff-only', '--no-rebase',",
+        'cli', "'merge', '--ff-only', '--no-autostash',", "'merge', '--ff-only',",
         'Pull.test_the_pull_itself_never_stashes_even_if_the_root_changes_after_the_status_check'),
     'a missing root is named': (
         'cli', "    if not os.path.isdir(root):", '    if False:',
