@@ -358,6 +358,9 @@ def pin_pnpm_store(env, cwd=None, mountinfo=MOUNTINFO):
 
 def cgroup_pids(cg):
     """Every pid in the cgroup and below it, or None when the cgroup cannot be read."""
+    def failed(error):
+        raise error
+
     if not cg:
         return None
     for root in CGROUP_ROOTS:
@@ -365,13 +368,12 @@ def cgroup_pids(cg):
         if not os.path.isfile(os.path.join(top, 'cgroup.procs')):
             continue
         pids = []
-        for folder, _dirs, files in os.walk(top):
-            if 'cgroup.procs' in files:
-                try:
-                    with open(os.path.join(folder, 'cgroup.procs'), encoding='ascii') as f:
-                        pids += [int(x) for x in f.read().split()]
-                except (OSError, ValueError):
-                    pass
+        try:
+            for folder, _dirs, _files in os.walk(top, onerror=failed):
+                with open(os.path.join(folder, 'cgroup.procs'), encoding='ascii') as f:
+                    pids += [int(x) for x in f.read().split()]
+        except (OSError, ValueError):
+            return None             # a partial walk cannot prove the scope empty
         return pids
     return None
 
@@ -399,14 +401,22 @@ def scope_state(systemctl, unit):
     """(cgroup path, pids) of the scope; ('', []) once it is gone."""
     if isinstance(systemctl, delegation.Service):
         cg = systemctl.group + '/' + unit
-        return cg, cgroup_pids(cg)
+        pids = cgroup_pids(cg)
+        if pids is None:
+            try:
+                (systemctl.folder / unit).stat()
+            except FileNotFoundError:
+                return '', []
+            except OSError:
+                pass
+        return cg, pids
     for attempt in range(3):
         try:
             p = show(systemctl, unit, ['ActiveState', 'ControlGroup'])
         except (Refused, subprocess.SubprocessError, OSError):
             return '', None
-        if p.get('ActiveState') not in ('active', 'activating', 'deactivating') or not p.get('ControlGroup'):
-            return '', []
+        if not p.get('ControlGroup'):
+            return '', [] if p.get('ActiveState') in ('inactive', 'failed') else None
         pids = cgroup_pids(p['ControlGroup'])
         if pids is not None or attempt == 2:
             return p['ControlGroup'], pids
@@ -466,14 +476,14 @@ def stop_scope(systemctl, unit, cg, grace):
     whole cgroup (cgroup.kill; each process by hand only without it). After a step that sent nothing (no pidfds,
     or none of the pids still in the scope) only a short settle (SETTLE seconds), not the grace time: nothing heavy
     did would end them sooner, but systemd's own failed stop may already have signalled them, and those are not
-    named as still running while they end. Returns the pids still alive afterwards (empty when all are gone)."""
+    named as still running while they end. Returns the remaining pids, or None if the last read failed."""
     if not isinstance(systemctl, delegation.Service):
         try:
             subprocess.run([systemctl, '--user', 'stop', unit], stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=grace * 2 + 30)
         except (subprocess.SubprocessError, OSError):
             pass
-    left = cgroup_pids(cg) or []
+    left = cgroup_pids(cg)
     if left:
         for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
             if sig == signal.SIGKILL and kill_cgroup(cg):
@@ -482,7 +492,7 @@ def stop_scope(systemctl, unit, cg, grace):
                 sent = signal_in(left, cg, sig) > 0
             end = time.monotonic() + (wait if sent else SETTLE)
             while True:
-                left = cgroup_pids(cg) or []
+                left = cgroup_pids(cg)
                 if not left or time.monotonic() >= end:
                     break
                 time.sleep(0.05)
@@ -672,11 +682,20 @@ def forget(marks, unit):
                 pass
 
 
-def clean_containers(docker, unit, marks):
-    """remove_containers, when the scope labelled a container (or heavy cannot tell); the note goes too."""
-    result = remove_containers(docker, unit) if labelled(marks, unit) else ([], '')
-    forget(marks, unit)
-    return result
+def clean_containers(docker, unit, marks, verify=False):
+    """Before a restart, confirm that even a partial inspect or removal left no labelled containers."""
+    check = labelled(marks, unit)
+    removed, problem = remove_containers(docker, unit) if check else ([], '')
+    if verify and check and docker and not problem:
+        try:
+            answer = list_containers(docker, owner_value(unit))
+            if answer.returncode or answer.stdout.strip():
+                problem = 'cannot confirm that all labelled containers are gone'
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            problem = f'docker: {e}'
+    if not (verify and problem):     # leave the note for the guard on a failed restart
+        forget(marks, unit)
+    return removed, problem
 
 
 def owner_value(unit):
@@ -803,6 +822,11 @@ def short_name(name):
     return name if len(name) <= 40 else name[:37] + '...'
 
 
+def list_containers(docker, value):
+    return subprocess.run([docker, 'ps', '-a', '-q', '--no-trunc', '--filter', f'label={LABEL}={value}'],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+
+
 def remove_containers(docker, unit):
     """Remove (with their anonymous volumes) the containers labelled as started in this scope, by full id. Returns
     (names removed, problem text or ''). Only an exact label match is touched: never another scope's, another user's
@@ -811,8 +835,7 @@ def remove_containers(docker, unit):
         return [], ''
     value = owner_value(unit)
     try:
-        r = subprocess.run([docker, 'ps', '-a', '-q', '--no-trunc', '--filter', f'label={LABEL}={value}'],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+        r = list_containers(docker, value)
         if r.returncode != 0:
             return [], (r.stderr.strip() or f'docker ps: exit {r.returncode}').splitlines()[-1]
         ids = [i for i in r.stdout.split() if re.fullmatch(r'[0-9a-f]{64}', i)]
@@ -1814,12 +1837,15 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
     restarting = False
 
     def result():
-        if not restarting:
-            return finish(status, got)
-        if pids is None or left or problem:
-            say(f'cannot confirm cleanup of {unit}, refusing to restart')
-            return 1
-        return REQUEUE
+        if restarting:
+            # A stopped scope can disappear before the final read. Ask the manager again.
+            remaining = scope_state(systemctl, unit)[1] if left is None else left
+            if remaining != [] or problem:
+                say(f'cannot confirm cleanup of {unit}, refusing to restart')
+                return 1            # leave the guard armed for another cleanup attempt
+        if guard is not None:
+            guard.done()
+        return REQUEUE if restarting else finish(status, got)
 
     # The first INT/TERM/HUP/QUIT reaches the command (heavy passes it on when it was sent to heavy alone); heavy
     # gives the command the grace time to end, then stops the whole scope. A second one stops the scope at once.
@@ -1913,7 +1939,7 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         text = describe(pids) if pids else ''       # names now: the processes are gone after the stop
         if sampler is not None:         # stop now: the peak of the last look before the scope stop, so a heavy killed
             sampler.record_soon()       # during the stop still leaves it (no status yet; a stopped run only raises)
-        left = stop_scope(systemctl, unit, cg, grace) if cg else []
+        left = stop_scope(systemctl, unit, cg, grace) if cg else pids
         try:
             os.kill(child.pid, signal.SIGKILL)      # whatever happened to the scope, never leave the command behind
         except OSError:
@@ -1924,18 +1950,16 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             say(f'{name}: stopped {text}')
         if left:
             say(f'{name}: {len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
-        removed, problem = clean_containers(docker, unit, marks)
+        removed, problem = clean_containers(docker, unit, marks, verify=restarting)
         say_containers(f'{name}: ', unit, removed, problem)
-        if guard is not None:
-            guard.done()
         return result()
 
     why = f'{signal.Signals(got).name}: ' if got is not None else ''   # the command ended after a signal to heavy
     stop = (f'echo 1 > {systemctl.folder / unit}/cgroup.kill' if isinstance(systemctl, delegation.Service)
             else f'systemctl --user stop {unit}')
 
-    left, problem = [], ''
     cg, pids = scope_state(systemctl, unit)
+    left, problem = pids, ''
     if pids is None and not cg:                      # systemctl failed or timed out
         unchecked(why, unit)
     elif pids is None:                               # the scope is still there, but its cgroup cannot be read
@@ -1954,12 +1978,10 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             if left:
                 say(f'{len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
     if not (keep and got is None):      # what the command left in Docker: kept with the scope, else removed
-        removed, problem = clean_containers(docker, unit, marks)
+        removed, problem = clean_containers(docker, unit, marks, verify=restarting)
         say_containers(why, unit, removed, problem)
     else:
         forget(marks, unit)
-    if guard is not None:
-        guard.done()
     return result()
 
 

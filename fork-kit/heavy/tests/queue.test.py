@@ -679,7 +679,11 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('pass limit', why, 'mode reserve: held, as before')
         real = self.queue(modeReal=True)
+        capped = self.queue(modeReal=True, classes={'build': {'kinds': ['big', 'me'], 'maxJobs': 1}})
         me = self.other('me', 512)
+        with self.subTest('the reserved job keeps its class place'), capped:
+            ok, _, _ = capped.decide(me, capped.tickets(), self.host.box.facts(capped.cfg))
+            self.assertFalse(ok)
         with real:
             ok, why, _ = real.decide(me, real.tickets(), self.host.box.facts(real.cfg))
         self.assertTrue(ok, why)
@@ -701,7 +705,14 @@ class QueueTests(unittest.TestCase):
         with real:
             ok, why, _ = real.decide(big, real.tickets(), self.host.box.facts(real.cfg))
         self.assertTrue(ok, why)
+        with capped:
+            me.data.update(state='waiting', admittedAt=None)
+            capped.write(me)
+            self.host.drop_scope(me.scope)
+            self.host.set_slice(used_mb=0)
+            self.assertTrue(capped.decide(big, capped.tickets(), self.host.box.facts(capped.cfg))[0])
         # the capacity rule's shortfall must come back from the jobs before it alone, beside the passer's charge
+        self.host.set_scope(running.scope, 1000)
         big.data.update(hookNo=True, capShortMb=300)
         self.assertTrue(real.passes(big, [running], 512 * MB))
         self.assertFalse(real.passes(big, [running], 800 * MB))
@@ -719,6 +730,11 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(real.passes(big, [running], 609 * MB, 608 * MB))
         big.data['shortAt'] = self.clock.now() - 15
         self.assertFalse(real.passes(big, [running], 512 * MB), 'a stale quote cannot credit a later start')
+        self.measured('running', [(60, 400)])
+        running.data['admittedAt'] = self.clock.now() - 1998
+        self.host.set_scope(running.scope, 400)
+        self.assertTrue(real.passes(big, [running], 100 * MB))
+        self.assertFalse(real.passes(big, [running], 512 * MB), '600 MB was already returned to the budget')
         big.data.update(capShortMb=None)
         self.assertFalse(real.passes(big, [running], 0), 'refused with no figure: held')
         big.data['origin'] = 'first'
@@ -1606,20 +1622,46 @@ class QueueTests(unittest.TestCase):
         slice passed for ever a job the capacity rule refused in another. Now neither a queued job nor a job without
         --kind of another slice passes it while a queued job runs; with none running it holds nobody."""
         hq = self.hq()
-        box = hq.Box('ci.slice', SLICE_CG, 5120 * MB, cg_root=self.host.cg_root, meminfo=self.host.meminfo,
+        ci_cg = os.path.dirname(SLICE_CG) + '/ci.slice'
+        box = hq.Box('ci.slice', ci_cg, 5120 * MB, cg_root=self.host.cg_root, meminfo=self.host.meminfo,
                      queue_root=self.host.queue_root, state_dir=self.host.state)
         ci = hq.Queue(box, self.cfg, now=self.clock.now, sleep=self.clock.sleep, monotonic=self.clock.monotonic,
                       out=self.lines.append)
         with ci:
+            first = ci.create('first', 1000, 'heavy-first-0.scope', 'first')
+            self.addCleanup(hq.close, first)
             x = ci.create('test', 1920, 'heavy-x-0.scope', 'x')
             x.data.update(since=self.clock.now() - 601, sinceMono=self.clock.now() - 601, hookNo=True)
             ci.write(x)
         self.addCleanup(hq.close, x)
         self.assertTrue(self.decide(1000, keep=False)[0], 'nothing runs: holding helps nobody')
-        self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        running = self.other('running', 1000, 'admitted', scope='heavy-run.scope')
         ok, why, _ = self.decide(1000, keep=False)
         self.assertFalse(ok)
         self.assertIn('test (1920 MB) in ci.slice has waited past the pass limit', why)
+        real = self.queue(modeReal=True)
+        self.host.set_scope(running.scope, 1000)
+        running.data['admittedAt'] = self.clock.now() - 400
+        with ci:
+            x.data.update(capShortMb=300, shortAt=self.clock.now() - 100)
+            ci.write(x)
+            first.data.update(state='admitted', admittedAt=self.clock.now() - 400)
+            first.data.pop('sinceMono')   # an older ticket in the waiter's own queue still has a sequence
+            ci.write(first)
+        me = self.other('small', 512)
+        self.host.set_scope(first.scope, 1000)
+        self.assertIsNotNone(real.held_across(0, me=me), 'a namesake in the wrong slice cannot supply credit')
+        self.host._cg(self.host.cg_root + ci_cg + '/' + first.scope, 1000)
+        self.assertIsNone(real.held_across(0, me=me))
+        hq.close(first)
+        for seq in (1, 21):
+            running.seq = seq
+            for arrival in (None, x.sinceMono, x.sinceMono + 100, x.sinceMono - 100):
+                with self.subTest(seq=seq, arrival=arrival):
+                    running.data['sinceMono'] = arrival
+                    held = real.held_across(0, [running], me=me)
+                    self.assertEqual(held is None, arrival is not None and arrival < x.sinceMono)
+        self.hq().close(me)
         with self.assertRaises(hq.GaveUp) as e:     # a job without --kind: the capacity rule is not even asked
             hq.capacity_wait(lambda: self.fail('asked'), 3, 2, out=self.lines.append, monotonic=self.clock.monotonic,
                              sleep=self.clock.sleep, lock=self.q)

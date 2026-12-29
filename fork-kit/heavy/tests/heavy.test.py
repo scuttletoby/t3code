@@ -1674,6 +1674,48 @@ class Parts(unittest.TestCase):
         self.assertEqual(left, [c.pid])
         self.assertIsNone(c.poll())
 
+    def test_restart_requires_confirmed_scope_and_container_cleanup(self):
+        from unittest import mock
+        h = self.mod
+        unit = 'heavy-test-0a1b2c3d.scope'
+        active = {'ActiveState': 'active', 'ControlGroup': '/' + unit}
+        gone = {'ActiveState': 'inactive'}
+        listed = mock.Mock(returncode=0, stdout='a' * 64)
+        failed = mock.Mock(returncode=1, stdout='', stderr='failed')
+        empty = mock.Mock(returncode=0, stdout='')
+        # A partial inspect can mean a container disappeared or that Docker lost track of it.
+        for grace, code, after, docker, restart in (
+                (5, 1, active, [], False), (0, 1, active, [], False), (5, 1, {}, [], False),
+                (5, 0, gone, [], True), (5, 0, gone, [failed], False),
+                (5, 0, gone, [listed, failed, listed], False), (5, 0, gone, [listed, failed, failed], False),
+                (5, 0, gone, [listed, failed, empty], True)):
+            with self.subTest(grace=grace, code=code, after=after, docker=docker):
+                queue, guard = mock.Mock(), mock.Mock()
+                ticket = mock.Mock(data={'restartable': True})
+                exited = (42, 0, mock.Mock(ru_utime=0, ru_stime=0))
+                waited = [(0, 0, None), exited if grace else (0, 0, None)]
+                with mock.patch.object(os, 'wait4', side_effect=waited), mock.patch.object(os, 'kill'), \
+                        mock.patch.object(os, 'waitpid', return_value=(42, 0)), \
+                        mock.patch.object(h, 'wait_signal', return_value=None), mock.patch.object(h, 'say'), \
+                        mock.patch.object(h, 'describe', return_value='leftover'), \
+                        mock.patch.object(h, 'show', side_effect=[active] + [after] * 3), \
+                        mock.patch.object(h, 'cgroup_pids', side_effect=[[43]] + [None] * 4), \
+                        mock.patch.object(subprocess, 'run', side_effect=[mock.Mock(returncode=code)] + docker):
+                    result = h.wait_and_clean(mock.Mock(pid=42), None, 'manager', unit, False, grace, [], [],
+                                              docker='docker' if docker else None, guard=guard, queued=(queue, ticket))
+                self.assertEqual(result is h.REQUEUE, restart)
+                self.assertEqual(guard.done.called, restart)
+
+    def test_partial_scope_reads_cannot_prove_cleanup(self):
+        h = self.mod
+        h.CGROUP_ROOTS = (self.dir,)
+        os.makedirs(self.dir + '/scope/child')
+        with open(self.dir + '/scope/cgroup.procs', 'w') as f:
+            f.write('43\n')
+        with open(self.dir + '/scope/child/cgroup.procs', 'w') as f:
+            f.write('invalid\n')
+        self.assertIsNone(h.cgroup_pids('/scope'))
+
     def test_processes_that_end_a_moment_later_are_not_named_still_running(self):
         # #767 nit: without pidfds and cgroup.kill heavy sends nothing itself, but systemd's failed stop may already
         # have signalled the processes: heavy still looks for a moment (SETTLE), not the whole grace time
