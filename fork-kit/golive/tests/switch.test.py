@@ -90,7 +90,13 @@ class DiskSpace(unittest.TestCase):
             folder.mkdir(parents=True)
         self.db = self.data / live.DATABASE
         self.db.write_bytes(b'a' * coldcopy.MB)
-        (self.data / 'settings.json').write_bytes(b's' * 4096)
+        settings = {**rehearse.ALWAYS_OFF, 'text': ''}
+        settings['text'] = 's' * (4095 - len(json.dumps(settings, indent=2)))
+        (self.data / 'settings.json').write_text(json.dumps(settings, indent=2) + '\n')
+        self.report = {'fork': {'featuresOn': []}}
+        self.enterContext(mock.patch.object(live, 'fork_report', return_value=self.report))
+        self.enterContext(mock.patch.object(live, 'staged_build', return_value=('binary', 'sha')))
+        self.enterContext(mock.patch.object(rehearse, '_no_policy_acts'))
         self.total = coldcopy._plan_total(self.cfg)
         self.floor = 16 * coldcopy.MB
         self.run = mock.Mock(id='test')
@@ -148,6 +154,173 @@ class DiskSpace(unittest.TestCase):
             coldcopy.restore(self.run, source, str(home), **opts)
         self.assertEqual(self.room, self.floor)
 
+    def test_restore_writes_only_the_lengths_it_checked(self):
+        for keep in (False, True):
+            with self.subTest(keep=keep), tempfile.TemporaryDirectory() as root:
+                self.db.write_bytes(b'a' * coldcopy.MB)
+                self.backups = Path(root)
+                source = self.source()
+                if keep:
+                    self.db.write_bytes(b'b' * coldcopy.MB)
+                changed = self.db if keep else Path(source) / 'userdata' / live.DATABASE
+
+                def probe(*_, changed=changed):
+                    with changed.open('ab') as f:
+                        f.write(b'x' * 8192)
+                    return False
+
+                self.room = self.floor + (2 if keep else 1) * self.total
+                written = []
+                write = os.write
+
+                def charge(fd, data, written=written, write=write):
+                    n = write(fd, data)
+                    written.append(n)
+                    return n
+
+                with (
+                    mock.patch.object(coldcopy, '_restores_by_reflink', probe),
+                    mock.patch.object(os, 'write', charge),
+                    self.assertRaisesRegex(RuntimeError, 'changed size'),
+                ):
+                    coldcopy.restore(
+                        self.run,
+                        source,
+                        str(self.home),
+                        from_home=str(self.home),
+                        version=fx.LIVE,
+                        floor_bytes=self.floor,
+                    )
+                self.assertEqual(sum(written), self.total if keep else 0)
+                self.assertFalse(coldcopy._leftover_temps(self.data))
+                self.assertEqual(self.db.stat().st_size, coldcopy.MB + (8192 if keep else 0))
+
+    def test_short_writes_recheck_the_rest_of_the_pass_before_continuing(self):
+        source = self.source()
+        write = os.write
+        for phase in ('precopy', 'clone', 'final', 'R5', 'W1'):
+            dest = str(self.backups / phase)
+            home = str(self.home)
+            if phase == 'R5':
+                coldcopy.copy_userdata(self.run, source, dest, None)
+                home = dest
+            if phase == 'final':
+                self.db.rename(self.home / 'away')
+                held = coldcopy.precopy(self.run, home, dest, [])
+                (self.home / 'away').rename(self.db)
+            self.room = self.floor + (coldcopy.MB if phase == 'final' else self.total)
+            written = []
+
+            def charge(fd, data, written=written):
+                n = write(fd, data[:32768])
+                self.room -= n
+                written.append(n)
+                if n == 32768:
+                    self.room -= 1  # another consumer, while a short write is in flight
+                return n
+
+            error = journal.Refused if phase == 'precopy' else coldcopy._ReflinkRequired
+            with (
+                self.subTest(phase=phase),
+                mock.patch.object(coldcopy, 'CHUNK', 65536),
+                mock.patch.object(os, 'write', charge),
+            ):
+                with self.assertRaises(error):
+                    if phase == 'precopy':
+                        coldcopy.precopy(self.run, home, dest, [], reserve=lambda _: self.floor)
+                    elif phase == 'clone':
+                        coldcopy.copy_userdata(self.run, source, dest, None, reserve=self.floor)
+                    elif phase == 'final':
+                        coldcopy.finish_copy(self.run, home, dest, None, held, lambda _: self.floor)
+                    else:
+                        coldcopy.restore(
+                            self.run, source, home, from_home=str(self.home), version=fx.LIVE, floor_bytes=self.floor
+                        )
+                self.assertEqual(written.count(32768), 1)
+            self.room = self.floor + 10 * self.total
+
+    def test_shared_pre_copy_counts_changed_blocks_and_the_partial_tail_before_stopping(self):
+        dest = str(self.backups / 'pre')
+        block = 65536
+        self.db.write_bytes(b'a' * (2 * block + 17))
+        with (
+            mock.patch.object(coldcopy, 'BLOCK', block),
+            mock.patch.object(coldcopy, '_try_clonefile', shutil.copyfile),
+        ):
+            held = coldcopy.precopy(self.run, str(self.home), dest, [])
+            self.db.write_bytes(b'a' * block + b'b' * (block + 17))
+
+            def reserve(_):
+                return self.floor
+
+            with mock.patch.object(coldcopy, '_shared_changes', side_effect=AssertionError('unneeded scan')):
+                coldcopy.check_precopy(self.cfg, held, reserve)
+            self.room = self.floor + block + 17
+            self.boundary(lambda: coldcopy.check_precopy(self.cfg, held, reserve))
+            coldcopy.finish_copy(self.run, str(self.home), dest, None, held, reserve)
+            self.assertEqual((Path(dest) / 'userdata' / live.DATABASE).read_bytes(), self.db.read_bytes())
+
+    def test_late_keep_refusal_twice_then_recovery_protects_the_previous_record(self):
+        source = self.source()
+        self.db.write_bytes(b'b' * coldcopy.MB)
+        (self.data / 'settings.json').write_bytes(b'c' * 4096)
+        old = self.data / (live.DATABASE + coldcopy.ASIDE + '20250101T000000Z')
+        old.write_bytes(b'old')
+        mark = self.data / coldcopy.RESTORE_MARK
+        record = json.dumps({'oldHome': [old.name], 'copy': source})
+        mark.write_text(record)
+        self.reflink = True
+
+        def clone(src, dst):
+            if Path(src).is_relative_to(source):
+                shutil.copyfile(src, dst)
+                return True
+            if Path(src).name == 'settings.json':
+                self.room = self.floor + 4095
+            return False
+
+        def restore():
+            return coldcopy.restore(
+                self.run, source, str(self.home), from_home=str(self.home), version=fx.LIVE, floor_bytes=self.floor
+            )
+
+        with mock.patch.object(coldcopy, '_try_clonefile', clone):
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    self.room = self.floor + self.total
+                    with self.assertRaises(coldcopy._ReflinkRequired):
+                        restore()
+                    self.assertEqual(mark.read_text(), record)
+                    self.assertEqual(old.read_bytes(), b'old')
+                    self.assertEqual(list(self.data.glob('*golive-aside-*')), [old])
+                    self.assertFalse(coldcopy._leftover_temps(self.data))
+                    self.assertEqual(self.db.read_bytes(), b'b' * coldcopy.MB)
+        self.room = self.floor + 2 * self.total
+        result = restore()
+        self.assertEqual(result['movedAside'], [old.name])
+        self.assertEqual(len(result['alsoKept']), 2)
+        self.assertFalse(mark.exists())
+        self.assertEqual(self.db.read_bytes(), b'a' * coldcopy.MB)
+
+    def test_rehearsal_creates_settings_before_migration_at_exact_fit(self):
+        (self.data / 'settings.json').unlink()
+        self.split = True
+        size = len(json.dumps(rehearse.ALWAYS_OFF, indent=2).encode()) + 1
+        self.room = self.floor + 4 * coldcopy.MB + 2 * size
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True))
+        source = self.source()
+        self.room -= coldcopy.MB
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, source))
+        p = self.rehearsal_plan(source)
+        clone = Path(p['home'])
+        rehearse._clone(self.run, self.cfg, p)
+        self.room -= coldcopy.MB
+        rehearse._features_off(self.cfg, p, self.report)
+        self.room -= (clone / 'userdata' / 'settings.json').stat().st_size
+        watch = space.Watch(str(self.backups), restore=lambda: rehearse._restore_reserve(p))
+        self.boundary(watch.look, space.Low)
+        self.restore(source, clone)
+
     def test_w1_includes_shm_in_uncapped_kept_overhead(self):
         source = self.source()
         self.db.write_bytes(b'b' * coldcopy.MB)
@@ -167,25 +340,43 @@ class DiskSpace(unittest.TestCase):
 
     def test_plain_rehearsal_reserves_settings_through_r5_even_on_reuse(self):
         self.split = True
-        self.room = self.floor + 4 * self.total
-        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True))
+        root = self.backups / rehearse.REHEARSAL
+        original = {'worktreesDirectory': '/trees', 'waitFor': {'enabled': True}}
+        raw = json.dumps(original)
+        (self.data / 'settings.json').write_text(raw)
+        self.total = coldcopy.MB + len(raw)
+        features = {'on': ['waitFor'], 'where': {'waitFor': ['server']}}
+        self.report['fork'] = {'featuresOn': features['on'], 'featuresWhere': features['where']}
+        rewritten = {
+            'worktreesDirectory': str(root / rehearse.OUTSIDE / 'trees'),
+            'waitFor': {'enabled': False},
+            **rehearse.ALWAYS_OFF,
+        }
+        delta = len(json.dumps(rewritten, indent=2)) + 1 - len(raw)
+        self.room = self.floor + 4 * self.total + 2 * delta
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, features=features))
         source = self.source()
         self.room -= self.total
         self.db.write_bytes(b'smaller live database')
+        (self.data / 'settings.json').unlink()
         found, manifest = switch._find_live_copy(self.cfg, fx.LIVE)
         self.assertEqual(found, source)
         self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, found, manifest=manifest))
-        clone = self.backups / 'clone'
-        coldcopy.copy_userdata(self.run, source, str(clone), None)
+        p = self.rehearsal_plan(source)
+        clone = Path(p['home'])
+        rehearse._clone(self.run, self.cfg, p)
         self.room -= self.total
+        with mock.patch.object(rehearse, '_report', return_value={'fork': {'featuresOn': []}}):
+            rehearse._features_off(self.cfg, p, self.report)
+        self.room -= (clone / 'userdata' / 'settings.json').stat().st_size - len(raw)
+        watch = space.Watch(str(self.backups), restore=lambda: rehearse._restore_reserve(p))
+        self.boundary(watch.look, space.Low)
         # Both the growing clone and the copy R5 keeps consume these bytes.
         growth, shm = 8192, 32768
         self.room += 2 * (growth + shm)
         (clone / 'userdata' / live.DATABASE).write_bytes(b'b' * (coldcopy.MB + growth))
         (clone / 'userdata' / (live.DATABASE + '-shm')).write_bytes(b'x' * shm)
         self.room -= growth + shm
-        p = {'home': str(clone), 'floor': self.floor, 'cloneBytes': self.total, 'reflink': False}
-        watch = space.Watch(str(self.backups), restore=lambda: rehearse._restore_reserve(p))
         self.boundary(watch.look, space.Low)
         self.restore(source, clone)
 
@@ -205,31 +396,35 @@ class DiskSpace(unittest.TestCase):
         source = self.source()
         self.reflink = True
         overhead = coldcopy.reflink_overhead(self.total)
-        self.room = self.floor + coldcopy.MB + 3 * overhead
+        self.room = self.floor + coldcopy.MB + 3 * overhead + 4096
         self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, source))
+        p = self.rehearsal_plan(source)
+        with self.assertRaisesRegex(space.Low, 'plain copy'):
+            rehearse._clone(self.run, self.cfg, p)
+        self.assertEqual((Path(p['home']) / 'userdata' / 'settings.json').stat().st_size, 0)
+        coldcopy.verify_copy(source)
+
+    def rehearsal_plan(self, source):
         runtime = self.home / 'runtime'
         old = runtime / 'versions' / fx.LIVE / 't3'
         old.parent.mkdir(parents=True)
         old.touch(mode=0o700)
         (runtime / 'service-state.json').write_text('{"protocol": 3}')
-        with (
-            mock.patch.object(live, 'service_state', return_value=(fx.LIVE, None)),
-            mock.patch.object(live, 'staged_build', return_value=('binary', 'sha')),
-            mock.patch.object(rehearse, '_t3', return_value=SimpleNamespace(stdout='--hold-work', stderr='')),
-            mock.patch.object(rehearse, '_choose_port', return_value=contextlib.nullcontext(mock.MagicMock())),
-            mock.patch.object(rehearse, '_guard_old', return_value=None),
-            contextlib.ExitStack() as held,
-        ):
+        self.enterContext(mock.patch.object(live, 'service_state', return_value=(fx.LIVE, None)))
+        self.enterContext(
+            mock.patch.object(rehearse, '_t3', return_value=SimpleNamespace(stdout='--hold-work', stderr=''))
+        )
+        self.enterContext(
+            mock.patch.object(rehearse, '_choose_port', return_value=contextlib.nullcontext(mock.MagicMock()))
+        )
+        self.enterContext(mock.patch.object(rehearse, '_guard_old', return_value=None))
+        held = self.enterContext(contextlib.ExitStack())
 
-            def plan():
-                return rehearse._prechecks(self.cfg, source, None, held)
+        def plan():
+            return rehearse._prechecks(self.cfg, source, None, held)
 
-            self.boundary(plan)
-            p = plan()
-            with self.assertRaisesRegex(space.Low, 'plain copy'):
-                rehearse._clone(self.run, self.cfg, p)
-            self.assertEqual((Path(p['home']) / 'userdata' / 'settings.json').stat().st_size, 0)
-            coldcopy.verify_copy(source)
+        self.boundary(plan)
+        return plan()
 
     def test_pre_copy_bounds_a_growing_file_and_rechecks_before_the_stop(self):
         dest = str(self.backups / 'pre')
@@ -269,7 +464,7 @@ class DiskSpace(unittest.TestCase):
     def test_rollout_source_fallback_counts_only_unfinished_work_on_its_disk(self):
         self.reflink = True
         reserve = switch._rollout_space_check(self.cfg, fx.LIVE, True)
-        scratch = coldcopy.MB + 3 * coldcopy.reflink_overhead(self.total)
+        scratch = coldcopy.MB + 3 * coldcopy.reflink_overhead(self.total) + 4096
 
         def clone(src, dst):
             if Path(src).name != 'settings.json':

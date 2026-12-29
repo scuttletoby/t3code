@@ -387,21 +387,60 @@ def clone_sizes(manifest):
     return clone_bytes, db_bytes
 
 
-def estimate(clone_bytes, db_bytes, reflink):
-    """Scratch peak, description, amount left after cloning, and optional migration watch margin."""
+def settings_sizes(cfg, source, binary, features=None):
+    """Old and rewritten settings lengths. A reused copy can have entirely different features from live.
+    Ask the target about a private settings-only clone, never point it at the backup or a live database."""
+    path = os.path.join(source, 'userdata', 'settings.json')
+    try:
+        settings, old = _read_settings(path)
+        if features is None:
+            with tempfile.TemporaryDirectory(prefix='golive-settings-') as probe:
+                data = os.path.join(probe, 'userdata')
+                os.mkdir(data, 0o700)
+                # With saved work the target reads a missing settings file as an empty object.
+                raw = json.dumps(settings, separators=(',', ':')).encode()
+                floor = coldcopy.floor_bytes(cfg, data)[0]
+                with open(os.path.join(data, 'settings.json'), 'xb') as f:
+                    _write_bytes(f, f.name, raw, floor + len(raw))
+                fork = live.fork_report(binary, probe).get('fork')
+                if live.features_list(fork) is None:
+                    raise journal.Refused('cannot plan rehearsal settings: no fork.featuresOn list')
+        else:
+            fork = {'featuresOn': features.get('on', []), 'featuresWhere': features.get('where', {})}
+        root = os.path.join(cfg.backup_dir, REHEARSAL)
+        payload, _ = _settings_bytes(cfg, root, settings, fork)
+        return old, len(payload)
+    except Failed:
+        # Invalid settings or paths fail in R3 before a rewrite. Preserve its diagnostic and step ordering.
+        return 0, 0
+    except (OSError, live.NotLive, space.Low) as e:
+        raise journal.Refused(f'cannot plan rehearsal settings: {e}') from None
+
+
+def _after_clone(put, kept, reflink, old, new, writes):
+    # The temporary file coexists with the original. Only a plain clone releases the old data on rename.
+    restore = coldcopy.restore_cost(put, kept - old + new, reflink)
+    released = 0 if reflink else old
+    return max(new, new - released + restore + writes), restore
+
+
+def estimate(clone_bytes, db_bytes, reflink, settings):
+    """Scratch peak, description, reserve after cloning, watch margin and initial migration allowance."""
     clone = coldcopy.copy_cost(clone_bytes, reflink)
-    restore = coldcopy.restore_cost(clone_bytes, clone_bytes, reflink)
-    why = f'clone {clone // MB} MB + restore {restore // MB} MB'
     writes, margin = 0, None
     if reflink:
         writes, reason, watch = space.start(db_bytes)
-        why += f' + {reason}'
         if watch:
             margin = writes // 2
-    return clone + restore + writes, why, restore + writes, margin
+    old, new = settings
+    reserve, restore = _after_clone(clone_bytes, clone_bytes, reflink, old, new, writes)
+    why = f'clone {clone // MB} MB, settings {old} -> {new} bytes, restore {restore // MB} MB'
+    if reflink:
+        why += f' + {reason}'
+    return clone + reserve, why, reserve, margin, writes
 
 
-def _restore_reserve(p):
+def _kept_bytes(p):
     # Growth and newly created companions are already charged to free space. R5 also keeps them.
     data = os.path.join(p['home'], 'userdata')
     kept = 0
@@ -410,7 +449,11 @@ def _restore_reserve(p):
             kept += os.lstat(os.path.join(data, name)).st_size
         except FileNotFoundError:  # SQLite removed a companion between looks
             pass
-    return p['floor'] + coldcopy.restore_cost(p['cloneBytes'], kept, p['reflink'])
+    return kept
+
+
+def _restore_reserve(p):
+    return p['floor'] + coldcopy.restore_cost(p['cloneBytes'], _kept_bytes(p), p['reflink'])
 
 
 def _prechecks(cfg, copy_dir, port, held):
@@ -468,7 +511,8 @@ def _prechecks(cfg, copy_dir, port, held):
     backup_parent = coldcopy._existing(cfg.backup_dir)
     floor, floor_why = coldcopy.floor_bytes(cfg, backup_parent)
     reflink = coldcopy.supports_reflink(os.path.join(copy_dir, 'userdata'), backup_parent)
-    need, why, reserve, margin = estimate(clone_bytes, db_bytes, reflink)
+    settings = settings_sizes(cfg, copy_dir, fork)
+    need, why, reserve, margin, writes = estimate(clone_bytes, db_bytes, reflink, settings)
     need += floor
     why_need = f'{why} + {floor_why}'
     have = coldcopy._free_bytes(backup_parent)
@@ -476,11 +520,26 @@ def _prechecks(cfg, copy_dir, port, held):
         raise journal.Refused(f'{cfg.backup_dir}: {have // MB} MB free, needs {need // MB} MB for the rehearsal '
                               f'({why_need}); nothing was changed')
     hold = held.enter_context(_choose_port(cfg, port))
-    return {'copy': copy_dir, 'manifest': m, 'from': old_version, 'protocol': protocol, 'old': old, 'fork': fork,
-            'targetSha256': target_sha, 'root': root, 'home': os.path.join(root, 'home'),
-            'port': hold.getsockname()[1], 'hold': hold, 'floor': floor,
-            'reserve': floor + reserve, 'cloneBytes': clone_bytes, 'reflink': reflink, 'margin': margin,
-            'keepWhy': f'{floor_why}, restore and margin'}
+    return {
+        'copy': copy_dir,
+        'manifest': m,
+        'from': old_version,
+        'protocol': protocol,
+        'old': old,
+        'fork': fork,
+        'targetSha256': target_sha,
+        'root': root,
+        'home': os.path.join(root, 'home'),
+        'port': hold.getsockname()[1],
+        'hold': hold,
+        'floor': floor,
+        'reserve': floor + reserve,
+        'cloneBytes': clone_bytes,
+        'reflink': reflink,
+        'margin': margin,
+        'writes': writes,
+        'keepWhy': f'{floor_why}, restore and margin',
+    }
 
 
 def _guard_old(cfg, root):
@@ -843,15 +902,60 @@ def _live_homes(cfg):
     return {path for one in named for path in (os.path.normpath(one), os.path.realpath(one)) if path != '/'}
 
 
-def _write_settings(path, settings):
+def _read_settings(path, where=''):
+    if os.path.islink(path):
+        raise Failed(
+            f'R3: {path} is a link: the kit writes no settings through a link, so it cannot switch off what '
+            'the rehearsal server would do; nothing ran on it'
+        )
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError('not a regular file')
+            raw = f.read(st.st_size + 1)
+            if len(raw) != st.st_size:
+                raise OSError('settings changed size while being read')
+        settings = json.loads(raw.decode('utf-8'))
+        if not isinstance(settings, dict):
+            raise ValueError('not an object')
+    except FileNotFoundError:
+        return {}, 0  # the defaults: the file is made
+    except ValueError as e:
+        raise Failed(
+            f'R3: the settings.json of the clone does not read as plain JSON ({e}), so the kit cannot switch '
+            'off what the rehearsal server would do'
+            + (f' (fork features on: {where})' if where else '')
+            + '; make it plain JSON in the live home (no comments, not empty) and take a new copy; nothing '
+            'ran on it'
+        ) from None
+    return settings, len(raw)
+
+
+def _settings_bytes(cfg, root, settings, fork):
+    facts = {'featuresOn': live.features_list(fork), 'where': live.features_on(fork)}
+    facts['switchedOff'] = _off_in(settings, fork)
+    facts['alwaysOff'] = _always_off(settings)
+    settings, facts['movedPaths'] = _move_paths(settings, os.path.join(root, OUTSIDE), _live_homes(cfg))
+    return (json.dumps(settings, indent=2) + '\n').encode(), facts
+
+
+def _write_bytes(f, path, payload, need):
+    try:
+        for i in range(0, len(payload), coldcopy.CHUNK):
+            coldcopy._write_chunk(f.fileno(), path, payload[i : i + coldcopy.CHUNK], need - i)
+    except coldcopy._ReflinkRequired as e:
+        raise space.Low(f'{os.path.dirname(path)} needs {need} bytes free for rehearsal settings and reserve') from e
+
+
+def _write_settings(path, payload, need):
     """Replaces the clone's settings.json. The temporary file is a new one under a name of its own (mkstemp: O_EXCL,
     O_NOFOLLOW), so a link is never written through and one a killed run left never blocks; the next run's clone is
     without it."""
     fd, tmp = tempfile.mkstemp(prefix='settings.json.golive-', dir=os.path.dirname(path))
-    with open(fd, 'w', encoding='utf-8') as f:
-        json.dump(settings, f, indent=2)
-        f.write('\n')
-        f.flush()
+    with open(fd, 'wb') as f:
+        _write_bytes(f, path, payload, need)
         os.fsync(f.fileno())
     os.replace(tmp, path)
 
@@ -869,29 +973,15 @@ def _features_off(cfg, p, before):
                      'its server would act; nothing ran on it')
     _settings_read(p, before)
     _no_policy_acts()
-    facts = {'featuresOn': on, 'where': live.features_on(fork), 'switchedOff': [], 'alwaysOff': [],
-             'movedPaths': []}
     path = os.path.join(p['home'], 'userdata', 'settings.json')
-    if os.path.islink(path):
-        raise Failed(f'R3: {path} is a link: the kit writes no settings through a link, so it cannot switch off what '
-                     'the rehearsal server would do; nothing ran on it')
     try:
-        with open(path, encoding='utf-8') as f:
-            settings = json.load(f)
-        if not isinstance(settings, dict):
-            raise ValueError('not an object')
-    except FileNotFoundError:
-        settings = {}  # the defaults: the file is made
-    except (OSError, ValueError) as e:
-        raise Failed(f'R3: the settings.json of the clone does not read as plain JSON ({e}), so the kit cannot switch '
-                     'off what the rehearsal server would do'
-                     + (f' (fork features on: {facts["where"]})' if on else '')
-                     + '; make it plain JSON in the live home (no comments, not empty) and take a new copy; nothing '
-                     'ran on it') from None
-    facts['switchedOff'] = _off_in(settings, fork)
-    facts['alwaysOff'] = _always_off(settings)
-    settings, facts['movedPaths'] = _move_paths(settings, os.path.join(p['root'], OUTSIDE), _live_homes(cfg))
-    _write_settings(path, settings)
+        settings, old = _read_settings(path, live.features_on(fork))
+    except OSError as e:
+        raise Failed(f'R3: cannot read the clone settings: {e}') from None
+    payload, facts = _settings_bytes(cfg, p['root'], settings, fork)
+    # Check the real clone and report again, including growth since planning.
+    need, _ = _after_clone(p['cloneBytes'], _kept_bytes(p), p['reflink'], old, len(payload), p['writes'])
+    _write_settings(path, payload, p['floor'] + need)
     after = _report(p)
     _settings_read(p, after)
     still = live.features_list(after.get('fork') if isinstance(after.get('fork'), dict) else {})

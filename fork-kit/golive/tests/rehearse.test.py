@@ -1,7 +1,8 @@
 """t3-golive rehearse (R0-R5) on a fake machine (tests/golive_fixture.py): the T3 home is a temp folder, the old
 build (the live home's runtime) and the fork build (the staged release) are one stub `t3` that keeps its migrations
-in a real SQLite file. Nothing here starts, stops or reads a real T3 or ~/.t3; every stub run is checked to stay in
-the rehearsal home.  python3 -I -B fork-kit/golive/tests/rehearse.test.py"""
+in a real SQLite file. Nothing here starts, stops or reads a real T3 or ~/.t3; every stub run stays in a temporary
+clone.  python3 -I -B fork-kit/golive/tests/rehearse.test.py"""
+
 import contextlib, errno, hashlib, itertools, json, os, shutil, socket, sqlite3, subprocess, sys, time, types, unittest
 from unittest import mock
 
@@ -24,7 +25,7 @@ CODEX_LINKS = ['sessions', 'archived_sessions', 'sqlite', 'skills', 'cache']  # 
 # "acts", a list of {do, project, folder, scripts} (ACTS below), each leaving its mark in a folder of the live home.
 # Always, as T3 does at its start: it links a Codex shadow home to its shared one (materializeCodexShadowHome in
 # CodexHomeLayout.ts, also of a provider that is off), signs in to each provider home and makes its worktrees folder.
-STUB = r'''#!{python} -I
+STUB = r"""#!{python} -I
 import json, os, signal, socket, sqlite3, sys, time
 VERSION, HEAD, ROOT = {version!r}, {head!r}, {root!r}
 try:
@@ -71,10 +72,14 @@ elif a[:3] == ['auth', 'session', 'list']:
 elif a[0] == '__fork-report':
     ud = os.path.join(arg('--base-dir'), 'userdata')
     db = os.path.join(ud, 'statev2.sqlite')
-    got = ids(db)
-    c = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
-    counts = {{k: c.execute('SELECT COUNT(*) FROM %s' % k).fetchone()[0] for k in ('projects', 'threads')}}
-    c.close()
+    if os.path.basename(arg('--base-dir')).startswith('golive-settings-'):
+        assert os.listdir(ud) == ['settings.json'] and not os.path.islink(os.path.join(ud, 'settings.json'))
+        got, counts = [0], {{}}
+    else:
+        got = ids(db)
+        c = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
+        counts = {{k: c.execute('SELECT COUNT(*) FROM %s' % k).fetchone()[0] for k in ('projects', 'threads')}}
+        c.close()
     try:
         with open(os.path.join(ud, 'settings.json')) as f:  # lenient as the load: a `//` comment line is dropped
             s = json.loads(''.join(l for l in f if not l.lstrip().startswith('//')) or '{{}}')
@@ -222,7 +227,7 @@ elif a[0] == 'serve':
             f.write('\n')
     while True:
         time.sleep(1)
-'''
+"""
 
 HOLD_OWNER = '''import sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], isolation_level=None)
@@ -496,14 +501,18 @@ class Rehearse(Base):
                          os.path.getsize(os.path.join(self.copy_dir, 'userdata', 'statev2.sqlite')))
         for key in ('migrateSeconds', 'readySeconds', 'totalSeconds'):
             self.assertIsInstance(result[key], float)
-        # Every t3 ran on the rehearsal home only, with an empty HOME, a bare PATH and nothing else from this env.
+        # Only the read-only settings probe gets a separate temporary clone. Neither ever sees the backup.
         home = os.path.join(self.root(), 'home')
         calls = self.stub_calls()
         for c in calls:
             where = c['argv'][c['argv'].index('--base-dir') + 1] if '--base-dir' in c['argv'] else \
                 os.path.dirname(os.path.dirname(c['argv'][c['argv'].index('--database-path') + 1])) \
                 if '--database-path' in c['argv'] else home
-            self.assertEqual(where, home, c['argv'])
+            if os.path.basename(where).startswith('golive-settings-'):
+                self.assertEqual(c['argv'][0], '__fork-report')
+                self.assertFalse(os.path.lexists(where))
+            else:
+                self.assertEqual(where, home, c['argv'])
             self.assertEqual(set(c['env']) - {'PWD', 'LC_CTYPE'}, {'HOME', 'PATH', 'LANG'}, c['argv'])
             self.assertEqual(c['env']['PATH'], '/usr/bin:/bin')
             self.assertNotIn(c['env']['HOME'], (os.path.expanduser('~'), self.m.home))
@@ -1509,10 +1518,13 @@ class Links(Base):
         )
         with open(mpath, 'w') as f:
             json.dump(m, f)
-        # Exactly enough for the rollback files, without either extra file.
+        # Exactly enough for the rollback files and rewritten settings, without either extra file.
+        with open(os.path.join(dest, 'userdata', 'settings.json')) as f:
+            old = f.read()
+        growth = len(json.dumps({**json.loads(old), **ALWAYS_OFF}, indent=2)) + 1 - len(old)
         with (
             mock.patch.object(coldcopy, 'supports_reflink', return_value=False),
-            mock.patch.object(coldcopy, '_free_bytes', return_value=coldcopy.MB + 3 * clone_bytes),
+            mock.patch.object(coldcopy, '_free_bytes', return_value=coldcopy.MB + 3 * clone_bytes + 2 * growth),
             contextlib.ExitStack() as held,
         ):
             rehearse._prechecks(config.load(), dest, None, held)
@@ -2225,7 +2237,14 @@ class FeaturesOff(Base):
     def test_missing_settings_with_a_policy_feature_on_fails(self):
         # Missing state: no settings.json in the clone, a feature on by the policy alone: no value of the kit's
         # switches it off, so it fails, named.
-        p = {'home': self.m.path('nohome'), 'root': self.m.path('noroot')}
+        p = {
+            'home': self.m.path('nohome'),
+            'root': self.m.path('noroot'),
+            'cloneBytes': 0,
+            'floor': 0,
+            'writes': 0,
+            'reflink': False,
+        }
         os.makedirs(os.path.join(p['home'], 'userdata'))
         report = {'fork': {'featuresOn': ['waitFor'], 'featuresWhere': {'waitFor': ['policy']}}}
         with mock.patch.object(rehearse, '_report', lambda p: report):

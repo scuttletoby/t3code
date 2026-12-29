@@ -1459,6 +1459,8 @@ def _rollout_space_check(
     rehearsal=None,
     manifest=None,
     extras=0,
+    binary=None,
+    features=None,
 ):
     """Check rollout before any pre-copy or T3 stop. Return the reserve for the source writer. Count copy, rehearsal
     (if needed), and switch (copy + runtimes + way back + live migration writes if any), respecting the effective
@@ -1481,6 +1483,8 @@ def _rollout_space_check(
             if manifest is None:
                 manifest = coldcopy.verify_copy(existing_copy, cfg.home, live_version)
             source_sizes = rehearse_mod.clone_sizes(manifest)
+            binary = binary or live.staged_build(cfg.stage_dir, cfg.target_version)[0]
+            source_settings = rehearse_mod.settings_sizes(cfg, existing_copy, binary)
         clone_from = os.path.join(existing_copy, 'userdata') if existing_copy else cfg.backup_dir
         clone_reflink = coldcopy.supports_reflink(clone_from, cfg.backup_dir)
 
@@ -1506,9 +1510,10 @@ def _rollout_space_check(
             except FileNotFoundError:
                 pass
             sizes = total, min(total, db)
+            settings = rehearse_mod.settings_sizes(cfg, cfg.home, binary, features or {})
         else:
-            sizes = source_sizes
-        scratch, why, _, _ = rehearse_mod.estimate(*sizes, clone_reflink)
+            sizes, settings = source_sizes, source_settings
+        scratch, why, *_ = rehearse_mod.estimate(*sizes, clone_reflink, settings)
         # A newly made source stays through both peaks. On reuse it is already charged to free space.
         if source:
             items.append((cfg.backup_dir, source, f'rehearsal copy {source // MB} MB'))
@@ -1556,9 +1561,18 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
                 say(f'skipping rehearsal: {mig_reason}')
         existing = _find_live_copy(cfg, live_version) if need_rehearsal else None
         copy_dir, manifest = existing or (None, None)
-        reserve = _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=copy_dir,
-                                       has_migrations=bool(pending), rehearsal=rehearsal, manifest=manifest,
-                                       extras=_extra_bytes(cfg, adapter))
+        reserve = _rollout_space_check(
+            cfg,
+            live_version,
+            need_rehearsal,
+            existing_copy=copy_dir,
+            has_migrations=bool(pending),
+            rehearsal=rehearsal,
+            manifest=manifest,
+            extras=_extra_bytes(cfg, adapter),
+            binary=binary,
+            features=result.get('features'),
+        )
         created_copy = None
         switched = False
         try:

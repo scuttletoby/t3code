@@ -1050,10 +1050,16 @@ always on top of the machine's reserve (`disk`, `freeFloorMb`, `freeFloorPct`, `
   remaining files fit in full above the reserve.
 
 Rollout sizes a reused copy from its verified rollback files. A new source copy stays on disk through both
-rehearsal and switch. Each disk needs room for the larger of those two peaks. During rehearsal the kit
-rechecks the space R5 needs as the clone grows or SQLite creates companion files. If a probe succeeds but a file
-cannot be cloned, the writer checks that the remaining files fit above the reserve for later work on that disk.
-The switch checks again after the pre-copy and before it stops T3.
+rehearsal and switch. Each disk needs room for the larger of those two peaks. Both planners count the temporary
+settings file and the rewritten file R5 keeps. For a finished copy, the target reports its feature defaults on a
+private temporary clone containing only settings. The kit checks again on the actual clone, then rechecks R5 as
+the database grows or SQLite creates companion files.
+
+Before stopping T3 the kit counts changed blocks in shared files, including partial tails. It skips that scan
+when a full rewrite fits. Every plain write checks that the remaining work fits above the disk reserve, including
+after short writes. Another process can still take space between a check and a write. If a restore refuses for
+space or a changed length before writing its record, it removes the new asides from that attempt under the home
+lock. Earlier records and kept files stay in place.
 
 If the rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal
 names the figure and whether it is measured, the starting reserve or the full size. Without reflinks, W1 needs

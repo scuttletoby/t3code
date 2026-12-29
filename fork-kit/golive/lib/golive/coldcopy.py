@@ -279,10 +279,34 @@ class _ReflinkRequired(OSError):
     """The space check allowed a clone only."""
 
 
+class _SizeChanged(RuntimeError):
+    """The length used to budget this file no longer holds."""
+
+
+def _write_chunk(fd, dst, chunk, need, offset=None, allocated=0):
+    """Charge only successful bytes, including short writes. statvfs cannot reserve space atomically:
+    another writer can still race one bounded write. Keep the end-of-pass checks as well."""
+    view = memoryview(chunk)
+    while view:
+        if need is not None and _free_bytes(os.path.dirname(dst)) < need:
+            raise _ReflinkRequired(f'cannot reflink to {dst}: no room reserved for a plain copy')
+        n = os.write(fd, view) if offset is None else os.pwrite(fd, view, offset)
+        if not n:
+            raise OSError(f'write to {dst} made no progress')
+        if offset is not None:
+            offset += n
+        if need is not None:
+            need -= max(0, n - allocated)
+            allocated = max(0, allocated - n)
+        view = view[n:]
+
+
 def _copy_file(src, dst, deadline, mode, fallback_need=None, expected=None):
     """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. Uses a
     copy-on-write reflink (FICLONE on Linux, clonefile on macOS) where the filesystem supports it, falling back to a
     plain chunked copy only when the plan has room for it."""
+    if expected is not None and os.stat(src).st_size != expected:
+        raise _SizeChanged(f'{src} changed size before copying')
     if _try_clonefile(src, dst):
         os.chmod(dst, mode)
         fd = os.open(dst, os.O_RDONLY | os.O_CLOEXEC)
@@ -305,16 +329,14 @@ def _copy_file(src, dst, deadline, mode, fallback_need=None, expected=None):
             else:
                 limit = os.fstat(f.fileno()).st_size
                 if expected is not None and limit != expected:
-                    raise RuntimeError(f'{src} changed size before copying ({expected} -> {limit} bytes)')
+                    raise _SizeChanged(f'{src} changed size before copying ({expected} -> {limit} bytes)')
                 for chunk in iter(lambda: f.read(CHUNK), b''):
                     _in_time(deadline)
                     if size + len(chunk) > limit:
-                        raise RuntimeError(f'{src} grew while being copied')
+                        raise _SizeChanged(f'{src} grew while being copied')
+                    _write_chunk(fd, dst, chunk, None if fallback_need is None else fallback_need - size)
                     h.update(chunk)
                     size += len(chunk)
-                    view = memoryview(chunk)
-                    while view:
-                        view = view[os.write(fd, view):]
                 os.fchmod(fd, mode)
                 os.fsync(fd)
                 digest = h.hexdigest()
@@ -349,12 +371,7 @@ def _patch_file(src, dst, deadline, mode, blocks, copy_sig, reserve, shared, exp
                         raise RuntimeError(f'{src} grew while being patched')
                     extra = len(block) if shared else max(0, end - max(size, copy_sig[2]))
                     later = max(0, expected - max(end, copy_sig[2]))
-                    if extra and _free_bytes(os.path.dirname(dst)) < reserve + extra + later:
-                        raise _ReflinkRequired(f'no room reserved to write changed blocks of {dst}')
-                    view, at = memoryview(block), size
-                    while view:
-                        n = os.pwrite(fd, view, at)
-                        view, at = view[n:], at + n
+                    _write_chunk(fd, dst, block, reserve + extra + later, size, len(block) - extra)
                     written.append((size, len(block), digest))
                 size += len(block)
             os.ftruncate(fd, size)
@@ -547,11 +564,12 @@ def _precopy_file(src, dst, need):
                 if _free_bytes(os.path.dirname(dst)) < required:
                     raise journal.Refused(f'cannot reflink {src} to {dst}: no room reserved for a plain copy')
                 while size < before.st_size and (chunk := os.read(fd_in, min(CHUNK, before.st_size - size))):
+                    try:
+                        _write_chunk(fd, dst, chunk, required - size)
+                    except _ReflinkRequired as e:
+                        raise journal.Refused(str(e)) from None
                     h.update(chunk)
                     size += len(chunk)
-                    view = memoryview(chunk)
-                    while view:
-                        view = view[os.write(fd, view):]
                 os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
         finally:
             os.close(fd)
@@ -623,13 +641,46 @@ def precopy(run, home, dest, made, rollout_copy=False, reserve=None):
     return held
 
 
+def _shared_changes(src, size, blocks):
+    """Match _patch_file's whole changed blocks, including the last partial block. Bound reads on a live WAL."""
+    changed = 0
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as f:
+        for i, offset in enumerate(range(0, size, BLOCK)):
+            length = min(BLOCK, size - offset)
+            block = f.read(length)
+            if len(block) != length:
+                raise journal.Refused(f'{src} changed size during the space check; T3 was not stopped')
+            if i >= len(blocks) or blocks[i] != hashlib.sha256(block).digest():
+                changed += len(block)
+        if os.fstat(fd).st_size != size:
+            raise journal.Refused(f'{src} changed size during the space check; T3 was not stopped')
+    return changed
+
+
 def check_precopy(cfg, held, reserve):
-    """After syncing, check the space actually left and any growth since the live walk, before stopping."""
-    entries, total, _ = plan(os.path.join(cfg.home, 'userdata'), live=True)
-    sizes = {rel: h[4][2] for rel, h in held.items() if h[0] == 'file'}
-    growth = sum(max(0, e['bytes'] - sizes.get(e['path'], 0)) for e in entries if e['kind'] == 'file')
-    need = reserve(total) + growth
-    if _free_bytes(cfg.backup_dir) < need:
+    """Check the synced copy before stopping. Only compare shared blocks if a full rewrite might not fit."""
+    data = os.path.join(cfg.home, 'userdata')
+    sigs = {}
+    entries, total, _ = plan(data, live=True, sigs=sigs)
+    need = reserve(total)
+    shared = []
+    for e in entries:
+        if e['kind'] != 'file':
+            continue
+        rel, size = e['path'], e['bytes']
+        h = held.get(rel)
+        if not h or h[0] != 'file':
+            need += size
+        elif not h[6]:
+            need += max(0, size - h[4][2])
+        elif not _same_since(h, e, sigs):
+            shared.append((os.path.join(data, rel), size, h[5]))
+    free = _free_bytes(cfg.backup_dir)
+    if need <= free < need + sum(size for _, size, _ in shared):
+        need += sum(_shared_changes(src, size, blocks) for src, size, blocks in shared)
+        free = _free_bytes(cfg.backup_dir)
+    if free < need:
         raise journal.Refused(f'{cfg.backup_dir}: not enough free disk after the pre-copy; T3 was not stopped')
 
 
@@ -1378,7 +1429,7 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
 
 
 def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
-    """Also return the full plain-copy budget and the space required after temp cleanup."""
+    """Also return the plain and post-cleanup budgets, planned kept lengths and already-restored status."""
     m = read_manifest(copy_dir, from_home, version)
     files = {e.get('path'): e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'}
     userdata = os.path.join(home, 'userdata')
@@ -1391,8 +1442,9 @@ def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
             raise Incomplete(f'{copy_dir} holds no {name}')
         want += [n for n in _family(name) if n in files]
     put = sum(_verified_size(copy_dir, files[n]) for n in want)
-    keep = _to_keep(userdata, names, prior, files, want)[0]
-    kept = sum(os.lstat(os.path.join(userdata, n)).st_size for n in keep)
+    keep, already = _to_keep(userdata, names, prior, files, want)
+    lengths = {n: os.lstat(os.path.join(userdata, n)).st_size for n in keep}
+    kept = sum(lengths.values())
     leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
     plain = need = put + kept + floor_bytes
     if _restores_by_reflink(copy_dir, userdata):
@@ -1406,7 +1458,7 @@ def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
                      f'reruns kept): they must stay until it is done: {", ".join(named)}')
         raise OSError(f'not enough free disk in {userdata} for the restore ({need // MB} MB needed: the copy, a '
                       f'kept copy of each file it replaces that holds something not kept yet, the floor){note}')
-    return files, want, plain, need
+    return files, want, plain, need, lengths, already
 
 
 def _companions(name):
@@ -1481,19 +1533,21 @@ def _write_mark(userdata, record, stamp):
     _fsync_dir(userdata)
 
 
-def _keep(userdata, n, stamp, copy):
+def _keep(userdata, n, stamp, copy, expected):
     """Keep home file n as <n>.golive-aside-<time>: an independent copy, written under a temp name, fsynced and read
     back, then renamed (a link is kept as a link). Not a hard link: a T3 started on the home after a restore stopped
     half-way writes to the home's files, and must not change the kept ones. Returns (kept name, its SHA256 or None
     for a link)."""
     src = os.path.join(userdata, n)
     st = os.lstat(src)
+    if st.st_size != expected:
+        raise _SizeChanged(f'{src} changed size before keeping')
     tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}-aside'))
     digest = None
     if stat.S_ISLNK(st.st_mode):
         os.symlink(os.readlink(src), tmp)
     else:
-        size, digest = copy(src, tmp, stat.S_IMODE(st.st_mode))
+        size, digest = copy(src, tmp, stat.S_IMODE(st.st_mode), expected)
         if size != st.st_size or _hash(tmp, drop_cache=True) != digest:
             raise RuntimeError(f'{tmp} does not read back as {src}')
     name = _free_name(userdata, f'{n}{ASIDE}{stamp}')
@@ -1539,39 +1593,54 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     held = handoff.held(home)  # W1 holds it since its stop (handoff.py): the home is never free in between
     lock, done = held or hold_owner_lock(userdata, 0), False
     try:  # the checks (disk included) under the lock, so nothing changes between them and the restore
-        files, want, remaining, need = _plan_restore(copy_dir, home, from_home, version, names, floor_bytes)
+        files, want, remaining, need, lengths, already = _plan_restore(
+            copy_dir, home, from_home, version, names, floor_bytes
+        )
 
-        def copy(src, dst, mode):
+        def copy(src, dst, mode, expected):
             # A probe cannot guarantee each clone. On failure check current free space against everything left.
             nonlocal remaining
-            size, digest = _copy_file(src, dst, None, mode, remaining)
+            size, digest = _copy_file(src, dst, None, mode, remaining, expected)
+            if size != expected:
+                raise _SizeChanged(f'{src} changed size during restore')
             remaining -= size
             return size, digest
 
         prior, stale = _read_record(home, copy_dir)
         stale_kept = [n for n in _record_names(prior) if os.path.lexists(os.path.join(userdata, n))] if stale else []
         prior = None if stale else prior
-        stamp, temps, kept, sums = _stamp(), {}, [], {}
+        stamp, temps, sums = _stamp(), {}, {}
         cleaned = _leftover_temps(userdata)
         for n in cleaned:
             os.unlink(os.path.join(userdata, n))
         # A previous attempt may have cloned shared blocks even if today's probe failed.
         if cleaned and _free_bytes(userdata) < need:
             raise OSError(f'not enough free disk in {userdata} for the restore after removing temporary files')
-        for n in want:
-            tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}'))
-            _, digest = copy(os.path.join(copy_dir, 'userdata', n), tmp, files[n]['mode'])
-            if digest != files[n]['sha256'] or _hash(tmp, drop_cache=True) != digest:
-                raise Incomplete(f'{tmp} does not read back as the manifest says')
-            temps[n] = tmp
-        _fsync_dir(userdata)
-        keep, already = _to_keep(userdata, names, prior, files, want)  # nothing new in the others
-        for n in keep:
-            name, digest = _keep(userdata, n, stamp, copy)
-            kept.append(name)
-            if digest:
-                sums[name] = digest
+        kept = []
+        try:
+            for n in want:
+                tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}'))
+                _, digest = copy(os.path.join(copy_dir, 'userdata', n), tmp, files[n]['mode'], files[n]['bytes'])
+                if digest != files[n]['sha256'] or _hash(tmp, drop_cache=True) != digest:
+                    raise Incomplete(f'{tmp} does not read back as the manifest says')
+                temps[n] = tmp
             _fsync_dir(userdata)
+            if _to_keep(userdata, names, prior, files, want) != (list(lengths), already):
+                raise _SizeChanged('the files to keep changed during restore')
+            for n in lengths:
+                name, digest = _keep(userdata, n, stamp, copy, lengths[n])
+                kept.append(name)
+                if digest:
+                    sums[name] = digest
+                _fsync_dir(userdata)
+            if _free_bytes(userdata) < floor_bytes:
+                raise _ReflinkRequired(f'not enough free disk in {userdata} after staging the restore')
+        except (_ReflinkRequired, _SizeChanged):
+            # Under the lock, before the mark or home changes. Prior records and their asides must survive.
+            for n in kept + _leftover_temps(userdata):
+                os.unlink(os.path.join(userdata, n))
+            _fsync_dir(userdata)
+            raise
         if prior is None:
             _write_mark(userdata, {'oldHome': kept, 'at': stamp, 'copy': copy_dir, 'names': list(names),
                                    'sums': sums}, stamp)
@@ -1596,11 +1665,6 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
         os.unlink(mark_path)
         _fsync_dir(userdata)
         done = True
-    except _ReflinkRequired:
-        # Still under the lock, before any home file was replaced. Drop this attempt's unfinished files.
-        for n in _leftover_temps(userdata):
-            os.unlink(os.path.join(userdata, n))
-        raise
     finally:  # a way back that stopped T3 keeps the lock until the start hands the home over (handoff.py)
         if lock is not held and not (done and handoff.adopt(home, lock)):
             lock.close()
