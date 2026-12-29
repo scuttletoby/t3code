@@ -24,7 +24,6 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { timingSafeEqualBase64Url } from "../auth/utils.ts";
@@ -40,7 +39,7 @@ import {
   type WorkAdmissionGate,
 } from "../workAdmission.ts";
 import { isLocalProbeRequest, readInterfaceAddresses } from "./activityProbe.ts";
-import { trackTerminalCommands, type RunningCommand } from "./terminalActivity.ts";
+import type { TerminalStop } from "./terminalStop.ts";
 import {
   drainBackgroundCalls,
   heldAtUpdateBarrier,
@@ -138,7 +137,7 @@ type BarrierProviderThread = BarrierProjection["providerThreads"][number];
 
 /**
  * A thread's provider session whose next tool call waits at the barrier before it starts: Claude's
- * PreToolUse hook (cleanPauseGate.ts), and Codex's once it has reached T3 (codexSafePoint.ts).
+ * PreToolUse hook (cleanPauseGate.ts), and Codex only with authenticated native identity.
  * Antigravity and the other providers have none T3 can give a session.
  */
 const holdsAtSafePoint = (providerThread: BarrierProviderThread | undefined, threadId: string) =>
@@ -387,7 +386,7 @@ export class UpdateBarrierService extends Context.Service<
      * pause (`endPause`). Fails when thread state cannot be read: a reader must never take that for
      * paused. */
     readonly status: Effect.Effect<UpdateBarrierStatus, ProjectionStore.ProjectionStoreV2Error>;
-    /** The built-in updater uses the same terminal subscription before staging. */
+    /** The built-in updater inspects the same terminals before staging. */
     readonly terminalCommands: Effect.Effect<number>;
     readonly lift: Effect.Effect<LiftAnswer>;
     /** Returns once none of that work runs any more, woken by its own events: when an update that ran
@@ -408,7 +407,7 @@ export class UpdateBarrierService extends Context.Service<
 
 export const makeUpdateBarrier = (deps: {
   readonly gate: WorkAdmissionGate;
-  readonly commands?: SubscriptionRef.SubscriptionRef<Map<string, RunningCommand>>;
+  readonly terminals?: TerminalStop;
   readonly projections: Pick<
     ProjectionStore.ProjectionStoreV2["Service"],
     "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
@@ -418,7 +417,7 @@ export const makeUpdateBarrier = (deps: {
   /** The barrier this process booted behind, and when it did. */
   readonly bootedBehind?: { readonly raisedAt: string; readonly atMs: number } | undefined;
 }) => {
-  const { gate, commands, projections, outbox, events, bootedBehind } = deps;
+  const { gate, terminals, projections, outbox, events, bootedBehind } = deps;
   /** The barrier whose raiser is about to stop T3. */
   const stopping = Ref.makeUnsafe<{ readonly raisedAt: string; readonly untilMs: number } | null>(
     null,
@@ -482,7 +481,7 @@ export const makeUpdateBarrier = (deps: {
           Effect.succeed<RaiseAnswer>({ state: "refused", reason: error.reason }),
       }),
     );
-  });
+  }, turns.withPermit);
   const stopIsComing = Effect.gen(function* () {
     const barrier = yield* gate.barrier;
     if (barrier === undefined) return;
@@ -506,22 +505,34 @@ export const makeUpdateBarrier = (deps: {
       );
     }
     const notPaused = threads.flatMap((thread) => thread.notPaused);
-    if (commands) {
+    const stop = yield* gate.barrier;
+    const same = stop?.raisedAt === barrier?.raisedAt;
+    const terminal = yield* terminals
+      ? terminals.check(
+          same && startsHeld && !notPaused.length
+            ? { gate, raisedAt: barrier.raisedAt }
+            : undefined,
+        )
+      : Effect.undefined;
+    if (terminal) {
       const named = new Set(notPaused.map((thread) => thread.threadId));
-      for (const { threadId, since } of (yield* SubscriptionRef.get(commands)).values()) {
+      for (const { threadId, since } of terminal.busy) {
         if (named.has(threadId)) continue;
         named.add(threadId);
         notPaused.push({
           threadId,
           title: "Terminal",
           why: "terminal command running",
-          since: iso(since),
+          since: iso(DateTime.makeUnsafe(since)),
         });
       }
     }
+    const current = yield* gate.barrier;
     return barrierStatus({
-      barrier: (yield* gate.barrier) ?? barrier,
-      startingWork,
+      barrier: current,
+      startingWork:
+        startingWork +
+        (terminal?.uncertain || !same || current?.raisedAt !== barrier?.raisedAt ? 1 : 0),
       notPaused,
     });
   });
@@ -568,6 +579,7 @@ export const makeUpdateBarrier = (deps: {
     const runs = yield* resumeCheck((yield* gate.barrier)?.runs ?? []);
     const lifted = yield* gate.liftBarrier;
     if (!lifted.lifted) return { state: "none" } satisfies LiftAnswer;
+    terminals?.release(lifted.barrier);
     const answer: LiftAnswer = { state: "lifted", heldRuns: lifted.heldRuns, runs };
     yield* Effect.logInfo("Update barrier lifted: held work and continuations start.", {
       ...lifted.barrier,
@@ -661,29 +673,15 @@ export const makeUpdateBarrier = (deps: {
         Stream.runDrain,
       );
     }
-    // Terminal exits do not produce orchestration events. The subscription replays
-    // its current value, including any completion while waiting for the threads.
-    if (commands) {
-      yield* SubscriptionRef.changes(commands).pipe(
-        Stream.takeUntil(
-          (current) =>
-            ![...current.values()].some(
-              (command) =>
-                named.has(command.threadId) &&
-                DateTime.isLessThanOrEqualTo(command.since, busy.before),
-            ),
-        ),
-        Stream.runDrain,
-      );
-    }
+    if (terminals) yield* terminals.whenEnded(named, busy.before);
   });
   return UpdateBarrierService.of({
     raise,
     status,
-    terminalCommands: commands
-      ? SubscriptionRef.get(commands).pipe(Effect.map((current) => current.size))
+    terminalCommands: terminals
+      ? terminals.check().pipe(Effect.map(({ busy, uncertain }) => busy.length + Number(uncertain)))
       : Effect.succeed(0),
-    lift,
+    lift: turns.withPermit(lift),
     whenEnded,
     stopIsComing,
     putOff,
@@ -700,7 +698,7 @@ export const layer = Layer.effect(
     const atMs = DateTime.toEpochMillis(yield* DateTime.now);
     return makeUpdateBarrier({
       gate,
-      commands: yield* trackTerminalCommands(yield* TerminalManager.TerminalManager),
+      terminals: (yield* TerminalManager.TerminalManager).updateStop,
       bootedBehind: booted === undefined ? undefined : { raisedAt: booted.raisedAt, atMs },
       projections: yield* ProjectionStore.ProjectionStoreV2,
       outbox: yield* EffectOutbox.EffectOutboxV2,

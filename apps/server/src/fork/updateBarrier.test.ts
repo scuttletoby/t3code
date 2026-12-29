@@ -3,6 +3,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import type { PtyProcess } from "@t3tools/shared/PtyAdapter";
+import * as Deferred from "effect/Deferred";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -14,7 +17,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
@@ -26,6 +28,8 @@ import type {
   ProviderEventBuilder,
 } from "../../testkit/story/ProviderEvents.ts";
 import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
+import { makeWithOptions } from "../terminal/Manager.ts";
+import { ProcessRunner } from "../processRunner.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -296,12 +300,12 @@ describe("whyNotPaused", () => {
         expect(whyNotPaused(projection({ providerThreads: [] }))?.why).toContain(
           "its provider has no safe-point hook",
         );
-        // Codex: only once its hook has reached T3, the proof Codex runs it.
+        // Simulate authenticated provider identity, unavailable on the shared MCP route.
         const codex = projection({ providerThreads: [session("codex")] });
         expect(whyNotPaused(codex)?.why).toContain("codex has no safe-point hook");
         const load = beginCodexLoad(ThreadId.make("thread-a"), Symbol());
-        load.nativeId = "native-1";
-        yield* safePointCall(Effect.succeed(ThreadId.make("thread-a")), load.loadId);
+        load.loaded("native-1");
+        yield* safePointCall(Effect.succeed(ThreadId.make("thread-a")), load.loadId, "native-1");
         expect(whyNotPaused(codex)).toBeNull();
         const replacement = projection({ providerThreads: [session("codex", "native-2")] });
         expect(whyNotPaused(replacement)?.why).toContain("codex has no safe-point hook");
@@ -310,52 +314,235 @@ describe("whyNotPaused", () => {
 });
 
 describe("update barrier service", () => {
-  it.effect("rechecks terminals before stopping and follows them after a timeout", () =>
+  const terminalFixture = Effect.gen(function* () {
+    const gate = yield* startedGate;
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const writes: string[] = [];
+    const outputs = new Set<(data: string) => void>();
+    const exits = new Set<() => void>();
+    const exit = () => exits.forEach((handler) => handler());
+    let pid = 100;
+    let child: number | null = null;
+    let failed = false;
+    let missing = false;
+    let startTimeMicros = 1;
+    let inspecting: Effect.Effect<void> = Effect.void;
+    const manager = yield* makeWithOptions({
+      logsDir: cwd,
+      env: {},
+      shellResolver: () => "/bin/bash",
+      canonicalInput: () => Effect.succeed(false),
+      processTable: Effect.suspend(() =>
+        failed
+          ? Effect.fail({ command: "resource-monitor" } as never)
+          : Effect.succeed(
+              missing
+                ? []
+                : [
+                    { pid: 101, ppid: 1, name: "bash" },
+                    ...(child !== null
+                      ? [{ pid: child, ppid: 101, name: "build", startTimeMicros }]
+                      : []),
+                  ],
+            ),
+      ).pipe(Effect.tap(() => inspecting)),
+      ptyAdapter: {
+        spawn: () =>
+          Effect.sync((): PtyProcess => ({
+            pid: ++pid,
+            write: (data) => {
+              writes.push(String(data));
+            },
+            resize: () => {},
+            kill: () => exit(),
+            onData: (handler) => {
+              outputs.add(handler);
+              return () => outputs.delete(handler);
+            },
+            onExit: (handler) => {
+              const done = () => handler({ exitCode: 0, signal: null });
+              exits.add(done);
+              return () => exits.delete(done);
+            },
+          })),
+      },
+    }).pipe(
+      Effect.provideService(SpawnExecutableResolution, (command) => command),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(ProcessRunner, { run: () => Effect.fail({} as never) }),
+    );
+    const barrier = makeUpdateBarrier({
+      gate,
+      terminals: manager.updateStop,
+      projections: fakeProjections(
+        yield* Ref.make<Record<string, never>>({ "thread-a": projection({ runs: [] }) }),
+      ),
+      outbox: fakeOutbox(),
+      events: noEvents,
+    });
+    const target = { threadId: "thread-a", terminalId: "default" };
+    yield* manager.open({ ...target, cwd });
+    const launch = manager.open({ ...target, terminalId: "second", cwd });
+    return {
+      gate,
+      barrier,
+      manager,
+      launch,
+      target,
+      writes,
+      duringInspection: (action: Effect.Effect<void>) => {
+        inspecting = action;
+      },
+      prompt: (data = "\x1b]133;A\x07") => outputs.forEach((output) => output(data)),
+      exit: () => exit(),
+      missingRoot: (value: boolean) => {
+        missing = value;
+      },
+      child: (next: number | null, started = 1) => {
+        startTimeMicros = started;
+        child = next;
+      },
+      fail: (next: boolean) => {
+        failed = next;
+      },
+    };
+  }).pipe(Effect.provide(NodeServices.layer));
+  const update = { by: "golive", targetVersion: "2" };
+
+  it.effect("terminal handoff waits for input, holds launches and writes until lift", () =>
     Effect.gen(function* () {
-      const gate = yield* startedGate;
-      const commands = yield* SubscriptionRef.make(
-        new Map<string, { threadId: string; since: DateTime.Utc }>(),
-      );
-      const barrier = makeUpdateBarrier({
-        gate,
-        commands,
-        projections: fakeProjections(
-          yield* Ref.make<Record<string, never>>({
-            "thread-a": projection({ runs: [] }),
-          }),
-        ),
-        outbox: fakeOutbox(),
-        events: noEvents,
-      });
-      const update = { by: "golive", targetVersion: "2" };
-      yield* barrier.raise(update);
-      expect((yield* barrier.status).paused).toBe(true);
-      const running = new Map([["terminal", { threadId: "thread-a", since: yield* DateTime.now }]]);
-      yield* SubscriptionRef.set(commands, running);
-      expect(yield* barrier.terminalCommands).toBe(1);
-      expect(yield* barrier.status).toMatchObject({
-        paused: false,
-        notPaused: [{ threadId: "thread-a", why: "terminal command running" }],
-      });
-      yield* barrier.lift;
-      const result = yield* pauseRuns(barrier, { ...update, waitMs: 0 });
-      if (result.paused || !result.busy) throw new Error("expected a timeout");
-      expect(yield* gate.isHeld).toBe(false);
-      const retry = yield* Effect.forkChild(barrier.whenEnded(result.busy));
-      yield* TestClock.adjust("1 second");
-      expect(retry.pollUnsafe()).toBeUndefined();
-      // A new command on that thread must block the next stop, without extending this wait.
-      yield* SubscriptionRef.set(
-        commands,
-        new Map([["new", { threadId: "thread-a", since: yield* DateTime.now }]]),
-      );
-      yield* Fiber.join(retry);
+      const t = yield* terminalFixture;
+      const { manager, barrier, target } = t;
       yield* barrier.raise(update);
       expect((yield* barrier.status).paused).toBe(false);
-      yield* SubscriptionRef.set(commands, new Map());
-      expect(yield* barrier.terminalCommands).toBe(0);
+      t.prompt();
+      yield* manager.write({ ...target, data: "bu", plainWrite: "start" }, "viewer");
+      expect((yield* barrier.status).paused).toBe(false);
+      yield* manager.write({ ...target, data: "ild\r", plainWrite: "end" }, "viewer");
+      yield* TestClock.adjust("2 seconds");
+      expect((yield* barrier.status).paused).toBe(false);
+      t.child(201);
+      expect((yield* barrier.status).paused).toBe(false);
+      yield* manager.write({ ...target, data: "\x03" });
+      t.child(null);
+      t.prompt();
+      const permission = yield* Deferred.make<boolean>();
+      const writing = yield* manager
+        .writeAuthorized({ ...target, data: "again\r" }, Deferred.await(permission))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      expect((yield* barrier.status).paused).toBe(false);
+      yield* Deferred.succeed(permission, true);
+      expect(yield* Fiber.join(writing)).toBe(true);
+      expect((yield* barrier.status).paused).toBe(false);
+      t.prompt();
       expect((yield* barrier.status).paused).toBe(true);
+      const later = yield* Effect.forkChild(manager.write({ ...target, data: "next\r" }));
+      const opening = yield* Effect.forkChild(t.launch);
+      yield* TestClock.adjust("1 second");
+      expect(later.pollUnsafe()).toBeUndefined();
+      expect(opening.pollUnsafe()).toBeUndefined();
+      expect(t.writes).toEqual(["bu", "ild\r", "\x03", "again\r"]);
+      yield* barrier.lift;
+      yield* Fiber.join(later);
+      yield* Fiber.join(opening);
+      expect(t.writes.at(-1)).toBe("next\r");
+      t.exit();
+      yield* TestClock.adjust("1 second");
+      expect(yield* pauseRuns(barrier, { ...update, waitMs: 0 })).toEqual({ paused: true });
+      yield* barrier.lift;
     }),
+  );
+
+  it.effect("a new shell's prompt cannot acknowledge a command already queued at startup", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      yield* t.manager.write({ ...t.target, data: "build\r" });
+      t.prompt();
+      t.prompt("\x1b[?2004h");
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.child(201);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.child(null);
+      t.prompt();
+      expect((yield* t.barrier.status).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect("a terminal write racing an idle inspection invalidates its stop", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      t.prompt();
+      yield* t.barrier.raise(update);
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      t.duringInspection(
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      );
+      const checking = yield* Effect.forkChild(t.barrier.status);
+      yield* Deferred.await(entered);
+      yield* t.manager.write({ ...t.target, data: "build\r" });
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(checking)).paused).toBe(false);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.prompt();
+      expect((yield* t.barrier.status).paused).toBe(true);
+      const cancelled = yield* t.manager
+        .write({ ...t.target, data: "cancelled" })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Fiber.interrupt(cancelled);
+      yield* t.barrier.lift;
+      expect(t.writes).toEqual(["build\r"]);
+    }),
+  );
+
+  it.effect("terminal inspection failure cannot grant an automatic or manual stop", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      t.prompt();
+      t.fail(true);
+      expect((yield* pauseRuns(t.barrier, { ...update, waitMs: 0 })).paused).toBe(false);
+      expect(yield* t.gate.isHeld).toBe(false);
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.fail(false);
+      t.missingRoot(true);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.missingRoot(false);
+      t.child(202);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.child(null);
+      expect((yield* t.barrier.status).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect.each([201, 202])(
+    "terminal retry ends on a new process with the same label and no idle sample (PID %i)",
+    (next) =>
+      Effect.gen(function* () {
+        const t = yield* terminalFixture;
+        t.prompt();
+        t.child(201);
+        yield* TestClock.adjust("2 seconds");
+        const result = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
+        if (result.paused || !result.busy) throw new Error("expected timeout");
+        const retry = yield* Effect.forkChild(t.barrier.whenEnded(result.busy));
+        yield* TestClock.adjust("2 seconds");
+        expect(retry.pollUnsafe()).toBeUndefined();
+        t.child(next, 2);
+        yield* TestClock.adjust("3 seconds");
+        expect(retry.pollUnsafe()).toBeDefined();
+        yield* Fiber.join(retry);
+        yield* t.barrier.raise(update);
+        expect((yield* t.barrier.status).paused).toBe(false);
+        t.exit();
+        yield* TestClock.adjust("1 second");
+        expect((yield* t.barrier.status).paused).toBe(true);
+        yield* t.barrier.lift;
+      }),
   );
 
   it.effect("names a running tool call, reads paused once it ends, and only while raised", () =>
@@ -526,20 +713,24 @@ describe("update barrier service", () => {
         expect((yield* barrier.status).notPaused[0]?.why).toContain("codex has no safe-point hook");
         const waiting = new Promise<void>((resolve) => (reached = resolve));
         const load = beginCodexLoad(ThreadId.make("thread-c"), Symbol());
-        load.nativeId = "native-1";
+        load.loaded("native-1");
         const hook = yield* Effect.forkChild(
-          safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId),
+          safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId, "native-1"),
         );
         yield* Effect.promise(() => waiting);
         expect(hook.pollUnsafe()).toBeUndefined();
         expect(yield* barrier.status).toMatchObject({ paused: true, notPaused: [] });
         expect([...heldAtUpdateBarrier().threadIds]).toEqual(["thread-c"]);
+        // A copied input and a stale call must leave this wait alone.
+        yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId);
+        yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), "stale", "native-1");
+        expect(hook.pollUnsafe()).toBeUndefined();
         expect((yield* barrier.lift).state).toBe("lifted");
         expect(yield* Fiber.join(hook)).toEqual({});
         expect(heldAtUpdateBarrier().threadIds.size).toBe(0);
         // No barrier: the hook answers at once.
         expect(
-          yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId),
+          yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId, "native-1"),
         ).toEqual({});
       }),
     ),

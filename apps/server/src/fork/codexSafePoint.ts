@@ -93,26 +93,59 @@ export const codexSafePointConfig = (
 interface CodexLoad {
   readonly client: symbol;
   readonly loadId: string;
-  nativeId?: string;
+  readonly nativeId: string;
+  readonly closed: AbortController;
+  readonly generation: number;
   proven: boolean;
 }
 const loads = new Map<string, CodexLoad>();
 const MAX_THREADS = 4096;
+let generation = 0;
 
-export const beginCodexLoad = (threadId: ThreadId, client: symbol) => {
-  const load: CodexLoad = { client, loadId: NodeCrypto.randomUUID(), proven: false };
+const remove = (threadId: string) => {
+  const prior = loads.get(threadId);
   loads.delete(threadId);
-  loads.set(threadId, load);
-  for (const oldest of loads.keys()) {
-    if (loads.size <= MAX_THREADS) break;
-    loads.delete(oldest);
-  }
-  return load;
+  prior?.closed.abort();
+};
+
+export const currentCodexLoad = (threadId: ThreadId, client: symbol, nativeId: string) => {
+  const load = loads.get(threadId);
+  return load?.client === client && load.nativeId === nativeId ? load : undefined;
+};
+
+export const closeCodexLoad = (threadId: ThreadId, expected: CodexLoad | undefined) => {
+  if (expected && loads.get(threadId) === expected) remove(threadId);
+};
+
+/** Prepare the config without displacing a working hook on a failed request. */
+export const beginCodexLoad = (threadId: ThreadId, client: symbol) => {
+  const attempt = ++generation;
+  const loadId = NodeCrypto.randomUUID();
+  return {
+    loadId,
+    loaded(nativeId: string, hooked = true) {
+      if ((loads.get(threadId)?.generation ?? 0) > attempt) return;
+      remove(threadId);
+      if (!hooked) return;
+      loads.set(threadId, {
+        client,
+        loadId,
+        nativeId,
+        generation: attempt,
+        closed: new AbortController(),
+        proven: false,
+      });
+      for (const oldest of loads.keys()) {
+        if (loads.size <= MAX_THREADS) break;
+        remove(oldest);
+      }
+    },
+  };
 };
 
 export const forgetCodexClient = (client: symbol) => {
   for (const [threadId, load] of loads) {
-    if (load.client === client) loads.delete(threadId);
+    if (load.client === client) remove(threadId);
   }
 };
 
@@ -131,11 +164,19 @@ export const SafePointToolResult = Schema.Struct({});
 export const safePointCall = Effect.fn("codexSafePoint.call")(function* <E, R>(
   caller: Effect.Effect<ThreadId, E, R>,
   loadId: string,
+  // Only from a provider-authenticated invocation. The MCP request has no such
+  // identity: children inherit both the T3 caller and the entire hook input.
+  invokingNativeId?: string,
 ) {
   const threadId = yield* caller;
   const current = loads.get(threadId);
-  if (current !== undefined && current.loadId === loadId) current.proven = true;
+  // An ambiguous or stale call must be able to finish: its turn (or native
+  // background row) already prevents the stop, so waiting for lift deadlocks.
+  if (!current || current.loadId !== loadId || current.nativeId !== invokingNativeId) return {};
+  current.proven = true;
   // A stop of the turn ends the hook's call, and its signal ends the wait.
-  yield* Effect.promise((signal) => waitAtSafePoint({ threadId, nativeIds: [] }, signal));
+  yield* Effect.promise((signal) =>
+    waitAtSafePoint({ threadId, nativeIds: [] }, AbortSignal.any([signal, current.closed.signal])),
+  );
   return {};
 });

@@ -88,6 +88,7 @@ import {
   resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "../provider/Drivers/CodexHomeLayout.ts";
+import { idleShellSample, makeTerminalStop, type TerminalStop } from "../fork/terminalStop.ts";
 import { withCodexShadowHome } from "../fork/codexInstanceHome.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
@@ -287,6 +288,7 @@ export class TerminalManager extends Context.Service<
       registerCleanup?: (stop: () => void) => void,
     ) => Effect.Effect<() => void>;
 
+    readonly updateStop: TerminalStop;
     readonly listMetadata: Effect.Effect<ReadonlyArray<TerminalSummary>>;
 
     readonly subscribeMetadata: (
@@ -296,6 +298,8 @@ export class TerminalManager extends Context.Service<
 >()("t3/terminal/Manager/TerminalManager") {}
 
 interface TerminalSubprocessInspectResult {
+  readonly commandIds?: readonly string[];
+  readonly unknownRoot?: boolean;
   readonly hasRunningSubprocess: boolean;
   readonly childCommand: string | null;
   readonly processIds: ReadonlyArray<number>;
@@ -975,6 +979,7 @@ function isRetryableShellSpawnError(error: PtyAdapter.PtySpawnError): boolean {
 }
 
 interface TerminalProcessTableSnapshot {
+  readonly started?: ReadonlyMap<number, number>;
   readonly childrenByParent: ReadonlyMap<number, ReadonlyArray<number>>;
   readonly commandById: ReadonlyMap<number, string>;
 }
@@ -1015,14 +1020,17 @@ function processTableSnapshotFromProcesses(
 ): TerminalProcessTableSnapshot {
   const childrenByParent = new Map<number, number[]>();
   const commandById = new Map<number, string>();
+  const started = new Map<number, number>();
   for (const process of processes) {
     const { pid, ppid: parentPid, name } = process;
     if (!Number.isInteger(pid) || !Number.isInteger(parentPid)) continue;
+    if (process.startTimeMicros !== undefined) started.set(pid, process.startTimeMicros);
     commandById.set(pid, name.trim());
     const children = childrenByParent.get(parentPid) ?? [];
     children.push(pid);
     childrenByParent.set(parentPid, children);
   }
+  if (started.size) return { childrenByParent, commandById, started };
   return { childrenByParent, commandById };
 }
 
@@ -1049,6 +1057,7 @@ function deriveSubprocessInspectResult(
 ): TerminalSubprocessInspectResult {
   const commandName = (pid: number) =>
     normalizeChildCommandName(snapshot.commandById.get(pid) ?? "", platform);
+  const commandId = (pid: number) => `${pid}:${snapshot.started?.get(pid) ?? ""}`;
   const shellName = commandName(terminalPid);
   // `exec <command>` replaces the shell, leaving the command itself as the root.
   const rootIsCommand =
@@ -1071,6 +1080,9 @@ function deriveSubprocessInspectResult(
           (foregroundProcessGroup !== undefined && foregroundProcessGroup !== terminalPid),
       );
   if (childPid === undefined) {
+    const children = snapshot.childrenByParent.get(terminalPid);
+    if (!shellName || children?.length)
+      return idleShellSample(!shellName, children?.map(commandId));
     return { hasRunningSubprocess: false, childCommand: null, processIds: [] };
   }
   const processIds = new Set<number>([terminalPid]);
@@ -1089,6 +1101,10 @@ function deriveSubprocessInspectResult(
     hasRunningSubprocess: true,
     childCommand: normalized ? truncateTerminalWireLabel(normalized) : null,
     processIds: [...processIds],
+    commandIds: (rootIsCommand
+      ? [terminalPid]
+      : (snapshot.childrenByParent.get(terminalPid) ?? [])
+    ).map(commandId),
   };
 }
 
@@ -2575,6 +2591,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   yield* Effect.addFinalizer(() => Scope.close(workerScope, Exit.void));
 
   const clock = yield* Clock.Clock;
+  const updates = makeTerminalStop(clock);
   const pasteIdleMillis = 15_000;
   const pasteEndOverlap = TERMINAL_BRACKETED_PASTE_END.length - 1;
   const activePastes = new WeakMap<
@@ -3403,6 +3420,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         const process = session.process;
         cleanupProcessHandles(session);
         session.process = null;
+        updates.end(process);
         releasePaste(process);
         finishOutput(session.history);
         session.pid = null;
@@ -3478,6 +3496,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* modifyManagerState((state) => {
       cleanupProcessHandles(session);
       session.process = null;
+      updates.end(process);
       releasePaste(process);
       finishOutput(session.history);
       session.pid = null;
@@ -3717,12 +3736,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             };
             yield* modifyManagerState((state) => {
               session.process = ptyProcess;
+              updates.start(spawnResult.process, session.threadId, spawnResult.shell);
               session.shell = spawnResult.shell;
               session.pid = processPid;
               session.status = "running";
               liveHistories.set(session.history, Deferred.makeUnsafe<void>());
               // onExit may replay an exit immediately; accept it before subscribing.
               session.unsubscribeData = spawnResult.process.onData((data) => {
+                updates.output(spawnResult.process, data);
                 if (!enqueueProcessEvent(session, processPid, { type: "output", data })) {
                   return;
                 }
@@ -3763,6 +3784,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const error = startResult.failure;
       const message = error.message;
       if (ptyProcess) {
+        updates.end(ptyProcess);
         yield* startKillEscalation(ptyProcess, session.threadId, session.terminalId);
       }
 
@@ -3877,6 +3899,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const pollSubprocessActivity = Effect.fn("terminal.pollSubprocessActivity")(function* () {
     const state = yield* readManagerState;
+    const observation = updates.observation();
     const runningSessions = [...state.sessions.values()]
       .filter(
         (session): session is TerminalSessionState & { pid: number } =>
@@ -3940,6 +3963,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }
 
       const next = inspectResult.value;
+      if (snapshotSucceeded && process && !activePastes.has(process))
+        updates.observe(observation, process, next);
       yield* registerTerminalProcesses({
         threadId: session.threadId,
         terminalId: session.terminalId,
@@ -4016,6 +4041,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
     return { snapshotSucceeded, queryElapsedMs };
   });
+  const freshTable = acquireSubprocessInspector(PROCESS_TABLE_QUERY_TIMEOUT);
+  const updateStop = updates.stop(freshTable, activePastes);
 
   let subprocessSnapshotFailureCount = 0;
   yield* Effect.forever(
@@ -4245,6 +4272,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     withTerminalLease(
       path.resolve(input.worktreePath ?? input.cwd),
       openWithWorkspaceLease(input).pipe(
+        updates.admit,
         Effect.scoped,
         Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
       ),
@@ -4778,6 +4806,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         try: () => {
           session.inputCount += 1;
           process.write(PtyAdapter.ptyInput(data, binary));
+          updates.input(process, data);
         },
         catch: writeError,
       });
@@ -4948,8 +4977,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     canWrite?: Effect.Effect<boolean>,
   ) {
     const hold: { release?: (written: boolean) => void } = {};
+    if (updates.holding()) input = yield* updates.pin(input, getSession);
     // A held line lets later input through only once it is written or has failed.
     return yield* writeInput(input, viewerId, hold, canWrite).pipe(
+      updates.admit,
       Effect.onExit((exit) =>
         Effect.sync(() => hold.release?.(Exit.isSuccess(exit) && exit.value !== false)),
       ),
@@ -5185,6 +5216,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     hasActiveSubprocess,
     subscribe,
     listMetadata,
+    updateStop,
     subscribeMetadata,
   });
 });

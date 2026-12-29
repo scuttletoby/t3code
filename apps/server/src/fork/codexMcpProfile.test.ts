@@ -59,6 +59,8 @@ import {
   withCodexMcpProfiles,
   type ProfileById,
 } from "./codexMcpProfile.ts";
+import { registerUpdateBarrierWait } from "./cleanPauseGate.ts";
+import { whyNotPaused } from "./updateBarrier.ts";
 import { codexSafePointConfig, codexHasSafePoint, safePointCall } from "./codexSafePoint.ts";
 import type { McpProfileResolved, McpProfileSet } from "./mcpProfile.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
@@ -177,6 +179,10 @@ const makeFakeCodex = (
         threads.set(id, { id, cwd, config: { ...(params.config as Json) }, loaded: true });
         return Effect.succeed({ ...STARTED, cwd, thread: { ...STARTED.thread, id, cwd } });
       }
+      case "thread/loaded/list":
+        return Effect.succeed({
+          data: [...threads.values()].filter((thread) => thread.loaded).map((thread) => thread.id),
+        });
       case "thread/resume": {
         const found = thread(params.threadId);
         if (found === undefined) return Effect.fail(fail(method));
@@ -793,6 +799,82 @@ describe("withCodexMcpProfiles", () => {
     }),
   );
 
+  it.effect("a copied Codex hook cannot prove the parent or hold a native child", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeCodex();
+      const client = yield* withCodexMcpProfiles(fake.client, makeProfiles().profileFor);
+      const parent = (yield* start(client, "family")).thread.id;
+      const child = fake.spawnChild(parent);
+      const sibling = fake.spawnChild(parent);
+      const caller = Effect.succeed(ThreadId.make("family"));
+      const copied = hookLoad(fake.threads.get(child)!.config);
+      let waits = 0;
+      yield* registerUpdateBarrierWait(() => {
+        waits++;
+        return Promise.resolve(false);
+      });
+      // The first invocation can precede the spawn notification.
+      yield* safePointCall(caller, copied);
+      assert.isFalse(codexHasSafePoint("family", parent));
+      yield* safePointCall(caller, copied, child);
+      assert.isFalse(codexHasSafePoint("family", parent));
+      assert.isFalse(codexHasSafePoint("family", sibling));
+      yield* fake.emit("item/completed", spawned(parent, [child, sibling]));
+      yield* fake.emit("turn/completed", turnCompleted(parent, "parent-turn", "completed"));
+      const remaining = (...workers: string[]) =>
+        whyNotPaused({
+          thread: { id: "family" },
+          runs: [{ id: "parent-turn", status: "completed" }],
+          providerThreads: [{ driver: "codex", nativeThreadRef: { nativeId: parent } }],
+          runtimeRequests: [],
+          turnItems: workers.map((id) => ({
+            id,
+            runId: "parent-turn",
+            type: "subagent",
+            origin: "provider_native",
+            status: "running",
+            nativeItemRef: { nativeId: "spawn-" + id },
+            title: id,
+            startedAt: null,
+          })),
+        } as never);
+      assert.include(remaining(child, sibling)?.why ?? "", child);
+      yield* safePointCall(caller, copied);
+      yield* safePointCall(caller, "stale");
+      assert.include(remaining(sibling)?.why ?? "", sibling);
+      yield* safePointCall(caller, hookLoad(fake.threads.get(sibling)!.config));
+      assert.strictEqual(waits, 0);
+      assert.isNull(remaining());
+    }),
+  );
+
+  it.effect("a retained Codex hook survives in-place and failed resumes until actual close", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeCodex();
+      const client = yield* withCodexMcpProfiles(fake.client, makeProfiles().profileFor);
+      const id = (yield* start(client, "retained")).thread.id;
+      const caller = Effect.succeed(ThreadId.make("retained"));
+      const original = hookLoad(fake.threads.get(id)!.config);
+      yield* resume(client, id, "retained");
+      yield* safePointCall(caller, original, id);
+      assert.isTrue(codexHasSafePoint("retained", id));
+      fake.failing.add("thread/resume");
+      yield* Effect.ignore(resume(client, id, "retained"));
+      assert.isTrue(codexHasSafePoint("retained", id));
+      fake.failing.clear();
+      fake.unload(id);
+      yield* fake.emit("thread/closed", { threadId: id });
+      assert.isFalse(codexHasSafePoint("retained", id));
+      yield* resume(client, id, "retained");
+      yield* safePointCall(caller, original, id);
+      assert.isFalse(codexHasSafePoint("retained", id));
+      yield* safePointCall(caller, hookLoad(fake.threads.get(id)!.config), id);
+      assert.isTrue(codexHasSafePoint("retained", id));
+      yield* client.request("thread/archive", { threadId: id } as never);
+      assert.isFalse(codexHasSafePoint("retained", id));
+    }),
+  );
+
   // Does every T3 thread load with the update barrier's safe-point hook, which Codex trusts and
   // gives time past the barrier's own limit (issue 886 B6)? A load without T3's server gets none.
   it.effect("a T3 thread loads with the update barrier's safe-point hook, trusted", () =>
@@ -832,14 +914,14 @@ describe("withCodexMcpProfiles", () => {
       });
       const caller = Effect.succeed(ThreadId.make("hooked"));
       const previous = hookLoad(sent);
-      yield* safePointCall(caller, previous);
+      yield* safePointCall(caller, previous, id);
       assert.isTrue(codexHasSafePoint("hooked", id));
       fake.unload(id);
       yield* resume(client, id, "hooked");
       const fresh = hookLoad(fake.threads.get(id)!.config);
-      yield* safePointCall(caller, previous);
+      yield* safePointCall(caller, previous, id);
       assert.isFalse(codexHasSafePoint("hooked", id));
-      yield* safePointCall(caller, fresh);
+      yield* safePointCall(caller, fresh, id);
       assert.isTrue(codexHasSafePoint("hooked", id));
       const bare = (yield* client.request("thread/start", {
         cwd: "/workspace",

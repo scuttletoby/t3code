@@ -37,7 +37,13 @@ import {
 } from "./mcpT3ToolSets.ts";
 import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
-import { beginCodexLoad, codexSafePointConfig, forgetCodexClient } from "./codexSafePoint.ts";
+import {
+  beginCodexLoad,
+  closeCodexLoad,
+  currentCodexLoad,
+  codexSafePointConfig,
+  forgetCodexClient,
+} from "./codexSafePoint.ts";
 import { noteCodexSession } from "./overseerCodexSessions.ts";
 import { overseerSessionNote, roleByPointer } from "./overseerThreads.ts";
 
@@ -245,6 +251,35 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
   const profileOf = (method: string, threadId: ThreadId) =>
     workedOut(threadId).pipe(Effect.mapError((cause) => refusal(method, cause)));
 
+  const loadedHook = (nativeId: string) => {
+    const threadId = known.get(nativeId);
+    return threadId === undefined ? undefined : currentCodexLoad(threadId, clientId, nativeId);
+  };
+  yield* client.handleServerNotification("thread/closed", ({ threadId: nativeId }) =>
+    Effect.sync(() => {
+      const threadId = known.get(nativeId);
+      if (threadId !== undefined) closeCodexLoad(threadId, loadedHook(nativeId));
+    }),
+  );
+  const unload = (send: Send, method: string, params: unknown) => {
+    const id = stringField(params, "threadId");
+    const threadId = id === undefined ? undefined : known.get(id);
+    const previous = id === undefined ? undefined : loadedHook(id);
+    return send(method, params).pipe(
+      Effect.tap((response) =>
+        Effect.sync(() => {
+          // Unsubscribing can leave the thread loaded until thread/closed.
+          if (
+            threadId &&
+            (method === "thread/archive" || stringField(response, "status") === "notLoaded")
+          ) {
+            closeCodexLoad(threadId, previous);
+          }
+        }),
+      ),
+    );
+  };
+
   /** Counts a Codex sub-agent as its parent's T3 thread, with the parent's servers. */
   const adopt = (child: string, parent: string) => {
     const threadId = known.get(parent);
@@ -346,6 +381,22 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
       fromConfig === undefined && nativeId !== undefined && children.has(nativeId)
         ? undefined
         : beginCodexLoad(threadId, clientId);
+    // A resume can keep the *old* session flags. Only retain proof when the
+    // app-server confirms the very same configuration is still resident.
+    const prior =
+      nativeId === undefined ? undefined : currentCodexLoad(threadId, clientId, nativeId);
+    const retained =
+      prior && fromConfig !== undefined
+        ? yield* read("thread/loaded/list", {}).pipe(
+            Effect.map(
+              (response) =>
+                isRecord(response) &&
+                Array.isArray(response.data) &&
+                response.data.includes(nativeId),
+            ),
+            Effect.orElseSucceed(() => false),
+          )
+        : false;
     const safePoint =
       fromConfig === undefined || loading === undefined
         ? undefined
@@ -364,7 +415,9 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     refusedResumes.delete(threadId);
     const loaded = stringField(isRecord(response) ? response.thread : undefined, "id");
     if (loaded !== undefined) {
-      if (loading && safePoint) loading.nativeId = loaded;
+      if (loading && !(retained && nativeId === loaded && loadedHook(loaded) === prior)) {
+        loading.loaded(loaded, safePoint !== undefined);
+      }
       known.set(loaded, threadId);
       carried.set(loaded, carriedHere);
       noteCodexSession(loaded, threadId); // overseer threads file (issue 1510 S4)
@@ -587,20 +640,22 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     (method, params) =>
       LOADS.has(method)
         ? load(send, method, params)
-        : method === "turn/start"
-          ? turnStart(send, params)
-          : setsGoal(method, params)
-            ? // The goal's turn fixes the set as it starts; a turn may still be running now.
-              check(method, stringField(params, "threadId"), false).pipe(
-                Effect.andThen(send(method, params)),
-              )
-            : SERVER_CALLS.has(method)
-              ? guardServer(
-                  method,
-                  stringField(params, "threadId") ?? undefined,
-                  stringField(params, "server"),
-                ).pipe(Effect.andThen(send(method, params)))
-              : send(method, params);
+        : method === "thread/archive" || method === "thread/unsubscribe"
+          ? unload(send, method, params)
+          : method === "turn/start"
+            ? turnStart(send, params)
+            : setsGoal(method, params)
+              ? // The goal's turn fixes the set as it starts; a turn may still be running now.
+                check(method, stringField(params, "threadId"), false).pipe(
+                  Effect.andThen(send(method, params)),
+                )
+              : SERVER_CALLS.has(method)
+                ? guardServer(
+                    method,
+                    stringField(params, "threadId") ?? undefined,
+                    stringField(params, "server"),
+                  ).pipe(Effect.andThen(send(method, params)))
+                : send(method, params);
 
   /** A refused turn Codex started is stopped: its goal paused, then the turn interrupted. */
   const stop = (nativeId: string, turnId: string) => (error: CodexError.CodexAppServerError) =>
