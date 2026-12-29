@@ -446,6 +446,8 @@ class Guard(Base):
             ('notes grown over the cap by an Edit the Pre check missed', 'Edit',
              lambda: self.put(self.notes, '## new\n' + 'z' * 610 + '\n'), None, 'blocked',
              'is 618 bytes, over its cap of 400. Run `budgeted-files roll notes`'),
+            ('an Edit of the notes cannot change a generated part', 'Edit',
+             lambda: self.put(self.state_file, edited), lambda: self.put(self.state_file, whole), 'passed', ''),
             ('the generator wrote the file during the call', 'Monitor',
              lambda: budgeted.generate(log=lambda _x: None), None, 'passed', ''),
             ('a deleted file put back from a backup', 'Bash',
@@ -457,8 +459,8 @@ class Guard(Base):
                 if before:
                     before()
                 call = {'tool_name': tool, 'tool_use_id': f'toolu_{n}'}
-                ti = {'command': 'true'} if tool != 'Edit' else {'file_path': os.path.join(self.tmp, 'other.md'),
-                                                                   'old_string': 'a', 'new_string': 'b'}
+                ti = {'command': 'true'} if tool != 'Edit' else {
+                    'file_path': self.notes, 'old_string': 'a', 'new_string': 'b'}
                 self.assertEqual(self.hook(dict(call, hook_event_name='PreToolUse'), **ti)[0], 'passed')
                 if during:
                     during()
@@ -466,6 +468,39 @@ class Guard(Base):
                 self.assertEqual(got, want, why)
                 self.assertIn(reason, why)
         self.assertEqual(os.listdir(os.path.join(self.state, 'calls')), [])    # each record is taken after its call
+
+    def test_overlapping_calls_only_block_the_writer(self):
+        for tool, writer_first in [('Bash', True), ('Monitor', False)]:
+            with self.subTest(tool=tool, writer_first=writer_first):
+                self.put(self.notes, 'short')
+                reader = dict(session_id='s1', tool_name=tool, tool_use_id='read',
+                              tool_input={'command': 'cat DECISIONS.md'})
+                writer = dict(session_id='s2', tool_name='Edit', tool_use_id='edit',
+                              tool_input={'file_path': 'DECISIONS.md', 'old_string': 'short', 'new_string': 'long'})
+                calls = (reader, writer) if writer_first else (writer, reader)
+                for call in calls:
+                    self.assertEqual(self.hook(dict(call, hook_event_name='PreToolUse')), ('passed', ''))
+                self.put(self.notes, 'x' * 500)  # the tool applied the edit differently than Pre predicted
+                results = {}
+                for call in reversed(calls):
+                    results[call['session_id']] = self.hook(dict(call, hook_event_name='PostToolUse'))
+                self.assertEqual(results['s2'][0], 'blocked')
+                self.assertIn('over its cap of 400', results['s2'][1])
+                self.assertEqual(results['s1'], ('passed', ''))
+        self.assertEqual(os.listdir(os.path.join(self.state, 'calls')), [])
+
+    def test_abandoned_and_same_session_calls_do_not_hide_a_shell_write(self):
+        calls = os.path.join(self.state, 'calls')
+        os.makedirs(calls)
+        self.put(os.path.join(calls, 's2.lost.json'), '{}', age=86401)
+        self.put(os.path.join(calls, 's1.other.json'), '{}')
+        shell = dict(tool_name='Bash', tool_use_id='shell')
+        self.assertEqual(self.hook(dict(shell, hook_event_name='PreToolUse')), ('passed', ''))
+        self.put(self.notes, 'x' * 500)
+        post = dict(shell, hook_event_name='PostToolUse')
+        self.assertEqual(self.hook(post)[0], 'blocked')
+        self.assertEqual(self.hook(post), ('passed', ''))  # no record left
+        self.assertEqual(os.listdir(calls), ['s1.other.json'])
 
     def test_session_start_runs_the_generator_in_the_background(self):
         os.unlink(self.state_file)
