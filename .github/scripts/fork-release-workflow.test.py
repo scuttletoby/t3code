@@ -542,6 +542,29 @@ check("job graph: push to main publishes despite skipped tests; already_released
       f"call={call_pub['publish']}/{call_nopub['publish']}")
 # The release pool's hand-off (#2696): the build job's keep step and the check's take step, run as written.
 import os, subprocess, tempfile
+# Run the real steps with a carried Mac version and a newer Windows build.
+with tempfile.TemporaryDirectory() as tmp:
+    assets = pathlib.Path(tmp, "release-assets")
+    assets.mkdir()
+    downloads = {"T3-Code-Windows.exe": "T3-Code-2-x64.exe", "T3-Code-Mac.dmg": "T3-Code-1-arm64.dmg",
+                 "T3-Code-x86_64.AppImage": "T3-Code-x86_64.AppImage"}
+    for name in downloads.values():
+        (assets / name).write_text(name)
+    direct = next(s for s in steps(jobs["publish"]) if s.get("name") == "Add direct downloads")
+    notes = next(s for s in steps(jobs["assemble"]) if s.get("name") == "Write release notes")
+    subprocess.run(["bash", "-c", direct["run"]], cwd=pathlib.Path(tmp, direct["working-directory"]), check=True)
+    env = dict(os.environ, GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="me/app",
+               GITHUB_STEP_SUMMARY=os.devnull, REF="abc", UPSTREAM="up/app", BASE_TAG="v1")
+    subprocess.run(["bash", "-c", notes["run"]], cwd=tmp, env=env, check=True)
+    page = (assets / "release-notes.md").read_text()
+    check("direct links use the verified installers and both aliases have checksums before attestation",
+          all(f"https://github.com/me/app/releases/latest/download/{name})" in page
+              and (assets / name).read_text() == (assets / source).read_text() == source
+              for name, source in downloads.items())
+          and {line.split()[1] for line in (assets / "SHA256SUMS").read_text().splitlines()} == set(downloads) - {"T3-Code-x86_64.AppImage"}
+          and steps(jobs["publish"]).index(direct) < attest)
+
+
 keep = next(st for st in desktop["jobs"]["build"]["steps"] if st.get("name") == "Keep the build for the Mac's own signature check")
 take = next(st for st in steps(jobs["verify_mac_signature"]) if st.get("name") == "Take the Mac's own build")
 download = next(st for st in steps(jobs["verify_mac_signature"]) if st.get("name") == "Download macOS builds")

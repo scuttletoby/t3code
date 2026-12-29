@@ -395,8 +395,15 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
 
 ## Install the fork today
 
-Open the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest) and expand
-**Assets**. Use the files below. The download site, package managers, `npx t3` and the installers
+Choose one download for the latest version. You don't need stock T3 Code.
+
+- [Windows x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Windows.exe) — Open the installer.
+- [Mac with Apple silicon](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications.
+- [Linux x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-x86_64.AppImage) — Make the file executable and open it.
+
+Before opening, [check the download and read about security warnings](#choose-a-desktop-app).
+If a link is unavailable, expand **Assets** on the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest)
+and use the versioned files below. The download site, package managers, `npx t3` and the installers
 in the upstream [installation guide](../user/install.md) give you stock T3 Code.
 
 **Already using T3 Code?** Quit it and stop any background service first. Both use the same data
@@ -418,12 +425,12 @@ Download one file and compare its SHA-256 with that file's line in **SHA256SUMS*
 release. This checks the download, not the publisher. Only proceed if you trust the source and the
 hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
 
-- **Windows x64** — Choose the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
+- **Windows x64** — Use `T3-Code-Windows.exe` or the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
   in PowerShell, using the downloaded filename. `Get-AuthenticodeSignature .\filename.exe`
   reports `NotSigned`. When you run the installer,
   [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
   may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
-- **Mac with Apple silicon** — Choose `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
+- **Mac with Apple silicon** — Use `T3-Code-Mac.dmg` or the file ending in `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
   by a space, drag the downloaded disk image into Terminal and press Return. After checking the
   hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
   and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
