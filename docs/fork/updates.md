@@ -387,6 +387,29 @@ previous defaults on an unmarked installation.
 An admin policy with `limits.updates.mode: "off"` (upstream's) refuses updates on a machine whatever
 its settings say; that is the hard "never update this machine" switch.
 
+### The Windows installer: again, half-way, over stock
+
+The fork and stock T3 Code share an app id, an install folder, a data folder (`~/.t3`, or `T3CODE_HOME`)
+and a desktop profile. [`forkInstaller.nsh`](../../apps/desktop/resources/forkInstaller.nsh) decides by
+the `app-update.yml` of the installed app, before anything is closed, removed or written:
+
+- **A fork build is installed** (any version, app open or closed), or the app updates itself: no
+  question. Threads and settings stay. An app that was open opens again.
+- **Stock T3 Code is installed:** it names the version and the data folder and asks. Cancel is the
+  default. A silent install (`/S`) stops with exit code 3.
+- **No app, but data is there** (after an uninstall, or an install that was killed half-way): it says the
+  fork will use that data and asks. A silent install goes on.
+- **No app and no data:** no question.
+
+The fork upgrades the database of an older stock version at its first start, and that stock version
+cannot open it afterwards. It refuses the database of a stock version newer than its upstream base and
+leaves it unchanged; that stock version still opens it. An installer killed half-way leaves no app but does
+not touch the data, and installing again repairs it.
+
+[`fork-windows-install.yml`](../../.github/workflows/fork-windows-install.yml) checks this with the published
+files after each release. Hosted runners are Windows Server with an administrator account, so SmartScreen,
+Windows 10 and 11 and a standard account are not covered.
+
 ## Nightly sync runbook
 
 fork-follow (`.github/workflows/fork-follow.yml`) rebases the fork onto upstream's newest nightly
