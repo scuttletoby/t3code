@@ -74,16 +74,22 @@ class Archive(unittest.TestCase):
         self.capture()  # A manually populated store has no scheduled receipt.
         config = self.root / "private config.json"
         config.write_bytes(vault.encode(self.cfg))
-        job = Path(__file__).resolve().parents[1] / "macos/drain-and-capture"
+        kit = Path(__file__).resolve().parents[1]
+        job = kit / "macos/drain-and-capture"
+
+        def windows(action):
+            return subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                 kit / "windows/provider-archive.ps1", action, self.archive, config,
+                 sys.executable],
+                capture_output=True,
+            )
 
         def drain(script):
             if WINDOWS:
                 with file.open("ab") as stream:
                     stream.write(b"{}\n")
-                return subprocess.run(
-                    [sys.executable, "-IB", job.parents[1] / "bin/provider-archive",
-                     "after-drain", self.archive, config], capture_output=True
-                )
+                return windows("Capture")
             return subprocess.run(
                 [job, self.archive, config, "/bin/sh", "-c", script, "drain", file],
                 capture_output=True,
@@ -92,7 +98,11 @@ class Archive(unittest.TestCase):
 
         with self.assertRaises(FileNotFoundError):
             vault.scheduled("status", self.archive, self.cfg)
-        if not WINDOWS:
+        if WINDOWS:
+            monitor = windows("Monitor")
+            self.assertEqual(monitor.returncode, 1)
+            self.assertIn(b"RED", monitor.stdout)
+        else:
             self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
             vault.scheduled("status", self.archive, self.cfg)
@@ -103,6 +113,10 @@ class Archive(unittest.TestCase):
         self.assertEqual(receipt["capture"]["revisions"], 3)
         self.assertEqual(receipt["check"]["verifiedRevisions"], 3)
         self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+        if WINDOWS:
+            monitor = windows("Monitor")
+            self.assertEqual(monitor.returncode, 0)
+            self.assertIn(b"GREEN", monitor.stdout)
         again = drain('printf "{}\\n" >> "$1"')
         self.assertEqual(json.loads(again.stdout), {"skipped": 1, "ok": 1})
 
@@ -166,6 +180,13 @@ class Archive(unittest.TestCase):
         self.assertEqual(schedule("status")[1], 1)
         self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
         self.assertEqual(schedule(), ({"skipped": 1, "ok": 1}, 0))
+        if WINDOWS:
+            import msvcrt
+
+            with (self.archive / "schedule.lock").open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                with self.assertRaises(OSError):
+                    schedule()
         path = self.archive / "provider-archive-receipt.json"
         for partial in (
             b"{",
