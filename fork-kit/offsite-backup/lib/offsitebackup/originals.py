@@ -1,6 +1,7 @@
 """Private, append-only provider export. Only integer coverage totals may leave this process."""
 
 import argparse
+import fcntl
 import hmac
 import io
 import json
@@ -8,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import tempfile
 import time
 import zlib
 from collections import Counter
@@ -307,11 +309,7 @@ FAILURES = (
 )
 
 
-def run(action, folder, config=None, output=None):
-    counts = Counter()
-    if action == "init":
-        initialize(folder)
-        return counts
+def validate_store(folder):
     for path in (folder, folder / "inventory.key", folder / "originals.sqlite"):
         s = path.lstat()
         require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
@@ -320,6 +318,14 @@ def run(action, folder, config=None, output=None):
             if path == folder
             else stat.S_ISREG(s.st_mode) and s.st_nlink == 1
         )
+
+
+def run(action, folder, config=None, output=None):
+    counts = Counter()
+    if action == "init":
+        initialize(folder)
+        return counts
+    validate_store(folder)
     key = (folder / "inventory.key").read_bytes()
     require(len(key) == 32)
     write = action == "capture"
@@ -351,11 +357,72 @@ def run(action, folder, config=None, output=None):
     return counts
 
 
+def incomplete(counts):
+    return any(counts.get(k) for k in FAILURES)
+
+
+def receipt_status(receipt, max_age):
+    started = receipt["started"]
+    if receipt.get("failed"):
+        return {"failed": 1}
+    if not 0 < started <= receipt["finished"] <= time.time() <= started + max_age:
+        return {"stale": 1}
+    for phase in ("capture", "check"):
+        counts = receipt[phase]
+        if incomplete(counts) or not counts.get("verifiedRevisions"):
+            return {"incomplete": 1}
+    return {"ok": 1}
+
+
+def publish(path, receipt):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_bytes(encode(receipt))
+        staged.replace(path)
+
+
+def scheduled(action, folder, config):
+    validate_store(folder)
+    path = folder / "provider-archive-receipt.json"
+    max_age = config["maxAgeSeconds"]
+    period = config.get("captureEverySeconds", min(86400, max_age))
+    require(type(period) is int and type(max_age) is int and 0 < period <= max_age)
+    if action == "status":
+        report = receipt_status(json.loads(path.read_bytes()), max_age)
+        return report, int("ok" not in report)
+
+    # Serialize the due decision through publication, including the gap between
+    # the two SQLite transactions. A process exit releases the lock.
+    with (folder / "inventory.key").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = int(time.time())
+        try:
+            last = json.loads(path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            last = None
+        if last and not last.get("failed") and 0 <= started - last["started"] < period:
+            report = receipt_status(last, max_age)
+            if "stale" not in report:
+                return {"skipped": 1, **report}, int("ok" not in report)
+
+        receipt = {"started": started}
+        try:
+            for phase in ("capture", "check"):
+                receipt[phase] = run(phase, folder, config)
+        except Exception:
+            publish(path, {**receipt, "failed": 1})
+            raise
+        receipt["finished"] = int(time.time())
+        publish(path, receipt)
+        return receipt, int("ok" not in receipt_status(receipt, max_age))
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=("init", "capture", "check", "verify", "restore")
+        "action",
+        choices=("init", "capture", "check", "verify", "restore", "after-drain", "status"),
     )
     parser.add_argument("folder", type=Path)
     parser.add_argument("argument", nargs="?", type=Path)
@@ -363,14 +430,18 @@ def main():
     try:
         config = (
             json.loads(args.argument.read_bytes())
-            if args.action in ("capture", "check")
+            if args.action in ("capture", "check", "after-drain", "status")
             else None
         )
+        if args.action in ("after-drain", "status"):
+            result, code = scheduled(args.action, args.folder, config)
+            print(json.dumps(result, sort_keys=True))
+            return code
         output = args.argument if args.action == "restore" else None
         require(args.action != "restore" or output)
         counts = run(args.action, args.folder, config, output)
         print(json.dumps(dict(counts), sort_keys=True))
-        return int(any(counts[k] for k in FAILURES))
+        return int(incomplete(counts))
     except Exception as exc:  # noqa: BLE001 - all input failures must be redacted
         # Never pass SQLite errors, source paths, config, or malformed prompt fragments to the journal.
         print(json.dumps({"failed": 1, "error": type(exc).__name__}))

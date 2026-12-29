@@ -4,6 +4,40 @@
 import sys
 from pathlib import Path
 
+
+def newer_python():
+    import os
+    import subprocess
+
+    # launchd's default PATH omits both Homebrew prefixes. Skip Apple's old
+    # python3 even if it comes before a usable interpreter on the user's PATH.
+    paths = os.get_exec_path() + ["/opt/homebrew/bin", "/usr/local/bin"]
+    for directory in dict.fromkeys(paths):
+        if not os.path.isabs(directory):
+            continue
+        base = Path(directory)
+        versions = sorted(base.glob("python3.1[1-9]"), reverse=True)
+        for python in [base / "python3", *versions]:
+            if not os.access(python, os.X_OK):
+                continue
+            command = [str(python), "-IB"]
+            try:
+                probe = subprocess.run(
+                    command + ["-c", "import sys; sys.exit(sys.version_info < (3, 11))"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if probe.returncode == 0:
+                    os.execv(python, command + sys.argv)
+            except OSError:
+                continue
+
+
+if sys.version_info < (3, 11):
+    if sys.platform == "darwin":
+        newer_python()
+    sys.exit("provider-archive requires Python 3.11 or newer")
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from offsitebackup.originals import main
 

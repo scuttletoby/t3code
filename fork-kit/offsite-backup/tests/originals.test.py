@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ class Archive(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.archive = self.root / "private"
         self.cfg = {"maxAgeSeconds": 3600, "reserveBytes": 0, "sources": []}
         mask = os.umask(0o077)
@@ -65,6 +66,100 @@ class Archive(unittest.TestCase):
         file = project / f"{ID}.jsonl"
         file.write_bytes(LINE)
         return file
+
+    def test_history_job_orders_capture_and_only_runs_when_due(self):
+        file = self.claude()
+        self.capture()  # A manually populated store has no scheduled receipt.
+        config = self.root / "private config.json"
+        config.write_bytes(vault.encode(self.cfg))
+        job = Path(__file__).resolve().parents[1] / "macos/drain-and-capture"
+
+        def drain(script):
+            return subprocess.run(
+                [job, self.archive, config, "/bin/sh", "-c", script, "drain", file],
+                capture_output=True,
+            )
+
+        with self.assertRaises(FileNotFoundError):
+            vault.scheduled("status", self.archive, self.cfg)
+        self.assertEqual(drain("exit 7").returncode, 7)
+        with self.assertRaises(FileNotFoundError):
+            vault.scheduled("status", self.archive, self.cfg)
+
+        first = drain('printf "{}\\n" >> "$1"')
+        self.assertEqual(first.returncode, 0, (first.stdout, first.stderr))
+        receipt = json.loads(first.stdout)
+        self.assertEqual(receipt["capture"]["revisions"], 3)
+        self.assertEqual(receipt["check"]["verifiedRevisions"], 3)
+        self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+        again = drain('printf "{}\\n" >> "$1"')
+        self.assertEqual(json.loads(again.stdout), {"skipped": 1, "ok": 1})
+
+        with patch("time.time", return_value=receipt["started"] + 3601):
+            self.assertEqual(
+                vault.scheduled("status", self.archive, self.cfg), ({"stale": 1}, 1)
+            )
+            result, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual((code, result["capture"]["revisions"]), (0, 4))
+        self.assertEqual(
+            [p.read_bytes() for _, p in self.restored()],
+            [LINE, LINE + b"{}\n", file.read_bytes()],
+        )
+
+    def test_wake_after_a_long_capture_is_already_due(self):
+        file = self.claude()
+        clock = self.enterContext(patch("time.time", return_value=1700000000))
+        scan = vault.sources.scan
+
+        def sleep_after_scan(config, archive):
+            scan(config, archive)
+            if archive.write:
+                clock.return_value += config["maxAgeSeconds"] + 1
+                file.write_bytes(LINE * 2)
+
+        with patch.object(vault.sources, "scan", sleep_after_scan):
+            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 1)
+        self.assertEqual(
+            vault.scheduled("status", self.archive, self.cfg), ({"stale": 1}, 1)
+        )
+        self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
+        self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
+
+    def test_interrupted_schedule_retains_history_and_retries(self):
+        def schedule(action="after-drain"):
+            return vault.scheduled(action, self.archive, self.cfg)
+
+        self.cfg["captureEverySeconds"] = 60
+        clock = self.enterContext(patch("time.time", return_value=1700000000))
+        self.assertEqual(schedule()[1], 1)
+        self.assertEqual(schedule("status")[1], 1)
+        file = self.claude()
+        clock.return_value += 60
+        self.assertEqual(schedule()[1], 0)
+        file.write_bytes(LINE * 2)
+        clock.return_value += 60
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            schedule()
+        self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 2)
+        self.assertEqual(schedule("status")[1], 1)
+        with (
+            patch.object(vault, "publish", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            schedule()
+        self.assertEqual(schedule("status")[1], 1)
+        self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
+        clock.return_value += 60
+        file.write_bytes(b"{}\n")
+        receipt, code = schedule()
+        self.assertEqual((receipt["capture"]["shortened"], code), (1, 1))
+        self.assertEqual(schedule("status")[1], 1)
+        self.assertEqual(
+            [p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2, b"{}\n"]
+        )
 
     def test_scopes_moves_and_aliases(self):
         self.claude()
