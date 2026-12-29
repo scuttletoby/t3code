@@ -6,7 +6,7 @@ kernel's count of what its processes wrote: the database, its WAL and temporary 
 less than what they took. The switch reserves that figure with a margin (measured). Before a rehearsal nobody knows
 it: it starts with a small reserve (start) and Watch stops it before the free space reaches the machine's reserve.
 """
-import collections, math, os, subprocess, time
+import collections, math, subprocess, time
 
 from golive import coldcopy, journal
 
@@ -55,11 +55,6 @@ def for_check(cfg, from_version, target_sha, db_bytes):
     return measured(record, db_bytes) if record['migrations'] else (0, 'no migrations')
 
 
-def way_back(copy_bytes):
-    """What W1's restore takes with reflinks: the copy's files and a kept copy of the home's, blocks shared."""
-    return 2 * coldcopy.reflink_overhead(copy_bytes)
-
-
 def written(pid='self'):
     """Bytes this process (its ended children included) or `pid` wrote towards any disk; None: not readable here."""
     try:
@@ -75,7 +70,8 @@ class Watch:
     the free space shows it, so both are looked at: the free space at the start less all written, and the free space
     now (other programs write too) less what was written in the last SETTLE seconds."""
 
-    def __init__(self, path, keep=None, keep_why=''):
+    def __init__(self, path, keep=None, keep_why='', restore=None):
+        self.restore = restore
         self.path, self.keep, self.keep_why, self.children = path, keep, keep_why, []
         self.began, self.free, self.past = written(), coldcopy._free_bytes(path), collections.deque([(0.0, 0)])
 
@@ -87,22 +83,26 @@ class Watch:
         return now - self.began + sum(written(c.pid) or 0 for c in self.children if c.poll() is None)
 
     def look(self):
-        if self.keep is None:
-            return
-        wrote, now = self.total(), time.monotonic()
-        if wrote is not None:
+        keep = (self.keep or 0) + (self.restore() if self.restore else 0)
+        if self.keep is None:  # no counter required: still protect R5 as the clone grows
+            free = coldcopy._free_bytes(self.path)
+            if free >= keep:
+                return
+            wrote = self.total() or 0
+        elif (wrote := self.total()) is not None:
+            now = time.monotonic()
             self.past.append((now, wrote))
             while len(self.past) > 1 and self.past[1][0] <= now - SETTLE:
                 self.past.popleft()
             free = min(self.free - wrote, coldcopy._free_bytes(self.path) - (wrote - self.past[0][1]))
-            if free >= self.keep:
+            if free >= keep:
                 return
         for child in self.children:
             child.kill()
         raise Low(f'{self.path}: stopped, ' + (
             'the kernel no longer says how much was written' if wrote is None else
             f'{wrote // MB} MB written so far and {max(0, free) // MB} MB would be left free, needs '
-            f'{self.keep // MB} MB ({self.keep_why})'))
+            f'{keep // MB} MB ({self.keep_why})'))
 
     def run(self, argv, *, timeout, capture_output=True, **kw):
         """subprocess.run with its output captured, looked at every POLL seconds."""

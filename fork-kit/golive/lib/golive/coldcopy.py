@@ -255,6 +255,15 @@ def reflink_overhead(total_bytes):
     return min(64 * MB, max(0, total_bytes // 100))
 
 
+def copy_cost(size, reflink):
+    return reflink_overhead(size) if reflink else size
+
+
+def restore_cost(put, kept, reflink):
+    # Each set has its own overhead cap. The kept set can include growth and SQLite's shared memory.
+    return copy_cost(put, reflink) + copy_cost(kept, reflink)
+
+
 def _hash_stream(f, deadline=None):
     """SHA256 and byte count of an open binary file from offset 0 (no page-cache drop; read_back uses _hash)."""
     f.seek(0)
@@ -270,7 +279,7 @@ class _ReflinkRequired(OSError):
     """The space check allowed a clone only."""
 
 
-def _copy_file(src, dst, deadline, mode, fallback_need=None):
+def _copy_file(src, dst, deadline, mode, fallback_need=None, expected=None):
     """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. Uses a
     copy-on-write reflink (FICLONE on Linux, clonefile on macOS) where the filesystem supports it, falling back to a
     plain chunked copy only when the plan has room for it."""
@@ -294,8 +303,13 @@ def _copy_file(src, dst, deadline, mode, fallback_need=None):
             elif fallback_need is not None and _free_bytes(os.path.dirname(dst)) < fallback_need:
                 raise _ReflinkRequired(f'cannot reflink {src} to {dst}: no room reserved for a plain copy')
             else:
+                limit = os.fstat(f.fileno()).st_size
+                if expected is not None and limit != expected:
+                    raise RuntimeError(f'{src} changed size before copying ({expected} -> {limit} bytes)')
                 for chunk in iter(lambda: f.read(CHUNK), b''):
                     _in_time(deadline)
+                    if size + len(chunk) > limit:
+                        raise RuntimeError(f'{src} grew while being copied')
                     h.update(chunk)
                     size += len(chunk)
                     view = memoryview(chunk)
@@ -309,7 +323,7 @@ def _copy_file(src, dst, deadline, mode, fallback_need=None):
     return size, digest
 
 
-def _patch_file(src, dst, deadline, mode, blocks, copy_sig):
+def _patch_file(src, dst, deadline, mode, blocks, copy_sig, reserve, shared, expected):
     """The stop window's copy of a file the pre-copy holds: src is read once, from disk, and each BLOCK whose digest
     is not the one in blocks (the pre-copy's read-back of dst) is written into dst in place; dst is then cut to src's
     length, given mode and fsynced. copy_sig: dst as the pre-copy left it (never another file at that name). Returns
@@ -322,11 +336,21 @@ def _patch_file(src, dst, deadline, mode, blocks, copy_sig):
         try:
             if _sig(os.fstat(fd))[:2] != copy_sig[:2]:
                 raise RuntimeError(f'{dst} is not the file the pre-copy wrote any more')
+            if os.fstat(f.fileno()).st_size != expected:
+                raise RuntimeError(f'{src} changed size before patching')
             for i, block in enumerate(iter(lambda: f.read(BLOCK), b'')):
                 _in_time(deadline)
                 h.update(block)
                 digest = hashlib.sha256(block).digest()
                 if i >= len(blocks) or blocks[i] != digest:
+                    # A clone allocates rewritten blocks too. A plain file already has its original bytes.
+                    end = size + len(block)
+                    if end > expected:
+                        raise RuntimeError(f'{src} grew while being patched')
+                    extra = len(block) if shared else max(0, end - max(size, copy_sig[2]))
+                    later = max(0, expected - max(end, copy_sig[2]))
+                    if extra and _free_bytes(os.path.dirname(dst)) < reserve + extra + later:
+                        raise _ReflinkRequired(f'no room reserved to write changed blocks of {dst}')
                     view, at = memoryview(block), size
                     while view:
                         n = os.pwrite(fd, view, at)
@@ -450,7 +474,7 @@ def links_out(entries):
     return [(rel, why) for rel, why in found if why is not None]
 
 
-def copy_userdata(run, home, dest, deadline, skip=frozenset(), inside=False):
+def copy_userdata(run, home, dest, deadline, skip=frozenset(), inside=False, reserve=0):
     """The cold copy (in a step): every planned entry into dest/userdata, hashing what is read. dest is new.
     skip: more top-level names to leave out (rehearse's clone leaves out secrets/). inside (rehearse's clone): a link
     that leads out of the copied tree (links_out) is left out and named in left_out, decided on the plan, before
@@ -458,6 +482,7 @@ def copy_userdata(run, home, dest, deadline, skip=frozenset(), inside=False):
     run.require_step('cold copy')
     userdata = os.path.join(home, 'userdata')
     entries, total, left_out = plan(userdata, skip)
+    remaining = total + reserve
     if inside:
         out = dict(links_out(entries))
         entries = [e for e in entries if e['path'] not in out]
@@ -472,7 +497,8 @@ def copy_userdata(run, home, dest, deadline, skip=frozenset(), inside=False):
         elif e['kind'] == 'link':
             os.symlink(e['target'], dst)
         else:
-            size, e['sha256'] = _copy_file(src, dst, deadline, e['mode'])
+            size, e['sha256'] = _copy_file(src, dst, deadline, e['mode'], remaining, e['bytes'])
+            remaining -= size
             if size != e['bytes']:
                 raise RuntimeError(f'{src} changed size while T3 was stopped ({e["bytes"]} -> {size} bytes)')
     for d, dirs, _ in os.walk(os.path.join(dest, 'userdata'), onerror=_raise):
@@ -488,11 +514,10 @@ def _syncfs(path):
     keptruntime._syncfs(path)
 
 
-def _precopy_file(src, dst):
-    """The pre-copy of one file, while T3 runs: (bytes, sha256 of what was read, _sig before the read, _sig after),
-    or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Uses a
-    copy-on-write reflink where supported, falling back to a plain chunked copy. Not synced here (precopy syncs the
-    folder once)."""
+def _precopy_file(src, dst, need):
+    """Return bytes, digest, signatures before and after the read and whether blocks are shared.
+    Return None if the file went away or changed kind. The final pass decides what to keep.
+    For a plain copy, need(size) includes the rest of the pass and the work after it."""
     try:
         fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as e:
@@ -508,7 +533,7 @@ def _precopy_file(src, dst):
             after = os.fstat(fd_in)
             with open(dst, 'rb') as f:
                 size, digest = _hash_stream(f)
-            return size, digest, _sig(before), _sig(after)
+            return size, digest, _sig(before), _sig(after), True
         h, size = hashlib.sha256(), 0
         reflinked = False
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
@@ -517,7 +542,11 @@ def _precopy_file(src, dst):
                 os.fchmod(fd, stat.S_IMODE(before.st_mode))
                 reflinked = True
             else:
-                while chunk := os.read(fd_in, CHUNK):
+                # fstat can differ from the walk. Bound the read too: a live WAL can keep growing.
+                required = need(before.st_size)
+                if _free_bytes(os.path.dirname(dst)) < required:
+                    raise journal.Refused(f'cannot reflink {src} to {dst}: no room reserved for a plain copy')
+                while size < before.st_size and (chunk := os.read(fd_in, min(CHUNK, before.st_size - size))):
                     h.update(chunk)
                     size += len(chunk)
                     view = memoryview(chunk)
@@ -530,16 +559,16 @@ def _precopy_file(src, dst):
         if reflinked:
             with open(dst, 'rb') as f:
                 size, digest = _hash_stream(f)
-            return size, digest, _sig(before), _sig(after)
-        return size, h.hexdigest(), _sig(before), _sig(after)
+            return size, digest, _sig(before), _sig(after), True
+        return size, h.hexdigest(), _sig(before), _sig(after), False
     finally:
         os.close(fd_in)
 
 
-def precopy(run, home, dest, made, rollout_copy=False):
+def precopy(run, home, dest, made, rollout_copy=False, reserve=None):
     """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
     dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
-    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig, blocks)}: settled when
+    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig, blocks, shared)}: settled when
     the file did not change while it was read and its ctime is older than the pre-copy's start by RACY_NS
     (_same_since); copy _sig is the copy's file as this left it (finish_copy checks that nothing changed it since);
     blocks the digest of each BLOCK of the copy's file as read back (finish_copy writes only the others). What T3
@@ -549,7 +578,8 @@ def precopy(run, home, dest, made, rollout_copy=False):
     run.require_step('pre-copy')
     userdata, out = os.path.join(home, 'userdata'), os.path.join(dest, 'userdata')
     began = time.time_ns()
-    entries, _, _ = plan(userdata, live=True)
+    entries, total, _ = plan(userdata, live=True)
+    remaining = total
     os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
     os.mkdir(dest, 0o700)  # FileExistsError: never over an old copy
     made.append(dest)
@@ -570,11 +600,18 @@ def precopy(run, home, dest, made, rollout_copy=False):
             os.symlink(e['target'], dst)
             held[rel] = ('link', e['target'])
         else:
-            got = _precopy_file(src, dst)
+            planned = e['bytes']
+            remaining -= planned
+
+            def need(size, later=remaining, other=total - planned):
+                return size + later + (reserve(other + size) if reserve else 0)
+
+            got = _precopy_file(src, dst, need)
             if got is not None:
-                size, digest, before, after = got
+                size, digest, before, after, shared = got
+                total += size - planned
                 settled = (after == before and size == before[2] and before[4] < began - RACY_NS)
-                held[rel] = ('file', digest, before, settled)
+                held[rel] = ('file', digest, before, settled, shared)
     _syncfs(dest)
     for rel, h in held.items():
         if h[0] == 'file':
@@ -582,8 +619,27 @@ def precopy(run, home, dest, made, rollout_copy=False):
             if got != h[1]:
                 raise RuntimeError(f'pre-copy read-back: {os.path.join(out, rel)} has sha256 {got}, the pre-copy '
                                    f'read {h[1]}')
-            held[rel] = h + (_sig(os.lstat(os.path.join(out, rel))), blocks)
+            held[rel] = h[:4] + (_sig(os.lstat(os.path.join(out, rel))), blocks, h[4])
     return held
+
+
+def check_precopy(cfg, held, reserve):
+    """After syncing, check the space actually left and any growth since the live walk, before stopping."""
+    entries, total, _ = plan(os.path.join(cfg.home, 'userdata'), live=True)
+    sizes = {rel: h[4][2] for rel, h in held.items() if h[0] == 'file'}
+    growth = sum(max(0, e['bytes'] - sizes.get(e['path'], 0)) for e in entries if e['kind'] == 'file')
+    need = reserve(total) + growth
+    if _free_bytes(cfg.backup_dir) < need:
+        raise journal.Refused(f'{cfg.backup_dir}: not enough free disk after the pre-copy; T3 was not stopped')
+
+
+def precopy_problem(cfg, held, reserve):
+    """The barrier and hooks may have taken a long time. A refusal here must still run the post hooks."""
+    try:
+        check_precopy(cfg, held, reserve)
+    except (OSError, journal.Refused) as e:
+        return str(e)
+    return None
 
 
 def _same_since(held, entry, sigs):
@@ -608,7 +664,7 @@ def _still_there(path, held):
     return stat.S_ISDIR(st.st_mode) if held[0] == 'dir' else _sig(st) == held[4]
 
 
-def finish_copy(run, home, dest, deadline, held):
+def finish_copy(run, home, dest, deadline, held, reserve=None):
     """The final pass (in the step "cold-copy", T3 stopped, within the stop limit): walks the stopped home and makes
     dest/userdata exactly its plan. What the pre-copy (held) holds that is the same (_same_since) stays, with the
     sha256 the pre-copy read and read back. A file still a file, whose copy is as the pre-copy left it, gets only
@@ -637,6 +693,11 @@ def finish_copy(run, home, dest, deadline, held):
         except FileNotFoundError:
             pass  # removed from the copy since the pre-copy (_still_there): copied again below
         touched.add(os.path.dirname(rel))
+    # Files already held need no second full allocation. Count new files and extensions still to come.
+    remaining = reserve(total) if reserve else 0
+    due = {e['path']: max(0, e['bytes'] - (held[e['path']][4][2] if e['path'] in patch else 0))
+           for e in entries if e['kind'] == 'file' and (e['path'] not in held or e['path'] in stale)}
+    remaining += sum(due.values())
     fresh = []
     for e in entries:
         rel = e['path']
@@ -647,7 +708,9 @@ def finish_copy(run, home, dest, deadline, held):
         _in_time(deadline)
         src, dst = os.path.join(userdata, rel), os.path.join(out, rel)
         if rel in patch:
-            size, e['sha256'], rewritten = _patch_file(src, dst, deadline, e['mode'], held[rel][5], held[rel][4])
+            remaining -= due[rel]
+            size, e['sha256'], rewritten = _patch_file(src, dst, deadline, e['mode'], held[rel][5], held[rel][4],
+                                                       remaining, held[rel][6], e['bytes'])
             if size != e['bytes']:
                 raise RuntimeError(f'{src} changed size while T3 was stopped ({e["bytes"]} -> {size} bytes)')
             fresh.append({'path': rel, 'kind': 'file', 'sha256': e['sha256'], 'size': size, 'rewritten': rewritten,
@@ -658,7 +721,8 @@ def finish_copy(run, home, dest, deadline, held):
         elif e['kind'] == 'link':
             os.symlink(e['target'], dst)
         else:
-            size, e['sha256'] = _copy_file(src, dst, deadline, e['mode'])
+            size, e['sha256'] = _copy_file(src, dst, deadline, e['mode'], remaining, e['bytes'])
+            remaining -= size
             if size != e['bytes']:
                 raise RuntimeError(f'{src} changed size while T3 was stopped ({e["bytes"]} -> {size} bytes)')
             fresh.append(e)
@@ -816,9 +880,9 @@ def _verified_size(copy_dir, entry):
     return size
 
 
-def verify_copy(copy_dir):
-    """Read a finished copy back against its manifest; its manifest, or Incomplete naming the first difference."""
-    m = read_manifest(copy_dir)
+def verify_copy(copy_dir, home=None, live_version=None):
+    """Check identity and lengths against the same manifest used to verify file contents."""
+    m = read_manifest(copy_dir, home, live_version)
     for e in m['files']:
         if isinstance(e, dict) and e.get('kind') == 'file':
             _verified_size(copy_dir, e)
@@ -1332,7 +1396,7 @@ def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
     leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
     plain = need = put + kept + floor_bytes
     if _restores_by_reflink(copy_dir, userdata):
-        need = reflink_overhead(put) + reflink_overhead(kept) + floor_bytes
+        need = restore_cost(put, kept, True) + floor_bytes
         leftover = 0
     if _free_bytes(userdata) + leftover < need:
         named = [os.path.join(userdata, n) for n in _record_names(prior)]
@@ -2176,7 +2240,7 @@ def _free_check(cfg, total, incomplete=(), kept=(), reflink=None):
     may remove to make room."""
     if reflink is None:
         reflink = supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
-    copy_need = reflink_overhead(total) if reflink else total
+    copy_need = copy_cost(total, reflink)
     need = {}
     for folder, size in ((cfg.backup_dir, copy_need), (cfg.state_dir, 0)):
         path = _existing(folder)
@@ -2350,16 +2414,16 @@ def _live_target_problem(cfg, adapter, run):
                                   f'checks do not hold: {"; ".join(wrong[:8])}; nothing was changed')
 
 
-def run_copy(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False):
+def run_copy(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False, reserve=None):
     """The practice stop, in this process. Returns the result dict; raises journal.Refused (nothing changed or
     all undone), journal.Busy / Unfinished, or the error that ended a run (it then needs settling). When more
     than one thing failed, the first error is raised with the others as notes. From just before the stop until T3
     is verified again, upstream's update marker is kept and the home stays owned (handoff.py)."""
     with handoff.run_scope(cfg.home):  # a run that did not verify T3 leaves the marker to run out (60 s)
-        return _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok, rollout_copy=rollout_copy)
+        return _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok, rollout_copy, reserve)
 
 
-def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_copy=False):
+def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_copy=False, reserve=None):
     from golive import prune  # it uses this module
     with journal.run(cfg.state_dir, 'copy') as run:
         drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
@@ -2400,6 +2464,10 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
         say(f'pre-copy of the home into {dest}, while T3 runs')
         # the folder is the run's copy, kept (dropped_if_unused), once the copy at the stop began, and from the stop
         # until T3 is verified running again: never a home-sized delete while T3 may be down
+        if reserve is None:
+            def reserve(_total):
+                return floor_bytes(cfg, _existing(cfg.backup_dir))[0]
+
         keep = {'stopped': False, 'copying': False, 'runsAgain': False, 'manifest': False}
         with dropped_if_unused(
             run, cfg.backup_dir, dest,
@@ -2407,8 +2475,9 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                      or (keep['stopped'] and not keep['runsAgain'])),
         ) as made:
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
-                held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy)
+                held = precopy(run, cfg.home, dest, made, rollout_copy, reserve)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
+            check_precopy(cfg, held, reserve)
             with run.step('guard', throwaway=True) as facts:
                 unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
                 try:
@@ -2431,6 +2500,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                 failed_hook = _server_changed(cfg, adapter, server) or _home_problem(cfg)
             if failed_hook is None and not _guard_alive(adapter, unit):
                 failed_hook = f'the guard {unit} is not running any more ({look})'
+            failed_hook = failed_hook or precopy_problem(cfg, held, reserve)
             # before the marker: a run refused here leaves none behind for SSH launches to wait on
             failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
             if failed_hook is not None:
@@ -2458,7 +2528,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                 deadline = _clock() + cfg.stop_limit_seconds
                 with run.step('cold-copy', dest=dest) as facts:
                     keep['copying'] = True
-                    entries, total, left_out, fresh = finish_copy(run, cfg.home, dest, deadline, held)
+                    entries, total, left_out, fresh = finish_copy(run, cfg.home, dest, deadline, held, reserve)
                     facts.update(files=sum(e['kind'] == 'file' for e in entries), bytes=total, leftOut=left_out,
                                  copiedAtStop=len(fresh), bytesAtStop=sum(e['bytes'] for e in fresh))
                 strays.checkpoint(run, watch, say, copied=True)

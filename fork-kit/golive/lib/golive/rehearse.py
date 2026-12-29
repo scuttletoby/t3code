@@ -370,6 +370,49 @@ def _newest_copy(cfg):
     return os.path.join(cfg.backup_dir, names[-1])
 
 
+def clone_sizes(manifest):
+    """Rollback files only, from the verified manifest (old copies can contain much more)."""
+    rollback_lower = frozenset(k.casefold() for k in coldcopy.ROLLBACK_FILES)
+    files = [
+        e
+        for e in manifest['files']
+        if isinstance(e, dict)
+        and e.get('kind') == 'file'
+        and isinstance(e.get('path'), str)
+        and e.get('path').casefold() in rollback_lower
+        and str(e.get('path')).split('/')[0] not in (coldcopy.SKIP | NOT_CLONED)
+    ]
+    clone_bytes = sum(e.get('bytes', 0) for e in files)
+    db_bytes = sum(e.get('bytes', 0) for e in files if e.get('path') in coldcopy._family(live.DATABASE))
+    return clone_bytes, db_bytes
+
+
+def estimate(clone_bytes, db_bytes, reflink):
+    """Scratch peak, description, amount left after cloning, and optional migration watch margin."""
+    clone = coldcopy.copy_cost(clone_bytes, reflink)
+    restore = coldcopy.restore_cost(clone_bytes, clone_bytes, reflink)
+    why = f'clone {clone // MB} MB + restore {restore // MB} MB'
+    writes, margin = 0, None
+    if reflink:
+        writes, reason, watch = space.start(db_bytes)
+        why += f' + {reason}'
+        if watch:
+            margin = writes // 2
+    return clone + restore + writes, why, restore + writes, margin
+
+
+def _restore_reserve(p):
+    # Growth and newly created companions are already charged to free space. R5 also keeps them.
+    data = os.path.join(p['home'], 'userdata')
+    kept = 0
+    for name in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE):
+        try:
+            kept += os.lstat(os.path.join(data, name)).st_size
+        except FileNotFoundError:  # SQLite removed a companion between looks
+            pass
+    return p['floor'] + coldcopy.restore_cost(p['cloneBytes'], kept, p['reflink'])
+
+
 def _prechecks(cfg, copy_dir, port, held):
     """R0 before any step (journal.Refused, nothing changed): the copy, the builds, the rehearsal home, the port. The
     port's held socket goes into `held` (an ExitStack), which closes it at the end of the run at the latest."""
@@ -379,8 +422,7 @@ def _prechecks(cfg, copy_dir, port, held):
                               f'shutil.rmtree with dir_fd); this is Python {have}; nothing was changed')
     copy_dir, root = os.path.normpath(copy_dir or _newest_copy(cfg)), os.path.join(cfg.backup_dir, REHEARSAL)
     try:
-        m = coldcopy.read_manifest(copy_dir, cfg.home)
-        coldcopy.verify_copy(copy_dir)
+        m = coldcopy.verify_copy(copy_dir, cfg.home)
     except (coldcopy.Incomplete, coldcopy.WrongCopy) as e:
         raise journal.Refused(f'{e}; pass --copy <a finished copy> or run `t3-golive copy`; nothing was '
                               'changed') from None
@@ -422,26 +464,13 @@ def _prechecks(cfg, copy_dir, port, held):
     if _overlap(root, copy_dir):  # the clone step would remove the copy (or write into it)
         raise journal.Refused(f'the copy {copy_dir} is inside the rehearsal folder {root} (or around it, or a link '
                               'into it): the clone step would remove it; move the copy out; nothing was changed')
-    rollback_lower = frozenset(k.casefold() for k in coldcopy.ROLLBACK_FILES)
-    files = [e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'
-             and isinstance(e.get('path'), str) and e.get('path').casefold() in rollback_lower
-             and str(e.get('path')).split('/')[0] not in (coldcopy.SKIP | NOT_CLONED)]
-    clone_bytes = sum(e.get('bytes', 0) for e in files)
-    db_bytes = sum(e.get('bytes', 0) for e in files if e.get('path') in coldcopy._family(live.DATABASE))
+    clone_bytes, db_bytes = clone_sizes(m)
     backup_parent = coldcopy._existing(cfg.backup_dir)
     floor, floor_why = coldcopy.floor_bytes(cfg, backup_parent)
     reflink = coldcopy.supports_reflink(os.path.join(copy_dir, 'userdata'), backup_parent)
-    keep = None
-    if reflink:  # it shares the clone's and the restore's blocks; only what the migration and the server write is new
-        overhead = coldcopy.reflink_overhead(clone_bytes)
-        writes, why, watch = space.start(db_bytes)
-        if watch:
-            keep = floor + writes // 2  # Watch stops above the floor: a look may come a little late
-        need = writes + overhead + floor
-        why_need = f'{why} + reflink overhead {overhead // MB} MB + {floor_why}'
-    else:
-        need = clone_bytes + 2 * db_bytes + floor  # clone + migration growth + restore's temp/kept database
-        why_need = f'clone {clone_bytes // MB} MB + migration/restore {2 * db_bytes // MB} MB + {floor_why}'
+    need, why, reserve, margin = estimate(clone_bytes, db_bytes, reflink)
+    need += floor
+    why_need = f'{why} + {floor_why}'
     have = coldcopy._free_bytes(backup_parent)
     if have < need:
         raise journal.Refused(f'{cfg.backup_dir}: {have // MB} MB free, needs {need // MB} MB for the rehearsal '
@@ -449,8 +478,9 @@ def _prechecks(cfg, copy_dir, port, held):
     hold = held.enter_context(_choose_port(cfg, port))
     return {'copy': copy_dir, 'manifest': m, 'from': old_version, 'protocol': protocol, 'old': old, 'fork': fork,
             'targetSha256': target_sha, 'root': root, 'home': os.path.join(root, 'home'),
-            'port': hold.getsockname()[1], 'hold': hold, 'floor': floor, 'keep': keep,
-            'keepWhy': f'{floor_why} and a margin'}
+            'port': hold.getsockname()[1], 'hold': hold, 'floor': floor,
+            'reserve': floor + reserve, 'cloneBytes': clone_bytes, 'reflink': reflink, 'margin': margin,
+            'keepWhy': f'{floor_why}, restore and margin'}
 
 
 def _guard_old(cfg, root):
@@ -559,7 +589,11 @@ def _clone(run, cfg, p):
     os.makedirs(p['root'], mode=0o700)
     with open(os.path.join(p['root'], MARK), 'w', encoding='utf-8') as f:
         json.dump({'run': run.id, 'copy': p['copy']}, f)
-    entries, _, left_out = coldcopy.copy_userdata(run, p['copy'], p['home'], None, NOT_CLONED, inside=True)
+    try:
+        entries, _, left_out = coldcopy.copy_userdata(run, p['copy'], p['home'], None, NOT_CLONED, inside=True,
+                                                       reserve=p['reserve'])
+    except coldcopy._ReflinkRequired as e:
+        raise space.Low(str(e)) from None
     left = coldcopy.SKIP | NOT_CLONED
     rollback_lower = frozenset(k.casefold() for k in coldcopy.ROLLBACK_FILES)
     want = {e['path']: e.get('sha256') for e in p['manifest']['files']
@@ -960,7 +994,8 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                 f'{os.path.join(p["root"], OUTSIDE)} in the clone only')
         settings = coldcopy._file_sum(os.path.join(p['home'], 'userdata', 'settings.json'))
         result['migrations'] = list(_db(before).get('pendingMigrations') or [])
-        watch = space.Watch(cfg.backup_dir, p['keep'], p['keepWhy'])
+        watch = space.Watch(cfg.backup_dir, p['margin'], p['keepWhy'], lambda: _restore_reserve(p))
+        watch.look()  # settings and companions may already have grown since the clone
         with run.step('migrate') as facts:
             size, t0 = live.database_bytes(p['home']), time.monotonic()
             done = _t3([p['fork'], *MIGRATE, '--base-dir', p['home']], MIGRATE_TIMEOUT, watch.run)

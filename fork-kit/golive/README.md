@@ -869,8 +869,10 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   mark `.golive-rehearsal` (or is empty), with no folder in it that is the live home or on another device, no mount
   point at or under it in the system's mount list (`/proc/self/mountinfo`: a bind mount of the same filesystem keeps
   its device id), and no link to another home's ownership lock; no server holds it; the copy is not inside it (nor
-  a link into it); the port is free and is neither the live port nor 3773; `backupDir` holds 3 x the copy plus the
-  floor (with reflinks: the starting reserve plus the floor, see [Disk space with reflinks](#disk-space-with-reflinks)); the copy's `settings.json` and database (with its `-wal` and `-journal`) are not links out of the copy
+  a link into it); the port is free and is neither the live port nor 3773. Above its floor, `backupDir` needs
+  room for the clone and both sets of files restored in R5, including settings. With reflinks it needs the
+  overhead for those three sets and a starting reserve for writes (see [Disk space with reflinks](#disk-space-with-reflinks)).
+  The copy's `settings.json` and database (with its `-wal` and `-journal`) are not links out of the copy
   (below). Where the mount list cannot be read or is empty (any OS but Linux, no `/proc`), every run is refused before
   any step: rehearse cannot run on that system at all (it cannot tell a bind mount), and removing an old rehearsal
   folder by hand does not change that. Where reading it failed this time (too many open files, say), the refusal
@@ -1047,8 +1049,13 @@ always on top of the machine's reserve (`disk`, `freeFloorMb`, `freeFloorPct`, `
   overhead of cloning both the replacements and the files W1 keeps. If a clone fails, W1 copies only if the
   remaining files fit in full above the reserve.
 
-The rehearsal and the switch never hold their space at the same time: a disk needs the larger of the two. If the
-rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal
+Rollout sizes a reused copy from its verified rollback files. A new source copy stays on disk through both
+rehearsal and switch. Each disk needs room for the larger of those two peaks. During rehearsal the kit
+rechecks the space R5 needs as the clone grows or SQLite creates companion files. If a probe succeeds but a file
+cannot be cloned, the writer checks that the remaining files fit above the reserve for later work on that disk.
+The switch checks again after the pre-copy and before it stops T3.
+
+If the rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal
 names the figure and whether it is measured, the starting reserve or the full size. Without reflinks, W1 needs
 space on `userdata` for both the replacement files and the changed files it keeps, including any SQLite `-shm`.
 The migration allowance covers at least twice the growth seen in rehearsal because both the live and kept files grow.

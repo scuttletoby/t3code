@@ -1512,7 +1512,7 @@ class Links(Base):
         # Exactly enough for the rollback files, without either extra file.
         with (
             mock.patch.object(coldcopy, 'supports_reflink', return_value=False),
-            mock.patch.object(coldcopy, '_free_bytes', return_value=coldcopy.MB + clone_bytes + 2 * db_bytes),
+            mock.patch.object(coldcopy, '_free_bytes', return_value=coldcopy.MB + 3 * clone_bytes),
             contextlib.ExitStack() as held,
         ):
             rehearse._prechecks(config.load(), dest, None, held)
@@ -1527,7 +1527,7 @@ class Links(Base):
                 mock.patch.object(coldcopy, '_free_bytes', return_value=db_bytes):  # below db + floor (1 MB)
             self.refused('needs', copy_dir=dest)
         with mock.patch.object(coldcopy, 'supports_reflink', return_value=False), \
-                mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # below clone + 2*db + floor
+                mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # short of R5
             self.refused('needs', copy_dir=dest)
 
     def test_a_migration_that_would_eat_the_disk_reserve_is_stopped_and_gives_its_space_back(self):

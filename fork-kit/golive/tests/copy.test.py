@@ -761,9 +761,10 @@ class PreCopy(CopyBase):
         """The userdata paths copied in the stop window, whole or into the pre-copied file (the pre-copy copies with
         _precopy_file)."""
         got, real, real_patch = [], coldcopy._copy_file, coldcopy._patch_file
-        def copy_file(src, dst, deadline, mode):
+
+        def copy_file(src, dst, deadline, mode, *budget):
             got.append(os.path.relpath(src, self.m.path('home/userdata')))
-            return real(src, dst, deadline, mode)
+            return real(src, dst, deadline, mode, *budget)
 
         def patch_file(src, dst, *args):
             got.append(os.path.relpath(src, self.m.path('home/userdata')))

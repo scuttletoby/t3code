@@ -9,6 +9,8 @@ python3 -I -B fork-kit/golive/tests/switch.test.py"""
 import contextlib
 import datetime, errno, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
     unittest, urllib.error, urllib.request
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +69,262 @@ def sha(path):
 
 def counts(threads):
     return {'projects': 3, 'projectsArchived': 0, 'threads': threads, 'threadsArchived': 2}
+
+
+class DiskSpace(unittest.TestCase):
+    """Use real copy and restore writers, but charge only their data bytes to synthetic disks."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home, self.backups = root / 'home', root / 'backups'
+        self.data = self.home / 'userdata'
+        self.cfg = SimpleNamespace(
+            home=str(self.home),
+            backup_dir=str(self.backups),
+            state_dir=str(root / 'state'),
+            stage_dir=str(root / 'stage'),
+            target_version=fx.TARGET,
+            quiet_command=None,
+        )
+        for folder in (self.data, self.backups, Path(self.cfg.state_dir)):
+            folder.mkdir(parents=True)
+        self.db = self.data / live.DATABASE
+        self.db.write_bytes(b'a' * coldcopy.MB)
+        (self.data / 'settings.json').write_bytes(b's' * 4096)
+        self.total = coldcopy._plan_total(self.cfg)
+        self.floor = 16 * coldcopy.MB
+        self.run = mock.Mock(id='test')
+        self.room = self.floor + 10 * self.total
+        self.split = self.reflink = False
+        self.enterContext(mock.patch.object(keptruntime, 'plan_keep', return_value=0))
+        self.enterContext(mock.patch.object(coldcopy, 'floor_bytes', return_value=(self.floor, 'floor')))
+        self.enterContext(mock.patch.object(coldcopy, '_device', lambda p: self.split and Path(p) == self.backups))
+        self.enterContext(mock.patch.object(coldcopy, 'supports_reflink', lambda *_: self.reflink))
+        self.enterContext(mock.patch.object(coldcopy, '_restores_by_reflink', lambda *_: self.reflink))
+        self.enterContext(mock.patch.object(coldcopy, '_try_clonefile', return_value=False))
+        self.enterContext(mock.patch.object(coldcopy, '_try_reflink_fd', return_value=False))
+        self.enterContext(mock.patch.object(coldcopy, '_syncfs'))
+        self.enterContext(mock.patch.object(coldcopy, '_free_bytes', self.free))
+
+    def free(self, path):
+        if self.split and not Path(path).is_relative_to(self.backups):
+            return 10**12
+        return self.room
+
+    def source(self):
+        folder = self.backups / 't3-copy-source'
+        files, _, _ = coldcopy.copy_userdata(self.run, str(self.home), str(folder), None)
+        coldcopy.write_manifest(
+            self.run,
+            str(folder),
+            {
+                'manifestVersion': coldcopy.MANIFEST_VERSION,
+                'complete': True,
+                'files': files,
+                'home': str(self.home),
+                'liveVersion': fx.LIVE,
+            },
+        )
+        return str(folder)
+
+    def boundary(self, check, error=journal.Refused):
+        check()
+        self.room -= 1
+        with self.assertRaises(error):
+            check()
+        self.room += 1
+
+    def restore(self, source, home):
+        opts = {'from_home': str(self.home), 'version': fx.LIVE, 'floor_bytes': self.floor}
+        self.boundary(lambda: coldcopy.plan_restore(source, str(home), **opts), OSError)
+        copy = coldcopy._copy_file
+
+        def charged(*args):
+            size, digest = copy(*args)
+            self.room -= size
+            return size, digest
+
+        with mock.patch.object(coldcopy, '_copy_file', charged):
+            coldcopy.restore(self.run, source, str(home), **opts)
+        self.assertEqual(self.room, self.floor)
+
+    def test_w1_includes_shm_in_uncapped_kept_overhead(self):
+        source = self.source()
+        self.db.write_bytes(b'b' * coldcopy.MB)
+        (self.data / (live.DATABASE + '-shm')).write_bytes(b'x' * 32768)
+        self.reflink = True
+        copy = coldcopy.reflink_overhead(self.total)
+        self.room = self.floor + 2 * copy + coldcopy.reflink_overhead(self.total + 32768)
+        self.boundary(lambda: switch._disk(self.cfg, self.total, 0, 0, has_migrations=False))
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, False))
+        self.room -= copy
+        self.boundary(
+            lambda: coldcopy.plan_restore(
+                source, str(self.home), from_home=str(self.home), version=fx.LIVE, floor_bytes=self.floor
+            ),
+            OSError,
+        )
+
+    def test_plain_rehearsal_reserves_settings_through_r5_even_on_reuse(self):
+        self.split = True
+        self.room = self.floor + 4 * self.total
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True))
+        source = self.source()
+        self.room -= self.total
+        self.db.write_bytes(b'smaller live database')
+        found, manifest = switch._find_live_copy(self.cfg, fx.LIVE)
+        self.assertEqual(found, source)
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, found, manifest=manifest))
+        clone = self.backups / 'clone'
+        coldcopy.copy_userdata(self.run, source, str(clone), None)
+        self.room -= self.total
+        # Both the growing clone and the copy R5 keeps consume these bytes.
+        growth, shm = 8192, 32768
+        self.room += 2 * (growth + shm)
+        (clone / 'userdata' / live.DATABASE).write_bytes(b'b' * (coldcopy.MB + growth))
+        (clone / 'userdata' / (live.DATABASE + '-shm')).write_bytes(b'x' * shm)
+        self.room -= growth + shm
+        p = {'home': str(clone), 'floor': self.floor, 'cloneBytes': self.total, 'reflink': False}
+        watch = space.Watch(str(self.backups), restore=lambda: rehearse._restore_reserve(p))
+        self.boundary(watch.look, space.Low)
+        self.restore(source, clone)
+
+    def test_plain_rollout_takes_the_larger_peak_and_reaches_w1_at_exact_fit(self):
+        install = 123
+        self.room = self.floor + 4 * self.total + install
+        with mock.patch.object(switch, '_tree_bytes', return_value=install):
+            self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True))
+            source = self.source()
+            self.room -= self.total
+            self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, source))
+        self.room -= self.total + install  # rehearsal scratch gone, switch copy and installation now on disk
+        self.db.write_bytes(b'b' * coldcopy.MB)
+        self.restore(source, self.home)
+
+    def test_rehearsal_clone_fallback_preserves_r5(self):
+        source = self.source()
+        self.reflink = True
+        overhead = coldcopy.reflink_overhead(self.total)
+        self.room = self.floor + coldcopy.MB + 3 * overhead
+        self.boundary(lambda: switch._rollout_space_check(self.cfg, fx.LIVE, True, source))
+        runtime = self.home / 'runtime'
+        old = runtime / 'versions' / fx.LIVE / 't3'
+        old.parent.mkdir(parents=True)
+        old.touch(mode=0o700)
+        (runtime / 'service-state.json').write_text('{"protocol": 3}')
+        with (
+            mock.patch.object(live, 'service_state', return_value=(fx.LIVE, None)),
+            mock.patch.object(live, 'staged_build', return_value=('binary', 'sha')),
+            mock.patch.object(rehearse, '_t3', return_value=SimpleNamespace(stdout='--hold-work', stderr='')),
+            mock.patch.object(rehearse, '_choose_port', return_value=contextlib.nullcontext(mock.MagicMock())),
+            mock.patch.object(rehearse, '_guard_old', return_value=None),
+            contextlib.ExitStack() as held,
+        ):
+
+            def plan():
+                return rehearse._prechecks(self.cfg, source, None, held)
+
+            self.boundary(plan)
+            p = plan()
+            with self.assertRaisesRegex(space.Low, 'plain copy'):
+                rehearse._clone(self.run, self.cfg, p)
+            self.assertEqual((Path(p['home']) / 'userdata' / 'settings.json').stat().st_size, 0)
+            coldcopy.verify_copy(source)
+
+    def test_pre_copy_bounds_a_growing_file_and_rechecks_before_the_stop(self):
+        dest = str(self.backups / 'pre')
+        self.room = self.floor + 3 * self.total
+        reserve = switch._disk(self.cfg, self.total, 0, 0, has_migrations=False)
+        read = os.read
+
+        def growing(fd, size):
+            if os.fstat(fd).st_size == coldcopy.MB:
+                with self.db.open('ab') as f:
+                    f.write(b'x' * 8192)
+            return read(fd, size)
+
+        with mock.patch.object(os, 'read', growing):
+            held = coldcopy.precopy(self.run, str(self.home), dest, [], reserve=reserve)
+        self.assertEqual((Path(dest) / 'userdata' / live.DATABASE).stat().st_size, coldcopy.MB)
+        self.room -= self.total
+        with self.assertRaises(journal.Refused):
+            coldcopy.check_precopy(self.cfg, held, reserve)
+        self.room += 3 * 8192
+        coldcopy.check_precopy(self.cfg, held, reserve)
+        coldcopy.finish_copy(self.run, str(self.home), dest, None, held, reserve)
+        self.assertEqual((Path(dest) / 'userdata' / live.DATABASE).read_bytes(), self.db.read_bytes())
+
+    def test_final_pass_reserves_w1_before_streaming_a_new_wal(self):
+        dest = str(self.backups / 'pre')
+        self.reflink = True
+        reserve = switch._disk(self.cfg, self.total, 0, 0, has_migrations=False)
+        held = coldcopy.precopy(self.run, str(self.home), dest, [], reserve=reserve)
+        wal = self.data / (live.DATABASE + '-wal')
+        wal.write_bytes(b'x' * 4096)
+        self.room = self.floor + 2 * coldcopy.reflink_overhead(coldcopy._plan_total(self.cfg)) + 4095
+        with self.assertRaisesRegex(coldcopy._ReflinkRequired, 'plain copy'):
+            coldcopy.finish_copy(self.run, str(self.home), dest, None, held, reserve)
+        self.assertEqual((Path(dest) / 'userdata' / wal.name).stat().st_size, 0)
+
+    def test_rollout_source_fallback_counts_only_unfinished_work_on_its_disk(self):
+        self.reflink = True
+        reserve = switch._rollout_space_check(self.cfg, fx.LIVE, True)
+        scratch = coldcopy.MB + 3 * coldcopy.reflink_overhead(self.total)
+
+        def clone(src, dst):
+            if Path(src).name != 'settings.json':
+                return False
+            shutil.copyfile(src, dst)
+            self.room -= coldcopy.reflink_overhead(os.path.getsize(src))
+            return True
+
+        with mock.patch.object(coldcopy, '_try_clonefile', clone):
+            for short in (1, 0):
+                self.room = self.floor + scratch + coldcopy.MB + coldcopy.reflink_overhead(4096) - short
+                dest = self.backups / f'attempt-{short}'
+                with self.assertRaises(journal.Refused) if short else contextlib.nullcontext():
+                    coldcopy.precopy(self.run, str(self.home), str(dest), [], True, reserve)
+                self.assertEqual((dest / 'userdata' / live.DATABASE).stat().st_size, 0 if short else coldcopy.MB)
+
+    def test_failed_real_clone_refuses_before_plain_database_write_or_stop(self):
+        source = self.source()
+        self.reflink = True
+        # The small probe and settings clone work. The database fits alone, but would spend W1's reserve.
+        self.room = self.floor + coldcopy.MB
+        adapter = mock.Mock()
+        adapter.service.return_value = {'unitPath': None}
+        (self.home / 'runtime').mkdir()
+        (self.home / 'runtime' / 'service-state.json').write_text('{}')
+        report = {'live': {'version': fx.LIVE}, 'counts': counts(1), 'features': {}, 'pendingMigrations': []}
+        attempted = []
+
+        def clone(src, dst):
+            attempted.append(Path(src).name)
+            if Path(src).name == live.DATABASE:
+                return False
+            shutil.copyfile(src, dst)
+            return True
+
+        with (
+            mock.patch.object(check, 'run_check', return_value=(0, report)),
+            mock.patch.object(check, 'server_changed', return_value=None),
+            mock.patch.object(live, 'staged_build', return_value=('binary', 'sha')),
+            mock.patch.object(live, 'staged_archive', return_value=('archive',)),
+            mock.patch.object(switch, 'passed_rehearsal', return_value={'migrations': []}),
+            mock.patch.object(switch, '_blind', return_value=None),
+            mock.patch.object(coldcopy, '_home_problem', return_value=None),
+            mock.patch.object(barrier, 'usable', return_value=False),
+            mock.patch.object(switch.prune, 'before_copy'),
+            mock.patch.object(coldcopy, '_try_clonefile', clone),
+            mock.patch.object(os, 'read', side_effect=AssertionError('started plain copy')),
+        ):
+            for _ in range(2):
+                with self.assertRaisesRegex(journal.Refused, 'plain copy'):
+                    switch._run_switch(self.cfg, adapter, True, lambda *_: None)
+                self.assertEqual(list(self.backups.iterdir()), [Path(source)])
+        self.assertEqual(attempted, ['settings.json', live.DATABASE] * 2)
+        adapter.stop.assert_not_called()
+        coldcopy.verify_copy(source)
 
 
 class SwitchBase(unittest.TestCase):
@@ -778,7 +1036,7 @@ class Refusals(SwitchBase):
                     (True, grown, 3 * size // 2 if reflink else 2 * size),
                 ):
                     copy = coldcopy.reflink_overhead(size) if reflink else size
-                    back = 2 * copy + (0 if reflink else shm)
+                    back = copy + (coldcopy.reflink_overhead(size + shm) if reflink else size + shm)
                     need = back + writes
                     for plan, args in (
                         (switch._disk, (cfg, size, 0, install)),
@@ -794,27 +1052,6 @@ class Refusals(SwitchBase):
                                 with self.subTest(disk=disk), self.assertRaises(journal.Refused):
                                     plan(*args, has_migrations=migrations, reflink=reflink, rehearsal=record)
                                 room[disk] += 1
-
-    def test_plain_rollout_takes_the_larger_of_rehearsal_and_switch(self):
-        cfg, size = config.load(), coldcopy.MB
-        with (
-            mock.patch.object(coldcopy, '_device', return_value=1),
-            mock.patch.object(coldcopy, '_plan_total', return_value=size),
-            mock.patch.object(live, 'database_bytes', return_value=size),
-            mock.patch.object(keptruntime, 'plan_keep', return_value=0),
-            mock.patch.object(switch, '_tree_bytes', return_value=123),
-            mock.patch.object(coldcopy, 'floor_bytes', return_value=(0, 'floor')),
-        ):
-            for existing in (None, 'existing'):
-                # Scratch is gone by W1. Only a new rehearsal source stays through both peaks.
-                peak = (4 if existing is None else 3) * size + 123
-                with mock.patch.object(coldcopy, '_free_bytes', return_value=peak):
-                    switch._rollout_space_check(cfg, fx.LIVE, True, existing, reflink=False)
-                with (
-                    mock.patch.object(coldcopy, '_free_bytes', return_value=peak - 1),
-                    self.assertRaises(journal.Refused),
-                ):
-                    switch._rollout_space_check(cfg, fx.LIVE, True, existing, reflink=False)
 
     def test_migrations_reserve_what_their_rehearsal_wrote_or_the_full_database(self):
         # Catch-up 6872 with its real sizes: 16 migrations that write 0.12 GB on a 20.3 GB copy, 23.6 GB by now, on a
@@ -1800,7 +2037,7 @@ class StageAndRollout(SwitchBase):
         self.assertEqual(os.listdir(self.m.backups), [])
         calls = []
 
-        def fake_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False):
+        def fake_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False, reserve=None):
             calls.append(('copy', c.target_version, owner_says_go, ssh_clients_ok, rollout_copy))
             copy_dir = self.m.path(f'backups/t3-copy-20261221T000000Z-{fx.LIVE}')
             os.makedirs(os.path.join(copy_dir, 'userdata'), exist_ok=True)
@@ -1885,7 +2122,7 @@ class StageAndRollout(SwitchBase):
         # When rehearsal fails after rollout took its own copy, both the copy and t3-rehearsal are removed.
         created = []
 
-        def make_rollout_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False):
+        def make_rollout_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False, reserve=None):
             copy_dir = self.m.path(f'backups/t3-copy-20261221T141042Z-{fx.LIVE}')
             os.makedirs(os.path.join(copy_dir, 'userdata'), exist_ok=True)
             with open(os.path.join(copy_dir, 'userdata', 'statev2.sqlite'), 'wb') as f:
@@ -2056,8 +2293,8 @@ class WayBack(SwitchBase):
         self.rehearsed()
         real = switch._copy_extras
 
-        def then_spoil(cfg, unit_path, dest, deadline):
-            entries = real(cfg, unit_path, dest, deadline)
+        def then_spoil(cfg, unit_path, dest, deadline, reserve):
+            entries = real(cfg, unit_path, dest, deadline, reserve)
             with open(os.path.join(dest, 'extra', 'runtime', 'service-state.json'), 'a') as f:
                 f.write(' ')
             return entries
