@@ -1,16 +1,28 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- Exercise real partial files and the native loopback HTTP boundary with tiny responses.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
 import { expect, it } from "@effect/vitest";
 import { resolvePiLaunchArgs, buildPiRpcLaunch } from "../mcpInjection.ts";
 import { loadMcpBridge } from "../mcpBridge.testkit.ts";
 import { managedProfile } from "./provider.ts";
 import { models } from "./catalog.ts";
-import { download, suggest, selectCard } from "./install.ts";
+import { recoverRuntimes, trackChild } from "./ownership.ts";
+import {
+  download,
+  suggest,
+  selectCard,
+  install,
+  launchEnv,
+  tarProgram,
+  type Machine,
+} from "./install.ts";
 import { gateway } from "./runtime.ts";
 
 const GiB = 1024 ** 3;
@@ -22,6 +34,14 @@ const machine = {
   disk: 40 * GiB,
   runtimeBytes: 1e9,
   remaining: new Map<string, number>(),
+};
+const testHost: Machine = {
+  platform: "linux",
+  arch: "x64",
+  env: { PATH: "/usr/bin:/bin" },
+  cards: async () => [card],
+  totalMemory: () => machine.ram,
+  availableMemory: () => machine.freeRam,
 };
 it.each([
   ["room beside an editor", {}, "qwen4-room"],
@@ -138,11 +158,12 @@ it("uses a separate loopback port, starts once on demand, releases on stop or id
   const backend = await listen((req, res) => res.end(req.headers.authorization));
   let starts = 0,
     stops = 0;
-  let enough = true;
+  let free = machine.freeRam;
+  const host = { ...testHost, availableMemory: () => free };
   const proxy = await gateway(
     async () => {
       starts++;
-      if (!enough) throw new Error("Close a game");
+      await launchEnv(host, "bin", models[0]!, new AbortController().signal);
       const key = NodeCrypto.randomUUID();
       const exit = Promise.withResolvers<void>();
       return {
@@ -174,9 +195,9 @@ it("uses a separate loopback port, starts once on demand, releases on stop or id
     expect(starts).toBe(1);
     await proxy.stop();
     expect(stops).toBe(1);
-    enough = false;
+    free = 0;
     expect(await (await post(proxy.key)).text()).toContain("Close a game");
-    enough = true;
+    free = machine.freeRam;
     expect((await post(proxy.key)).status).toBe(200);
     await expect.poll(() => stops).toBe(2);
     expect(starts).toBe(3);
@@ -189,10 +210,11 @@ it("uses a separate loopback port, starts once on demand, releases on stop or id
 it.each(["linux", "win32"] as const)(
   "keeps the isolated %s profile's file, command and deferred T3 tools available",
   async (platform) => {
-    const profile = managedProfile("/fixture/local/agent", platform);
+    const profile = managedProfile("/fixture/local/agent", platform, "/fixture/runtime/tools");
     const environment = Object.fromEntries(
       profile.environment.map(({ name, value }) => [name, value]),
     );
+    expect(environment.PATH).toBe("/fixture/runtime/tools");
     expect(environment.PI_CODING_AGENT_DIR).toBe("/fixture/local/agent");
     expect(profile.launchArgs).toContain(
       "--offline --no-approve --provider t3-local --model coder",
@@ -245,5 +267,140 @@ it.each(["linux", "win32"] as const)(
     bridge.restoreActiveTools([...bridge.getActiveTools(), deferred]);
     expect((await bridge.callModelTool(deferred, {})).content[0]?.text).toBe("browser snapshot");
     expect(bridge.requests.at(-1)?.method).toBe("tools/call");
+  },
+);
+
+it("uses the system archive reader on Windows even with another tar on PATH", () => {
+  expect(
+    tarProgram({
+      ...testHost,
+      platform: "win32",
+      env: { SystemRoot: "D:\\Windows", PATH: "C:\\Git\\bin" },
+    }),
+  ).toBe("D:\\Windows\\System32\\tar.exe");
+});
+
+it.runIf(Context.get(Context.empty(), HostProcess.Platform) === "linux")(
+  "resumes a partial runtime, starts offline with busy memory, and rechecks only changed or unrecorded files",
+  async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "local-install-"));
+    const signal = new AbortController().signal;
+    const progress: string[] = [];
+    const weight = "good";
+    const body = Buffer.from(weight);
+    let downloads = 0;
+    const server = await listen((_req, res) => {
+      downloads++;
+      res.end(body);
+    });
+    const file = async (name: string, data: Buffer) => {
+      await NodeFSP.writeFile(NodePath.join(root, name), data);
+      return {
+        url: `http://127.0.0.1:${server.port}/${name}`,
+        size: data.length,
+        sha256: NodeCrypto.createHash("sha256").update(data).digest("hex"),
+      };
+    };
+    try {
+      const fixture = NodePath.join(root, "fixture");
+      await NodeFSP.mkdir(fixture);
+      for (const name of ["pi", "llama-server", "rg", "fd"])
+        await NodeFSP.writeFile(NodePath.join(fixture, name), "#!/bin/sh\nexit 0\n", {
+          mode: 0o700,
+        });
+      const tar = NodeChildProcess.execFileSync("tar", ["-cf", "-", "-C", root, "fixture"]);
+      const linux = await Promise.all(
+        (["pi", "server", "tools"] as const).map(async (destination) => ({
+          destination,
+          ...(await file(destination + ".tar", tar)),
+        })),
+      );
+      const model = { ...models[0]!, files: [await file("tiny.gguf", body)] };
+      const catalog = { models: [model], archives: { linux, win32: [] } };
+      const busy = {
+        ...testHost,
+        availableMemory: () => 0,
+        cards: async () => [{ ...card, freeVram: 0 }],
+      };
+      const setup = () =>
+        install(
+          busy,
+          { model: model.id, mode: "room" },
+          root,
+          signal,
+          (message) => progress.push(message),
+          catalog,
+        );
+      const debris = NodePath.join(root, "runtime-building-999999999-AbCdef");
+      await NodeFSP.mkdir(debris);
+      const first = await setup();
+      expect(await NodeFSP.readdir(root)).not.toContain(NodePath.basename(debris));
+      expect(progress.filter((value) => value.includes("Unpacking"))).toHaveLength(3);
+      await NodeFSP.writeFile(first.weights, "oops");
+      await NodeFSP.utimes(first.weights, 0, 0);
+      await setup();
+      expect(await NodeFSP.readFile(first.weights, "utf8")).toBe(weight);
+      expect(downloads).toBe(1);
+      server.close();
+      progress.length = 0;
+      const second = await setup();
+      expect(second.runtime).toBe(first.runtime);
+      expect(progress).toEqual([]);
+      await expect(launchEnv(busy, second.bin, model, signal)).rejects.toThrow("Close a game");
+      expect((await launchEnv(testHost, second.bin, model, signal)).CUDA_VISIBLE_DEVICES).toBe(
+        card.uuid,
+      );
+      await NodeFSP.rm(first.weights + ".verified");
+      await setup();
+      expect(progress).toEqual([expect.stringContaining("Checking tiny.gguf")]);
+      await NodeFSP.rm(first.piPath);
+      await setup();
+      await NodeFSP.access(first.piPath);
+      expect(progress.filter((value) => value.includes("Unpacking"))).toHaveLength(3);
+    } finally {
+      server.close();
+      await NodeFSP.rm(root, { force: true, recursive: true });
+    }
+  },
+);
+
+it.runIf(Context.get(Context.empty(), HostProcess.Platform) === "linux")(
+  "keeps live runtimes and stops only the recorded server with the same path and start time after owner exit",
+  async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "local-owner-"));
+    const runtime = NodePath.join(root, "runtime-" + "a".repeat(64));
+    const other = NodePath.join(root, "runtime-" + "b".repeat(64));
+    const bin = NodePath.join(runtime, "server");
+    await NodeFSP.mkdir(bin, { recursive: true });
+    await NodeFSP.mkdir(other);
+    const exe = NodePath.join(bin, "llama-server");
+    await NodeFSP.copyFile("/bin/sleep", exe);
+    const child = NodeChildProcess.spawn(exe, ["30"], { stdio: "ignore" });
+    const exit = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    try {
+      const pid = child.pid!;
+      const name = `llama-${pid}.json`;
+      const path = NodePath.join(runtime, name);
+      await trackChild(testHost, runtime, pid);
+      const saved = await NodeFSP.readFile(path, "utf8");
+      const orphan = saved.replace(`"owner":${process.pid}`, '"owner":999999999');
+      await recoverRuntimes(testHost, root, other);
+      await NodeFSP.access(path);
+      await NodeFSP.writeFile(NodePath.join(other, name), orphan);
+      await NodeFSP.writeFile(path, orphan.replace('"started":"', '"started":"different'));
+      await recoverRuntimes(testHost, root, other);
+      expect(child.signalCode).toBeNull();
+      await NodeFSP.access(exe);
+      await NodeFSP.writeFile(path, orphan);
+      await recoverRuntimes(testHost, root, other);
+      await exit;
+      expect(child.signalCode).toBe("SIGKILL");
+      await recoverRuntimes(testHost, root, other);
+      expect(await NodeFSP.readdir(root)).toEqual([NodePath.basename(other)]);
+    } finally {
+      child.kill();
+      await exit;
+      await NodeFSP.rm(root, { force: true, recursive: true });
+    }
   },
 );

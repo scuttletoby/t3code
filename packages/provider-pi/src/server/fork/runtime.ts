@@ -5,6 +5,7 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeStreamPromises from "node:stream/promises";
+import { trackChild } from "./ownership.ts";
 import { launchEnv, type Machine, type install } from "./install.ts";
 
 const host = "127.0.0.1";
@@ -58,6 +59,8 @@ export async function startLlama(machine: Machine, files: Installation, signal: 
       "32",
       "--jinja",
       "--no-webui",
+      "--device",
+      "CUDA0",
       "--fit",
       "on",
       "--fit-target",
@@ -85,6 +88,9 @@ export async function startLlama(machine: Machine, files: Installation, signal: 
   signal.addEventListener("abort", stop, { once: true });
   void done.then(() => signal.removeEventListener("abort", stop));
   try {
+    if (!child.pid) throw new Error("Could not start the local model server.");
+    const forget = await trackChild(machine, files.runtime, child.pid);
+    void done.then(forget).catch(() => undefined);
     // A competing listener may take the port between reservation and spawn.
     // Require our random alias before sending any conversation to the socket.
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(180000)]);

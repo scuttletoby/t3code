@@ -80,11 +80,16 @@ export const localModelCommand = Effect.fn("LocalPi.command")(function* (
   }).pipe(Effect.catch((error) => Effect.succeed({ summary: error.detail, choices: [] })));
 });
 
-export function managedProfile(agentDir: string, platform: NodeJS.Platform) {
+export function managedProfile(agentDir: string, platform: NodeJS.Platform, toolPath: string) {
   const shell = platform === "win32" ? "powershell" : "bash";
   return {
     launchArgs: `--offline --no-approve --provider t3-local --model coder --tools read,edit,write,grep,find,ls,${shell},tool_search,mcp__t3-code__*`,
     environment: [
+      {
+        name: ProviderInstanceEnvironmentVariableName.make("PATH"),
+        value: toolPath,
+        sensitive: false,
+      },
       {
         name: ProviderInstanceEnvironmentVariableName.make("PI_CODING_AGENT_DIR"),
         value: agentDir,
@@ -99,7 +104,7 @@ export function managedProfile(agentDir: string, platform: NodeJS.Platform) {
   };
 }
 
-export function piModels(baseUrl: string, key: string, name: string, contextWindow: number) {
+function piModels(baseUrl: string, key: string, name: string, contextWindow: number) {
   return {
     providers: {
       "t3-local": {
@@ -181,19 +186,18 @@ export const makeLocalPi = Effect.fn("LocalPi.create")(function* (
   );
   const error = (cause: unknown) =>
     new ProviderDriverError({ driver, instanceId, detail: "Local model is not ready.", cause });
-  let ready: { config: PiSettings; agentDir: string } | undefined;
+  let ready:
+    | { config: PiSettings; environment: ReturnType<typeof managedProfile>["environment"] }
+    | undefined;
   if (enabled) {
     yield* fs.makeDirectory(root, { recursive: true, mode: 0o700 }).pipe(Effect.mapError(error));
-    const runtime = yield* fs
-      .makeTempDirectoryScoped({ directory: root, prefix: "runtime-" })
-      .pipe(Effect.mapError(error));
     const agentDir = path.join(root, "agent");
     yield* fs
       .makeDirectory(agentDir, { recursive: true, mode: 0o700 })
       .pipe(Effect.mapError(error));
 
     const setup = async (signal: AbortSignal) => {
-      const files = await install(machine, choice, root, runtime, signal, (message) =>
+      const files = await install(machine, choice, root, signal, (message) =>
         Queue.offerUnsafe(changes, { status: "warning", message }),
       );
       const { name, context } = files.model;
@@ -221,13 +225,17 @@ export const makeLocalPi = Effect.fn("LocalPi.create")(function* (
         mode: 0o600,
       });
 
+      const searchPath = [path.join(files.runtime, "tools"), machine.env.PATH ?? machine.env.Path]
+        .filter(Boolean)
+        .join(machine.platform === "win32" ? ";" : ":");
+      const profile = managedProfile(agentDir, machine.platform, searchPath);
       ready = {
-        agentDir,
+        environment: profile.environment,
         config: {
           ...input.config,
           enabled: true,
           binaryPath: files.piPath,
-          launchArgs: managedProfile(agentDir, machine.platform).launchArgs,
+          launchArgs: profile.launchArgs,
         },
       };
       stops.set(root, server.stop);
@@ -248,7 +256,7 @@ export const makeLocalPi = Effect.fn("LocalPi.create")(function* (
     return Effect.succeed({
       ...input,
       config: ready.config,
-      environment: managedProfile(ready.agentDir, machine.platform).environment,
+      environment: ready.environment,
     });
   });
   const orchestrationAdapter = yield* makeLazyProviderAdapter({
