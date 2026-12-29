@@ -602,10 +602,11 @@ class Copy(CopyBase):
         # A restore (or a link) that appears during the wait or the pre hooks: refused, T3 never stopped.
         real = coldcopy._hooks
 
-        def hooks(run, name, paths, home):
+        def hooks(run, name, *args):
             if name == 'pre-hooks':
                 self.m.write(f'home/userdata/{coldcopy.RESTORE_MARK}', json.dumps({'oldHome': []}))
-            return real(run, name, paths, home)
+            return real(run, name, *args)
+
         with mock.patch.object(coldcopy, '_hooks', hooks), self.assertRaises(journal.Refused) as e:
             self.copy(owner_says_go=True)
         self.assertIn('a restore stopped half-way', str(e.exception))
@@ -1127,8 +1128,10 @@ os.rename = lambda src, dst: kill() if dst.endswith('manifest.json') else real_r
         self.assertEqual(self.calls(), ['stop'])
 
 
-class Barrier(CopyBase):
+class Barrier(fx.PreStopFailures, CopyBase):
     """#886 S10: the practice stop too waits for every run to pause, not for a quiet point."""
+
+    update = CopyBase.copy
 
     def setUp(self):
         super().setUp()
@@ -1153,6 +1156,20 @@ class Barrier(CopyBase):
         self.assertFalse(barrier.needs_lift(self.last_run()))
         self.assertIsNotNone(journal.unfinished(self.m.state))
         self.assertNotIn('stop', self.calls())
+
+    def test_guard_retries_marker_removal_without_starting_jobs_that_never_paused(self):
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=OSError('mark sync')),
+            mock.patch.object(pause, 'unmark', side_effect=OSError('unlink failed')),
+            self.assertRaisesRegex(OSError, 'mark sync'),
+        ):
+            self.copy()
+        self.check_failure('mark sync.*unlink failed', ['raise', 'lift'])
+        run = self.last_run()
+        self.assertEqual(pause.read(self.m.state)['runId'], run['id'])
+        coldcopy.guard(config.load(), self.adapter, run['id'])
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertNotIn('post', self.calls())
 
     def test_a_marker_sync_error_still_lifts_the_copy_barrier(self):
         self.adapter.guard_alive = False

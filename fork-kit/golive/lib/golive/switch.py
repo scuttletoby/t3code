@@ -721,19 +721,9 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 return _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops)
 
 
-def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
-    """run_switch from the guard step on: a noted signal (stops) refuses before the stop, or stops the run at its
-    next step and puts T3 back."""
-    server, dest, rehearsal, limit = p['server'], p['dest'], p['rehearsal'], rec['limit']
-    old, build = server['version'], (p['archive'], p['sha'])
-    busy = (barrier.hold(run, cfg, server, owner_says_go, say, stopped=lambda: bool(stops.got)) if p['barrier']
-            else None)
-    if busy is not None:  # no pre hook ran, so no post hook does
-        raise barrier.refusal(run, cfg, adapter, busy, say)
-    failed = coldcopy._hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
-    if failed is None and not owner_says_go:
-        failed = barrier.changed(run, cfg, server, p['barrier'], lambda: coldcopy.quiet_now(cfg, old))
-    failed = failed or check_mod.server_changed(cfg, adapter, server)
+def _last_check(cfg, adapter, p, unit, stops, say):
+    server = p['server']
+    failed = check_mod.server_changed(cfg, adapter, server)
     # Read beside the running T3 only, as check's (fork #180): the server is checked again after the read.
     failed = (failed or features_changed(cfg, p['binary'], server, p['features'])
               or check_mod.server_changed(cfg, adapter, server) or coldcopy._home_problem(cfg)
@@ -746,9 +736,27 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     if failed is None and stops.got:
         failed = f'stopped by {stops.names()}'
     failed = failed or _blind(cfg, adapter, server) or coldcopy.open_gap(cfg.home)
-    if failed is not None:
-        raise coldcopy.refuse_after_hooks(run, cfg, adapter, failed, say)
-    say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
+    if failed is None:
+        say(f'stopping {osadapter.UNIT} (t3 {server["version"]}) to switch to {cfg.target_version}')
+    return failed
+
+
+def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
+    """run_switch from the guard step on: a noted signal (stops) refuses before the stop, or stops the run at its
+    next step and puts T3 back."""
+    server, dest, rehearsal, limit = p['server'], p['dest'], p['rehearsal'], rec['limit']
+    old, build = server['version'], (p['archive'], p['sha'])
+    coldcopy.before_stop(
+        run,
+        cfg,
+        adapter,
+        server,
+        p['barrier'],
+        owner_says_go,
+        say,
+        lambda: _last_check(cfg, adapter, p, unit, stops, say),
+        stopped=lambda: bool(stops.got),
+    )
     error, lock, noted, watch = None, None, 0, None
 
     def checkpoint(copied=False):  # between two steps: a noted signal, then the strays the watch met (strays.py)
@@ -983,8 +991,11 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 elif barrier.needs_lift(mine):
                     did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
                 if not w1_holds(steps) and not _resumed(mine):
-                    did.append(coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home) or pause.kept(cfg.state_dir)
-                               or 'post hooks ran')
+                    did.append(
+                        coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home, coldcopy.pending_cleanup(mine))
+                        or pause.kept(cfg.state_dir)
+                        or 'post hooks ran'
+                    )
                 r._append('end', result='failed', detail=f'stopped half-way; the guard: {"; ".join(did)}'[:500])
     except journal.Busy as e:
         did.append(f'nothing done: {e}')

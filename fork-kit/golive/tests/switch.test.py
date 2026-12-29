@@ -2615,9 +2615,11 @@ class Guard(SwitchBase):
         self.assertEqual(self.calls()[-2:], ['start', 'post'])
 
 
-class Barrier(SwitchBase):
+class Barrier(fx.PreStopFailures, SwitchBase):
     """#886 S10: a live build with the update barrier is stopped once every run is paused, never at a quiet point."""
     BUSY = [{'threadId': 't1', 'title': 'Long build', 'why': 'tool call running: npm test', 'since': None}]
+
+    update = SwitchBase.switch
 
     def setUp(self):
         super().setUp()

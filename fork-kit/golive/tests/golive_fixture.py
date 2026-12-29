@@ -6,6 +6,7 @@ and a machine file. Nothing here touches a real T3 home, a real unit or ~/.t3; P
 """
 import base64, fcntl, hashlib, http.server, io, json, os, shutil, signal, socket, socketserver, subprocess, sys, tarfile, \
     tempfile, threading
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMON = os.path.join(os.path.dirname(KIT), 'common')
@@ -434,6 +435,82 @@ class FakeAdapter(osadapter.SystemdUser):
         if unit.startswith('t3-golive-hold-'):
             return any(u == unit and p.poll() is None for u, p in HOLDERS)
         return self.guard_alive
+
+
+class PreStopFailures:
+    """The same recovery contract for copy and switch, before either attempts a stop."""
+
+    def check_failure(self, detail, calls, retry=False):
+        from golive import barrier, journal
+
+        run = self.last_run()
+        self.assertEqual(run['end']['result'], 'failed')
+        self.assertRegex(run['end']['detail'], detail)
+        self.assertEqual([c for c in self.calls() if c != 'run_detached'], calls)
+        self.assertEqual(barrier.needs_lift(run), retry)
+        self.assertEqual(self.barrier.barrier is not None, retry)
+        self.assertIsNotNone(journal.unfinished(self.m.state))
+
+    def test_marker_sync_before_the_first_hook(self):
+        from golive import pause
+
+        self.adapter.guard_alive = False
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=[OSError('mark sync'), None]),
+            self.assertRaisesRegex(OSError, 'mark sync'),
+        ):
+            self.update()
+        self.check_failure('mark sync', ['raise', 'lift'])
+        self.assertIsNone(pause.read(self.m.state))
+
+    def test_final_check_error_undoes_the_pause_once(self):
+        from golive import coldcopy, pause
+
+        with (
+            mock.patch.object(coldcopy, 'open_gap', side_effect=OSError('last check')),
+            self.assertRaisesRegex(OSError, 'last check'),
+        ):
+            self.update()
+        self.check_failure('last check', ['raise', 'pre', 'post', 'lift'])
+        self.assertIsNone(pause.read(self.m.state))
+
+    def test_final_check_error_with_failed_cleanup_and_lift(self):
+        from golive import barrier, coldcopy, pause
+
+        with (
+            mock.patch.object(coldcopy, 'open_gap', side_effect=OSError('last check')),
+            mock.patch.object(pause, 'unmark', side_effect=OSError('cannot unlink')),
+            mock.patch.object(barrier, 'release', side_effect=OSError('no lift')) as lift,
+            self.assertRaisesRegex(OSError, 'last check'),
+        ):
+            self.update()
+        run = self.last_run()
+        lift.assert_called_once()
+        self.assertEqual(lift.call_args.args[-1], run['id'])
+        self.check_failure('last check.*cannot unlink.*no lift', ['raise', 'pre', 'post'], retry=True)
+        self.assertEqual(pause.read(self.m.state)['by'], f't3-golive {run["command"]}')
+
+    def check_prior_pause(self, owner):
+        from golive import coldcopy, pause
+
+        with pause.hooks_lock(self.m.state):
+            pause.mark(self.m.state, owner, 'previous pause')
+        previous = pause.read(self.m.state)
+        with (
+            mock.patch.object(coldcopy, 'open_gap', side_effect=OSError('last check')),
+            self.assertRaisesRegex(OSError, 'last check'),
+        ):
+            self.update()
+        self.check_failure('last check', ['raise', 'pre', 'lift'])
+        self.assertEqual(pause.read(self.m.state), previous)
+
+    def test_failure_does_not_take_over_an_earlier_runs_marker(self):
+        self.check_prior_pause('t3-golive copy')
+
+    def test_a_held_pause_survives_a_raised_check(self):
+        from golive import pause
+
+        self.check_prior_pause(pause.BY)
 
 
 class FakeBarrier:

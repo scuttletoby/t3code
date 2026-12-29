@@ -261,6 +261,12 @@ def refusal(run, cfg, adapter, why, say, post_error=None):
         held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
     except Exception as e:
         held = f'the update barrier could not be lifted: {type(e).__name__}: {e}'
+    if isinstance(why, Exception) and not isinstance(why, journal.Refused):
+        if post_error:
+            why.add_note(f'then a post hook failed: {post_error}')
+        if held:
+            why.add_note(f'then {held}')
+        return why
     said = f'{why}; T3 was not stopped'
     if post_error:
         said += f'; then a post hook failed: {post_error}'
