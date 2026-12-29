@@ -2408,9 +2408,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
             if failed_hook is not None:
                 again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-                if again:  # jobs may stay paused: not a clean refusal, the owner must look (settle)
-                    raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
-                raise barrier.refusal(run, cfg, adapter, failed_hook, say)
+                raise barrier.refusal(run, cfg, adapter, failed_hook, say, post_error=again)
             say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
             error, lock, stopping, watch = None, None, False, None
             try:

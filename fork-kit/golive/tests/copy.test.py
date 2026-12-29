@@ -1144,6 +1144,16 @@ class Barrier(CopyBase):
         self.assertEqual([c for c in self.calls() if c in ('raise', 'stop', 'start', 'lift')],
                          ['raise', 'stop', 'start', 'lift'])
 
+    def test_a_dead_guard_and_failed_post_hook_still_release_this_copy(self):
+        self.adapter.guard_alive = False
+        self.codes('post', 4)
+        with self.assertRaisesRegex(RuntimeError, 'guard .*not running.*post hook failed.*exited 4'):
+            self.copy()
+        self.assertIsNone(self.barrier.barrier)
+        self.assertFalse(barrier.needs_lift(self.last_run()))
+        self.assertIsNotNone(journal.unfinished(self.m.state))
+        self.assertNotIn('stop', self.calls())
+
     def test_a_copy_that_dies_while_it_waits_leaves_no_barrier_and_nothing_to_settle(self):
         self.barrier.busy = lambda: [{'title': 'Long build', 'why': 'tool call running'}]
         with mock.patch.object(barrier, 'busy', side_effect=KeyboardInterrupt), \

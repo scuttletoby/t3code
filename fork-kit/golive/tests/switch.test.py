@@ -939,6 +939,27 @@ class UpdateRequest(Published, SwitchBase):
         self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok'],
                                            [coldcopy.KIT_BIN, 'switch', '--here', '--automatic']])
 
+    def test_an_old_build_serves_the_app_page_for_unknown_routes(self):
+        def page(handler):
+            if handler.path != barrier.ROUTE:
+                return get(handler)
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/html; charset=utf-8')
+            handler.end_headers()
+            handler.wfile.write(b'<!doctype html><html></html>')
+
+        get = fx.Answers.do_GET
+        self.rehearsed()
+        with mock.patch.object(fx.Answers, 'do_GET', page):
+            self.assertEqual(self.request()[0], 0)
+            self.assertFalse(barrier.there(config.load(), self.server()))
+        self.assertIn('--owner-says-go', self.detached()[0])
+
+    def test_the_first_barrier_build_is_not_legacy_on_a_missing_route(self):
+        server = dict(self.server(), version='0.1.18-nightly.20261219.6478.fork.13')
+        with self.assertRaisesRegex(journal.Refused, '404'):
+            barrier.there(config.load(), server)
+
     def test_a_request_is_refused_with_why_on_its_first_line(self):
         self.rehearsed()
         code, out = self.request(target='0.2.0')
@@ -2644,6 +2665,28 @@ class Barrier(SwitchBase):
         self.assertIsNotNone(self.barrier.barrier)
         self.guard(self.last_run()['id'])
         self.assertIsNone(self.barrier.barrier)
+
+    def test_a_dead_guard_and_failed_post_hook_still_release_this_switch(self):
+        self.m.write('post.code', '4')
+        with mock.patch.object(coldcopy, '_guard_alive', return_value=False), \
+                self.assertRaisesRegex(RuntimeError, 'guard .*not running.*post hook failed.*exited 4'):
+            self.switch()
+        self.assertEqual(self.own_calls(), ['raise', 'pre', 'post', 'lift'])
+        self.assertIsNone(self.barrier.barrier)
+        self.assertFalse(barrier.needs_lift(self.last_run()))
+        self.assertEqual(self.last_run()['end']['result'], 'failed')
+
+    def test_a_press_cannot_force_an_update_after_an_inconclusive_status(self):
+        env = {'T3CODE_UPDATE_TARGET_VERSION': fx.TARGET, 'T3CODE_UPDATE_ORIGIN': 'manual'}
+        for code in (503, 404):
+            out = io.StringIO()
+            with self.subTest(code=code), mock.patch.object(self.barrier, 'answer', return_value=(code, None)):
+                self.assertEqual(switch.update_request(config.load(), self.adapter, env, out, out), 1, out.getvalue())
+                self.assertIn(f'HTTP {code}', out.getvalue())
+        self.assertNotIn('run_detached', self.calls())
+        self.barrier.busy = lambda: self.BUSY
+        self.refused('not every run paused')
+        self.assertEqual(self.own_calls(), ['raise', 'lift'])
 
     def test_a_press_of_update_uses_the_barrier_too(self):
         for origin in ('manual', 'automatic'):

@@ -7,10 +7,12 @@ T3, and lifts it only once a T3 is verified again. A timeout lifts it and names 
 
 A live build without the route (older than #2505) has no barrier: the caller waits for a quiet point as before.
 """
-import base64, datetime, http.client, json, os, time
+import base64, datetime, http.client, ipaddress, json, os, re, time
 
 from golive import journal, live, osadapter
 
+RELEASE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-nightly\.[0-9]{8}\.[0-9]+(?:\.fork\.[0-9]+)?)?')
+FIRST_BARRIER = '0.1.18-nightly.20261219.6478.fork.13'  # first release with #2505
 ROUTE = '/api/fork/update-barrier'
 TOKEN = os.path.join('userdata', 'secrets', 'update-barrier-token.bin')
 BY = 't3-golive'
@@ -41,6 +43,13 @@ class StillBusy(journal.Refused):
         self.timed_out = timed_out
 
 
+def _older_build(version):
+    """Only recognize release versions. A missing route alone says nothing about barrier support."""
+    return (isinstance(version, str)
+            and RELEASE.fullmatch(version) is not None
+            and live.compare_versions(version, FIRST_BARRIER) < 0)
+
+
 def _call(home, server, method, path='', body=None):
     """(HTTP status, the JSON answer) of the live server's own barrier route, asked on loopback first (the route
     answers only local callers). The token goes to no process but the live server."""
@@ -48,7 +57,7 @@ def _call(home, server, method, path='', body=None):
         with open(os.path.join(home, TOKEN), 'rb') as f:
             token = base64.urlsafe_b64encode(f.read()).decode().rstrip('=')
     except FileNotFoundError:
-        token = ''
+        token = None
     except OSError as e:
         raise Unanswered(f'its token cannot be read: {e}') from None
     port, said = server['port'], []
@@ -70,8 +79,15 @@ def _call(home, server, method, path='', body=None):
             continue
         finally:
             conn.close()
-        if status == 404:
+        if status == 404 and path == '/ended':  # this question came after the barrier itself
             raise Missing
+        if method == 'GET' and _older_build(server.get('version')):
+            # An old server's catch-all GET serves the app page for an unknown route.
+            if (status == 200 and answer.headers.get_content_type() == 'text/html'
+                    and raw.startswith(b'<!doctype html>')):
+                raise Missing
+            if status == 404 and token is None and ipaddress.ip_address(address).is_loopback:
+                raise Missing
         try:
             answer = json.loads(raw)
         except ValueError:
@@ -129,8 +145,10 @@ def _raised_by(got):
 def busy(got):
     """The runs that are not paused, in words."""
     rows = got.get('notPaused') or []
-    said = [f'"{r.get("title")}" ({r.get("why")}{f", since {r["since"]}" if r.get("since") else ""})'
-            for r in rows[:NAMED]]
+    said = []
+    for r in rows[:NAMED]:
+        since = f', since {r["since"]}' if r.get('since') else ''
+        said.append(f'"{r.get("title")}" ({r.get("why")}{since})')
     if len(rows) > NAMED:
         said.append(f'{len(rows) - NAMED} more')
     if got.get('startingWork'):
@@ -219,12 +237,14 @@ def changed(run, cfg, server, with_barrier, quiet_now):
     return None if ok else f'not quiet any more: {detail}'
 
 
-def refusal(run, cfg, adapter, why, say):
+def refusal(run, cfg, adapter, why, say, post_error=None):
     """The error that ends a run before the stop, its barrier lifted (one that stays up is not a clean refusal)."""
     held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
-    if held:
-        return RuntimeError(f'{why}; T3 was not stopped; then {held}')
     said = f'{why}; T3 was not stopped'
+    if post_error:
+        said += f'; then a post hook failed: {post_error}'
+    if held or post_error:
+        return RuntimeError(f'{said}; then {held}' if held else said)
     return StillBusy(said, why) if isinstance(why, TimedOut) else journal.Refused(said)
 
 

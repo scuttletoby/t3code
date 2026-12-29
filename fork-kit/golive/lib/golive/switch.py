@@ -750,9 +750,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     failed = failed or _blind(cfg, adapter, server) or coldcopy.open_gap(cfg.home)
     if failed is not None:
         again = coldcopy._hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-        if again:
-            raise RuntimeError(f'{failed}; T3 was not stopped; then a post hook failed: {again}')
-        raise barrier.refusal(run, cfg, adapter, failed, say)
+        raise barrier.refusal(run, cfg, adapter, failed, say, post_error=again)
     say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
     error, lock, noted, watch = None, None, 0, None
 
@@ -1543,8 +1541,8 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     """`t3-golive update-request`, which bin/t3-golive-update runs for the fork setting updateCommand (#1656): T3
     hands every in-app update to it (the button, a client's request, automatic updates), so a golive-managed home has
     one install path, the switch. env (what T3 sets): T3CODE_UPDATE_TARGET_VERSION, the build asked for, and
-    T3CODE_UPDATE_ORIGIN, 'manual' (a person: goes now, SSH clients included, as --owner-says-go --ssh-clients-ok)
-    or 'automatic' (waits for golive.quietCommand's quiet point).
+    T3CODE_UPDATE_ORIGIN, 'manual' (SSH clients included) or 'automatic'. Both wait for the barrier. Only on
+    a confirmed older build does manual go now and automatic wait for golive.quietCommand's quiet point.
 
     When golive.releaseBaseUrl is set, any newer exact version T3 asks for is accepted: if already staged and
     rehearsed, it starts `t3-golive switch` detached; otherwise it starts `t3-golive rollout` detached (which stages
@@ -1568,7 +1566,11 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         return refuse(f'T3CODE_UPDATE_TARGET_VERSION is {asked!r}, not an exact version')
     target_cfg = cfg.with_target(asked)
     manual = origin == 'manual'
-    with_barrier = _has_barrier(target_cfg, adapter)
+    try:
+        server = live.live_server(cfg.home, adapter.service()['mainPid'])
+        with_barrier = barrier.there(target_cfg, server)
+    except (journal.Refused, osadapter.AdapterError, live.NotLive) as e:
+        return refuse(str(e))
     if not manual and target_cfg.quiet_command is None and not with_barrier:
         return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
     # The barrier pauses every run within minutes, so a press needs no going over busy ones; an older T3 has none.
@@ -1588,11 +1590,7 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
             gone_back = None
         if gone_back is not None:
             return refuse(gone_back)
-    try:
-        server = live.live_server(cfg.home, adapter.service()['mainPid'])
-    except (osadapter.AdapterError, live.NotLive):  # the checks below say why
-        server = None
-    web = webfiles.already_live(cfg.home, server, asked) if server is not None else None
+    web = webfiles.already_live(cfg.home, server, asked)
     if web is not None:
         return refuse(f'the web files of t3 {web} are live here already: web files only, no restart')
     # Fast path: if already staged and either rehearsed or migrations are identical, launch switch directly.
@@ -1635,14 +1633,6 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         return refuse(why)
     return main_rollout(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual, target=asked,
                         automatic=not manual)
-
-
-def _has_barrier(cfg, adapter):
-    """Whether the live T3 has the update barrier; False when that cannot be told (the run then says why)."""
-    try:
-        return barrier.there(cfg, live.live_server(cfg.home, adapter.service()['mainPid']))
-    except (journal.Refused, osadapter.AdapterError, live.NotLive):
-        return False
 
 
 FOLLOW_LATER = 75  # EX_TEMPFAIL: a run is going or was just started; ask again on the next wake
