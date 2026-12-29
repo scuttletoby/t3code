@@ -197,6 +197,7 @@ import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
+import { memoryFixture, testAgentMemory } from "../fork/fleetLoad/agentMemoryPanel.testkit";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 
 const threadRef: ScopedThreadRef = {
@@ -472,3 +473,6 @@ it("lists a linked issue when the project root is not a repository", async () =>
     .element(page.getByRole("link", { name: "Issue PROJ-7: Linked from a plain folder" }))
     .toBeInTheDocument();
 });
+
+vi.mock(import("../fork/fleetLoad/agentMemoryState"), () => memoryFixture());
+testAgentMemory(setup, Panel);

@@ -632,6 +632,7 @@ class Cycle(unittest.TestCase):
         self.cycle(NOW + 3600)
         self.assertEqual(len(self.added), 1)
         # it names its PR and head: the filler checks both right before it starts and drops it when either moved
+        self.assertEqual(self.last_item['ownerChoices']['type'], 'none')
         self.assertEqual((self.last_item['pr'], self.last_item['head']), (11, self.w.prs[11]['headRefOid']))
         os.remove(os.path.join(self.tmp, 'state.json'))
         self.cycle(NOW + 3660)

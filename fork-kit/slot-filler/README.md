@@ -58,6 +58,7 @@ without printing it).
 ```json
 {
   "id": "fix-login-42",
+  "ownerChoices": { "type": "none", "reason": "Restore the existing retry behavior." },
   "title": "Fix the login retry",
   "kind": "writer",
   "brief": "/abs/path/brief.md",
@@ -229,6 +230,7 @@ per workstream, that each queue their own work and get their own children's resu
 ```json
 {
   "id": "rev-fix-round-412",
+  "ownerChoices": { "type": "none", "reason": "Address review findings." },
   "title": "Fix round for #412",
   "kind": "writer",
   "brief": "/abs/path/briefs/rev-fix-round-412.md",
@@ -276,6 +278,88 @@ per workstream, that each queue their own work and get their own children's resu
   gives the commands of its `orchestratorState` setting: with `["slot-filler", "status", "--parent"]` there,
   `state_now` and each handoff show the reading thread's items (docs/fork/settings/server.orchestratorState.md).
 
+### Choices for the owner
+
+Every new `add` item needs `ownerChoices`. **Use ask-first for a whole new system, money and trading,
+what people keep or lose, how the core system works, or anything hard to change later. In doubt, ask.**
+Put project examples in the brief template or in the local config's `ownerChoicesGuidance` string.
+The filler includes that string in the refusal so the job writer sees it while choosing.
+
+- Use `none` for work that makes no decision for the owner. Give a short reason.
+
+  ```json
+  { "ownerChoices": { "type": "none", "reason": "Review only." } }
+  ```
+
+- Use `listed` for reversible choices. The job goes ahead with your picks. Give one or more entries.
+
+  ```json
+  {
+    "repo": "example/app",
+    "ownerChoices": {
+      "type": "listed",
+      "entries": [{ "choice": "Default view", "options": ["Grid", "Rows"], "pick": "Rows" }]
+    }
+  }
+  ```
+
+- Use `ask-first` for one decision that needs an answer before work starts. Follow the
+  [owner question guidance](../../docs/fork/owner-questions.md) on costs, confidence and decision briefs.
+
+  ```json
+  {
+    "repo": "example/app",
+    "ownerChoices": {
+      "type": "ask-first",
+      "question": "Should we introduce paid plans?",
+      "options": ["Keep it free. Cost: no revenue.", "Add plans. Cost: billing support."],
+      "pick": "Keep it free for now (fairly sure)."
+    }
+  }
+  ```
+
+Write each field in plain language on one line (up to 500 characters), with at least two distinct options.
+For both kinds that publish, set the item's `repo` explicitly and use that project's orchestrator as its parent.
+The repository must match the parent's configured repository. Only include text suitable for that repository.
+The filler posts the job id and the choices there. It never posts the job's brief or path.
+
+The filler checks the text at `add` (including `--check`) and again before posting. It uses
+[leak-guard's matcher and machine settings](../agent-guards/LEAK.md). A queue host needs the sibling
+agent-guards checkout or the installed guard library. A missing pattern file allows posts. A broken file
+blocks them even for a repository on the private list. A blocked post stays local and the filler tells
+the parent once. A listed job still runs, while an ask-first job waits. GitHub text uses a full-width
+`＠` so mentions do not notify people.
+
+**On a phone**, open **Choices made for you** in the project's GitHub Issues. The filler creates the list on
+first use. `slot-filler status` also prints the link. Each job has a dated comment with its choices, options and
+picks. To change one, add a new comment like `Change fix-login-42: use Grid for the default view`. The filler
+sends it to that job's project orchestrator and retries if T3 is unavailable.
+
+Questions appear separately in T3's **Waiting on you** and as one GitHub issue per question with the
+`status:needs-owner-decision` label. Reply with `Owner decision: your answer`. GitHub must identify the
+commenter as an owner, member or collaborator for either kind of reply. Closing a question without answering,
+a failed read and elapsed time all leave the job waiting. The filler adds an `owner-answered` condition to
+the job's other readiness checks and includes the actual answer in the task. It remembers the answer
+between polls while the job waits for a slot. Putting the label back asks again at the next poll.
+
+The filler closes the issue after an answer or when the job leaves the queue, backlog and held folders.
+If the job returns, the filler reopens the same unanswered issue and restores its label only when it
+recorded closing the issue itself. A manual close stays closed. The filler checks the repository, marker
+and current state before closing or reopening an issue, including on retries.
+
+**Rollout and recovery.** Update the filler first, including `catch-up-rebase`, then nightly-audit and
+caretaker on each host that queues jobs. Older fillers reject unknown fields. During the gap, the new filler
+recognizes those two callers by their generated id, title and brief name, supplies `none` and warns in the
+receipt. Existing queue, backlog and held files and direct writes without the field still run.
+`status` counts them across all three folders.
+
+Use one filler state directory per queue and keep `stateDir/owner-choices/` with it. Give the configured
+GitHub account issue read and write access in each participating project and provision the owner question
+label there. `add` writes only the queue or backlog file. The timer saves pending entries before consuming
+a job and publishes after filling slots, even on a later run if GitHub was down. It keeps issue numbers and
+checks for a previous write after a lost reply. Idle lists and unanswered questions are checked at most
+once every five minutes. Use a new job id for new work.
+
 ## Adding an item: `slot-filler add`
 
 ```
@@ -285,6 +369,8 @@ slot-filler add --check ITEM.json
 slot-filler add --allow-brief-refusal ITEM.json
 slot-filler add --json ITEM.json # one JSON receipt or refusal on stdout
 ```
+
+Include [the choices for the owner](#choices-for-the-owner) on each new item.
 
 Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
 item is added, not minutes later in the log (or never: a kind no machine takes just waits). One of those rules reads
@@ -457,6 +543,7 @@ from its recorded start. A missing PR never counts against that pick.
 ```json
 {
   "id": "next-issues",
+  "ownerChoices": { "type": "none", "reason": "Implement agreed issues." },
   "title": "Next issues",
   "kind": "writer",
   "brief": "/abs/path/writer-rules.md",
@@ -961,6 +1048,7 @@ A queue item for a linked machine names it:
 ```json
 {
   "id": "fix-login-43",
+  "ownerChoices": { "type": "none", "reason": "Restore the existing retry behavior." },
   "title": "Fix the login retry on Windows",
   "kind": "writer",
   "brief": "/abs/path/brief.md",
@@ -1170,6 +1258,7 @@ does not count.
 ```json
 {
   "id": "fix-login",
+  "ownerChoices": { "type": "none", "reason": "Restore the existing retry behavior." },
   "title": "Fix the login retry",
   "kind": "writer",
   "brief": "/abs/path/brief.md",
@@ -1222,6 +1311,11 @@ entry whose provider is configured on a fitting machine and has usage room under
 allowed model has room, the item waits (logged once; repeat runs stay quiet) and starts automatically on a later
 pass when usage returns — it is never downgraded to an unallowed model. Items without `jobKind`/`tier` keep
 existing behavior unchanged.
+
+`slot-filler tier-families` prints a JSON object mapping valid job kinds to their ordered, distinct model families
+with accounts on machines that take lenses. The [nightly audit](../nightly-audit/README.md) runs
+`slot-filler tier-families -` with its `item` JSON on stdin to restrict that list to machines that can take
+the project's lenses. It reads no usage meters and starts no work.
 
 Default kinds in the fork kit (`normal-review`, `critical-review-second`, `writer`, `mechanical`, `design`,
 `claude-refused`) match existing defaults. Projects override or add kinds in `modelTiers` in the filler config:

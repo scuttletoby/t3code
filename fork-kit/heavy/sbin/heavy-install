@@ -36,6 +36,9 @@ the folder (a tmpfs, empty after the next boot). Safe to run again, and to stop 
 import argparse, contextlib, hashlib, json, os, re, shutil, stat, subprocess, sys
 import tempfile
 
+ROOT_HELP = ('On hosts without full sudo, the root timer (fork-align-kits.timer) installs '
+             'configured kit upgrades. Agents must not run installers with sudo.')
+
 PREFIX = ''          # tests only: every fixed path below is read under this folder
 ROOT_UID = 0         # tests only: who must run the installer and own the installed files
 PLATFORM = sys.platform   # tests only: install-user runs on macOS alone
@@ -558,7 +561,7 @@ def install(a, versions, stack, stop_after=None):
             raise SystemExit(f'stopped after {step} (test)')
 
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     given = check_options(a)
     check_old_state(a.replace_t3_capacity)
     old = read_config()
@@ -693,7 +696,7 @@ def install(a, versions, stack, stop_after=None):
 
 def uninstall():
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     cfg = {}
     with contextlib.suppress(Refused):
         cfg = read_config()
@@ -872,9 +875,10 @@ def self_check_user():
 
 
 def main(argv, stop_after=None):
-    ap = argparse.ArgumentParser(prog='heavy-install', description=__doc__.split('\n\n')[0])
+    ap = argparse.ArgumentParser(prog='heavy-install', description=__doc__.split('\n\n')[0],
+                                 epilog=ROOT_HELP)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    i = sub.add_parser('install')
+    i = sub.add_parser('install', epilog=ROOT_HELP)
     i.add_argument('--source', required=True)
     i.add_argument('--sha', required=True)
     i.add_argument('--slice')
@@ -915,7 +919,7 @@ def main(argv, stop_after=None):
             return versions.prune_versions(a)
         if a.cmd == 'uninstall':
             if os.geteuid() != ROOT_UID:
-                raise Refused('run this as root')
+                raise Refused('run this as root. ' + ROOT_HELP)
             with versions.install_lock():
                 return uninstall()
         return self_check()

@@ -1,0 +1,4 @@
+{
+  "why": "Include the new block in the expected order for a saved layout.",
+  "added": ["\"agentMemory\","]
+}

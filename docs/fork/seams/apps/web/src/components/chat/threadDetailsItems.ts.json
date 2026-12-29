@@ -1,0 +1,8 @@
+{
+  "why": "List the optional agent memory item and movable block beside Lineage.",
+  "added": [
+    "import { AGENT_MEMORY_LABEL } from \"../fork/fleetLoad/fleetLoad.logic\";",
+    "{ id: \"agentMemory\", label: AGENT_MEMORY_LABEL, defaultVisible: false },",
+    "{ id: \"agentMemory\", group: null, label: AGENT_MEMORY_LABEL },"
+  ]
+}

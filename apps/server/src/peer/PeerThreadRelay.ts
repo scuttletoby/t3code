@@ -27,6 +27,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as ForkRemoteTask from "../fork/remoteTaskProvider.ts";
 import * as ForkRevokeCheck from "../fork/peerLinkRevokeCheck.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { linkedSnapshotHash } from "./linkedSnapshotHash.ts";
@@ -46,6 +47,7 @@ const SILENT_STREAM_TIMEOUT = Duration.seconds(75);
 export class PeerThreadRelay extends Context.Service<
   PeerThreadRelay,
   {
+    readonly providers: ForkRemoteTask.ReadProviders;
     /** A snapshot or confirmation of the held one, then the live items. */
     readonly subscribe: (
       input: PeerLinkSubscribeThreadInput,
@@ -277,6 +279,7 @@ const make = Effect.gen(function* () {
     ).pipe(Stream.withSpan("PeerThreadRelay.subscribe"));
 
   return PeerThreadRelay.of({
+    providers: yield* ForkRemoteTask.makeReadProviders,
     subscribe,
     historyPage: Effect.fn("PeerThreadRelay.historyPage")((input) =>
       readJson(

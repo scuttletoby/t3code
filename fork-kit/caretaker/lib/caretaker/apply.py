@@ -366,6 +366,7 @@ class Applier:
         d = os.path.join(self.state_dir, 'items')
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, iid + '.json')
+        item['ownerChoices'] = {'type': 'none', 'reason': 'Routine maintenance of existing work.'}
         _write_json(path, item)
         cmd = [os.path.expanduser(c) for c in self.filler['command']] + ['--json', 'add', path]   # options first: argparse ends at the file
         try:

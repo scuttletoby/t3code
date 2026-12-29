@@ -76,6 +76,10 @@ def status(host, m, read_settings):
     for key in ('window', 'lastLook', 'busy', 'restartAt', 'restartWhy', 'backSeen', 'lastAlertError'):
         if st.get(key):
             print(f'{key}: {st[key]}')
+    for source in ('logins', 'exposure', 'test', 'drift'):
+        error = m.read_state(source).get('lastAlertError')
+        if error:
+            print(f'{source} lastAlertError: {error}')
     return 0
 
 

@@ -716,6 +716,13 @@ the state files in configured folders are removed afterwards. For `bg-guard` it 
 under a stand-in parent named `claude`. As root, `check --settings FILE` reads the file only when it is safe to run
 what it names: root-owned, not writable by group or others, no link on the way.
 
+Through sudo, `self-check` checks the invoking user's passwordless grants without printing the rules. It recognizes
+the gh-apps grant to its non-root service user and simple root rules for site helpers under `/usr/local` or `/opt`.
+Use literal arguments or `""` for none. A bare program path permits any arguments. The executable and all parent
+directories must belong to root, with no links or group or other write access. Broad grants, common shells,
+interpreters and editors, and rules the check cannot classify get a warning. The owner still needs to review
+what each helper does with its arguments and stdin.
+
 With `actionsDisable.notAdminRepos` set, `check` then asks GitHub once per listed repo (`gh api repos/OWNER/NAME`,
 read only) whether the login `gh` uses for the user who runs it is an admin there, and prints a WARN line naming the
 repo while it is: an admin can switch Actions off for the whole repo, which no guard stops. Run it as the agent user,

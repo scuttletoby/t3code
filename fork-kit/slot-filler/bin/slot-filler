@@ -87,6 +87,9 @@ except ImportError as _e:   # a missing module holds every review item (never st
 else:
     DAYTIME_REVIEW_MISSING = None
 
+_guards = os.path.join(os.path.dirname(_kit), 'agent-guards', 'lib')
+sys.path.insert(0, _guards if os.path.isdir(_guards) else '/usr/local/libexec/agent-guards/current/lib')
+
 KINDS = ('writer', 'lens', 'other')
 # The check before a lens or writer starts and before the ready label (fork issue #888, review and context): the
 # pull request body's issue check, the gate's head check and the lens round cap (the merge gate's rounds.max).
@@ -134,6 +137,119 @@ PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
 COUNT_GRACE = datetime.timedelta(minutes=5)  # includes the normal two-minute cache window
 NO_COUNT = 'could not count its hosted jobs'
 NO_COUNT_RE = re.compile(NO_COUNT + r' \(.*\)')
+
+
+OWNER_LABEL = 'status:needs-owner-decision'
+OWNER_POLL_S = 300
+OWNER_HELP = ('"ownerChoices" requires type "none" with a short reason, "listed" with one or more entries '
+              '(choice, options, pick), or "ask-first" with question, options and pick. Give at least two options. '
+              'Use ask-first for a whole new system, money and trading, what people keep or lose, how the core '
+              'system works, or anything hard to change later. In doubt, ask.')
+DECISION = re.compile(r'^\s*(?:\*\*|__)?owner decision(?:\*\*|__)?(?: \d{4}-\d\d-\d\d)?(?:\*\*|__)?'
+                      r'(?: \([^)]*\))?:', re.I)
+
+
+def choices_valid(c):
+    def line(s):
+        return isinstance(s, str) and s.strip() and len(s) <= 500 and len(s.splitlines()) == 1
+
+    def choice(row, field):
+        if not isinstance(row, dict) or not line(row.get(field)) or not line(row.get('pick')):
+            return False
+        options = row.get('options')
+        return (isinstance(options, list) and all(line(x) for x in options)
+                and len({x.strip() for x in options}) >= 2)
+
+    if not isinstance(c, dict) or len(json.dumps(c)) > 24000:
+        return False
+    if c.get('type') == 'none':
+        return set(c) == {'type', 'reason'} and line(c.get('reason'))
+    if c.get('type') == 'ask-first':
+        return set(c) == {'type', 'question', 'options', 'pick'} and choice(c, 'question')
+    rows = c.get('entries')
+    return (c.get('type') == 'listed' and set(c) == {'type', 'entries'} and isinstance(rows, list) and rows
+            and all(choice(r, 'choice') and set(r) == {'choice', 'options', 'pick'} for r in rows))
+
+
+def routine_kit_item(it):
+    """Only the old add callers, while the filler and producers are updated separately."""
+    iid, title = it['id'], it['title']
+    if os.path.basename(it.get('brief') or '') != iid + '.md':
+        return False
+    return ((iid.startswith('na-') and title.startswith(('Nightly audit ', 'Nightly suites red ')))
+            or (iid.startswith('care-') and re.match(r'(?:(?:red|conflict|idle|green|infra) #\d+: |tidy )', title)))
+
+
+def owner_key(it):
+    value = [it['repo'].lower(), it.get('backlog') or it.get('retryOf') or it['id'], it['ownerChoices']]
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def trusted_comment(row):
+    return row.get('author_association') in ('OWNER', 'MEMBER', 'COLLABORATOR')
+
+
+def owner_answer(events):
+    # The Waiting on you rule: a human putting the label back asks again. Closing alone decides nothing.
+    answer = None
+    for event in events:
+        if ((event.get('label') or {}).get('name', '').lower() == OWNER_LABEL
+                and event.get('event') == 'labeled' and (event.get('actor') or {}).get('type') != 'Bot'):
+            answer = None
+        if event.get('event') == 'commented' and trusted_comment(event):
+            body = event.get('body') or ''
+            prefix = DECISION.match(body)
+            if prefix and body[prefix.end():].strip(' *_\r\n\t'):
+                answer = body.strip()
+    return answer
+
+
+LIST_TITLE = 'Choices made for you'
+LIST_BODY = ('These jobs go ahead with the picks below. To change one, comment '
+             '`Change job-id: what you want instead`. The project orchestrator will get your reply.')
+
+
+class OwnerPostRefused(Exception):
+    pass
+
+
+def owner_post(repo, *parts):
+    """Check original and outgoing text. In particular, neutralising a mention can hide an email address."""
+    try:
+        from agent_guards import config, leak
+        settings, _ = config.load('leakGuard')
+        pats = leak.load(settings['patternsFile'])
+        if pats.problem:
+            raise OwnerPostRefused('leak-guard: ' + pats.problem + '. Fix the pattern file before publishing.')
+        outgoing = tuple(s.replace('@', '＠') for s in parts)
+        if os.environ.get('GH_HOST') or not any(same_repo(repo, r) for r in settings['privateRepos']):
+            for text in dict.fromkeys((*parts, '\n'.join(parts), *outgoing, '\n'.join(outgoing))):
+                line = pats.first(text) or pats.first(urllib.parse.unquote(text))
+                if line:
+                    raise OwnerPostRefused(f'leak-guard: ownerChoices matches private pattern line {line}. '
+                                           'Remove the private detail before publishing.')
+        return outgoing
+    except OwnerPostRefused:
+        raise
+    except Exception as e:  # noqa: BLE001 - a missing guard or a matcher failure must never expose the input
+        raise OwnerPostRefused('leak-guard unavailable. Check the agent-guards kit before publishing.') from e
+
+
+def question_text(it):
+    c = it['ownerChoices']
+    options = '\n'.join(f'{i}. {s}' for i, s in enumerate(c['options'], 1))
+    body = (f'**Recommendation:** {c["pick"]}\n\n{c["question"]}\n\nJob `{it["id"]}`\n\n**Options:**\n\n{options}'
+            '\n\n**If no answer:** The job waits. Reply with `Owner decision: …`.\n\n'
+            '**Not checked:** Whether the recommendation matches your priorities.')
+    return 'Owner question: ' + c['question'][:200], body
+
+
+def listed_text(iid, date, entries):
+    lines = [f'**{date} · Job `{iid}`**']
+    for entry in entries:
+        lines.extend(['', f'**{entry["choice"]}**', '', 'Options: ' + ' · '.join(entry['options']),
+                      '', 'Our pick: ' + entry['pick']])
+    return '\n'.join(lines)
 
 
 def waits_for_problem(it):
@@ -2024,6 +2140,7 @@ class Filler:
         self.q = cfg['queueDir']
         self.preview = preview    # add and status check items without writing rendered briefs or run logs
         self.preview_briefs = {}
+        self.unasked = {}  # owner questions to raise even when no slot or another dependency permits a start
         self.state = cfg['stateDir']
         self.started_dir = os.path.join(self.q, 'started')
         self.held_dir = os.path.join(self.q, 'held')    # queue items outside the focus (hold_unfocused)
@@ -2194,7 +2311,15 @@ class Filler:
             return None, f'not JSON ({e})'
         if not isinstance(it, dict):
             return None, 'not a JSON object'
-        return self.check_item(it, stem, backlog)
+        it, why = self.check_item(it, stem, backlog)
+        if not why and not self.preview and it.get('ownerChoices', {}).get('type') == 'ask-first':
+            self.unasked[owner_key(it)] = it
+        if not why and not self.preview and it.get('ownerChoices', {}).get('type') == 'listed':
+            try:
+                self.stage_choices(it)
+            except OSError as e:
+                return None, f'cannot save owner choices ({e})'
+        return it, why
 
     def check_item(self, it, stem, backlog=False):
         """(item, None) or (None, why refused) for a parsed item object that is (or will be) `<stem>.json`. The one
@@ -2231,6 +2356,12 @@ class Filler:
             return None, why
         if 'repo' in it and not (isinstance(it['repo'], str) and ITEM_REPO_RE.match(it['repo'])):
             return None, '"repo" must be owner/name (the repository its PRs live in), or left out (the config\'s)'
+        if 'ownerChoices' in it:
+            if not choices_valid(it['ownerChoices']):
+                return None, self.choices_help()
+            if it['ownerChoices']['type'] != 'none' and (
+                    not it.get('repo') or not same_repo(it['repo'], self.parent_repo(self.parent_of(it)))):
+                return None, 'ownerChoices needs an explicit repo matching the project of the parent thread'
         if 'autostep' in it and not autostep_mark_ok(it['autostep']):
             return None, '"autostep" must give a positive PR number and a non-empty head and key'
         if it.get('head') is not None and not (isinstance(it['head'], str) and HEAD_RE.match(it['head'])
@@ -2662,6 +2793,245 @@ class Filler:
                 return None
         return c if newest.get('status') == 'completed' and c in bad else None
 
+    # --- owner choices --------------------------------------------------------------------------------------
+    def choices_help(self):
+        return (OWNER_HELP + ' ' + str(self.cfg.get('ownerChoicesGuidance') or '')).strip()
+
+    def choice_path(self, folder, key):
+        return os.path.join(self.state, 'owner-choices', folder, key + '.json')
+
+    def owner_rows(self, endpoint, query=''):
+        page = 1
+        while True:
+            rows = self.w.gh_fresh(['api', f'{endpoint}?per_page=100&page={page}{query}'])
+            if not isinstance(rows, list):
+                raise ValueError('incomplete issue read')
+            yield from rows
+            if len(rows) < 100:
+                return
+            page += 1
+
+    def owner_refusal(self, key, parent, reason):
+        rid = 'owner-refused-' + key
+        message = f'[slot filler] Owner publication {key[:12]} blocked. {reason}'
+        self.note(rid, message)
+        self.tell(rid, parent, message)
+        return str(reason)
+
+    def find_owner_issue(self, state):
+        endpoint = f'repos/{state["repo"]}/issues'
+        return next((r for r in self.owner_rows(endpoint, '&state=all&since=' + state['since'])
+                     if 'pull_request' not in r and state['marker'] in (r.get('body') or '')), None)
+
+    def verify_question(self, state, issue):
+        if (issue['repository_url'].lower() != f'https://api.github.com/repos/{state["repo"]}'.lower()
+                or 'pull_request' in issue or state['marker'] not in (issue.get('body') or '')):
+            raise ValueError('owner question moved or changed')
+
+    def reopen_question(self, state):
+        endpoint = f'repos/{state["repo"]}/issues/{state["number"]}'
+        issue = self.w.gh_fresh(['api', endpoint])
+        self.verify_question(state, issue)
+        if issue['state'] == 'closed':
+            self.w.gh_fresh(['api', endpoint, '-X', 'PATCH', '-f', 'state=open'])
+        if not any(label['name'].lower() == OWNER_LABEL for label in issue['labels']):
+            self.w.gh_fresh(['api', endpoint + '/labels', '-X', 'POST', '-f', 'labels[]=' + OWNER_LABEL])
+
+    def close_questions(self):
+        for key, state, path in self.raw_items(os.path.join(self.state, 'owner-choices', 'questions')):
+            try:
+                iid = state['job']
+                if not state.get('answered') and any(os.path.exists(os.path.join(d, iid + '.json'))
+                                                      for d in (self.q, self.backlog_dir, self.held_dir)):
+                    continue
+                if self.young(state.get('closing') or state.get('attempt'), OWNER_POLL_S):
+                    continue
+                state['closing'] = iso(self.w.now())
+                write_json(path, state)
+                repo = state['repo']
+                # A cancelled job can have lost the reply to its create. Look for its marker, never create here.
+                if state.get('number'):
+                    issue = self.w.gh_fresh(['api', f'repos/{repo}/issues/{state["number"]}'])
+                else:
+                    issue = self.find_owner_issue(state)
+                    if issue is None:
+                        os.remove(path)
+                        continue
+                self.verify_question(state, issue)
+                state['number'] = issue['number']
+                state.pop('attempt', None)
+                if issue['state'] != 'closed':
+                    # Persist the intent before PATCH. A lost reply can leave the job back here before we archive.
+                    if not state.get('answered'):
+                        state['closedByFiller'] = True
+                    write_json(path, state)
+                    self.w.gh_fresh(['api', f'repos/{repo}/issues/{issue["number"]}', '-X', 'PATCH', '-f', 'state=closed'])
+                dest = self.choice_path('closed', key)
+                state.pop('closing')
+                write_json(path, state)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                os.replace(path, dest)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as e:
+                self.note('close/' + key, f'owner question close will retry ({e})')
+
+    def owner_issue(self, path, repo, title, body, job=None):
+        """Keep a unique marker *before* POST. After an uncertain write, reconcile against the fresh REST
+        listing (including closed issues), never the eventually indexed issue search."""
+        endpoint = f'repos/{repo}/issues'
+        try:
+            state = read_json(path)
+        except FileNotFoundError:
+            state = {'repo': repo, 'marker': f'<!-- slot-filler {os.urandom(16).hex()} -->',
+                     'since': iso(self.w.now() - datetime.timedelta(minutes=5))}
+        if job:
+            state['job'] = job
+        if not same_repo(state['repo'], repo):
+            raise ValueError('owner issue repository changed')
+        retry = state.get('attempt')
+        if self.young(retry, OWNER_POLL_S):
+            raise RuntimeError('previous GitHub request incomplete, retrying in five minutes')
+        if state.get('number'):
+            return state
+        write_json(path, dict(state, attempt=iso(self.w.now())))
+        row = self.find_owner_issue(state) if retry else None
+        if row is None:
+            title, body = owner_post(repo, title, body + '\n\n' + state['marker'])
+            args = ['api', endpoint, '-X', 'POST', '-f', 'title=' + title, '-f', 'body=' + body]
+            if job:
+                args += ['-f', 'labels[]=' + OWNER_LABEL]
+            row = self.w.gh_fresh(args)
+        state.pop('attempt', None)
+        state['number'] = row['number']
+        write_json(path, state)
+        return state
+
+    def owner_wait(self, it):
+        repo, key = self.item_repo(it), owner_key(it)
+        self.unasked.pop(key, None)
+        closed = self.choice_path('closed', key)
+        path = closed if os.path.exists(closed) else self.choice_path('questions', key)
+        try:
+            job = it.get('backlog') or it.get('retryOf') or it['id']
+            state = self.owner_issue(path, repo, *question_text(it), job=job)
+            n = state['number']
+            restore = state.get('closedByFiller')
+            if restore and path == closed:
+                path = self.choice_path('questions', key)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                os.replace(closed, path)
+            if self.young(state.get('checking'), OWNER_POLL_S):
+                return f'waiting to retry owner question on {repo}#{n}'
+            # Older records kept only a boolean. Always get the actual decision before starting.
+            answer = state.get('answer')
+            if restore or not self.young(state.get('checked'), OWNER_POLL_S) or (state.get('answered') and not answer):
+                state['checking'] = iso(self.w.now())
+                write_json(path, state)
+                answer = owner_answer(self.owner_rows(f'repos/{repo}/issues/{n}/timeline'))
+                if restore and not answer:
+                    self.reopen_question(state)
+                state.pop('closedByFiller', None)
+                state.pop('closing', None)
+                state['checked'] = state.pop('checking')
+                write_json(path, dict(state, answered=bool(answer), answer=answer))
+            if answer:
+                it['ownerAnswer'] = answer
+                return None
+            return f'waiting for an owner decision on {repo}#{n}'
+        except OwnerPostRefused as e:
+            return self.owner_refusal(key, self.parent_of(it), e)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as e:
+            return f'waiting for owner question ({e})'
+
+    def stage_choices(self, it):
+        """The queue is the first durable copy. Before any start can consume it, keep a separate pending copy."""
+        key = owner_key(it)
+        path = self.choice_path('pending', key)
+        if not os.path.exists(path) and not os.path.exists(self.choice_path('sent', key)):
+            write_json(path, {'repo': self.item_repo(it), 'id': it['id'], 'parent': self.parent_of(it),
+                              'text': listed_text(it['id'], iso(self.w.now())[:10], it['ownerChoices']['entries'])})
+
+    def owner_list(self, path, repo, pending):
+        try:
+            state = self.owner_issue(path, repo, LIST_TITLE, LIST_BODY)
+        except OwnerPostRefused as e:
+            for key, entry, _ in pending:
+                self.owner_refusal(key, entry['parent'], e)
+            return
+        if not pending and self.young(state.get('checked'), OWNER_POLL_S):
+            return
+        state['attempt'] = iso(self.w.now())
+        write_json(path, state)
+        endpoint = f'repos/{repo}/issues/{state["number"]}'
+        if pending:
+            issue = self.w.gh_fresh(['api', endpoint])
+            if (issue['repository_url'].lower() != f'https://api.github.com/repos/{repo}'.lower()
+                    or state['marker'] not in issue['body']):
+                raise ValueError('owner list moved or changed')
+        since = state['since']
+        comments = list(self.owner_rows(endpoint + '/comments', '&since=' + since))
+        for key, entry, source in pending:
+            marker = f'<!-- slot-filler choice {key} -->'
+            if not any(marker in (row.get('body') or '') for row in comments):
+                try:
+                    body, = owner_post(repo, entry['text'] + '\n\n' + marker)
+                except OwnerPostRefused as e:
+                    self.owner_refusal(key, entry['parent'], e)
+                    continue
+                self.w.gh_fresh(['api', endpoint + '/comments', '-X', 'POST', '-f', 'body=' + body])
+            state.setdefault('parents', {})[entry['id']] = entry['parent']
+            write_json(path, state)
+            dest = self.choice_path('sent', key)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(source, dest)
+        for row in comments:
+            match = re.match(r'^\s*change\s+([\w.-]+):\s*(\S.*)', row.get('body') or '', re.I | re.S)
+            if not match or not trusted_comment(row):
+                continue
+            iid, change = match.groups()
+            parent = state.get('parents', {}).get(iid)
+            if not parent:
+                continue
+            if not same_repo(self.parent_repo(parent), repo) or self.parent_hold(parent):
+                current = [p for p in self.known_parents() if same_repo(self.parent_repo(p), repo)
+                           and not self.parent_hold(p)]
+                if len(current) != 1:
+                    raise RuntimeError(f'no unique active orchestrator for {repo}')
+                parent = current[0]
+            if not self.tell(f'owner-change-{row["id"]}', parent,
+                             f'[slot filler] Change requested for {repo} job {iid} (issue #{state["number"]}): {change}'):
+                return
+        if comments:
+            last = max(row['created_at'] for row in comments)
+            state['since'] = iso(parse_time(last) - datetime.timedelta(seconds=1))
+        state.pop('attempt')
+        write_json(path, dict(state, checked=iso(self.w.now())))
+
+    def publish_choices(self):
+        for it in list(self.unasked.values()):
+            why = self.owner_wait(it)
+            if why:
+                self.note('question/' + it['id'], why)
+        self.close_questions()
+        groups = {}
+        for folder in ('lists', 'pending'):
+            for _, entry, source in self.raw_items(os.path.join(self.state, 'owner-choices', folder)):
+                if folder == 'lists':
+                    groups.setdefault(entry['repo'], [])
+                else:
+                    key = os.path.basename(source)[:-5]
+                    try:
+                        owner_post(entry['repo'], entry['text'])
+                    except OwnerPostRefused as e:
+                        self.owner_refusal(key, entry['parent'], e)
+                        continue
+                    groups.setdefault(entry['repo'], []).append((key, entry, source))
+        for repo, pending in groups.items():
+            path = self.choice_path('lists', repo.lower().replace('/', '.'))
+            try:
+                self.owner_list(path, repo, pending)
+            except (ApiError, OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as e:
+                self.note(f'choices/{repo}', f'owner choices for {repo} will retry ({e})')
+
     def ready(self, it):
         """None when ready, else why not: each `waitsFor` condition holds (in order), then `readyWhen`."""
         mark = it.get('autostep')
@@ -2673,12 +3043,17 @@ class Filler:
             why = self.ready_when(c, it)
             if why:
                 return f'waitsFor: {why}'
-        return self.ready_when(it['readyWhen'], it)
+        why = self.ready_when(it['readyWhen'], it)
+        if not why and it.get('ownerChoices', {}).get('type') == 'ask-first':
+            return self.ready_when({'type': 'owner-answered'}, it)
+        return why
 
     def ready_when(self, rw, it):
         """None when one condition (a readyWhen, or a waitsFor entry) holds for item `it`, else why not."""
         if rw['type'] == 'none':
             return None
+        if rw['type'] == 'owner-answered':
+            return self.owner_wait(it)
         n, repo = rw['pr'], self.item_repo(it)
         pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
         try:
@@ -2805,7 +3180,7 @@ class Filler:
         autostep one while autostep is on (its sweep cancels it). True when it moved or waits on its notify."""
         if it.get('backlog') or it.get('autostep') and self.autostep_cfg()[0]:
             return False
-        days = self.retire_cfg()[1]
+        days = 0 if it.get('ownerChoices', {}).get('type') == 'ask-first' else self.retire_cfg()[1]
         gone = self.pr_gone(it)
         reason = gone or (f'waited over {days:g} days ({why})'
                           if days and self.waited_s(it, mtime) > days * 86400 else None)
@@ -2939,7 +3314,8 @@ class Filler:
                             unread[repo], state = str(e)[:120], None
                     if state == 'CLOSED' or state == 'MERGED' and rw['type'] != 'pr-merged':
                         reason = f'PR {self.pr_label(rw["pr"], repo)} is {state.lower()}'
-                if not reason and aged and days and not it.get('repeat') and self.waited_s(it, mtime) > days * 86400:
+                if (not reason and aged and days and not it.get('repeat') and self.waited_s(it, mtime) > days * 86400
+                        and not (isinstance(it.get('ownerChoices'), dict) and it['ownerChoices'].get('type') == 'ask-first')):
                     reason = f'parked over {days:g} days'
                 if reason:
                     self.retire(path, reason, folder)
@@ -3351,6 +3727,7 @@ class Filler:
             f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, text=text))
         os.replace(brief + '.tmp', brief)
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
+                'ownerChoices': {'type': 'none', 'reason': 'Review only.'},
                 'brief': brief, 'priority': lw.get('priority', 0), 'pr': pr, 'lens': lens['lens'],
                 'readyWhen': {'type': 'pr-green', 'pr': pr, 'head': head}}
         if 'maxRounds' not in lw:   # an entry's own maxRounds is its cap (above), not dispatchCheck.roundCap
@@ -3478,6 +3855,9 @@ class Filler:
                     self.note(f'held/{name}', f'held/{name} is not a JSON object: it stays held')
                     continue
                 if self.off_focus(it)[0] is not False:
+                    choices = it.get('ownerChoices')
+                    if isinstance(choices, dict) and choices.get('type') == 'ask-first':
+                        self.read_item(path)  # A parked question can return directly to held/.
                     continue
             try:
                 os.link(path, target)
@@ -4076,6 +4456,7 @@ class Filler:
                         (f'\nKnown about these failures (gardener repair record):\n{advice}' if advice else ''))
             os.replace(brief + '.tmp', brief)
             item = {'id': iid, 'title': f'Fix the red CI of {self.pr_label(n, repo)} ({head[:7]})', 'kind': 'writer',
+                    'ownerChoices': {'type': 'none', 'reason': 'Repair failing checks.'},
                     'pr': n, 'brief': brief, 'priority': priority,
                     'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
                     'fixRed': {'pr': n, 'head': head, 'for': [w[0] for w in ws]}}
@@ -4281,6 +4662,7 @@ class Filler:
                         f.write(text + (f'\nKnown about these failures (gardener repair record):\n{advice}'
                                         if advice else ''))
                     os.replace(path + '.tmp', path)
+                    it['ownerChoices'] = {'type': 'none', 'reason': 'Review or repair an existing pull request.'}
                     it['brief'] = path
                     with contextlib.suppress(FileNotFoundError):   # wanted again: no longer cancelled
                         os.remove(os.path.join(a['cancelledDir'], it['id'] + '.json'))
@@ -6305,6 +6687,23 @@ class Filler:
             return list(dict.fromkeys(b for b in (run_as(amap, a) for a in defaults) if b))
         return []
 
+    def tier_families(self, it):
+        """Ordered families with lens accounts. Only dispatch decides when an account has room."""
+        pool = it.get('machines') or self.cfg['machines']
+        machines = [m for m in pool if m in self.cfg['machines'] and self.takes(m, 'lens')
+                    and not self.project_on(m, it)[1]]
+        families = {}
+        for kind, tier in self.model_tiers.items():
+            families[kind] = []
+            for entry in tier['models']:
+                if tier['soleReviewer'] and not entry.get('soleReviewer', True):
+                    continue
+                family = entry['family']
+                if family not in families[kind] and any(
+                        self.provider_instances_on(m, entry['provider'], entry) for m in machines):
+                    families[kind].append(family)
+        return families
+
     def tier_candidates(self, it):
         """(allowed model entries in preference order, reasons skipped by seat rules) for a tiered item."""
         jk = job_kind_of(it)
@@ -6537,6 +6936,12 @@ class Filler:
         if bundle:
             env = self.cfg['machines'][name].get('environmentId')
             prompt += BUNDLE_DELIVERY if env and env != self.cfg.get('environmentId') else LOCAL_DELIVERY
+        choices = it.get('ownerChoices', {})
+        if choices.get('type') == 'listed':
+            prompt += '\n\nChoices to implement:\n' + '\n'.join(
+                f'- {row["choice"]}: {row["pick"]}' for row in choices['entries'])
+        if choices.get('type') == 'ask-first':
+            prompt += f'\n\n{choices["question"]}\n' + '\n'.join(choices['options']) + '\n' + it.get('ownerAnswer', '')
         return prompt
 
     def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
@@ -6551,6 +6956,9 @@ class Filler:
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
         if prompt is None:
             prompt = self.new_prompt(it, name)
+            if (it['kind'] == 'lens' and daytime_review and daytime_review.NIGHT_ID.fullmatch(it['id'])
+                    and target.get('model')):
+                prompt += f'\nUse `reviewer: {target["model"]}` in the nightly report header (the launch model).\n'
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         if it.get('role'):
             task['role'] = it['role']
@@ -8386,6 +8794,7 @@ class Filler:
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
+        self.publish_choices()
         self.tell_refusals()
         self.save_run_cap(queued | backlog_ids)
         self.note_batched()
@@ -8700,6 +9109,12 @@ def status(cfg, world=None, out=None):
         print(f'left out #{k}: {row.get("why")}; {f.pick_again(row) or "the next pick may take it"}', file=out)
     inflight = f.pinned(stopped=False)
     stopped = f.pinned(stopped=True)
+    missing = sum('ownerChoices' not in it for folder in (f.q, f.backlog_dir, f.held_dir)
+                  for _, it, _ in f.raw_items(folder))
+    print(f'items without ownerChoices: {missing}', file=out)
+    for _, row, _ in f.raw_items(os.path.join(f.state, 'owner-choices', 'lists')):
+        if row.get('number'):
+            print(f'owner choices: https://github.com/{row["repo"]}/issues/{row["number"]}', file=out)
     queue = f.queue_files()
     print(f'queue: {len(queue)} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in sorted(inflight.items())) or "none"}', file=out)
@@ -9105,7 +9520,7 @@ ADD_MAX_BYTES = 1_000_000
 ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, and says so this often
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
-ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'template', 'vars', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
+ADD_FIELDS = ('id', 'title', 'kind', 'ownerChoices', 'brief', 'template', 'vars', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
               'isolation', 'capacityMb', 'pr', 'prs', 'issue', 'area', 'lens', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
               'otherReviewerFamily', 'soleReviewer', 'round', 'important', 'delivery') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
@@ -9229,9 +9644,18 @@ def lacks_workflow_known(f, name):
     return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and can is False
 
 
-def same_item(path, item):
+def match_old_kit(record, item):
+    # A retry of a pre-upgrade file must still compare every other field, including the brief.
+    if (isinstance(record, dict) and 'ownerChoices' not in record and item.get('ownerChoices', {}).get('type') == 'none'
+            and routine_kit_item(item)):
+        record['ownerChoices'] = item['ownerChoices']
+    return record
+
+
+def same_item(path, item, *, retry=False):
     try:
-        return read_json(path) == item
+        record = read_json(path)
+        return (match_old_kit(record, item) if retry else record) == item
     except (OSError, ValueError):
         return False
 
@@ -9256,6 +9680,7 @@ def same_started(path, it):
         return False
     if not isinstance(rec, dict):
         return False
+    match_old_kit(rec, it)
     gone = object()
     if any(rec.get(k, gone) != it.get(k, gone) for k in ADD_FIELDS + ADD_BACKLOG_FIELDS + ADD_QUEUE_FIELDS
            if k not in START_PICKS and (k != 'parentThreadId' or k in it)):
@@ -9340,6 +9765,20 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse('"id" is required and uses only letters, digits, . _ - (at most 100)')
     iid = given
     it, why = f.check_item(json.loads(text), iid, backlog=backlog)   # a copy: the file keeps what was given
+    if not why and (choices := it.get('ownerChoices')) and choices['type'] != 'none':
+        try:
+            if choices['type'] == 'listed':
+                owner_post(it['repo'], LIST_TITLE, LIST_BODY)
+                owner_post(it['repo'], listed_text(iid, iso(f.w.now())[:10], choices['entries']))
+            else:
+                owner_post(it['repo'], *question_text(it))
+        except OwnerPostRefused as e:
+            iid = None  # the id itself can be the match, including in a JSON receipt
+            return refuse(str(e))
+    legacy = not why and 'ownerChoices' not in raw and routine_kit_item(it)
+    if legacy:
+        it['ownerChoices'] = raw['ownerChoices'] = {'type': 'none', 'reason': (
+            'Routine maintenance of existing work.' if iid.startswith('care-') else 'Review or repair existing work.')}
     done = os.path.join(f.started_dir, iid + '.json')
     if not why and (not backlog or it.get('repeat') is None) and same_started(done, it):
         # a retry after the timer started it (say after a timeout): the same item, nothing to do
@@ -9349,21 +9788,25 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
     folder = f.backlog_dir if backlog else f.q
     path = os.path.join(folder, iid + '.json')
     marker = inflight_match(f.inflight_dir, iid, path)
-    if not why and marker and same_item(path, raw):
+    if not why and marker and same_item(path, raw, retry=True):
         # a retry while its start is in flight (T3's answer was unclear): the same item, nothing to do
         return answer('inFlight', f'a start of it is in flight, the same item ({path})', path=path)
     held = os.path.join(f.held_dir, iid + '.json')
-    if not why and not backlog and same_item(held, raw):
+    if not why and not backlog and same_item(held, raw, retry=True):
         return answer('held', f'already there, held outside the focus ({f.held_dir})', path=held)
     why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
-    warning = f.brief_refusals(it)
+    brief_warning = warning = f.brief_refusals(it)
+    if legacy:
+        warning = ('upgrade the calling kit to include ownerChoices. ' + warning).strip()
     if os.path.exists(path):
-        if same_item(path, raw):
+        if same_item(path, raw, retry=True):
             return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
         return refuse(f'{iid}: {path} exists with other content: use a new id, or change that file')
-    if warning and not allow_brief_refusal:
+    if 'ownerChoices' not in it:
+        return refuse(f.choices_help())
+    if brief_warning and not allow_brief_refusal:
         return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
@@ -9379,7 +9822,7 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         try:
             os.link(tmp, path)       # never over a file: a writer that got there first wins
         except FileExistsError:
-            if same_item(path, raw):
+            if same_item(path, raw, retry=True):
                 return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
             return refuse(f'{iid}: {path} was written meanwhile with other content: use a new id')
     finally:
@@ -9494,8 +9937,8 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows', 'restore', 'make-room',
-                             'give-back'))
+                    choices=('run', 'status', 'tier-families', 'record-finding', 'add', 'probe-workflows', 'restore',
+                             'make-room', 'give-back'))
     ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id; make-room '
                                             'and give-back: the host')
     ap.add_argument('--floor-mb', type=int, help='make-room: the MB that must be free (default: the host\'s '
@@ -9535,7 +9978,9 @@ def main(argv=None):
         ap.error(f'{a.command} takes one host')
     if a.floor_mb is not None and a.command != 'make-room':
         ap.error('--floor-mb is for make-room')
-    if ((a.command == 'add' or rooms) != (a.file is not None)
+    if a.command == 'tier-families' and a.file not in (None, '-'):
+        ap.error('tier-families takes only - for lens item fields on stdin')
+    if ((a.command != 'tier-families' and (a.command == 'add' or rooms) != (a.file is not None))
             or (a.command != 'add' and (a.backlog or a.check or a.json))):
         ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog, --check or '
                  '--json')
@@ -9555,6 +10000,20 @@ def main(argv=None):
     except ConfigError as e:
         receipt(sys.stdout, sys.stderr, a.json, 'refused', None, f'slot-filler: {e}', why=str(e))
         return 2
+    if a.command == 'tier-families':
+        f = Filler(cfg, World(cfg), preview=True)
+        if f.model_tiers_error:
+            print(f.model_tiers_error, file=sys.stderr)
+            return 2
+        try:
+            item = json.load(sys.stdin) if a.file else {}
+        except ValueError as e:
+            ap.error(f'invalid lens item: {e}')
+        if (not isinstance(item, dict) or not isinstance(item.get('machines', []), list)
+                or not all(isinstance(m, str) for m in item.get('machines', []))):
+            ap.error('expected lens item fields with an optional list of machine names')
+        print(json.dumps(f.tier_families(item)))
+        return 0
     if a.command == 'make-room':
         return make_room(cfg, a.file, a.floor_mb)
     if a.command == 'give-back':

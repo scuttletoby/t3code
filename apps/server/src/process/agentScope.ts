@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
+import { agentProcesses } from "../fork/agentProcesses.ts"; // Fork: agent memory
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
@@ -123,6 +124,7 @@ function makeWindows(): AgentScopeShape {
   const jobs = new Map<string, WindowsKillJob>();
   return {
     ...AgentScope.defaultValue(),
+    processes: agentProcesses(), // Fork: agent memory
     wrap: ({ command, args, name }) =>
       Effect.sync(() => ({ command, args, unit: unitName(name, "job") })),
     hold: (unit, pid) =>
@@ -590,6 +592,7 @@ export const make = Effect.gen(function* () {
   });
 
   return {
+    processes: agentProcesses(), // Fork: agent memory
     wrap: Effect.fn("AgentScope.wrap")(function* ({
       command,
       args,

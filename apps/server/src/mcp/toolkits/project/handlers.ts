@@ -1,3 +1,4 @@
+import { forkLaunchProvider } from "../../../fork/remoteTaskProvider.ts";
 import {
   CommandId,
   type EnvironmentId,
@@ -726,6 +727,9 @@ const launchesThread = McpToolAccess.startsThreads(
       return {
         threadId: thread.id,
         link,
+        ...(linkOrigin &&
+          input.delegatedFrom &&
+          (yield* forkLaunchProvider(thread.modelSelection))),
         projectId: thread.projectId,
         modelSelection: thread.modelSelection,
         runId: run?.id ?? null,

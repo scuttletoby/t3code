@@ -54,7 +54,6 @@ import {
   UsagePacingPrimaryRows,
 } from "./UsagePacingSettings";
 import { FinishedPullRequestsRow } from "./FinishedPullRequestsRow";
-import { SidebarMemoryRow } from "./SidebarMemorySettings";
 import { UsageLimitsSettingsSection } from "./UsageLimitsSettings";
 
 const PROJECT_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
@@ -169,7 +168,6 @@ export function ForkSettingsPanel() {
       <SettingsSection id="fork-interface-section" title="Interface">
         <OwnerQuestionsRow />
         <CalmSidebarRow />
-        <SidebarMemoryRow />
         <FinishedPullRequestsRow />
         <AssistantLookRow />
       </SettingsSection>

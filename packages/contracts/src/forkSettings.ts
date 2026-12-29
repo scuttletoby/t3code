@@ -120,6 +120,7 @@ export * from "./forkArmedSweep.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
+export * from "./forkRemoteTaskProvider.ts";
 export * from "./forkGuardApprovals.ts";
 export * from "./forkHostTools.ts";
 export * from "./forkIssuesConfig.ts";
@@ -483,8 +484,6 @@ export const ForkClientSettingsFields = {
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
   assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  /** Sidebar Memory section: memory used on each connected machine and in total; off. */
-  sidebarMemoryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
    * Desktop app: automatic checks offer at most one update in 24 hours; on for a new install. The
    * desktop app saves it off for an install that already ran a fork build (forkUpdatePace.ts).
