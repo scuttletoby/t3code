@@ -68,6 +68,9 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', 'Bash', [60]), ('PreToolUse', 'Read', [60]),
                                  ('PreToolUse', '', [60]), ('PostToolUse', '', [60]),   # overseer-guard
                                  ('PostToolUseFailure', '', [60]),
+                                 ('PostToolUseFailure', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
+                                 ('PermissionDenied', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
+                                 ('PostToolBatch', '', [60]), ('Stop', '', [60]), ('SessionEnd', '', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard
