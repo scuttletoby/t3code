@@ -42,6 +42,7 @@ import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
 import { makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
 import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import * as DelegateMcpProfile from "./delegateMcpProfile.ts";
+import { FillerStart } from "./fillerParentRun.ts";
 import * as LaunchMcpProfile from "./launchMcpProfile.ts";
 import { refuseWhileDrained } from "./machineDrain.ts";
 import { markAsked } from "./outsideInputMarks.ts";
@@ -811,19 +812,21 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
    */
   const acquireSlot = (gate: SlotGate.SlotGate["Service"], input: AfterWorkspaceInput) =>
     Effect.acquireRelease(
-      gate
-        .acquire({
-          callerThreadId: input.callerThreadId,
-          targetInstanceId: input.target.modelSelection.instanceId,
-          kind: input.target.agentKind,
-        })
-        .pipe(
-          Effect.flatMap((outcome) =>
-            outcome.type === "refuse"
-              ? Effect.fail(failure("slots_full", outcome.message))
-              : Effect.succeed(outcome.token),
-          ),
+      FillerStart.pipe(
+        // The parent receives the result. Only the parent's own call can spend its hold.
+        Effect.flatMap((filler) =>
+          gate.acquire({
+            callerThreadId: filler ? null : input.callerThreadId,
+            targetInstanceId: input.target.modelSelection.instanceId,
+            kind: input.target.agentKind,
+          }),
         ),
+        Effect.flatMap((outcome) =>
+          outcome.type === "refuse"
+            ? Effect.fail(failure("slots_full", outcome.message))
+            : Effect.succeed(outcome.token),
+        ),
+      ),
       (token) => gate.release(token),
     ).pipe(
       Effect.map((token): DelegateHold => ({
