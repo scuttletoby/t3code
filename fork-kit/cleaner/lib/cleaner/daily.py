@@ -26,7 +26,7 @@ failed. `fork-cleaner plan` checks first that this user can use the channel (`ch
 A run stops cleanly before the unit's time limit (#1784): after RUN_SECONDS it starts no new delete, ends the one
 in progress and writes its run file, the status file, which says what it left (`stoppedEarly`), and then the report
 (and the status file again, whole): a run the unit's limit kills in the report still says so. Such a run is not the
-finished run: the next hourly start goes on (stopped_early), whatever the disk. Stopping early with deletes done is no failure; stopping
+finished run: the next hourly start goes on, whatever the disk. Stopping early with deletes done is no failure; stopping
 early with none done ends 1 and alerts, so a run that only ever runs out of time is seen.
 
 One alert per failure: the timer starts it every hour, and a lasting failure (run mode refused while an old timer is
@@ -297,9 +297,10 @@ def _minutes(hhmm):
     return int(h) * 60 + int(m)
 
 
-def window_day(window, at):
+def window_day(window, at, *, continuation=False):
     """The UTC start date ('YYYY-MM-DD') of the active window instance when `at` (epoch seconds) falls inside
-    `window` ('HH:MM-HH:MM' UTC, half-open [start, end), may cross midnight), else None (off or outside)."""
+    `window` ('HH:MM-HH:MM' UTC, half-open [start, end), may cross midnight), else None (off or outside).
+    For a scheduled continuation, an overnight window owns the gap until the next start too."""
     if not window:
         return None
     start, end = (_minutes(part) for part in window.split('-'))
@@ -307,7 +308,7 @@ def window_day(window, at):
     minute = tm.tm_hour * 60 + tm.tm_min
     length = (end - start) % (24 * 60)
     pos = (minute - start) % (24 * 60)
-    if pos >= length:
+    if pos >= length and not (continuation and start > end):
         return None
     return time.strftime('%Y-%m-%d', time.gmtime(int(at) - pos * 60 - tm.tm_sec))
 
@@ -401,27 +402,27 @@ def queue_run(say, memory=None, *, heavy_bin=HEAVY_BIN, heavy_config=HEAVY_CONFI
     return done.returncode
 
 
-def stopped_early(cfg, today, wday=None, status=None):
-    """What the last whole run left, from the status file, when it started on `today` (or in the current window
-    `wday`, for a window that crosses midnight) and stopped early; else None (it did not, it started another day,
-    or a status file from before `stoppedEarly`, none, or one it cannot read)."""
-    if status is None:
-        status = read_status(cfg)
+def _continuation(status, window, at):
+    """Pending deletes, owning day and queue origin, or None once the stop has expired."""
     early = status.get('stoppedEarly')
-    if not isinstance(early, dict):
+    if not isinstance(early, dict) or not early:
         return None
-    if str(status.get('at', '')).startswith(today + 'T'):
-        return early
-    if wday is not None and _status_day(status, cfg.whole_run_window) == wday:
-        return early
-    return None
-
-
-def _continuation(status, window, day):
-    # Legacy stops only timestamp the latest attempt, which may be outside the original window.
-    # Queue unknown origins when scheduling is enabled. Keep known manual and emergency stops direct.
+    today = _stamp(at)[:10]
+    day = _status_day(status, window)
     scheduled = status.get('scheduled')
-    return _status_day(status, window) or day, bool(window) if scheduled is None else scheduled
+    if window and scheduled is None:
+        # Older retries rewrote day with the retry date outside the window. A manual stop there
+        # looks identical. Queue either and avoid crediting a window that had not started yet.
+        scheduled = True
+        retry = _parse_stamp(status.get('at'))
+        if retry is not None and day == _stamp(retry)[:10]:
+            day = window_day(window, retry, continuation=True) or day
+    owner = window_day(window, at, continuation=scheduled)
+    if window and (owner or scheduled):
+        return (early, day, scheduled) if day == (owner or today) else None
+    if str(status.get('at', '')).startswith(today + 'T'):
+        return early, day if window else today, False
+    return None
 
 
 def read_status(cfg, name=STATUS_FILE):
@@ -510,13 +511,10 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
     at = now()
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
     wday = window_day(cfg.whole_run_window, at)
-    run_day = wday or today
-    scheduled = False
+    status = read_status(cfg)
+    pending = _continuation(status, cfg.whole_run_window, at) if cfg.daily_mode == 'run' else None
+    early, run_day, scheduled = pending or (None, wday or today, False)
     if hourly:
-        status = read_status(cfg)
-        early = stopped_early(cfg, today, wday, status)
-        if early and cfg.daily_mode == 'run' and cfg.whole_run_window:
-            run_day, scheduled = _continuation(status, cfg.whole_run_window, run_day)
         try:
             left = free(cfg.low_free_path)
         except OSError as ex:
@@ -559,7 +557,7 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
         else:
             say(f'fork-cleaner daily: hourly start, the low-disk safety net; {why}')
         if early:
-            say(f'fork-cleaner daily: the last run today stopped early ({early.get("left")} left): goes on')
+            say(f'fork-cleaner daily: the last run stopped early ({early.get("left")} left): goes on')
     lines = []
 
     def tell(line):
@@ -582,7 +580,7 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
 def _finish(cfg, say, at, lines, final, budget, run_day=None, scheduled=False):
     """Writes the status file of a whole run, for the gardener's cleaner-daily check. A run mode start that did not
     get through its list (refused: lock busy, an old timer on; failed or crashed before or while deleting) keeps
-    what today's early stop left (`stoppedEarly`), so the next hourly start still goes on."""
+    what the pending run left (`stoppedEarly`), so the next hourly start still goes on."""
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
     day = run_day or today
     before_status = read_status(cfg)
@@ -598,10 +596,10 @@ def _finish(cfg, say, at, lines, final, budget, run_day=None, scheduled=False):
         status['stoppedEarly'] = {'left': budget.left, 'deleted': budget.deleted}
         status['scheduled'] = scheduled
     elif not budget.finished and cfg.daily_mode == 'run':
-        before = stopped_early(cfg, today, day if cfg.whole_run_window else None, before_status)
-        if before is not None:
-            status['stoppedEarly'] = before
-            day, status['scheduled'] = _continuation(before_status, cfg.whole_run_window, day)
+        # Another run may have updated the status while we were trying to start.
+        pending = _continuation(before_status, cfg.whole_run_window, at)
+        if pending:
+            status['stoppedEarly'], day, status['scheduled'] = pending
     status['day'] = day
     if cfg.daily_mode == 'run':
         prior_done, prior_tries = _whole_state(cfg, day, status=before_status)
@@ -682,7 +680,7 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
         codes.append(1)
         done.append(f'{step} exit {code} (could not write {path}: {ex.strerror})')
     if budget.left:
-        # Work done is no failure: the next start goes on (stopped_early). None done is: it only ran out of time.
+        # Work done is no failure: the next start goes on. None done is: it only ran out of time.
         done.append(f'stopped early ({budget.left} left for the next start, {budget.deleted} deleted)')
         if not budget.deleted:
             codes.append(1)
