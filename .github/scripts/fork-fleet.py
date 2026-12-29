@@ -1177,6 +1177,8 @@ class GitHub:
             (name for name in ('actions/runners', 'actions/runs', 'actions/jobs', 'pulls') if path.startswith(name)),
             'other',
         )
+        if path.startswith('actions/variables') and method in ('PATCH', 'POST'):
+            route = 'heartbeat'
         if re.match(r'actions/runs/[^?]+/jobs(?:[?]|$)', path):
             route = 'actions/jobs'
         try:
@@ -2693,6 +2695,7 @@ def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
             try:
                 dispatch_pass(cfg, gh, hosts, state)
             except (*TROUBLE, HostError) as e:
+                _send_journal({'t': now(), 'k': 'dispatch-error', 'u': 'fleet'})
                 say_stopped(state, e, args.token_file, now())
                 if args.once:
                     return 1

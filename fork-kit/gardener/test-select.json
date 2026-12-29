@@ -25,6 +25,11 @@
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     },
     {
+      "test": "fork-kit/gardener/tests/ledger.test.py",
+      "reads": ["fork-ci/actions/ci-demand/**"],
+      "why": "the CI receipts test runs the reader against a temporary ledger"
+    },
+    {
       "test": "fork-kit/gardener/tests/align.test.py",
       "reads": [
         ".t3code/issues.json",

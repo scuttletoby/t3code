@@ -220,6 +220,22 @@ class Scorecard(unittest.TestCase):
         self.assertLessEqual({'runs_not_listed', 'runs_without_jobs'}, self.kinds(self.card(10)))
         self.assertEqual((self.changes['1']['ci_runs'], self.changes['1']['runner_minutes']), (2, None))
 
+    def test_missing_interior_page_reopens_a_legacy_snapshot_even_with_duplicate_rows(self):
+        base = 'repos/acme/widgets/actions/runs?created=2026-11-10T00:00:00Z..2026-11-10T23:59:59Z&per_page=100&page='
+        rows = [dict(id=i, created_at=t(10), conclusion='skipped', status='completed') for i in range(201)]
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            api = ci_demand.Api(self.cache, 1, 1)
+            for page, data in [(1, rows[:100]), (3, rows[200:]), (2, rows[:100])]:
+                api.save(base + str(page), dict(total_count=201, workflow_runs=data))
+        doc = self.card()
+        self.assertEqual(doc['ci']['intervals']['2026-11-10']['missing'], 100)
+        del doc['final']
+        with open(doc['file'], 'w') as f:
+            json.dump(doc, f)
+        self.assertIn(dt.date(2026, 11, 10), M.open_days(self.card_config, self.state, dt.date(2026, 11, 11)))
+        api.save(base + '2', dict(total_count=201, workflow_runs=rows[100:200]))
+        self.assertTrue(self.card()['final'])
+
     def test_a_run_with_only_part_of_its_jobs_saved_is_not_complete(self):
         self.rows('events', [ev('pushed', t(10), 1, revision='a1')])
         # Attempt 1 failed and was saved; the re-run is green, but ci_demand.py stopped before its jobs.
