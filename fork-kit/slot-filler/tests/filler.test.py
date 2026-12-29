@@ -4608,6 +4608,25 @@ class ItemCapacity(Base):
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.w.ran[-1], ['cap', '3072'])
 
+    def test_a_full_account_cannot_keep_memory_from_another_account(self):
+        # #3220: one slot, and only the later item's rule would pass for the same 1536 MB.
+        self.cfg['machines']['local']['maxAgents'] = 1
+        self.cfg['modelTiers'] = {'writer': [{'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'}]}
+        self.cfg['backlogDir'] = os.path.join(self.tmp, 'backlog')
+        self.meter('claudeAgent', 99)
+        self.meter('claude_free', 10)
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap',)] = (0, 'available=1536MB swapfree=1100MB\nOK\n')
+        self.item('plain', account='claudeAgent', priority=2)
+        self.item('tiered', jobKind='writer', priority=1)
+        self.item('next', kind='other', account=['claudeAgent', 'claude_free'], capacityMb=1536,
+                  folder=self.cfg['backlogDir'])
+        self.run_filler()
+        lines = self.log_lines()
+        self.assertEqual(self.started_ids(), ['next'], lines)
+        for iid in ('plain', 'tiered'):
+            self.assertTrue(any(f'waiting {iid}:' in l and 'claudeAgent is full' in l for l in lines), lines)
+
     def test_a_later_item_asking_as_much_never_takes_memory_an_earlier_one_was_refused(self):
         # #2695, one pass: priority 100 (3072 MB) and 99 (1536 MB) refused NOT OK, then memory came free and the
         # priority 30 writer (3072 MB) took the slot 11 s later
