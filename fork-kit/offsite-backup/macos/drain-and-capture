@@ -1,0 +1,8 @@
+#!/bin/sh
+# Prepend this script, STORE and CONFIG to the history job's ProgramArguments.
+set -eu
+[ "$#" -ge 3 ] || exit 2
+store=$1 config=$2
+shift 2
+"$@"
+exec "$(dirname "$0")/../bin/provider-archive" after-drain "$store" "$config"
