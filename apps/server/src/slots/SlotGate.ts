@@ -244,7 +244,8 @@ export const KIT_RETRY_AFTER = Duration.seconds(30);
 /**
  * How long a kit `busy` answer may be reused in `acquire` for an ask at least as large, so a
  * burst of starts while the kit is busy does not spawn `heavy facts --fresh` once per caller under
- * the gate's lock. Never used to allow, never used by `grant()`.
+ * the gate's lock. Never used to allow, never used by `grant()`. It starts when the answer is in: a
+ * slow kit on a loaded machine is when the burst needs it most.
  */
 export const KIT_BUSY_HOLD = Duration.seconds(1);
 /**
@@ -1676,7 +1677,7 @@ const make = Effect.gen(function* () {
     }
     const said = answer.said ?? { detail: answer.reason };
     if (options?.recordBusy === true) {
-      kitBusy = { atMonoMs: askMonoMs, mb, detail: answer.reason, said };
+      kitBusy = { atMonoMs: yield* monotonicMs, mb, detail: answer.reason, said };
     }
     return {
       room: 0,
