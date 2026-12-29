@@ -1642,8 +1642,8 @@ MUTATIONS = {
                                      Worktrees, 'test_git_that_stops_answering_half_way_keeps_it'),
     'ignored: a credential name is never build output': (
         'rules',
-        'if _protected_output(parts[-1], mode, configured):',
-        'if False:',
+        'return guard.matches(name, CREDENTIAL_NAMES)',
+        'return False',
         Worktrees,
         'test_no_list_makes_a_credential_looking_file_build_output',
     ),

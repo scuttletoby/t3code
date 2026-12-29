@@ -1176,9 +1176,12 @@ fails for a key that is not placed there). Three keys take a refusal away. `push
 only for a branch whose HEAD GitHub's default branch holds right now; every other refusal still holds. `layered` (a cold or dedupe folder may be
 on a filesystem that is not local: an overlay, FUSE or a share) is a yes or no, false by default. `regenerable` takes plain folder names
 only: no `/` and no wildcard, so `["*"]` is refused and can never take the `ignored files` refusal away. A name
-frees an ignored folder of that name and its contents, never a file of that name. Inside a configured build
-folder, regular `.class` and `.js` files may have words like `token` in their names. Specific credential
-names such as `.env.*` and `id_rsa*` still keep the checkout.
+frees an ignored folder of that name and its contents, never a file of that name. The folder itself and its
+parents still get the full credential name check. Inside it, package folders and generated files such as
+reports and compiler output can have names containing `token`, `secret`, `credential`, `password` or `passwd`.
+Those words still keep the checkout for extensionless files and common data files (`.conf`, `.ini`, `.json`,
+`.properties`, `.toml`, `.txt`, `.yaml`, `.yml`), including generated ones. Specific credential names such as
+`.env`, `.env.*`, `*.pem`, `id_rsa*` and `.netrc` always keep it at any depth. Only list folders you can rebuild.
 
 GitHub is read with the `gh` command of the user the cleaner runs as.
 

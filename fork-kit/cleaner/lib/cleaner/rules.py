@@ -1181,9 +1181,14 @@ def some(names):
     return ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
 
 
+DATA_SUFFIXES = ('', '.conf', '.ini', '.json', '.properties', '.toml', '.txt', '.yaml', '.yml')
+
+
 def _protected_output(name, mode, configured):
-    # Class and module names often describe the data they handle. Always protect specific file names.
-    if configured and stat.S_ISREG(mode) and name.endswith(('.class', '.js')):
+    # Package names and build artifacts describe what they handle. Keep the broader word check for
+    # possible local data (including extensionless files) and links even inside configured output.
+    if configured and (stat.S_ISDIR(mode) or
+                       (stat.S_ISREG(mode) and os.path.splitext(name)[1].lower() not in DATA_SUFFIXES)):
         return guard.matches(name, guard.CREDENTIAL_FILES)
     return guard.matches(name, CREDENTIAL_NAMES)
 
@@ -1210,26 +1215,34 @@ def _output_tree(parent, name, configured):
 def regenerable(repo, path, name):
     """Use the same path rules whether Git lists a directory or its contents."""
     parts = name.rstrip('/').split('/')
-    if any(guard.matches(part, CREDENTIAL_NAMES) for part in parts[:-1]):
-        return False
     folders = parts if name.endswith('/') else parts[:-1]
-    outputs = [part for part in folders if part in repo.regenerable]
-    configured = any(part not in REGENERABLE for part in outputs)
+    output = configured = False
+    for part in folders:
+        if _protected_output(part, stat.S_IFDIR, configured):
+            return False
+        if part in repo.regenerable:
+            output = True
+            if part not in REGENERABLE:
+                configured = True
     full = os.path.join(path, *parts)
     try:
         parent = _open_parent(full)
         try:
             mode = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False).st_mode
-            if _protected_output(parts[-1], mode, configured):
+            if name.endswith('/') != stat.S_ISDIR(mode):
+                return False
+            if not stat.S_ISDIR(mode) and _protected_output(parts[-1], mode, configured):
                 return False
             if stat.S_ISLNK(mode):
                 return True
             generated = made_again(name, GENERATED_HOOKS)
-            if not generated and not outputs:
+            if not generated and not output:
                 return False
-            # As in the guard, installed packages and standard caches are opaque.
+            # A cache inside configured output must get the same walk as when Git lists the whole build.
             if stat.S_ISDIR(mode):
-                return (not generated and parts[-1] in REGENERABLE) or _output_tree(parent, parts[-1], configured)
+                if not configured and not generated and parts[-1] in REGENERABLE:
+                    return True
+                return _output_tree(parent, parts[-1], configured)
             return stat.S_ISREG(mode) and bool(mode & stat.S_IRUSR)
         finally:
             os.close(parent)

@@ -178,7 +178,7 @@ class Clones(Case):
             self.clones_cfg(regenerable=['local/x'])
 
         cfg = self.clones_cfg(regenerable=['local', 'build'])
-        outputs = ('pkg/SqlCredentials.class', 'pkg/token.js')
+        outputs = ('pkg/SqlCredentials.class', 'pkg/token.js', 'secrets.js/item')
         protected = (
             'pkg/.env',
             'pkg/.netrc',
@@ -187,7 +187,7 @@ class Clones(Case):
             'pkg/.env.local.js',
             'pkg/id_rsa.class',
             'pkg/api-token.json',
-            'secrets.js/item',
+            'pkg/password',
         )
         for pattern in ('build/', 'build/*/*'):
             self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
@@ -204,6 +204,40 @@ class Clones(Case):
                         self.assertKept(self.plan(cfg), clone, 'ignored files', 'build')
                 os.unlink(path)
                 os.rmdir(os.path.dirname(path))
+
+    def test_build_reports_stashes_and_packages_can_sit_beside_credentials(self):
+        clone = self.loose()
+        cfg = self.clones_cfg(regenerable=['build'])
+        examples = (
+            ('reports/tests/suite/neverQuoteThePassword(Path).html', '.env'),
+            ('tmp/compile/stash-dir/Service$Credentials.class.uniqueId15', 'server.pem'),
+            ('tmp/expanded/lib/tokens/Item.class', '.netrc'),
+        )
+        for output, secret in examples:
+            folder = os.path.dirname(output)
+            for pattern in ('build/', f'build/{folder}/*'):
+                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                path = self.file(os.path.join(clone, 'build', output))
+                with self.subTest(output=output, pattern=pattern):
+                    status = self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines()
+                    self.assertIn('!! build/' + ('' if pattern == 'build/' else output), status)
+                    self.idle(clone)
+                    self.assertDeletes(self.plan(cfg), clone)
+                companion = self.file(os.path.join(os.path.dirname(path), secret))
+                with self.subTest(output=output, pattern=pattern, secret=secret):
+                    self.idle(clone)
+                    self.assertKept(self.plan(cfg), clone, 'ignored files', 'build')
+                os.unlink(companion)
+                os.unlink(path)
+
+    def test_build_output_still_checks_credentials_in_nested_caches(self):
+        clone = self.loose()
+        self.file(os.path.join(clone, 'build', 'pkg', '.pytest_cache', 'id_rsa'))
+        for pattern in ('build/', 'build/pkg/.pytest_cache/', 'build/pkg/.pytest_cache/*'):
+            with self.subTest(pattern=pattern):
+                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                self.idle(clone)
+                self.assertKept(self.plan(self.clones_cfg(regenerable=['build'])), clone, 'ignored files', 'build')
 
     def test_what_is_no_clone_is_kept_and_named(self):
         clone = self.loose()
