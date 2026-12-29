@@ -1,0 +1,4 @@
+{
+  "why": "#3227: the fork shares stock T3 Code's app id, install folder and data folder, so its Windows installer replaces a stock app. The include adds electron-builder's customInit hook (forkInstaller.nsh), which asks before anything changes. Upstream defines no customInit. Drop this seam when the fork has an app id and data folder of its own.",
+  "added": ["!include \"forkInstaller.nsh\""]
+}
