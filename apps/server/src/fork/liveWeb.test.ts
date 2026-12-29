@@ -1,17 +1,20 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
-import { findLiveWeb } from "./liveWeb.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { findLiveWeb, layer } from "./liveWeb.ts";
 
 // A server run from source has the manifest's version, so a "newer" build is one major above it.
 const NEWER = `${Number(packageJson.version.split(".")[0]) + 1}.0.0-nightly.20261227.2.fork.10`;
@@ -82,6 +85,60 @@ it.layer(
 
       yield* fs.remove(link);
       expect((yield* get("/")).text).toContain("ownbuild");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reports only a live web release built with this server and its contracts", () =>
+    Effect.gen(function* () {
+      const { baseDir, staticDir, build, publish, link, fs } = yield* setup;
+      const config = yield* ServerConfig.ServerConfig;
+      const decode = Schema.decodeUnknownEffect(ExecutionEnvironmentDescriptor);
+      const descriptor = yield* decode({
+        environmentId: "test",
+        label: "Server",
+        serverVersion: "0.0.1",
+        platform: { os: "linux", arch: "x64" },
+        capabilities: { repositoryIdentity: true },
+        liveWebVersion: 42,
+      });
+      expect(descriptor.liveWebVersion).toBeUndefined();
+      const original = Layer.succeed(
+        ServerEnvironment,
+        ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(descriptor.environmentId),
+          getDescriptor: Effect.succeed(descriptor),
+        }),
+      );
+      const environment = yield* ServerEnvironment.pipe(
+        Effect.provide(
+          layer.pipe(
+            Layer.provide([original, ServerConfig.layer({ ...config, baseDir, staticDir })]),
+          ),
+        ),
+      );
+      const read = environment.getDescriptor.pipe(
+        Effect.flatMap(Schema.encodeEffect(ExecutionEnvironmentDescriptor)),
+        Effect.flatMap(decode),
+      );
+      const contracts = "a".repeat(64);
+      const server = "b".repeat(64);
+      const dir = yield* build(NEWER, "newbuild", contracts);
+      yield* fs.writeFileString(`${staticDir}/contracts.sha256`, `${contracts}\n`);
+      yield* publish(dir);
+      expect(yield* read).toEqual(descriptor);
+      for (const [own, linked, expected] of [
+        ["none", "none", undefined],
+        [server, contracts, undefined],
+        [server, server, NEWER],
+      ] as const) {
+        yield* fs.writeFileString(`${staticDir}/server.sha256`, `${own}\n`);
+        yield* fs.writeFileString(`${dir}/server.sha256`, `${linked}\n`);
+        expect((yield* read).liveWebVersion).toBe(expected);
+      }
+      yield* fs.writeFileString(`${dir}/contracts.sha256`, `${server}\n`);
+      expect(yield* read).toEqual(descriptor);
+      yield* fs.remove(link);
+      expect(yield* read).toEqual(descriptor);
     }).pipe(Effect.scoped),
   );
 

@@ -1,4 +1,4 @@
-- Change: A newer release's web files go live beside a running server: the link `runtime/web-live` in the T3 home points at `runtime/versions/<version>/client`, and the server serves that folder while its version is newer than its own and both were built from the same contracts. Pages already open keep loading the parts of their own build. Removing the link is the way back, at the next page load.
+- Change: A newer release's web files go live beside a running server: the link `runtime/web-live` in the T3 home points at `runtime/versions/<version>/client`, and the server serves that folder while its version is newer than its own and both were built from the same contracts. Pages already open keep loading the parts of their own build. The app skips the server update prompt for that exact release on machines where both server and contract stamps match. Removing the link is the way back, at the next page load.
 - Why: A change to the web app alone should not stop running agents for a server restart ([#3042](https://github.com/scuttletoby/t3code/issues/3042)).
 - Setting: none (the link is the switch)
 - Default: off (no link)

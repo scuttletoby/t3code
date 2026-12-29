@@ -5,12 +5,14 @@
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { HttpServerRequest } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { requestUrl } from "../requestUrl.ts";
 
 /** Written into every released web build by .github/scripts/fork-contracts-stamp.cjs. */
@@ -23,14 +25,12 @@ export const findLiveWeb = Effect.fn("fork.findLiveWeb")(function* (input: {
   readonly baseDir: string;
   readonly ownDir: string;
   readonly serverVersion: string;
+  readonly requireSameServer?: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const read = (dir: string, name: string) =>
-    fs.readFileString(path.join(dir, name)).pipe(
-      Effect.map((text) => text.trim()),
-      Effect.orElseSucceed(() => ""),
-    );
+    fs.readFileString(path.join(dir, name)).pipe(Effect.orElseSucceed(() => ""));
   const dir = yield* fs
     .realPath(liveWebLink(path, input.baseDir))
     .pipe(Effect.orElseSucceed(() => undefined));
@@ -50,12 +50,49 @@ export const findLiveWeb = Effect.fn("fork.findLiveWeb")(function* (input: {
     read(input.ownDir, CONTRACTS_STAMP),
     read(dir, "index.html"),
   ]);
-  if (page === "") return { dir: undefined, why: `${version} has no page` } as const;
-  if (stamp === "" || stamp !== ownStamp) {
+  if (page.trim() === "") return { dir: undefined, why: `${version} has no page` } as const;
+  if (stamp.trim() === "" || stamp.trim() !== ownStamp.trim()) {
     return { dir: undefined, why: `${version} talks to servers in another way` } as const;
   }
-  return { dir, why: version } as const;
+  // Serving needs compatible contracts. Skipping an update also needs the exact stamps golive checks.
+  if (input.requireSameServer) {
+    const [server, ownServer] = yield* Effect.all([
+      read(dir, "server.sha256"),
+      read(input.ownDir, "server.sha256"),
+    ]);
+    const matching = (a: string, b: string) => /^[0-9a-f]{64}\n$/.test(a) && a === b;
+    if (!matching(stamp, ownStamp) || !matching(server, ownServer)) {
+      return { dir: undefined, why: `${version} has no matching server build` } as const;
+    }
+  }
+  return { dir, version, why: version } as const;
 });
+
+/** Report the live release alongside the actual server version in this machine's socket config. */
+export const layer = Layer.effect(
+  ServerEnvironment,
+  Effect.gen(function* () {
+    const environment = yield* ServerEnvironment;
+    const { staticDir, baseDir, devUrl } = yield* ServerConfig.ServerConfig;
+    if (staticDir === undefined || devUrl !== undefined) return environment;
+    const context = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+    return ServerEnvironment.of({
+      ...environment,
+      getDescriptor: Effect.gen(function* () {
+        const descriptor = yield* environment.getDescriptor;
+        const found = yield* findLiveWeb({
+          baseDir,
+          ownDir: staticDir,
+          serverVersion: descriptor.serverVersion,
+          requireSameServer: true,
+        }).pipe(Effect.provideContext(context), Effect.timeoutOption("1 second"));
+        return Option.isSome(found) && found.value.dir !== undefined
+          ? { ...descriptor, liveWebVersion: found.value.version }
+          : descriptor;
+      }),
+    });
+  }),
+);
 
 interface Served {
   current: string | undefined;

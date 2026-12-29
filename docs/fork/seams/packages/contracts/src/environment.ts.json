@@ -1,0 +1,6 @@
+{
+  "why": "The server configuration needs one optional version per machine for the web-only release check (#3042). Older servers omit it and clients drop unreadable answers.",
+  "added": [
+    "liveWebVersion: ForwardCompatibleOptional(Schema.String), // Fork: verified web-only release"
+  ]
+}
