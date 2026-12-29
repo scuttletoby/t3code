@@ -137,6 +137,7 @@ NO_COUNT_RE = re.compile(NO_COUNT + r' \(.*\)')
 
 
 OWNER_LABEL = 'status:needs-owner-decision'
+OWNER_POLL_S = 300
 OWNER_HELP = ('"ownerChoices" requires type "none" with a short reason, "listed" with one or more entries '
               '(choice, options, pick), or "ask-first" with question, options and pick. Give at least two options. '
               'Use ask-first for a whole new system, money and trading, what people keep or lose, how the core '
@@ -2773,13 +2774,16 @@ class Filler:
         except FileNotFoundError:
             state = {'repo': repo, 'marker': f'<!-- slot-filler {os.urandom(16).hex()} -->',
                      'since': iso(self.w.now() - datetime.timedelta(minutes=5))}
-            write_json(path, state)
-            row = None
-        else:
-            if state['repo'] != repo:
-                raise ValueError('owner issue repository changed')
-            if state.get('number'):
-                return state
+        if not same_repo(state['repo'], repo):
+            raise ValueError('owner issue repository changed')
+        retry = state.get('attempt')
+        if self.young(retry, OWNER_POLL_S):
+            raise RuntimeError('previous GitHub request incomplete, retrying in five minutes')
+        if state.get('number'):
+            return state
+        write_json(path, dict(state, attempt=iso(self.w.now())))
+        row = None
+        if retry:
             row = next((r for r in self.owner_rows(endpoint, '&state=all&since=' + state['since'])
                         if 'pull_request' not in r and state['marker'] in (r.get('body') or '')), None)
         if row is None:
@@ -2787,6 +2791,7 @@ class Filler:
             if question:
                 args += ['-f', 'labels[]=' + OWNER_LABEL]
             row = self.w.gh_fresh(args)
+        state.pop('attempt', None)
         state['number'] = row['number']
         write_json(path, state)
         return state
@@ -2802,13 +2807,13 @@ class Filler:
         try:
             state = self.owner_issue(path, repo, 'Owner question: ' + c['question'][:200], body, question=True)
             n = state['number']
-            if not self.young(state.get('checked'), 300):
+            if not self.young(state.get('checked'), OWNER_POLL_S):
+                write_json(path, dict(state, checked=iso(self.w.now())))
                 events = self.owner_rows(f'repos/{repo}/issues/{n}/timeline')
                 answer = owner_answer(events)
                 if answer:
                     it['ownerAnswer'] = answer
                     return None
-                write_json(path, dict(state, checked=iso(self.w.now())))
             return f'waiting for an owner decision on {repo}#{n}'
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as e:
             return f'waiting for owner question ({e})'
@@ -2825,8 +2830,10 @@ class Filler:
         state = self.owner_issue(path, repo, 'Choices made for you',
                                  'These jobs go ahead with the picks below. To change one, comment '
                                  '`Change job-id: what you want instead`. The project orchestrator will get your reply.')
-        if not pending and self.young(state.get('checked'), 300):
+        if not pending and self.young(state.get('checked'), OWNER_POLL_S):
             return
+        state['attempt'] = iso(self.w.now())
+        write_json(path, state)
         endpoint = f'repos/{repo}/issues/{state["number"]}'
         if pending:
             issue = self.w.gh_fresh(['api', endpoint])
@@ -2854,22 +2861,27 @@ class Filler:
             if not parent:
                 continue
             if not same_repo(self.parent_repo(parent), repo) or self.parent_hold(parent):
-                raise RuntimeError(f'no active orchestrator for {repo}')
+                current = [p for p in self.known_parents() if same_repo(self.parent_repo(p), repo)
+                           and not self.parent_hold(p)]
+                if len(current) != 1:
+                    raise RuntimeError(f'no unique active orchestrator for {repo}')
+                parent = current[0]
             if not self.tell(f'owner-change-{row["id"]}', parent,
                              f'[slot filler] Change requested for {repo} job {iid} (issue #{state["number"]}): {change}'):
                 return
         if comments:
             last = max(row['created_at'] for row in comments)
             state['since'] = iso(parse_time(last) - datetime.timedelta(seconds=1))
+        state.pop('attempt')
         write_json(path, dict(state, checked=iso(self.w.now())))
 
     def publish_choices(self):
         groups = {}
         for folder in ('lists', 'pending'):
-            for key, entry, source in self.raw_items(os.path.join(self.state, 'owner-choices', folder)):
+            for _, entry, source in self.raw_items(os.path.join(self.state, 'owner-choices', folder)):
                 group = groups.setdefault(entry['repo'], [])
                 if folder == 'pending':
-                    group.append((key, entry, source))
+                    group.append((os.path.basename(source)[:-5], entry, source))
         for repo, pending in groups.items():
             path = self.choice_path('lists', repo.lower().replace('/', '.'))
             try:
@@ -2884,15 +2896,14 @@ class Filler:
             why = self.still_wanted(mark, it)
             if why:
                 return why
-        if it.get('ownerChoices', {}).get('type') == 'ask-first':
-            why = self.ready_when({'type': 'owner-answered'}, it)
-            if why:
-                return why
         for c in it.get('waitsFor') or ():
             why = self.ready_when(c, it)
             if why:
                 return f'waitsFor: {why}'
-        return self.ready_when(it['readyWhen'], it)
+        why = self.ready_when(it['readyWhen'], it)
+        if not why and it.get('ownerChoices', {}).get('type') == 'ask-first':
+            return self.ready_when({'type': 'owner-answered'}, it)
+        return why
 
     def ready_when(self, rw, it):
         """None when one condition (a readyWhen, or a waitsFor entry) holds for item `it`, else why not."""
@@ -3024,11 +3035,9 @@ class Filler:
         when it waited longer than retire.afterDays; its parent is told once before the queue file is removed so a
         refused notify or crash in between tries again next run without losing the note. Never a backlog item, nor an
         autostep one while autostep is on (its sweep cancels it). True when it moved or waits on its notify."""
-        if it.get('ownerChoices', {}).get('type') == 'ask-first' and not self.pr_gone(it):
-            return False
         if it.get('backlog') or it.get('autostep') and self.autostep_cfg()[0]:
             return False
-        days = self.retire_cfg()[1]
+        days = 0 if it.get('ownerChoices', {}).get('type') == 'ask-first' else self.retire_cfg()[1]
         gone = self.pr_gone(it)
         reason = gone or (f'waited over {days:g} days ({why})'
                           if days and self.waited_s(it, mtime) > days * 86400 else None)

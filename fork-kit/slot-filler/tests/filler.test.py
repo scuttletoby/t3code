@@ -3772,12 +3772,14 @@ class AddItem(Base):
         self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
         self.w.api.own = {'thread-lib': []}
         self.issues, self.comments, self.timeline = [], [], []
+        self.owner_calls = []
         self.offline = self.lost_reply = False
 
         def gh(args):
             self.assertEqual(args[0], 'api')
             endpoint = args[1].split('?')[0]
             self.assertTrue(endpoint.startswith('repos/example/lib/issues'), args)
+            self.owner_calls.append(endpoint)
             if self.offline:
                 raise RuntimeError('offline')
             if endpoint.endswith('/timeline'):
@@ -3813,6 +3815,30 @@ class AddItem(Base):
         self.offline = False
         self.later()
         self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_waiting_job_publishes_once_without_polling_each_tick(self):
+        it = self.owner_project()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertEqual(len(self.comments), 1)
+        self.owner_calls.clear()
+        self.run_filler()
+        self.assertEqual(self.owner_calls, [])
+
+    def test_owner_choices_question_outage_keeps_job_and_backs_off(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.offline = True
+        self.run_filler()
+        self.owner_calls.clear()
+        self.run_filler()
+        self.assertEqual(self.owner_calls, [])
+        self.offline = False
+        self.later()
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(self.started_ids(), [])
 
     def test_owner_choices_list_replay_after_lost_reply_and_change_delivery(self):
         it = self.owner_project()
