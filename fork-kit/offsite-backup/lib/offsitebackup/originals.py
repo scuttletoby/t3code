@@ -56,6 +56,7 @@ class Inventory:
         self.bound = set()
         self.expected = set()
         self.registered = set()
+        self.provider_scopes = set()
 
     def digest(self, data):
         return hmac.digest(self.key, data, "sha256").hex()
@@ -80,6 +81,7 @@ class Inventory:
             self.index(record)
         require(hmac.compare_digest(self.seal(state), seal))
         self.state = json.loads(state) if state is not None else {}
+        self.accepted = {tuple(k): v for k, v in self.state.get("acceptedPromptGaps", [])}
         require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
         registry = self.latest.get(("registry", "", "", "", "sources", ""))
         if registry:
@@ -160,14 +162,43 @@ class Inventory:
         finished = time.time()
         if finished < self.started:
             self.verified.clear()
-        state = encode(
-            {
-                "scanned": finished,
-                "full": self.full,
-                "verified": list(self.verified.items()),
-                "retries": list(self.retries.items()),
-            }
+        self.state.update(
+            scanned=finished,
+            full=self.full,
+            verified=list(self.verified.items()),
+            retries=list(self.retries.items()),
         )
+        self.save_state()
+
+    def accept_gaps(self, request):
+        require(self.captured and request["items"])
+        scope = ("t3", request["origin"], request["owner"], request["account"])
+        messages_with_events = {
+            self.read_row(item)[1]["id"]
+            for name, item in self.latest.items()
+            if name[:5] == (*scope, "event")
+        }
+        for entry in request["items"]:
+            name = (*scope, "prompt", entry["id"])
+            reason = entry["reason"]
+            require(isinstance(reason, str) and reason.strip())
+            require(name in self.latest and entry["id"] not in messages_with_events)
+            prompt = self.latest[name]
+            msg = self.read_row(prompt)
+            require(
+                msg["threadId"] == entry["threadId"]
+                and msg["id"] == entry["id"]
+                and msg["role"] == "user"
+                and isinstance(msg["text"], str)
+            )
+            decision = {"digest": prompt["digest"], "reason": reason}
+            require(self.accepted.setdefault(name, decision) == decision)
+        self.state["acceptedPromptGaps"] = list(self.accepted.items())
+        self.save_state()
+        self.counts["acceptedPromptGaps"] = len(self.accepted)
+
+    def save_state(self):
+        state = encode(self.state)
         if self.version == 1:
             self.db.execute("ALTER TABLE head ADD COLUMN scan BLOB")
         self.db.execute(
@@ -272,15 +303,26 @@ class Inventory:
     def reconcile(self):
         absent = self.latest.keys() - self.observed.keys()
         pruned = absent & self.pruned
+        archived = {
+            k
+            for k in absent
+            if len(k) == 6
+            and k[:4] in self.provider_scopes
+            and k[4] in ("session", "sidecar")
+            and k not in self.retries
+            and k not in self.failed
+        }
+        covered = self.native | {k[:4] + k[5:] for k in archived if k[4] == "session"}
         self.counts.update(
+            archivedOnly=len(archived),
             sourceItems=sum(k[0] != "registry" for k in self.observed),
             destinationItems=sum(k[0] != "registry" for k in self.latest),
-            missing=len(absent - pruned),
+            missing=len(absent - pruned - archived),
             prunedEvents=len(pruned),
             nativeSessions=len(self.native),
             unbound=len(self.native - self.bound),
-            missingNative=len(self.bound - self.native),
-            missingHistory=len(self.expected - self.native),
+            missingNative=len(self.bound - covered),
+            missingHistory=len(self.expected - covered),
         )
         # Include the ordered chunk references, scope, lengths and restore paths.
         for name, item in self.observed.items():
@@ -332,13 +374,16 @@ def run(action, folder, config=None, output=None):
     if write and shutil.disk_usage(folder).free < config.get("reserveBytes", 8 * 2**30):
         raise OSError("space")
     scan = action in ("capture", "check")
-    mode = "rw" if scan else "ro"
+    modify = scan or action == "accept-gaps"
+    mode = "rw" if modify else "ro"
     uri = (folder / "originals.sqlite").absolute().as_uri() + "?mode=" + mode
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN IMMEDIATE" if scan else "BEGIN")
+        db.execute("BEGIN IMMEDIATE" if modify else "BEGIN")
         archive = Inventory(db, key, write, counts)
         archive.inspect()
+        if action == "accept-gaps":
+            archive.accept_gaps(config)
         if scan:
             archive.begin_scan(config)
             sources.scan(config, archive)
@@ -422,7 +467,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
-        choices=("init", "capture", "check", "verify", "restore", "after-drain", "status"),
+        choices=(
+            "init", "accept-gaps", "capture", "check", "verify", "restore", "after-drain", "status"
+        ),
     )
     parser.add_argument("folder", type=Path)
     parser.add_argument("argument", nargs="?", type=Path)
@@ -430,7 +477,7 @@ def main():
     try:
         config = (
             json.loads(args.argument.read_bytes())
-            if args.action in ("capture", "check", "after-drain", "status")
+            if args.action in ("accept-gaps", "capture", "check", "after-drain", "status")
             else None
         )
         if args.action in ("after-drain", "status"):
