@@ -1,7 +1,7 @@
 {
-  "why": "A machine that already runs the newest build there is for its system is not a target of Update all (fork issue 2828): one import and one line in collectServerUpdateTargets. It compares version texts, not the config, so the line in versionSkew.ts does not reach it, and upstream's sidebar capsule calls it directly.",
+  "why": "Update all compares version strings directly and can target a newer release than the page. Check its actual target against each machine\u2019s desktop hold (#2828) or verified live web version (#3042).",
   "added": [
     "import { runsNewestBuild } from \"@t3tools/contracts\"; // Fork: a machine with nothing newer",
-    "if (runsNewestBuild(config)) continue; // Fork: nothing newer for this machine"
+    "if (runsNewestBuild(config, targetVersion)) continue; // Fork: no update for this target"
   ]
 }
