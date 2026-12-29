@@ -3546,6 +3546,135 @@ describe("SlotGate enforce mode", () => {
       }),
     );
 
+    // A projection for writers alone can overstate room. Only the exact ask is binding.
+    const hostBudget = (room: () => number) =>
+      Layer.succeed(
+        KitFacts.KitFacts,
+        KitFacts.KitFacts.of({
+          ask: ({ pending }) =>
+            Effect.sync(() =>
+              (pending ?? []).reduce((n, item) => n + item.count, 1) <= room()
+                ? { type: "free", fits: 3 }
+                : BUSY,
+            ),
+          reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+        }),
+      );
+
+    it.effect("a slot wake and the start it promises must fit the same host budget", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const holder = ThreadId.make("slot-holder");
+        let room = 1;
+        const kit = hostBudget(() => room);
+        yield* run(
+          world,
+          { waitFor: { enabled: true } },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            yield* warmUp;
+            const grant = gate.grant([{ key: "slot", threadId: holder }]);
+            assert.strictEqual((yield* grant)[0]?.type, "full");
+            assert.isNull(yield* gate.heldUntil("slot"));
+            assert.deepInclude((yield* gate.observed)?.last, {
+              today: "refuse",
+              rule: "refuse",
+              reason: "kit",
+            });
+            room = 2;
+            assert.strictEqual((yield* grant)[0]?.type, "granted");
+            yield* gate.keep(["slot"]);
+            const deliver = gate.acquire({
+              callerThreadId: holder,
+              intoThreadId: holder,
+              targetInstanceId: MAIN,
+              keepsHeld: true,
+            });
+            room = 1;
+            assert.strictEqual((yield* deliver).type, "refuse");
+            yield* TestClock.adjust(SlotGate.KIT_BUSY_HOLD);
+            room = 2;
+            assert.strictEqual((yield* deliver).type, "allow");
+            assert.strictEqual((yield* ask()).type, "refuse");
+            assert.strictEqual(
+              (yield* gate.acquire({ callerThreadId: holder, targetInstanceId: MAIN })).type,
+              "allow",
+            );
+          }),
+          null,
+          kit,
+        );
+      }),
+    );
+
+    it.effect(
+      "a memory-refused external wake keeps one writer through a handoff and a newer delegate",
+      () =>
+        Effect.gen(function* () {
+          const receiver = ThreadId.make("waiting-parent");
+          const world = enforceWorld(12_000);
+          world.threads = [...TWO_RUNNING];
+          let room = 0;
+          const kit = hostBudget(() => room);
+          yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              const wake = gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                intoThreadId: receiver,
+                place: {
+                  key: "external-send:parent",
+                  staleAfter: "6 minutes",
+                  retryHoldFor: "6 minutes",
+                  reserveMemory: true,
+                },
+              });
+              assert.strictEqual((yield* wake).type, "refuse");
+              yield* TestClock.adjust("5 minutes");
+              assert.strictEqual((yield* wake).type, "refuse");
+              world.threads.push({ id: receiver });
+              room = 1;
+              yield* TestClock.adjust("2 minutes");
+              assert.strictEqual((yield* ask(WRITER_KIND)).type, "refuse");
+              assert.strictEqual((yield* ask(LIGHT_KIND)).type, "refuse");
+              world.threads.pop();
+              yield* TestClock.adjust("1 minute");
+              assert.strictEqual(
+                (yield* gate.acquire({ callerThreadId: receiver, targetInstanceId: MAIN })).type,
+                "refuse",
+              );
+              // The wake alone fits. It can take that room immediately.
+              const first = yield* wake;
+              assert.strictEqual(first.type, "allow");
+              yield* release(first);
+              yield* TestClock.adjust("1 minute");
+              room = 0;
+              assert.strictEqual((yield* wake).type, "refuse");
+              room = 2;
+              yield* TestClock.adjust(SlotGate.KIT_BUSY_HOLD);
+              const spare = yield* ask();
+              const resumed = yield* wake;
+              assert.strictEqual(spare.type, "allow");
+              assert.strictEqual(resumed.type, "allow");
+              yield* release(spare);
+              yield* release(resumed);
+              room = 0;
+              assert.strictEqual((yield* wake).type, "refuse");
+              yield* TestClock.adjust("7 minutes");
+              room = 1;
+              assert.strictEqual((yield* ask()).type, "allow");
+            }),
+            null,
+            kit,
+          );
+        }),
+    );
+
     it.effect("a refused writer keeps its turn before and after a local refusal on retry", () =>
       Effect.gen(function* () {
         const world = enforceWorld(12_000);
@@ -3620,7 +3749,7 @@ describe("SlotGate enforce mode", () => {
             grants.map((grant) => grant.type),
             waits.map((wait) => (wait === awake ? "granted" : "full")),
           );
-          assert.strictEqual(asked, 1);
+          assert.strictEqual(asked, 2);
         }
       }),
     );
@@ -3790,11 +3919,11 @@ describe("SlotGate enforce mode", () => {
             ["granted"],
           );
           assert.strictEqual(singleFreeKit.asked.length, 1);
-          // 1 idle waiter = 2 writers, which `fits` allows.
+          // The wake and its promised writer go to the host together.
           assert.deepStrictEqual(singleFreeKit.asked[0], {
             kind: WRITER_KIND,
             mb: WRITER_MB,
-            pending: [],
+            pending: [{ kind: WRITER_KIND, mb: WRITER_MB, count: 1 }],
           });
 
           // Partial grant: three writers fit, one idle waiter (2 writers) and not a second.
@@ -3829,7 +3958,10 @@ describe("SlotGate enforce mode", () => {
             partial.map((g) => g.type),
             ["granted", "full"],
           );
-          assert.strictEqual(partialAsked.length, 1);
+          assert.deepStrictEqual(
+            partialAsked.map((ask) => ask.pending?.[0]?.count),
+            [1, 3],
+          );
 
           // Kit-refused slotWait in line must also not block a light agent.
           const lightAfterKitRefusedWait = yield* run(
