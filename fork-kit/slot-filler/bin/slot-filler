@@ -8055,7 +8055,8 @@ class Filler:
                 else:
                     waits(it)
                 continue
-            asked, it = it, self.usage_fallback(it)
+            picks = {}
+            asked, it = it, self.usage_fallback(it, picks)
             allowed = it.get('machines') or list(self.cfg['machines'])
             fitting = [name for name in allowed if name not in self.offline and self.takes(name, it['kind']) and not (
                 self.isolation_on(it, name) == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name)]
@@ -8126,12 +8127,8 @@ class Filler:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
                 continue
             for _, _, name in ranked:
-                r = self.gate(name, it)
-                account = skipped = None
-                if not r:
-                    account, skipped = self.pick_account(name, it)
-                    if account is None:
-                        r = skipped
+                account, skipped = picks.get(name) or self.pick_account(name, it)
+                r = skipped if account is None else self.gate(name, it)
                 if r:
                     reasons.append(r)
                     continue
@@ -8159,7 +8156,7 @@ class Filler:
                     backing.append((it, backed))
         return backing
 
-    def usage_fallback(self, it):
+    def usage_fallback(self, it, picks):
         """The item as it starts: itself, or, when it names one account of `usageFallback` (by "account", else by
         "provider"), its kind is one of the fallback's, and that account has no usage left on any online machine that
         could run the item (or no machine has the account at all), a copy that runs as the fallback's account, model
@@ -8191,13 +8188,15 @@ class Filler:
                 continue
             if self.lacks(name, it):
                 continue
-            account, why = self.pick_account(name, it)
+            picks[name] = self.pick_account(name, it)
+            account, why = picks[name]
             if account is not None:
                 return it
             (out_of_usage if runs else no_account).append(why)
         whys = out_of_usage or ([] if offline else no_account)
         if not whys:
             return it
+        picks.clear()     # only the original item can reuse its account checks on these machines
         out = {k: v for k, v in it.items() if k != 'provider'}
         out.update(account=fb['account'], model=fb['model'], effort=fb['effort'], fellBackFrom=accts[0])
         if fb.get('machines'):
@@ -8220,7 +8219,7 @@ class Filler:
                 backing.append((it, backed))
             return
         active = [name for _, _, name in ranked]
-        cap_cache = {}
+        capacity_ok = set()
         skipped_entries = list(filtered)
         wait_reasons = list(reasons) + list(filtered)
         for entry in candidates:
@@ -8229,11 +8228,6 @@ class Filler:
             model = entry.get('model') or ''
             entry_reasons = []
             for name in list(active):
-                if name not in cap_cache:
-                    cap_cache[name] = self.gate(name, it)
-                if cap_cache[name]:
-                    entry_reasons.append(cap_cache[name])
-                    continue
                 instances = self.provider_instances_on(name, prov, entry)
                 if not instances:
                     entry_reasons.append(f'no {prov} instance on {name}')
@@ -8245,6 +8239,14 @@ class Filler:
                     if r:
                         entry_reasons.append(r)
                         continue
+                    # Only a usable model can claim memory. All models for this item need the same MB here.
+                    if name not in capacity_ok:
+                        r = self.gate(name, it)
+                        if r:
+                            entry_reasons.append(r)
+                            active.remove(name)
+                            break
+                        capacity_ok.add(name)
                     tc = {'jobKind': jk, 'provider': prov, 'instance': inst, 'model': entry.get('model'),
                           'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None

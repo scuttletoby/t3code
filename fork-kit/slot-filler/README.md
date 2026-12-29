@@ -146,6 +146,7 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+  Only an item with an available account and model on that machine can reserve memory there (#3220).
   Within one pass a machine's capacity refusal binds the items after it (#2695): one asking as many MB or more is
   not asked there ("`<machine>` keeps its memory for `<id>`"), so memory that comes free mid-pass is not taken by
   a lower item; a smaller one is asked, and waits too when the refused MB now fit ("`<machine>` has `<MB>` MB
