@@ -2,4 +2,4 @@
 - Why: Large link lists could prevent handoff and block queued messages repeatedly.
 - Setting: `server.autoUnlinkFinishedPullRequests`
 - Default: on
-- PR: [#3168](https://github.com/scuttletoby/t3code/issues/3168)
+- PR: [#3184](https://github.com/scuttletoby/t3code/pull/3184)

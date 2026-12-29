@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { EventSinkV2Shape } from "../orchestration-v2/EventSink.ts";
 import type { ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore.ts";
@@ -17,7 +18,7 @@ export const resetRestoredLink = Effect.fnUntraced(function* (
         (link) =>
           link.source !== "stack-dismissed" &&
           link.snapshot !== null &&
-          link.reviewTarget !== undefined,
+          link.linkedAt === DateTime.formatIso(event.occurredAt),
       ),
   );
   if (!hasSnapshot) return input;
