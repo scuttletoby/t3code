@@ -209,6 +209,53 @@ Both commands need write access to the private store and should run one at a tim
 Check records scan progress and retries. Only capture saves source bytes and advances
 the capture time used by `maxAgeSeconds`.
 
+### After agent-history drains on macOS
+
+Use the same store and config as a manual capture. The launcher can start under
+Apple's older Python and looks for Python 3.11+ on the trusted PATH and in the
+two Homebrew bin directories. Use absolute paths in launchd. If the history
+job is a shell script, put this immediately after its successful drain, including
+a successful drain with no changes.
+
+```sh
+"$tool" after-drain "$store" "$config"
+```
+
+For a LaunchAgent that starts the drain directly, prepend these three arguments
+to its existing `ProgramArguments` array, keeping the original executable and
+arguments after them. Replace the examples with the owner's absolute paths.
+
+```xml
+<string>/path/to/offsite-backup/macos/drain-and-capture</string>
+<string>/path/to/store</string>
+<string>/path/to/config.json</string>
+```
+
+Keep the drain's regular wake-up (for example `RunAtLoad` and a five-minute
+`StartInterval`). A failed drain exits before capture. The first successful
+drain runs capture and check. Later drains skip both until `captureEverySeconds`
+(default one day, capped at `maxAgeSeconds`) from the last start. Allow time
+for another drain and both scans before `maxAgeSeconds`. A long sleep counts
+towards both limits. A clock rollback forces another run. A second simultaneous
+job exits with an error. The job never initializes or replaces a store.
+
+Have the monitor run this independently of the drain and alert on any nonzero exit
+or missing report.
+
+```sh
+"$tool" status "$store" "$config"
+```
+
+It reads `provider-archive-receipt.json` in the store without scanning. Each
+completed run publishes `started` and `finished` (Unix seconds) and the existing
+`capture` and `check` count objects together by atomic rename. Skips never refresh
+the receipt. Missing, unreadable, failed, incomplete, future or overdue receipts
+fail the monitor. Completed scans with coverage gaps stay red until the next due
+scan. An exception records `failed` and lets the next drain retry. A hard stop
+before publication leaves the previous receipt due. Repeating a committed capture
+keeps all revisions. To stop scheduling, remove the wrapper or hook and its
+monitor check, keeping the store intact.
+
 ### Short and full scans
 
 - A short scan walks the roots again. It reuses a verified revision only at the
