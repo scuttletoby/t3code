@@ -2384,11 +2384,11 @@ jobs:
   # - Write: this run's record (each part's result from needs.<job>.result, its coverage from the `changes` gates: a
   #   narrowed job is `selected`, and a `changes` output this job does not know makes every part `selected`), uploaded
   #   as check-record-<attempt> with its sha256 in the name of the step after it, where the next run's plan finds it.
-  # The writer's own job on every event: it checks out only git objects (no files but the config) and runs nothing from
-  # the tested commit, no script, no local action, no install, so no change in a pull request (package.json, a script)
-  # can write its record. The action is pinned to a ci/* release commit, never the checkout's copy. A failed lookup, an
-  # unreadable record or anything unclear means "run every part" and never fails this job; a refused write leaves no
-  # record. Not on a cancelled run (a newer push replaces it). Test: fork-check-record.test.py.
+  # One writer, two placements. On an internal light PR the result job runs these same steps first, even on a
+  # partial rerun. Other events keep this job. Both start on a fresh hosted runner, use only pinned actions and
+  # check out only the config. No checkout program or downloaded artifact runs before the record is complete.
+  # An unreadable earlier record means run every part. A refused write has no digest and uploads nothing.
+  # Test: fork-check-record.test.py.
   check_record:
     name: Check record
     needs:
@@ -2404,7 +2404,7 @@ jobs:
         test_server,
         mobile_native_static_analysis,
       ]
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && !(github.event_name == 'pull_request' && needs.changes.outputs.light == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # actions: read for the earlier runs, their jobs and artifacts and this run's own run JSON.
@@ -2412,10 +2412,22 @@ jobs:
       actions: read
       contents: read
     steps:
+      # A shared deadline. Actions step timeouts take whole minutes, so round up the remaining time before each
+      # network operation and check the exact deadline at completion. Local-only steps have a one minute ceiling.
+      - &record_start
+        name: Start the check record
+        id: record_start
+        if: &record_enabled ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (success() && !cancelled() && (github.job == 'check_record' || github.event_name == 'pull_request' && needs.changes.outputs.light == 'true' && needs.changes.result != 'skipped')) }}
+        run: echo "deadline=$(( $(date +%s) + 900 ))" >> "$GITHUB_OUTPUT"
+
       # The trees of every commit in the tested commit's history (no blobs: the action reads blob ids from trees and
       # fetches the config's blob), so the base, the candidate and where a pull request left the base are all here.
       # The work tree holds only the config. A record's commit outside that history is fetched by the next step.
-      - name: Checkout
+      - &record_checkout
+        name: Checkout record config
+        id: record_checkout
+        if: *record_enabled
+        timeout-minutes: 15
         uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
@@ -2425,11 +2437,24 @@ jobs:
             /.github/fork-check-record.json
           sparse-checkout-cone-mode: false
 
-      # The newest completed run of this workflow for this head (a pull request's head, else the run's commit) whose
-      # record step names a sha256, with its run JSON and its record. None found: empty outputs, every part runs.
+      # Verify the newest completed run for this head (a PR's head, else the run's commit). No verified record
+      # on its latest attempt means empty outputs and every part runs.
       # Record text is data: only commit ids that are 40 hex digits are fetched.
-      - name: Find the newest record of this head
+      - &budget_find
+        name: Time left for find
+        id: budget_find
+        if: *record_enabled
+        env: &record_clock
+          DEADLINE: ${{ steps.record_start.outputs.deadline }}
+        run: &record_remaining |
+          left=$((DEADLINE - $(date +%s)))
+          (( left > 0 )) || { echo "::error::Check record timed out"; exit 1; }
+          echo "minutes=$(( (left + 59) / 60 ))" >> "$GITHUB_OUTPUT"
+      - &record_find
+        name: Find the newest record of this head
         id: find
+        if: *record_enabled
+        timeout-minutes: ${{ fromJSON(steps.budget_find.outputs.minutes) }}
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -2499,35 +2524,66 @@ jobs:
             echo "::warning title=check-record::the run list failed: every part runs"
             exit 0
           fi
-          while read -r id attempt; do
-            [[ "$id" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || continue
-            sha=$(api "actions/runs/$id/attempts/$attempt/jobs" -f per_page=100 --jq '[.jobs[] | select(.name == "Check record")
-              | .steps[].name | capture("^Record sha256 (?<s>[0-9a-f]{64})$").s] | first // empty') || continue
-            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
-            art=$(api "actions/runs/$id/artifacts" -f name="check-record-$attempt" --jq '.artifacts[0].id // empty') || continue
-            [[ "$art" =~ ^[0-9]+$ ]] || continue
-            api "actions/runs/$id/attempts/$attempt" > "$dir/run.json" || continue
-            api "actions/artifacts/$art/zip" > "$dir/record.zip" || continue
-            unzip -p "$dir/record.zip" record.json > "$dir/record.json" || continue
-            mapfile -t commits < <(jq -r '.tested, .head' "$dir/record.json" 2>/dev/null; jq -r .head_sha "$dir/run.json" 2>/dev/null)
-            for c in "${commits[@]}"; do
-              if [[ "$c" =~ ^[0-9a-f]{40}$ ]] && ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$c^{commit}" 2>/dev/null; then
-                # Tried again after a connection error only. Still missing: no record (empty outputs), every part runs.
-                if ! git_retry fetch -q --no-tags --filter=blob:none origin "$c"; then
-                  echo "::warning title=check-record::cannot fetch $c of run $id's record: every part runs" | tee -a "$GITHUB_STEP_SUMMARY"
-                  exit 0
-                fi
+          # Only the newest completed attempt. No partial job pages, ambiguous digests or fallback to older evidence.
+          miss() { echo "No verified earlier record of $HEAD_SHA: every part runs." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          read -r id attempt <<< "$runs"
+          [[ "$id" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || miss
+          sha=$(api "actions/runs/$id/attempts/$attempt/jobs" -f per_page=100 |
+            jq -er --argjson id "$id" --argjson attempt "$attempt" --arg head "$HEAD_SHA" '
+              select(.total_count == (.jobs | length))
+              | [.jobs[] | select(.name == "Check record" or .name == "fork-ci-result") as $job
+                 | .steps[]? | select(.name | startswith("Record sha256 ")) | select(.conclusion != "skipped")
+                 | {job: $job, digest: .}]
+              | select(length == 1) | .[0]
+              | select(.job.run_id == $id and .job.run_attempt == $attempt and .job.head_sha == $head
+                       and (.job.conclusion == "success" or .job.conclusion == "failure")
+                       and .digest.conclusion == "success")
+              | select(any(.job.steps[]; .name == "Upload the record" and .conclusion == "success"))
+              | select(any(.job.steps[]; .name == "Compare the plan with this run" and .conclusion == "success"))
+              | select(if .job.name == "Check record" then .job.conclusion == "success"
+                       else any(.job.steps[]; .name == "Finish the check record" and .conclusion == "success") end)
+              | .digest.name | capture("^Record sha256 (?<s>[0-9a-f]{64})$").s') || miss
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || miss
+          art=$(api "actions/runs/$id/artifacts" -f name="check-record-$attempt" |
+            jq -er --argjson id "$id" --arg name "check-record-$attempt" --arg head "$HEAD_SHA" '
+              select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0]
+              | select(.name == $name and .expired == false and .workflow_run.id == $id
+                       and .workflow_run.head_sha == $head) | .id') || miss
+          [[ "$art" =~ ^[0-9]+$ ]] || miss
+          api "actions/runs/$id/attempts/$attempt" > "$dir/run.json" || miss
+          jq -e --argjson id "$id" --argjson attempt "$attempt" --arg head "$HEAD_SHA" '
+            .id == $id and .run_attempt == $attempt and .head_sha == $head
+            and (.conclusion == "success" or .conclusion == "failure")' "$dir/run.json" >/dev/null || miss
+          api "actions/artifacts/$art/zip" > "$dir/record.zip" || miss
+          [[ "$(unzip -Z1 "$dir/record.zip")" == record.json ]] || miss
+          unzip -p "$dir/record.zip" record.json > "$dir/record.json" || miss
+          [[ "$(sha256sum < "$dir/record.json")" == "$sha  -" ]] || miss
+          mapfile -t commits < <(jq -r '.tested, .head' "$dir/record.json" 2>/dev/null; jq -r .head_sha "$dir/run.json" 2>/dev/null)
+          for c in "${commits[@]}"; do
+            if [[ "$c" =~ ^[0-9a-f]{40}$ ]] && ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$c^{commit}" 2>/dev/null; then
+              # Tried again after a connection error only. Still missing: no record (empty outputs), every part runs.
+              if ! git_retry fetch -q --no-tags --filter=blob:none origin "$c"; then
+                echo "::warning title=check-record::cannot fetch $c of run $id's record: every part runs" | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 0
               fi
-            done
-            echo "Earlier record: run $id attempt $attempt, sha256 $sha." | tee -a "$GITHUB_STEP_SUMMARY"
-            { echo "record=$dir/record.json"; echo "sha256=$sha"; echo "run_json=$dir/run.json"; } >> "$GITHUB_OUTPUT"
-            exit 0
-          done <<< "$runs"
-          echo "No earlier record of $HEAD_SHA: every part runs." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "Earlier record: run $id attempt $attempt, sha256 $sha." | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "record=$dir/record.json"; echo "sha256=$sha"; echo "run_json=$dir/run.json"; } >> "$GITHUB_OUTPUT"
+          exit 0
 
       # Shadow: what reuse would skip. Its `reuse` output is read by no job yet.
-      - name: Plan with the earlier record
+      - &budget_plan
+        name: Time left for plan
+        id: budget_plan
+        if: *record_enabled
+        env: *record_clock
+        run: *record_remaining
+      - &record_plan
+        name: Plan with the earlier record
         id: plan
+        if: *record_enabled
+        timeout-minutes: ${{ fromJSON(steps.budget_plan.outputs.minutes) }}
         uses: scuttletoby/t3code/fork-ci/actions/check-record@068b91fd6a542db1ef14c2f10c65a5ee43ff50b4 # ci/v85
         with:
           command: plan
@@ -2540,8 +2596,17 @@ jobs:
 
       # The commits the record names: a pull request's merge commit (or a head run's), its base and head; any other run
       # tested one commit, which is its own head and base.
-      - name: What this run tested
+      - &budget_tested
+        name: Time left for tested
+        id: budget_tested
+        if: *record_enabled
+        env: *record_clock
+        run: *record_remaining
+      - &record_tested
+        name: What this run tested
         id: tested
+        if: *record_enabled
+        timeout-minutes: ${{ fromJSON(steps.budget_tested.outputs.minutes) }}
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -2568,8 +2633,11 @@ jobs:
       # One part=<result> line per part (its job's result) and part=selected for each part this run narrowed: the
       # `changes` outputs a run of all of the part has. Fail closed: an output not named here, or a `changes` job that
       # did not pass, makes every part selected (never reused) until this list says what it means.
-      - name: Parts, results and coverage
+      - &record_parts
+        name: Parts, results and coverage
         id: parts
+        if: *record_enabled
+        timeout-minutes: 1
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
@@ -2621,8 +2689,17 @@ jobs:
               f.write('coverage<<END_OF_PARTS\n' + '\n'.join(coverage) + '\nEND_OF_PARTS\n')
           COVER
 
-      - name: Write this run's record
+      - &budget_write
+        name: Time left for write
+        id: budget_write
+        if: *record_enabled
+        env: *record_clock
+        run: *record_remaining
+      - &record_write
+        name: Write this run's record
         id: write
+        if: *record_enabled
+        timeout-minutes: ${{ fromJSON(steps.budget_write.outputs.minutes) }}
         uses: scuttletoby/t3code/fork-ci/actions/check-record@068b91fd6a542db1ef14c2f10c65a5ee43ff50b4 # ci/v85
         with:
           command: write
@@ -2636,8 +2713,17 @@ jobs:
           out: ${{ runner.temp }}/check-record/record.json
 
       # No continue-on-error (the quiet law in fork-contracts.test.py): upload-artifact retries a blip by itself.
-      - name: Upload the record
-        if: steps.write.outputs.sha256 != ''
+      - &budget_upload
+        name: Time left for upload
+        id: budget_upload
+        if: *record_enabled
+        env: *record_clock
+        run: *record_remaining
+      - &record_upload
+        name: Upload the record
+        id: upload
+        if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (steps.write.outcome == 'success' && steps.write.outputs.sha256 != '') }}
+        timeout-minutes: ${{ fromJSON(steps.budget_upload.outputs.minutes) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: check-record-${{ github.run_attempt }}
@@ -2646,14 +2732,22 @@ jobs:
           retention-days: 3
 
       # The published sha256, read from the jobs API by the next run's `find` (`none`: no record to trust).
-      - name: Record sha256 ${{ steps.write.outputs.sha256 || 'none' }}
+      - &record_digest
+        name: Record sha256 ${{ steps.write.outputs.sha256 || 'none' }}
+        id: digest
+        if: *record_enabled
+        timeout-minutes: 1
         env:
           SHA256: ${{ steps.write.outputs.sha256 }}
         run: echo "Record sha256 ${SHA256:-none}"
 
       # Shadow comparison: each part the plan would reuse, beside this run's own result for it. Never fails the job (a
       # failed part already fails fork-ci-result); a miss is an error annotation for the reuse review.
-      - name: Compare the plan with this run
+      - &record_compare
+        name: Compare the plan with this run
+        id: compare
+        if: *record_enabled
+        timeout-minutes: 1
         env:
           PLAN: ${{ runner.temp }}/check-record-plan.json
           REASON: ${{ steps.plan.outputs.reason }}
@@ -2681,6 +2775,24 @@ jobs:
           print(f'{len(reuse)} of {len(results)} parts reusable, {len(missed)} missed')
           SHADOW
 
+      - &record_complete
+        name: Finish the check record
+        id: record_complete
+        if: *record_enabled
+        env:
+          DEADLINE: ${{ steps.record_start.outputs.deadline }}
+          COMPLETE: >-
+            ${{ steps.record_start.outcome == 'success' && steps.record_checkout.outcome == 'success' &&
+                steps.find.outcome == 'success' && steps.plan.outcome == 'success' &&
+                steps.tested.outcome == 'success' && steps.parts.outcome == 'success' &&
+                steps.write.outcome == 'success' && steps.digest.outcome == 'success' &&
+                steps.compare.outcome == 'success' &&
+                (steps.write.outputs.sha256 == '' && steps.upload.outcome == 'skipped' ||
+                 steps.write.outputs.sha256 != '' && steps.upload.outcome == 'success') }}
+        run: |
+          [[ "$COMPLETE" == true ]] || { echo "::error::Incomplete check record"; exit 1; }
+          (( $(date +%s) < DEADLINE )) || { echo "::error::Check record timed out"; exit 1; }
+
   # The one check a ruleset requires. Fails when any job fails or is cancelled,
   # or is skipped without a reason: `changes` said its gates were not needed,
   # or (secret scan) it is a release run. The summary lists every job, the
@@ -2690,8 +2802,7 @@ jobs:
   fork_ci_result:
     # The required check.
     name: fork-ci-result
-    # Runs on every pull request, outside ones too, so that it fails there (its first step; it checks out only for the
-    # fork-checks steps, which never run on an outside pull request).
+    # Refuse outside pull requests before either checkout. Always run, including after failed or skipped jobs.
     if: ${{ github.repository_id == '1455037189' && always() }}
     needs:
       [
@@ -2711,17 +2822,50 @@ jobs:
         timings,
       ]
     runs-on: ubuntu-24.04
-    # 87: the fork-checks steps' worst case and 5 min for the rest (fork-contracts.test.py, policies).
-    timeout-minutes: 87
-    # The job list API needs actions: read; contents: read and pull-requests: read are for the fork-checks steps (the
-    # checkout, and a head run's pull request lookup). Only the fork-checks steps check out code.
+    # 15 minutes for the record plus the existing 87 for fork-checks and the other result steps.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && needs.changes.outputs.light == 'true' && 102 || 87 }}
+    # The record uses actions and contents read. Only fork-checks needs pull-requests read (head lookup).
     permissions:
       actions: read
       contents: read
       pull-requests: read
     steps:
-      - name: Require every job to pass
+      - name: Refuse outside pull requests before checkout
         env:
+          OUTSIDE_PR: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [[ "$OUTSIDE_PR" == true ]]; then
+            echo "::error::outside PR: not tested here; a maintainer must review"
+            exit 1
+          fi
+
+      - name: Refuse a cancelled run
+        if: cancelled()
+        run: exit 1
+
+      # The same pinned writer as the standalone job, before any result downloads or fork-checks code.
+      - *record_start
+      - *record_checkout
+      - *budget_find
+      - *record_find
+      - *budget_plan
+      - *record_plan
+      - *budget_tested
+      - *record_tested
+      - *record_parts
+      - *budget_write
+      - *record_write
+      - *budget_upload
+      - *record_upload
+      - *record_digest
+      - *record_compare
+      - *record_complete
+
+      - name: Require every job to pass
+        if: always()
+        env:
+          INLINE_RECORD: ${{ github.event_name == 'pull_request' && needs.changes.outputs.light == 'true' }}
+          RECORD_OUTCOME: ${{ steps.record_complete.outcome }}
           RESULTS: ${{ toJSON(needs) }}
           # A release run (the secret scan may skip: the commit was scanned on its way to main). Not a head
           # run on a pull request's branch: that is the pull request's run, and `secrets` runs there.
@@ -2730,6 +2874,17 @@ jobs:
           PUSH_RUN: ${{ github.event_name == 'push' }}
           OUTSIDE_PR: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
+          # Missing keys must fail too. all(to_entries[]; ...) alone accepts an empty or truncated map.
+          echo "$RESULTS" | jq -e 'keys == ([
+            "outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
+            "build", "test", "test_web", "test_server", "mobile_native_static_analysis", "check_record", "timings"
+          ] | sort)' >/dev/null
+          if [[ "$INLINE_RECORD" == true ]]; then
+            echo "Check record (inline): $RECORD_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+            # Only the deliberate skip of the standalone job may be replaced by this attempt's complete record.
+            [[ "$RECORD_OUTCOME" == success ]] || exit 1
+            RESULTS=$(echo "$RESULTS" | jq -e 'select(.check_record.result == "skipped") | .check_record.result = "success"')
+          fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           # A jq program: $release is jq's variable, not the shell's.
           # shellcheck disable=SC2016
@@ -3078,8 +3233,13 @@ jobs:
       # Neither step runs on the owner's own pull request or its head runs (their if: checks the guard and light).
       # fork-checks.yml skips it; Fork tests full runs it over main instead. Any other author's pull request still
       # needs fork-checks green on its head here.
+      # The pinned record action requires the workspace root. Put the policy checkout outside that tree.
+      - name: Prepare the fork-checks directory
+        if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}
+        run: mkdir "$RUNNER_TEMP/fork-checks"
       - name: Checkout
         if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}
+        working-directory: ${{ runner.temp }}/fork-checks
         shell: bash
         timeout-minutes: 10
         env:
@@ -3155,6 +3315,7 @@ jobs:
 
       - name: Require fork-checks to pass on the head commit
         if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}
+        working-directory: ${{ runner.temp }}/fork-checks
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

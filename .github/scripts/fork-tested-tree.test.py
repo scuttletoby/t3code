@@ -540,6 +540,7 @@ def needs(gates=None, **results):
     n = {'changes': {'result': 'success', 'outputs': {**GATES, **(gates or {})}},
          'outside_pr': {'result': 'skipped', 'outputs': {}}, 'fleet_watch': {'result': 'skipped', 'outputs': {}},
          'secrets': {'result': 'skipped', 'outputs': {}},
+         'check_record': {'result': 'success', 'outputs': {}}, 'timings': {'result': 'success', 'outputs': {}},
          'mobile_native_static_analysis': {'result': 'skipped', 'outputs': {}},
          **{j: {'result': 'success', 'outputs': {}} for j in SUITE}}
     for k, v in results.items():

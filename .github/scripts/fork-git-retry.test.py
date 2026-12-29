@@ -9,6 +9,8 @@ import os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, unittes
 
 import yaml
 
+from fork_workflow_expr import gh_eval
+
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -107,9 +109,9 @@ class Copies(unittest.TestCase):
                 n += 1
                 with self.subTest(label):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
-        # The shared checkout (20 jobs), the secret scan's step and its script, check_record's lookup, the daily fork
+        # The shared checkout (20 jobs), the secret scan's step and its script, the record lookup in both jobs, the daily fork
         # checks' range step. A fork-ci action sources the helper instead (test_actions_source_the_helper).
-        self.assertEqual(n, 25)
+        self.assertEqual(n, 26)
 
     def test_actions_source_the_helper(self):
         # An action runs from its own repository at the caller's pinned SHA, which holds the helper: a copy there could
@@ -409,9 +411,26 @@ exec {REAL_GIT} "$@"
                     if not worst:
                         continue
                     with self.subTest(f"{path.name}/{job_id}/{step.get('name')}", worst=worst):
+                        # The writer shares one deadline. Test the retry policy against its full budget, just
+                        # as for a job timeout. A preceding slow checkout can consume some of that budget.
+                        ctx = {"github": {"event_name": "push"}}
                         if "timeout-minutes" in step:
-                            self.assertLess(worst, step["timeout-minutes"] * 60)
-                        self.assertLessEqual(worst + 120, job["timeout-minutes"] * 60)
+                            limit = step["timeout-minutes"]
+                            if step.get("id") == "find" and job_id in ("check_record", "fork_ci_result"):
+                                clock = next(s for s in job["steps"] if s.get("id") == "budget_find")
+                                deadline = str(int(time.time()) + 900)
+                                with tempfile.NamedTemporaryFile() as out:
+                                    subprocess.run(["bash", "-e", "-c", clock["run"]], check=True,
+                                                   env={"DEADLINE": deadline, "GITHUB_OUTPUT": out.name})
+                                    minutes = out.read().decode().strip().removeprefix("minutes=")
+                                ctx["steps"] = {"budget_find": {"outputs": {"minutes": minutes}}}
+                                limit = gh_eval(limit[3:-2], ctx, raw=True)
+                            self.assertLess(worst, limit * 60)
+                        limit = job["timeout-minutes"]
+                        if job_id == "fork_ci_result":
+                            # The shorter timeout, on runs with the standalone writer.
+                            limit = gh_eval(limit[3:-2], ctx, raw=True)
+                        self.assertLessEqual(worst + 120, limit * 60)
 
 # --- End to end: the real steps against a local remote ------------------------------------------------------------
 ENV_DROP = {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ACTIONS", "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",

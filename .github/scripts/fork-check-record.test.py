@@ -1,5 +1,5 @@
 """Tests of this fork's check record (#1858): the config .github/fork-check-record.json (which part reads which
-files) and the `check_record` job of .github/workflows/fork-tests.yml (it writes every run's record and, in shadow,
+files) and the shared writer in .github/workflows/fork-tests.yml (it writes every run's record and, in shadow,
 plans with the earlier one). The general half, fork-ci/actions/check-record, has its own tests.
 
 Every test is about one promise: a change to a file a part may read always reruns that part, and anything unclear
@@ -9,6 +9,8 @@ Run: python3 .github/scripts/fork-check-record.test.py (needs PyYAML, node, jq a
 import ast, calendar, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, unittest, zipfile
 
 import yaml
+
+from fork_workflow_expr import gh_eval
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -365,19 +367,64 @@ class Coverage(unittest.TestCase):
 
 
 class Writer(unittest.TestCase):
-    """The record writer's own job, on every event: it runs nothing from the tested commit, so no change in a pull
-    request (package.json, a script) can write its record (confirm of #1977)."""
+    """The same pinned writer runs once before any checkout code, including on an internal failed run."""
 
-    def test_the_job_runs_for_every_event_but_a_cancelled_run_and_only_here(self):
-        cond = JOB['if']
-        self.assertIn("github.repository_id == '1455037189'", cond)
-        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', cond)
-        self.assertIn("!cancelled() && needs.changes.result != 'skipped'", cond)
-        self.assertNotRegex(cond, r'event_name|inputs\.|github\.ref')
-        self.assertIn('check_record', WF['jobs']['fork_ci_result']['needs'])
+    def test_the_writer_runs_in_exactly_one_place_and_never_on_outside_or_cancelled_runs(self):
+        result = WF['jobs']['fork_ci_result']
+        self.assertIn('check_record', result['needs'])
+        self.assertEqual(result['steps'][2:2 + len(JOB['steps'])], JOB['steps'])
+        self.assertEqual(result['steps'][1], {'name': 'Refuse a cancelled run', 'if': 'cancelled()', 'run': 'exit 1'})
+        gate = result['steps'][2 + len(JOB['steps'])]
+        self.assertEqual(gate['name'], 'Require every job to pass')
+        self.assertEqual(gate['env']['RECORD_OUTCOME'], '${{ steps.record_complete.outcome }}')
+        self.assertEqual(JOB['permissions'], {'actions': 'read', 'contents': 'read'})
+        for event, light, outside, changes, cancelled, expected in [
+            ('pull_request', 'true', False, 'success', False, 'fork_ci_result'),
+            ('pull_request', 'true', False, 'failure', False, 'fork_ci_result'),
+            ('pull_request', 'false', False, 'success', False, 'check_record'),
+            ('push', 'true', False, 'success', False, 'check_record'),
+            ('workflow_dispatch', 'true', False, 'success', False, 'check_record'),
+            ('pull_request', 'true', True, 'success', False, None),
+            ('pull_request', 'true', False, 'skipped', False, None),
+            ('pull_request', 'true', False, 'success', True, None),
+        ]:
+            pr = {'head': {'repo': {'full_name': 'other/fork' if outside else REPO}}}
+            ctx = {'github': {'repository_id': '1455037189', 'repository': REPO, 'event_name': event,
+                              'event': {'pull_request': pr} if event == 'pull_request' else {}},
+                   'needs': {'changes': {'result': changes, 'outputs': {'light': light}}},
+                   'status': 'cancelled' if cancelled else 'success'}
+            for job in ('check_record', 'fork_ci_result'):
+                ctx['github']['job'] = job
+                active = job == 'fork_ci_result' or gh_eval(JOB['if'][3:-2], ctx)
+                if job == 'fork_ci_result' and not outside and changes != 'skipped' and not cancelled:
+                    self.assertEqual(gh_eval(gate['env']['INLINE_RECORD'][3:-2], ctx), job == expected)
+                for s in JOB['steps']:
+                    if s['id'] != 'upload':
+                        self.assertEqual(active and gh_eval(s['if'][3:-2], ctx), job == expected, (s['name'], ctx))
+
+    def test_completion_requires_all_steps_and_only_skips_upload_without_a_digest(self):
+        complete = step('Finish the check record')
+        states = {s['id']: {'outcome': 'success'} for s in JOB['steps']}
+
+        def passed():
+            return gh_eval(complete['env']['COMPLETE'].strip()[3:-2], {'steps': states})
+
+        states['write']['outputs'] = {'sha256': 'a' * 64}
+        self.assertTrue(passed())
+        for name in ('record_start', 'record_checkout', 'find', 'plan', 'tested', 'parts', 'write', 'upload',
+                     'digest', 'compare'):
+            states[name]['outcome'] = 'skipped'
+            self.assertFalse(passed(), name)
+            states[name]['outcome'] = 'success'
+        states['write']['outputs']['sha256'] = ''
+        states['upload']['outcome'] = 'skipped'
+        self.assertTrue(passed())
+        for deadline, ok in [(1, False), (int(time.time()) + 900, True)]:
+            result = run_bash(complete['run'], {'COMPLETE': 'true', 'DEADLINE': str(deadline)})
+            self.assertEqual(result.returncode == 0, ok)
 
     def test_it_checks_out_only_git_objects_and_the_config(self):
-        checkout = step('Checkout')
+        checkout = step('Checkout record config')
         self.assertRegex(checkout['uses'], r'^scuttletoby/t3code/fork-ci/actions/checkout@[0-9a-f]{40}$')
         self.assertEqual((checkout['with']['fetch-depth'], checkout['with']['filter']), (0, 'blob:none'))
         self.assertEqual(checkout['with']['sparse-checkout'].split(), [f'/{CONFIG}'])
@@ -415,7 +462,7 @@ class Writer(unittest.TestCase):
     def test_the_names_the_next_run_looks_for_are_the_ones_this_run_writes(self):
         find = step('Find the newest record of this head')['run']
         self.assertEqual(JOB['name'], 'Check record')
-        self.assertIn('select(.name == "Check record")', find)
+        self.assertIn('select(.name == "Check record" or .name == "fork-ci-result")', find)
         self.assertIn('"^Record sha256 (?<s>[0-9a-f]{64})$"', find)
         self.assertTrue(step_named('Record sha256 ')['name'].startswith("Record sha256 ${{ steps.write.outputs"))
         upload = step('Upload the record')
@@ -423,7 +470,7 @@ class Writer(unittest.TestCase):
         self.assertIn('name="check-record-$attempt"', find)
         self.assertIn('record.json', upload['with']['path'])
         self.assertIn('unzip -p "$dir/record.zip" record.json', find)
-        self.assertEqual(upload['if'], "steps.write.outputs.sha256 != ''")
+        self.assertIn("steps.write.outputs.sha256 != ''", upload['if'])
         names = [s['name'] for s in JOB['steps']]
         self.assertLess(names.index('Upload the record'), names.index(step_named('Record sha256 ')['name']))
 
@@ -487,15 +534,21 @@ print(json.dumps(body))
             z.writestr('record.json', json.dumps(record))
         return {'zip': str(path)}
 
-    def earlier_run(self, id, attempt, sha='a' * 64, record=None, steps=None, artifact=True):
-        """The routes of one earlier run whose check record job published `sha`."""
+    def earlier_run(self, id, attempt, record=None, job='Check record'):
         rec = record if record is not None else {'tested': self.base, 'head': self.base}
-        jobs = {'jobs': [{'name': 'Check record', 'steps': steps if steps is not None else [
-            {'name': 'Write this run\'s record'}, {'name': f'Record sha256 {sha}'}]}]}
+        sha = hashlib.sha256(json.dumps(rec).encode()).hexdigest()
+        steps = [{'name': name, 'conclusion': 'success'} for name in
+                 ('Upload the record', f'Record sha256 {sha}', 'Compare the plan with this run')]
+        if job == 'fork-ci-result':
+            steps.append({'name': 'Finish the check record', 'conclusion': 'success'})
+        jobs = {'total_count': 1, 'jobs': [{'name': job, 'run_id': id, 'run_attempt': attempt,
+                                           'head_sha': self.base, 'conclusion': 'success', 'steps': steps}]}
+        art = {'id': 900 + id, 'name': f'check-record-{attempt}', 'expired': False,
+               'workflow_run': {'id': id, 'head_sha': self.base}}
         return {f'actions/runs/{id}/attempts/{attempt}/jobs': jobs,
-                f'actions/runs/{id}/artifacts?name=check-record-{attempt}':
-                    {'artifacts': [{'id': 900 + id}] if artifact else []},
-                f'actions/runs/{id}/attempts/{attempt}': {'id': id, 'run_attempt': attempt, 'head_sha': self.base},
+                f'actions/runs/{id}/artifacts?name=check-record-{attempt}': {'total_count': 1, 'artifacts': [art]},
+                f'actions/runs/{id}/attempts/{attempt}': {'id': id, 'run_attempt': attempt, 'head_sha': self.base,
+                                                      'conclusion': 'success'},
                 f'actions/artifacts/{900 + id}/zip': self.zip_of(rec)}
 
     def find(self, runs, **routes):
@@ -508,24 +561,55 @@ print(json.dumps(body))
         return {'workflow_runs': [{'id': i, 'run_attempt': a} for i, a in ids]}
 
     def test_the_newest_earlier_run_with_a_published_record_is_found_and_this_run_is_skipped(self):
-        r, out = self.find(self.runs((100, 1), (12, 2), (11, 1)), **self.earlier_run(12, 2, 'b' * 64),
-                           **self.earlier_run(11, 1))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(out['sha256'], 'b' * 64)
-        self.assertEqual(json.loads(pathlib.Path(out['record']).read_text())['tested'], self.base)
-        self.assertEqual(json.loads(pathlib.Path(out['run_json']).read_text())['id'], 12)
-        self.assertNotIn('actions/runs/100/', (self.d / 'calls').read_text())
+        for name in ('Check record', 'fork-ci-result'):
+            (self.d / 'out').write_text('')
+            r, out = self.find(self.runs((100, 1), (12, 2), (11, 1)), **self.earlier_run(12, 2, job=name),
+                               **self.earlier_run(11, 1))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            raw = pathlib.Path(out['record']).read_bytes()
+            self.assertEqual(out['sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(json.loads(raw)['tested'], self.base)
+            self.assertEqual(json.loads(pathlib.Path(out['run_json']).read_text())['id'], 12)
+            self.assertNotIn('actions/runs/100/', (self.d / 'calls').read_text())
 
-    def test_a_run_without_a_published_record_is_passed_over(self):
-        routes = {**self.earlier_run(13, 1, steps=[{'name': 'Record sha256 none'}]),
-                  **self.earlier_run(12, 1, artifact=False), **self.earlier_run(11, 1, 'c' * 64)}
-        r, out = self.find(self.runs((13, 1), (12, 1), (11, 1)), **routes)
-        self.assertEqual((r.returncode, out.get('sha256')), (0, 'c' * 64), r.stderr)
+    def test_uncertain_evidence_never_falls_back_to_an_older_attempt_or_run(self):
+        for fault in ('duplicate digest', 'two writers', 'truncated', 'missing', 'duplicate artifact', 'old job',
+                      'old run', 'wrong head', 'cancelled', 'incomplete', 'wrong digest', 'lookup failed'):
+            routes = self.earlier_run(12, 2, job='fork-ci-result')
+            jobs, artifacts, run, _ = routes.values()
+            job = jobs['jobs'][0]
+            if fault == 'duplicate digest':
+                job['steps'].append(job['steps'][1])
+            elif fault == 'two writers':
+                jobs.update(total_count=2, jobs=[job, dict(job, name='Check record')])
+            elif fault == 'truncated':
+                jobs['total_count'] += 1
+            elif fault == 'missing':
+                artifacts.update(total_count=0, artifacts=[])
+            elif fault == 'duplicate artifact':
+                artifacts.update(total_count=2, artifacts=artifacts['artifacts'] * 2)
+            elif fault == 'old job':
+                job['run_attempt'] = 1
+            elif fault == 'old run':
+                run['run_attempt'] = 1
+            elif fault == 'wrong head':
+                run['head_sha'] = '0' * 40
+            elif fault == 'cancelled':
+                job['conclusion'] = 'cancelled'
+            elif fault == 'incomplete':
+                job['steps'].pop()
+            elif fault == 'wrong digest':
+                job['steps'][1]['name'] = 'Record sha256 ' + '0' * 64
+            else:
+                routes['actions/runs/12/attempts/2/jobs'] = 'FAIL'
+            with self.subTest(fault):
+                (self.d / 'out').write_text('')
+                r, out = self.find(self.runs((12, 2), (11, 1)), **routes, **self.earlier_run(11, 1))
+                self.assertEqual((r.returncode, out), (0, {}), r.stderr)
 
     def test_a_failed_lookup_or_no_record_leaves_the_outputs_empty_and_never_fails(self):
         for runs in ('FAIL', self.runs(), self.runs((12, 1))):
-            (self.d / 'out').write_text('')
-            r, out = self.find(runs, **self.earlier_run(12, 1, steps=[]))
+            r, out = self.find(runs)
             self.assertEqual((r.returncode, out), (0, {}), (runs, r.stderr))
 
     def test_record_text_that_is_no_commit_id_is_never_fetched(self):

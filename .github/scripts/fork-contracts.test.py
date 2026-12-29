@@ -333,10 +333,13 @@ def result_job_problems(name, job, jobs):
     job_steps = job.get("steps") or []
     for step in job_steps:
         uses = str(step.get("uses", ""))
-        if uses and not uses.startswith("actions/download-artifact@"):
+        # Only the standalone writer's pinned actions may precede the result downloads. Its tests also
+        # hold the complete sequence, checkout contents, step conditions and order relative to the verdict.
+        if uses and not uses.startswith("actions/download-artifact@") and not (
+                step in jobs.get("check_record", {}).get("steps", []) and guarded(step.get("if"))
+                and re.fullmatch(r"(?:scuttletoby/t3code/fork-ci/actions/(?:checkout|check-record)|"
+                                 r"actions/upload-artifact)@[0-9a-f]{40}", uses)):
             problems.append(f"{where}: uses {uses}")
-        # Only the fork-checks steps (the shared checkout and fork-checks-ran.py, held by policies) check out, and
-        # the pull request guard their if: starts with skips them on an outside pull request (#1390 option D).
         if re.search(r"\bgit\b|\.github/scripts|\bnode\b|\bbash\b", str(step.get("run", ""))) \
                 and not guarded(step.get("if")):
             problems.append(f"{where}: a step runs git or a script from the checkout without the pull request guard")
@@ -501,17 +504,24 @@ GATES = ["typecheck", "build", "desktop_launch", "test", "test_packages", "test_
          "release_smoke", "mobile_native"]
 
 
-def result_run(outside_pr, outside_result, others):
+def result_run(outside_pr, outside_result, others, *, inline=None, omit=None, record="skipped"):
     needs = result_job.get("needs") or []
     results = {j: {"result": others, "outputs": {}} for j in needs}
     if "changes" in results and others == "success":
         results["changes"]["outputs"] = {g: "true" for g in GATES}
     results[OUTSIDE_JOB] = {"result": outside_result, "outputs": {}}
+    if inline is not None:
+        results["check_record"]["result"] = record
+    if omit == "all":
+        results.clear()
+    elif omit:
+        del results[omit]
     with tempfile.NamedTemporaryFile(prefix="fork-contracts-summary-") as summary:
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", str(result_step.get("run", "exit 0"))],
             env={"PATH": os.environ["PATH"], "RESULTS": json.dumps(results), "RELEASE_RUN": "false",
-                 "OUTSIDE_PR": outside_pr, "GITHUB_STEP_SUMMARY": summary.name},
+                 "OUTSIDE_PR": outside_pr, "GITHUB_STEP_SUMMARY": summary.name,
+                 "INLINE_RECORD": str(inline is not None).lower(), "RECORD_OUTCOME": inline or ""},
             capture_output=True, text=True)
 
 
@@ -526,6 +536,16 @@ for label, (outside_pr, outside_result, others, ok) in {
     check(f"pr-guard: fork_ci_result's script: {label}",
           (r.returncode == 0) == ok and (outside_pr != "true" or "outside PR: not tested here" in r.stdout),
           f"exit {r.returncode}: {r.stdout.strip()[-300:]} {r.stderr.strip()[-300:]}")
+for label, args, ok in [
+    ("complete inline record", {"inline": "success"}, True),
+    ("empty dependency map", {"omit": "all"}, False),
+    ("missing dependency", {"omit": "test", "inline": "success"}, False),
+    ("failed standalone record despite inline success", {"record": "failure", "inline": "success"}, False),
+    *((f"inline record {outcome!r}", {"inline": outcome}, False) for outcome in ("failure", "cancelled", "skipped", "")),
+]:
+    r = result_run("false", "skipped", "success", **args)
+    check(f"result: {label}", (r.returncode == 0) == ok, r.stderr[-300:])
+
 for event in ["issue_comment", "workflow_run", "pull_request_review", "issues"]:
     check(f"pr-guard: a fork workflow triggered by {event} fails",
           mutant_flagged("fork-release.yml", lambda wf, e=event: wf[True].__setitem__(e, None)))
@@ -682,7 +702,8 @@ def checkout_problems(wfs):
     for name, job_id, step in shared:
         env = step.get("env") or {}
         same = {k: step.get(k) for k in ("name", "shell", "run")} == {k: first.get(k) for k in ("name", "shell", "run")}
-        if not same or set(step) - {"timeout-minutes", "if"} != {"name", "shell", "env", "run"} \
+        extra = {"working-directory"} if (name, job_id) == ("fork-tests.yml", "fork_ci_result") else set()
+        if not same or set(step) - {"timeout-minutes", "if"} != {"name", "shell", "env", "run"} | extra \
                 or set(env) != {"REF", "HISTORY", "SPARSE"} or env.get("HISTORY") not in ("full", "tip"):
             problems.append(f"{name}/{job_id}: not the shared checkout step")
         # A job may bound its checkout (fork_ci_result's fork-checks steps do, #443): a whole number of minutes, at
@@ -5771,6 +5792,14 @@ POLICY_MARGIN = 60
 POLICY_REST = 300
 
 
+def result_timeout(job, event="push", light="false"):
+    value = job.get("timeout-minutes")
+    if isinstance(value, int):
+        return value
+    return gh_eval(expression(value), {"github": {"event_name": event},
+                                       "needs": {"changes": {"outputs": {"light": light}}}}, raw=True)
+
+
 def policy_worst_case(checkout, cap, limits):
     """Seconds the fork-checks steps can take: the checkout (its step's own timeout, #443), then the cap (the git calls run
     inside it, or past it if they take longer), then one last poll after the deadline."""
@@ -5813,17 +5842,22 @@ def policy_job_problems(job, fc, limits=POLICY_LIMITS):
         if type(checkout_minutes) is not int or checkout_minutes <= 0:
             problems.append(f"{where}: the checkout step has no timeout-minutes of its own (a positive whole number)")
             checkout_minutes = None
-        if set(checkout) != {"name", "if", "shell", "timeout-minutes", "env", "run"} \
+        if any(st.get("working-directory") != "${{ runner.temp }}/fork-checks" for st in (checkout, script)):
+            problems.append(f"{where}: fork-checks must run in its own fresh checkout, outside the record tree")
+        if set(checkout) != {"name", "if", "shell", "timeout-minutes", "env", "run", "working-directory"} \
                 or "git init" not in str(checkout.get("run", "")) or checkout.get("env") != POLICY_CHECKOUT_ENV:
             problems.append(f"{where}: {POLICY_STEP_NAMES[0]!r} is not the shared checkout of github.sha with only the "
                             "script")
-        if set(script) != {"name", "if", "env", "run"} or str(script.get("run", "")).strip() != POLICY_SCRIPT \
+        if set(script) != {"name", "if", "env", "run", "working-directory"} \
+                or str(script.get("run", "")).strip() != POLICY_SCRIPT \
                 or script.get("env") != POLICY_ENV:
             problems.append(f"{where}: {POLICY_STEP_NAMES[1]!r} is not `{POLICY_SCRIPT}` with the pinned env and "
                             "nothing else")
     if any(re.search(r"GITHUB_(ENV|PATH)\b", str(st.get("run", ""))) for st in steps_):
         problems.append(f"{where}: a step writes GITHUB_ENV or GITHUB_PATH (it could change the fork-checks step's env)")
-    timeout, cap = job.get("timeout-minutes"), fc.get("wait_seconds")
+    timeout, cap = result_timeout(job), fc.get("wait_seconds")
+    if timeout != 87 or result_timeout(job, "pull_request") != timeout or result_timeout(job, "pull_request", "true") != 102:
+        problems.append(f"{where}: only a light PR gets the extra 15 minutes for the inline writer")
     if not isinstance(timeout, int) or not isinstance(cap, int) or checkout_minutes is None \
             or policy_worst_case(checkout_minutes * 60, cap, limits) + POLICY_MARGIN + POLICY_REST > timeout * 60:
         problems.append(f"{where}: its worst case (checkout {checkout_minutes!r} min, fork_checks.wait_seconds "
@@ -5959,10 +5993,10 @@ for label, mutate in {
                                  "uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"}),
     "fork_ci_result with write permissions": lambda p, w, t: _r(t)["permissions"].__setitem__("actions", "write"),
     "a wait cap equal to the job timeout": lambda p, w, t: p["fork_checks"].__setitem__(
-        "wait_seconds", _r(t)["timeout-minutes"] * 60),
+        "wait_seconds", result_timeout(_r(t)) * 60),
     "a job timeout cut below the cap": lambda p, w, t: _r(t).__setitem__("timeout-minutes", 10),
     "a cap that leaves no room for the other steps": lambda p, w, t: p["fork_checks"].__setitem__(
-        "wait_seconds", (_r(t)["timeout-minutes"] - (_ck(t).get("timeout-minutes") or 0)) * 60 - POLICY_REST),
+        "wait_seconds", (result_timeout(_r(t)) - (_ck(t).get("timeout-minutes") or 0)) * 60 - POLICY_REST),
     # The checkout's own timeout (#443): there, a whole number, and counted in the worst case.
     "the fork-checks checkout without its own timeout": lambda p, w, t: _ck(t).pop("timeout-minutes", None),
     "the fork-checks checkout timeout as text": lambda p, w, t: _ck(t).__setitem__("timeout-minutes", "3"),
@@ -5972,7 +6006,7 @@ for label, mutate in {
         "timeout-minutes", (_ck(t).get("timeout-minutes") or 0) + 2),
     # Worst case exactly the job timeout leaves nothing for the job's set-up: cancelled before the message (#449).
     "a checkout timeout that fills the job timeout exactly": lambda p, w, t: _ck(t).__setitem__(
-        "timeout-minutes", (_r(t)["timeout-minutes"] * 60 - POLICY_REST
+        "timeout-minutes", (result_timeout(_r(t)) * 60 - POLICY_REST
                             - policy_worst_case(0, p["fork_checks"]["wait_seconds"], POLICY_LIMITS)) // 60),
     "the fork-checks step without PR_NUMBER": lambda p, w, t: _sc(t)["env"].pop("PR_NUMBER"),
     "the fork-checks step with PR_NUMBER from elsewhere": lambda p, w, t: _sc(t)["env"].__setitem__(
@@ -6628,7 +6662,7 @@ for label, edit in {
 # A head run on a pull request's branch picks what that pull request's own run picks for the same change, no more: the
 # same `changes` steps decide (upstream's detector on the merge commit, the fork-only rule, the vitest and tooling
 # selection, from the same inputs), the release step turns no gate on, and every scope output of `changes` and every
-# job's `if` come out the same. Each run here walks the `changes` steps in order, as Actions does: a step runs when
+# check runs equally often (the writer may run inline). Each run here walks the `changes` steps in order: a step runs when
 # its `if` holds on the outputs of the steps before it, and gives the scenario's outputs (the detector's, the fork-only
 # script's, the tooling script's), or, for the short inline ones (the fork step, the vitest step), runs its script.
 SCOPE_KEYS = ("tier", "typecheck", "build", "desktop_launch", "test", "test_packages", "vitest_changed", "test_web",
@@ -6724,6 +6758,14 @@ def scope_run(tests, kind, change, base="main", light="true"):
             job_ifs[name] = bool(gh_eval(expression(job.get("if", "success()")), jobs_ctx))
         except ValueError as e:
             job_ifs[name] = f"cannot be evaluated ({e})"
+    # Compare executions of the same writer. A light PR runs it inside the result, its head dispatch runs
+    # it standalone. Count both so running twice or losing the writer cannot look equivalent.
+    jobs_ctx["github"]["job"] = "fork_ci_result"
+    inline = next(s for s in tests["jobs"]["fork_ci_result"]["steps"] if s.get("id") == "record_start")
+    writers = job_ifs["check_record"] + (job_ifs["fork_ci_result"] and gh_eval(expression(inline["if"]), jobs_ctx))
+    if writers != 1:
+        raise ValueError(f"{kind} runs the check record writer {writers} times")
+    job_ifs["check_record"] = writers
     return ran & SCOPE_STEPS, {k: outputs.get(k) for k in SCOPE_KEYS}, inputs, job_ifs
 
 
@@ -6761,7 +6803,7 @@ def head_run_scope_problems(tests):
 
 
 problems = head_run_scope_problems(real.get("fork-tests.yml", {}))
-check("head-run-scope: a head run on a pull request's branch runs the same steps, gates, tests and jobs as that pull "
+check("head-run-scope: a head run on a pull request's branch runs the same steps, gates, tests and checks as that pull "
       "request's run of the same change", not problems, "; ".join(problems[:6]))
 
 
@@ -6772,6 +6814,7 @@ def _scope_step(t, sid):
 for label, edit in {
     "a head run as a release run again (every gate on)": lambda t: _scope_step(t, "release").__setitem__(
         "if", "inputs.ref != '' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'"),
+    "two record writers on a light PR": lambda t: t["jobs"]["check_record"].update({"if": "true"}),
     "no detector in a head run": lambda t: t["jobs"]["changes"]["steps"].remove(_scope_step(t, "detect_head")),
     "a head run's tooling selection as a dispatch": lambda t: _scope_step(t, "tooling")["env"].__setitem__(
         "EVENT_NAME", "${{ github.event_name }}"),
