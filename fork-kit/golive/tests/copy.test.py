@@ -1709,7 +1709,8 @@ class RealSqlite(CopyBase):
                     self.assertEqual(self.open_rows(self.userdata)[1], 120)
                     return
                 with open(mark) as f:
-                    old_home = json.load(f)['oldHome']
+                    record = json.load(f)
+                old_home = record['oldHome']
                 new_server_writes = 0
             else:
                 old_home = seen['result']['movedAside']
@@ -1724,7 +1725,10 @@ class RealSqlite(CopyBase):
             scratch = tempfile.mkdtemp(prefix='golive-kept-', dir=self.m.root)
             for n in ('statev2.sqlite', 'statev2.sqlite-wal'):
                 if n in kept:
-                    shutil.copy2(os.path.join(self.userdata, kept[n]), os.path.join(scratch, n))
+                    path = os.path.join(self.userdata, kept[n])
+                    if 'result' not in seen and not os.path.lexists(path):
+                        path = os.path.join(self.userdata, record['pending'][kept[n]]['temp'])
+                    shutil.copy2(path, os.path.join(scratch, n))
             c = sqlite3.connect(os.path.join(scratch, 'statev2.sqlite'))
             try:
                 self.assertEqual(c.execute('PRAGMA integrity_check').fetchone()[0], 'ok')

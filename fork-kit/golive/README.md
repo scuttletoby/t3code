@@ -287,14 +287,16 @@ while any server holds the ownership lock, and needs free disk for the copy's fi
 home file they replace plus the floor (all these checks run again under the ownership lock, just before the
 first change). In order, each step fsynced:
 
-1. temp files a restore stopped half-way left (`.<name>.golive-restore-<time>...`) are removed: a temp is only
-   renamed to its real name once whole, and the copy folder still holds what it held;
-2. the database family and `settings.json` are copied in under temp names, then read back from disk against
-   the manifest;
-3. every home file it will replace (`-wal`, `-journal` and `-shm` included) is **kept**: copied (not hard-linked)
-   to `<name>.golive-aside-<time>`, read back, then renamed to that name;
-4. a record, `userdata/golive-restore-unfinished.json`, is written (temp file, fsync, rename): it names the kept
-   files that are the old home;
+1. under the ownership lock, remove only unrecorded restore temps (`.<name>.golive-restore-<time>...`)
+   and finish any pending renames;
+2. copy the database family and `settings.json` into temp files and read them back against the manifest;
+3. stage independent copies of every home file being replaced (including `-wal`, `-journal` and `-shm`),
+   read them back and sync the directory;
+4. publish `userdata/golive-restore-unfinished.json` with the old home and a `pending` map from each
+   `<name>.golive-aside-<time>` to its temp file. Rename the staged files, sync the directory and
+   publish the record again without `pending`. Each publication syncs the file before the rename and
+   the directory afterwards. **While pending, leave the record and files in place and rerun the restore.**
+   The rerun checks each keep under its temporary or final name and refuses missing or conflicting files;
 5. the home's companions (`-shm`, `-journal`, `-wal`) are removed;
 6. the copies are renamed in, database first;
 7. the record is removed: the restore is done.

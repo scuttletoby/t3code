@@ -1479,16 +1479,16 @@ def _rollout_space_check(
     install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
     # Rehearsal clones within backups even when the live home is on another disk.
     if need_rehearsal:
+        binary = binary or live.staged_build(cfg.stage_dir, cfg.target_version)[0]
         if existing_copy is not None:
             if manifest is None:
                 manifest = coldcopy.verify_copy(existing_copy, cfg.home, live_version)
             source_sizes = rehearse_mod.clone_sizes(manifest)
-            binary = binary or live.staged_build(cfg.stage_dir, cfg.target_version)[0]
             source_settings = rehearse_mod.settings_sizes(cfg, existing_copy, binary)
         clone_from = os.path.join(existing_copy, 'userdata') if existing_copy else cfg.backup_dir
         clone_reflink = coldcopy.supports_reflink(clone_from, cfg.backup_dir)
 
-    def peaks(total, source):
+    def peaks(total, source, per_file=False):
         items = _switch_costs(
             cfg,
             total,
@@ -1510,7 +1510,9 @@ def _rollout_space_check(
             except FileNotFoundError:
                 pass
             sizes = total, min(total, db)
-            settings = rehearse_mod.settings_sizes(cfg, cfg.home, binary, features or {})
+            # Only individual pre-copy writes use the cheap feature estimate from check. Each full
+            # validation asks the target again, even if the settings length and binary path are unchanged.
+            settings = rehearse_mod.settings_sizes(cfg, cfg.home, binary, (features or {}) if per_file else None)
         else:
             sizes, settings = source_sizes, source_settings
         scratch, why, *_ = rehearse_mod.estimate(*sizes, clone_reflink, settings)
@@ -1519,8 +1521,10 @@ def _rollout_space_check(
             items.append((cfg.backup_dir, source, f'rehearsal copy {source // MB} MB'))
         return [items, [(cfg.backup_dir, source + scratch, f'rehearsal: {why}')]]
 
-    def reserve(total):
-        return _check_space(cfg, peaks(total, 0), ' for rollout')
+    def reserve(total, per_file=False):
+        return _check_space(cfg, peaks(total, 0, per_file), ' for rollout')
+
+    reserve.for_file = functools.partial(reserve, per_file=True)
 
     source = coldcopy.copy_cost(copy_bytes, reflink) if need_rehearsal and existing_copy is None else 0
     _check_space(cfg, peaks(copy_bytes, source), ' for rollout')

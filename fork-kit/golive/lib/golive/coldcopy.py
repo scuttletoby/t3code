@@ -598,6 +598,8 @@ def precopy(run, home, dest, made, rollout_copy=False, reserve=None):
     began = time.time_ns()
     entries, total, _ = plan(userdata, live=True)
     remaining = total
+    # Rollout can estimate individual writes cheaply. Full pass checks always probe the current target.
+    reserve = getattr(reserve, 'for_file', reserve)
     os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
     os.mkdir(dest, 0o700)  # FileExistsError: never over an old copy
     made.append(dest)
@@ -1106,6 +1108,40 @@ def _them(names, one='it', more='them'):
     return one if len(names) == 1 else more
 
 
+def _pending_keeps(userdata, mark):
+    """Read either side of each recorded rename. Missing files here cannot mean a manual put-back."""
+    pending = mark.get('pending')
+    if not isinstance(pending, dict) or not pending:
+        raise RuntimeError('invalid pending restore record')
+    staged = {}
+    for name, item in pending.items():
+        tmp = item.get('temp') if isinstance(item, dict) else None
+        base = name.split(ASIDE)[0]
+        if (
+            name not in _record_names(mark)
+            or not isinstance(tmp, str)
+            or not base
+            or not re.fullmatch(re.escape(f'.{base}{RESTORE_TEMP}') + r'[0-9]{8}T[0-9]{6}Z-aside(-[0-9]+)?', tmp)
+            or tmp in staged.values()
+            or tmp in _record_names(mark)
+        ):
+            raise RuntimeError(f'invalid pending restore name for {name}')
+        src, dst = os.path.join(userdata, tmp), os.path.join(userdata, name)
+        if os.path.lexists(src) == os.path.lexists(dst):
+            raise RuntimeError(f'expected exactly one of {src} and {dst} during restore')
+        if os.path.lexists(src):
+            staged[name] = tmp
+        path = src if name in staged else dst
+        if 'link' in item:
+            valid = os.path.islink(path) and os.readlink(path) == item['link']
+        else:
+            digest = mark.get('sums', {}).get(name)
+            valid = digest is not None and _file_sum(path) == digest
+        if not valid:
+            raise RuntimeError(f'{path} differs from the pending restore record')
+    return staged
+
+
 def _read_record(home, copy_dir=None):
     """(record, stale) of RESTORE_MARK: (None, False) when there is none. Stale when the old home was put back by
     hand in full by moving: every file 'oldHome' names is gone from its kept name and back in the home (a kept -shm
@@ -1159,13 +1195,19 @@ def _read_record(home, copy_dir=None):
     had = {base(n) for n in mark['oldHome']}
     foreign = [c for name in mark.get('names', DEFAULT_RESTORE) for c in _companions(name)
                if c not in had and os.path.lexists(os.path.join(userdata, c))]
-    gone = [n for n in mark['oldHome'] if not os.path.lexists(os.path.join(userdata, n))]
+    staged = _pending_keeps(userdata, mark) if 'pending' in mark else {}
+    gone = [n for n in mark['oldHome'] if n not in staged and not os.path.lexists(os.path.join(userdata, n))]
+    if gone and 'pending' in mark:
+        raise RuntimeError(f'{path} has pending keeps but old home files are missing: {gone}')
     if not gone:
         # Nothing moved back. Every kept file (a -shm need not) the same bytes as the home's: copied back, or a
         # restore stopped right after keeping. Then only a file the old home did not have can be wrong (fork #244).
         kept = [n for n in mark['oldHome'] if not base(n).endswith('-shm')]
-        if foreign and kept and all(_same_file(os.path.join(userdata, n), os.path.join(userdata, base(n)))
-                                    for n in kept):
+        if (
+            foreign
+            and kept
+            and all(_same_file(os.path.join(userdata, staged.get(n, n)), os.path.join(userdata, base(n))) for n in kept)
+        ):
             _refuse_foreign(path, userdata, mark, copy_dir, foreign, moved=False)
         return mark, False
     sums, unread, heads, changed = _copy_sums(mark, copy_dir)
@@ -1429,11 +1471,12 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
 
 
 def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
-    """Also return the plain and post-cleanup budgets, planned kept lengths and already-restored status."""
+    """Also return the budgets, planned kept lengths, already-restored status and checked record."""
     m = read_manifest(copy_dir, from_home, version)
     files = {e.get('path'): e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'}
     userdata = os.path.join(home, 'userdata')
-    prior = stopped_restore(home, copy_dir)
+    record, stale = _read_record(home, copy_dir)
+    prior = None if stale else record
     want = []
     for name in names:
         if '/' in name or name in ('', '.', '..'):
@@ -1445,20 +1488,25 @@ def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
     keep, already = _to_keep(userdata, names, prior, files, want)
     lengths = {n: os.lstat(os.path.join(userdata, n)).st_size for n in keep}
     kept = sum(lengths.values())
-    leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
+    leftover = sum(
+        st.st_size
+        for n in _leftover_temps(userdata, prior)
+        if stat.S_ISREG((st := os.lstat(os.path.join(userdata, n))).st_mode)
+    )
     plain = need = put + kept + floor_bytes
     if _restores_by_reflink(copy_dir, userdata):
         need = restore_cost(put, kept, True) + floor_bytes
         leftover = 0
     if _free_bytes(userdata) + leftover < need:
         named = [os.path.join(userdata, n) for n in _record_names(prior)]
+        named.extend(os.path.join(userdata, item['temp']) for item in (prior or {}).get('pending', {}).values())
         note = _room_note((), [(p, b) for p, b in kept_files(home) if p not in named])
         if named:
             note += ('; the record of the restore stopped half-way names these kept files (the old home, and what '
                      f'reruns kept): they must stay until it is done: {", ".join(named)}')
         raise OSError(f'not enough free disk in {userdata} for the restore ({need // MB} MB needed: the copy, a '
                       f'kept copy of each file it replaces that holds something not kept yet, the floor){note}')
-    return files, want, plain, need, lengths, already
+    return files, want, plain, need, lengths, already, record, stale
 
 
 def _companions(name):
@@ -1471,12 +1519,19 @@ def _replaced(userdata, names):
     return [n for name in names for n in [name] + _companions(name) if os.path.lexists(os.path.join(userdata, n))]
 
 
-def _leftover_temps(userdata):
-    """Temp files of a restore stopped half-way (.<name>.golive-restore-<time>...): never in use (a temp is renamed
-    to its real name only once it is whole) and never the only copy of anything (the copy folder holds it, or the
-    home file it was being kept from is still there)."""
-    return sorted(n for n in os.listdir(userdata) if n.startswith('.') and RESTORE_TEMP in n
-                  and stat.S_ISREG(os.lstat(os.path.join(userdata, n)).st_mode))
+def _leftover_temps(userdata, record=None):
+    """Only uncommitted staging is disposable. Never credit a pending keep as free space."""
+    protected = {item['temp'] for item in (record or {}).get('pending', {}).values()}
+    found = []
+    for n in os.listdir(userdata):
+        if not n.startswith('.') or RESTORE_TEMP not in n or ASIDE in n or n in protected:
+            continue
+        mode = os.lstat(os.path.join(userdata, n)).st_mode
+        if stat.S_ISREG(mode) or (
+            stat.S_ISLNK(mode) and re.search(r'\.golive-restore-[0-9]{8}T[0-9]{6}Z-aside(-[0-9]+)?$', n)
+        ):
+            found.append(n)
+    return sorted(found)
 
 
 def _to_keep(userdata, names, prior, files, want):
@@ -1493,7 +1548,9 @@ def _to_keep(userdata, names, prior, files, want):
         return replaced, False
     named = {}
     for k in _record_names(prior):
-        named.setdefault(k.split(ASIDE)[0], []).append(k)
+        item = prior.get('pending', {}).get(k)
+        actual = item['temp'] if item and not os.path.lexists(os.path.join(userdata, k)) else k
+        named.setdefault(k.split(ASIDE)[0], []).append(actual)
     return [n for n in replaced if not _unchanged(userdata, n, named.get(n, ()), files.get(n))], False
 
 
@@ -1502,6 +1559,8 @@ def _unchanged(userdata, n, kept_names, copied):
     `copied`): a rerun has nothing new to keep from it."""
     path = os.path.join(userdata, n)
     st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return any(_same_file(path, os.path.join(userdata, kept)) for kept in kept_names)
     if not stat.S_ISREG(st.st_mode):
         return False
     digest = None
@@ -1533,26 +1592,42 @@ def _write_mark(userdata, record, stamp):
     _fsync_dir(userdata)
 
 
+def _promote_keeps(userdata, record, stamp):
+    """The intent and every staged file are durable before the first rename. Sync all final names
+    before retiring the intent. A retry can see either record even if the last directory sync failed."""
+    for name, item in record['pending'].items():
+        src, dst = os.path.join(userdata, item['temp']), os.path.join(userdata, name)
+        if os.path.lexists(src):
+            if os.path.lexists(dst):
+                raise RuntimeError(f'{dst} already exists during restore')
+            os.rename(src, dst)
+        elif not os.path.lexists(dst):
+            raise RuntimeError(f'missing pending keep {dst}')
+    _fsync_dir(userdata)
+    complete = dict(record)
+    del complete['pending']
+    _write_mark(userdata, complete, stamp)
+    return complete
+
+
 def _keep(userdata, n, stamp, copy, expected):
-    """Keep home file n as <n>.golive-aside-<time>: an independent copy, written under a temp name, fsynced and read
-    back, then renamed (a link is kept as a link). Not a hard link: a T3 started on the home after a restore stopped
-    half-way writes to the home's files, and must not change the kept ones. Returns (kept name, its SHA256 or None
-    for a link)."""
+    """Stage an independent, verified copy. Only a durable record can authorize its promotion."""
     src = os.path.join(userdata, n)
     st = os.lstat(src)
     if st.st_size != expected:
         raise _SizeChanged(f'{src} changed size before keeping')
     tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}-aside'))
+    item = {'temp': os.path.basename(tmp)}
     digest = None
     if stat.S_ISLNK(st.st_mode):
-        os.symlink(os.readlink(src), tmp)
+        item['link'] = os.readlink(src)
+        os.symlink(item['link'], tmp)
     else:
         size, digest = copy(src, tmp, stat.S_IMODE(st.st_mode), expected)
         if size != st.st_size or _hash(tmp, drop_cache=True) != digest:
             raise RuntimeError(f'{tmp} does not read back as {src}')
     name = _free_name(userdata, f'{n}{ASIDE}{stamp}')
-    os.rename(tmp, os.path.join(userdata, name))
-    return name, digest
+    return name, item, digest
 
 
 def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, floor_bytes=0):
@@ -1562,11 +1637,10 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
 
     Order, so that a stop at any point loses nothing and never leaves a WAL without its database or a database
     with another database's WAL:
-    0. temp files of an earlier restore stopped half-way are removed (see _leftover_temps);
+    0. remove disposable temps and finish pending promotions under the lock;
     1. the copy's files are copied in under temp names (.<name>.golive-restore-<time>), then read back from disk;
-    2. every home file this replaces is kept first: an fsynced copy <name>.golive-aside-<time> (see _keep). From
-       here on the old files are kept whatever happens, even if T3 starts on the home before the restore ends;
-    3. RESTORE_MARK is written: it names the kept files that are the old home;
+    2. stage and sync independent copies of every home file to keep (see _keep);
+    3. publish RESTORE_MARK with their temporary and final names, promote them, then publish the final record;
     4. the database's -shm, -journal and -wal leave the home, then the files the copy does not hold. The home now
        has its own database file without its WAL: older, and not a database to serve (the WAL may hold commits,
        and after a crash in the middle of a checkpoint the file alone may be torn until the WAL is replayed);
@@ -1585,15 +1659,15 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     The CALLER keeps T3 from starting until the step is done (a T3 started after a stop in steps 4-6 serves that
     older database file or the copy's without its WAL; the kept files stay the old home either way): settling such
     a stop means running the restore again, or, before T3 starts, removing the home's -wal, -journal and -shm,
-    then putting the kept files RESTORE_MARK names back and removing it (that drops the half-way home; if a T3 ran
-    on it after the stop, run the restore again instead: it keeps what that T3 wrote)."""
+    then putting the kept files a completed RESTORE_MARK names back and removing it (if a T3 ran
+    on it after the stop, or the mark still lists pending keeps, run the restore again instead)."""
     run.require_step('restore')
     userdata = os.path.join(home, 'userdata')
     mark_path = os.path.join(userdata, RESTORE_MARK)
     held = handoff.held(home)  # W1 holds it since its stop (handoff.py): the home is never free in between
     lock, done = held or hold_owner_lock(userdata, 0), False
     try:  # the checks (disk included) under the lock, so nothing changes between them and the restore
-        files, want, remaining, need, lengths, already = _plan_restore(
+        files, want, remaining, need, lengths, already, prior, stale = _plan_restore(
             copy_dir, home, from_home, version, names, floor_bytes
         )
 
@@ -1606,16 +1680,20 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
             remaining -= size
             return size, digest
 
-        prior, stale = _read_record(home, copy_dir)
         stale_kept = [n for n in _record_names(prior) if os.path.lexists(os.path.join(userdata, n))] if stale else []
         prior = None if stale else prior
-        stamp, temps, sums = _stamp(), {}, {}
-        cleaned = _leftover_temps(userdata)
+        stamp, temps, sums, pending = _stamp(), {}, {}, {}
+        if prior:
+            _fsync_dir(userdata)  # a previous run may have stopped just after either mark rename
+        # Free disposable staging first so a failed record write cannot starve the next publication.
+        cleaned = _leftover_temps(userdata, prior)
         for n in cleaned:
             os.unlink(os.path.join(userdata, n))
         # A previous attempt may have cloned shared blocks even if today's probe failed.
         if cleaned and _free_bytes(userdata) < need:
             raise OSError(f'not enough free disk in {userdata} for the restore after removing temporary files')
+        if prior and 'pending' in prior:
+            prior = _promote_keeps(userdata, prior, stamp)
         kept = []
         try:
             for n in want:
@@ -1628,30 +1706,38 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
             if _to_keep(userdata, names, prior, files, want) != (list(lengths), already):
                 raise _SizeChanged('the files to keep changed during restore')
             for n in lengths:
-                name, digest = _keep(userdata, n, stamp, copy, lengths[n])
+                name, item, digest = _keep(userdata, n, stamp, copy, lengths[n])
+                pending[name] = item
                 kept.append(name)
                 if digest:
                     sums[name] = digest
-                _fsync_dir(userdata)
+            _fsync_dir(userdata)
             if _free_bytes(userdata) < floor_bytes:
                 raise _ReflinkRequired(f'not enough free disk in {userdata} after staging the restore')
-        except (_ReflinkRequired, _SizeChanged):
-            # Under the lock, before the mark or home changes. Prior records and their asides must survive.
-            for n in kept + _leftover_temps(userdata):
+        except Exception:
+            # No publication attempted. A kill during cleanup also leaves only disposable temps.
+            for n in _leftover_temps(userdata):
                 os.unlink(os.path.join(userdata, n))
             _fsync_dir(userdata)
             raise
         if prior is None:
-            _write_mark(userdata, {'oldHome': kept, 'at': stamp, 'copy': copy_dir, 'names': list(names),
-                                   'sums': sums}, stamp)
-        else:  # a rerun: the record names what it kept and its copy too, before anything leaves the home
+            record = {'oldHome': kept, 'at': stamp, 'copy': copy_dir, 'names': list(names), 'sums': sums}
+        else:
             copies = [prior.get('copy')] + prior.get('alsoCopies', [])
             new_copy = os.path.normpath(copy_dir) not in [os.path.normpath(c) for c in copies if isinstance(c, str)]
-            if kept or new_copy:
-                prior = {**prior, 'alsoKept': prior.get('alsoKept', []) + kept,
-                         'sums': {**prior.get('sums', {}), **sums},
-                         'alsoCopies': prior.get('alsoCopies', []) + ([copy_dir] if new_copy else [])}
-                _write_mark(userdata, prior, stamp)
+            record = {
+                **prior,
+                'alsoKept': prior.get('alsoKept', []) + kept,
+                'sums': {**prior.get('sums', {}), **sums},
+                'alsoCopies': prior.get('alsoCopies', []) + ([copy_dir] if new_copy else []),
+            }
+        # From the first publication attempt on, even a failed sync may have published these names.
+        if pending:
+            intent = {**record, 'pending': pending}
+            _write_mark(userdata, intent, stamp)
+            _promote_keeps(userdata, intent, stamp)
+        elif prior is None or new_copy:
+            _write_mark(userdata, record, stamp)
         for name in names:
             for n in _companions(name) + ([name] if name not in temps else []):
                 if os.path.lexists(os.path.join(userdata, n)):
@@ -1668,8 +1754,13 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     finally:  # a way back that stopped T3 keeps the lock until the start hands the home over (handoff.py)
         if lock is not held and not (done and handoff.adopt(home, lock)):
             lock.close()
-    result = {'copy': copy_dir, 'restored': want, 'movedAside': prior['oldHome'] if prior else kept,
-              'alsoKept': prior.get('alsoKept', []) if prior else [], 'removedTemps': cleaned}
+    result = {
+        'copy': copy_dir,
+        'restored': want,
+        'movedAside': record['oldHome'],
+        'alsoKept': record.get('alsoKept', []),
+        'removedTemps': cleaned,
+    }
     if already:
         result['alreadyRestored'] = ('the home already held exactly the copy\'s files (a restore that stopped after '
                                      'it was done): nothing was kept')
@@ -2346,7 +2437,9 @@ def _home_problem(cfg):
                 'not the database')
     if os.path.lexists(os.path.join(userdata, RESTORE_MARK)):
         try:  # fork #244: name what is left of the half-way home here, not only in a restore's refusal
-            stopped_restore(cfg.home)
+            record = stopped_restore(cfg.home)
+            if record and 'pending' in record:
+                return 'a restore stopped while keeping the old home: leave the record and files in place and rerun it'
             looked = ''
         except (RuntimeError, OSError) as e:
             looked = f'. What the home holds now: {e}'

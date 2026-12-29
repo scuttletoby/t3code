@@ -302,6 +302,213 @@ class DiskSpace(unittest.TestCase):
         self.assertFalse(mark.exists())
         self.assertEqual(self.db.read_bytes(), b'a' * coldcopy.MB)
 
+    def test_second_keep_write_failure_never_strands_an_aside(self):
+        source = self.source()
+        write = os.write
+        mark = self.data / coldcopy.RESTORE_MARK
+        old = self.data / (live.DATABASE + coldcopy.ASIDE + 'old')
+        old.write_bytes(b'old')
+        record = json.dumps({'oldHome': [old.name], 'copy': source})
+        for prior in (False, True):
+            for fault in ('full', 'zero', 'interrupt'):
+                with self.subTest(prior=prior, fault=fault):
+                    if prior:
+                        mark.write_text(record)
+                    self.db.write_bytes(b'b' * coldcopy.MB)
+                    (self.data / 'settings.json').write_bytes(b'c' * 4096)
+                    before = set(self.data.glob('*golive-aside-*'))
+
+                    def fail(fd, data):
+                        if data == b'c' * 4096:
+                            if fault == 'interrupt':
+                                raise KeyboardInterrupt
+                            if fault == 'zero':
+                                return 0
+                            raise OSError(errno.ENOSPC, 'full')
+                        return write(fd, data)
+
+                    with mock.patch.object(os, 'write', fail):
+                        for _ in range(2):
+                            with self.assertRaises(KeyboardInterrupt if fault == 'interrupt' else OSError):
+                                self.retry(source)
+                            self.assertEqual(set(self.data.glob('*golive-aside-*')), before)
+                            self.assertEqual(mark.read_text() if mark.exists() else None, record if prior else None)
+                            self.assertEqual(self.db.read_bytes(), b'b' * coldcopy.MB)
+                            self.assertEqual((self.data / 'settings.json').read_bytes(), b'c' * 4096)
+                    if fault == 'interrupt':
+                        with (
+                            mock.patch.object(os, 'unlink', side_effect=KeyboardInterrupt),
+                            self.assertRaises(KeyboardInterrupt),
+                        ):
+                            self.retry(source)
+                    result = self.retry(source)
+                    self.assertEqual(len(result['alsoKept' if prior else 'movedAside']), 2)
+                    self.assertEqual(old.read_bytes(), b'old')
+                    self.assertFalse(mark.exists())
+                    self.assertFalse(coldcopy._leftover_temps(self.data))
+
+    def retry(self, source):
+        return coldcopy.restore(
+            self.run, source, str(self.home), from_home=str(self.home), version=fx.LIVE, floor_bytes=self.floor
+        )
+
+    def test_keep_publication_is_recoverable_on_either_side_of_each_rename(self):
+        source = self.source()
+        mark = self.data / coldcopy.RESTORE_MARK
+        old = self.data / (live.DATABASE + coldcopy.ASIDE + 'old')
+        old.write_bytes(b'old')
+        rename, sync, fsync = os.rename, coldcopy._fsync_dir, os.fsync
+        for prior in (False, True):
+            for boundary in (
+                'file sync',
+                'intent',
+                'intent sync',
+                'second keep',
+                'promotion sync',
+                'commit',
+                'commit sync',
+            ):
+                with self.subTest(prior=prior, boundary=boundary):
+                    if prior:
+                        mark.write_text(json.dumps({'oldHome': [old.name], 'copy': source}))
+                    self.db.write_bytes(b'b' * coldcopy.MB)
+                    settings = self.data / 'settings.json'
+                    settings.unlink()
+                    settings.symlink_to('absent')
+                    before = set(self.data.glob('*golive-aside-*'))
+                    phase = None
+
+                    def publish(src, dst):
+                        nonlocal phase
+                        if Path(dst) == mark:
+                            phase = 'intent' if 'pending' in json.loads(Path(src).read_text()) else 'commit'
+                        elif coldcopy.ASIDE in Path(dst).name:
+                            phase = 'second keep' if Path(dst).name.startswith('settings.json') else 'first keep'
+                            self.assertIn(Path(dst).name, json.loads(mark.read_text())['pending'])
+                        if phase == boundary:
+                            raise KeyboardInterrupt
+                        rename(src, dst)
+
+                    def synced(path):
+                        if phase and boundary == ('promotion sync' if phase == 'second keep' else phase + ' sync'):
+                            raise OSError(errno.EIO, 'sync')
+                        sync(path)
+
+                    def file_sync(fd):
+                        if boundary == 'file sync' and any(
+                            os.path.samestat(p.stat(), os.fstat(fd))
+                            for p in self.data.glob('.' + coldcopy.RESTORE_MARK + coldcopy.RESTORE_TEMP + '*')
+                        ):
+                            raise OSError(errno.ENOSPC, 'record sync')
+                        fsync(fd)
+
+                    with (
+                        mock.patch.object(os, 'rename', publish),
+                        mock.patch.object(coldcopy, '_fsync_dir', synced),
+                        mock.patch.object(os, 'fsync', file_sync),
+                        self.assertRaises((OSError, KeyboardInterrupt)),
+                    ):
+                        self.retry(source)
+                    if boundary in ('file sync', 'intent'):
+                        self.assertEqual(set(self.data.glob('*golive-aside-*')), before)
+                        self.assertEqual(mark.exists(), prior)
+                    snapshot = set(self.data.iterdir())
+                    coldcopy.plan_restore(source, str(self.home), from_home=str(self.home), version=fx.LIVE)
+                    self.assertEqual(set(self.data.iterdir()), snapshot)
+                    self.assertEqual(self.db.read_bytes(), b'b' * coldcopy.MB)
+                    self.assertEqual(os.readlink(settings), 'absent')
+                    self.assertEqual(old.read_bytes(), b'old')
+                    if boundary not in ('file sync', 'intent'):
+                        self.db.write_bytes(b'd' * coldcopy.MB)
+                    result = self.retry(source)
+                    kept = {self.data / n for n in result['movedAside'] + result['alsoKept']}
+                    self.assertEqual(set(self.data.glob('*golive-aside-*')), before | kept)
+                    self.assertEqual([os.readlink(p) for p in kept if p.is_symlink()], ['absent'])
+                    self.assertTrue(any(p.read_bytes() == b'b' * coldcopy.MB for p in kept if not p.is_symlink()))
+                    if boundary not in ('file sync', 'intent'):
+                        also = [self.data / n for n in result['alsoKept']]
+                        self.assertTrue(any(p.read_bytes() == b'd' * coldcopy.MB for p in also if not p.is_symlink()))
+                    self.assertEqual(self.db.read_bytes(), b'a' * coldcopy.MB)
+                    self.assertFalse(mark.exists())
+                    self.assertFalse(coldcopy._leftover_temps(self.data))
+
+    def test_pending_keeps_survive_two_failed_retries_and_are_never_cleanup_credit(self):
+        source = self.source()
+        self.db.write_bytes(b'b' * coldcopy.MB)
+        mark = self.data / coldcopy.RESTORE_MARK
+        legacy = self.data / ('.old' + coldcopy.RESTORE_TEMP + 'name' + coldcopy.ASIDE + 'old')
+        legacy.write_bytes(b'old')
+        mark.write_text(json.dumps({'oldHome': [legacy.name], 'copy': source}))
+        rename = os.rename
+
+        def stop(src, dst):
+            if coldcopy.ASIDE in Path(dst).name:
+                raise KeyboardInterrupt
+            rename(src, dst)
+
+        with mock.patch.object(os, 'rename', stop):
+            for _ in range(3):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.retry(source)
+                self.assertEqual(legacy.read_bytes(), b'old')
+                record = json.loads(mark.read_text())
+                self.assertEqual(len(record['pending']), 1)
+        name, item = next(iter(record['pending'].items()))
+        temp, final = self.data / item['temp'], self.data / name
+
+        def plan():
+            coldcopy.plan_restore(
+                source, str(self.home), from_home=str(self.home), version=fx.LIVE, floor_bytes=self.floor
+            )
+
+        self.room = self.floor + self.total
+        self.boundary(plan, OSError)  # no credit for the database waiting to be promoted
+        final.write_bytes(b'collision')
+        with self.assertRaises(RuntimeError):
+            self.retry(source)
+        self.assertEqual(final.read_bytes(), b'collision')
+        final.unlink()
+        temp.rename(final)
+        final.write_bytes(b'changed')
+        with self.assertRaises(RuntimeError):
+            plan()
+        final.unlink()
+        with self.assertRaises(RuntimeError):
+            plan()
+        final.write_bytes(self.db.read_bytes())
+        self.assertEqual(self.retry(source)['alsoKept'], [name])
+        self.assertEqual(legacy.read_bytes(), b'old')
+
+    def test_fresh_rollout_rechecks_settings_target_and_probe_floor_before_stop(self):
+        self.split = True
+        settings = self.data / 'settings.json'
+        settings.write_text('{"waitFor":{"enabled":false}}')
+        reserve = switch._rollout_space_check(self.cfg, fx.LIVE, True, binary='target')
+        held = coldcopy.precopy(self.run, str(self.home), str(self.backups / 'pre'), [], True, reserve)
+        self.assertIsNone(coldcopy.precopy_problem(self.cfg, held, reserve))
+        self.assertLessEqual(live.fork_report.call_count, 2)
+        # Same byte count, different features. Both the rewrite and R5's keep grow by one byte.
+        settings.write_text('{"waitFor":{"enabled":true} }')
+        self.report['fork'] = {'featuresOn': ['waitFor'], 'featuresWhere': {'waitFor': ['server']}}
+        rewritten = len(json.dumps({'waitFor': {'enabled': False}, **rehearse.ALWAYS_OFF}, indent=2)) + 1
+        self.room = self.floor + 3 * coldcopy.MB + settings.stat().st_size + 2 * rewritten
+        self.boundary(lambda: coldcopy.check_precopy(self.cfg, held, reserve))
+        self.room -= 1
+        self.assertIsNotNone(coldcopy.precopy_problem(self.cfg, held, reserve))
+        self.report['fork'] = {'featuresOn': []}
+        self.assertIsNone(coldcopy.precopy_problem(self.cfg, held, reserve))
+        with mock.patch.object(live, 'fork_report', side_effect=live.NotLive('probe failed')):
+            self.assertIn('probe failed', coldcopy.precopy_problem(self.cfg, held, reserve))
+        temp_need = self.floor + len('{"waitFor":{"enabled":true}}')
+
+        def free(path):
+            return temp_need if 'golive-settings-' in str(path) else self.free(path)
+
+        with mock.patch.object(coldcopy, '_free_bytes', free):
+            self.assertIsNone(coldcopy.precopy_problem(self.cfg, held, reserve))
+            temp_need -= 1
+            self.assertIn('settings', coldcopy.precopy_problem(self.cfg, held, reserve))
+
     def test_rehearsal_creates_settings_before_migration_at_exact_fit(self):
         (self.data / 'settings.json').unlink()
         self.split = True
