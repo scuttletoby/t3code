@@ -1,0 +1,10 @@
+{
+  "why": "#3226: Exercise local setup without signed-in providers against the existing settings fixture.",
+  "added": [
+    "import { checkLocalSetup } from \"./fork/localModelSettings.testkit\";",
+    "localModel: vi.fn(),",
+    "\"environment-data:fork:local-model\": state.localModel,",
+    "it(\"offers a local model without a sign-in and saves only the chosen profile\", () =>",
+    "checkLocalSetup(setup, panel, environmentId, state));"
+  ]
+}

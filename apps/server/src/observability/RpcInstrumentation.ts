@@ -108,6 +108,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverGetProcessDiagnostics]: "server",
   [WS_METHODS.serverGetHostResources]: "server",
   "fork.remoteTaskProviders": "peerLinks",
+  "fork.localModel": "server",
   "fork.fleetUsage": "server", // Fork (fleet usage)
   [WS_METHODS.serverGetProcessResourceHistory]: "server",
   [WS_METHODS.serverGetResourceTelemetryHistory]: "server",

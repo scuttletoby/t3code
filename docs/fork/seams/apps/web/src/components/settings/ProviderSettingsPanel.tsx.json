@@ -1,7 +1,25 @@
 {
-  "why": "The fork's lines in upstream's provider settings. Since the v0.1.18 catch-up the fork adds no line here for #2253's shared sign-in warning: each Codex card shows it from fork/CodexSharedSignInNotice.tsx. Upstream's provider settings also always show a default row for Codex and Claude. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists built-in defaults the owner removed; the import and one condition leave a listed id's row out. An empty list, the default, leaves upstream's behaviour.",
+  "why": "The fork's lines in upstream's provider settings. Since the v0.1.18 catch-up the fork adds no line here for #2253's shared sign-in warning: each Codex card shows it from fork/CodexSharedSignInNotice.tsx. Upstream's provider settings also always show a default row for Codex and Claude. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists built-in defaults the owner removed; the import and one condition leave a listed id's row out. An empty list, the default, leaves upstream's behaviour. #3226: Offer local setup through the existing provider list and instance mutation.",
   "added": [
     "isRemovedBuiltInProviderInstance,",
-    "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
+    "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork",
+    "import * as Local from \"./fork/LocalModel\";",
+    "const localInstance = settings.providerInstances?.[Local.localSlot.instanceId];",
+    "const allowed = managedPolicy?.limits?.providers?.allowedDrivers;",
+    "const offerLocal =",
+    "canAddProvider && canManageProviders && (!allowed || allowed.includes(Local.localDriver));",
+    "if (!localInstance && offerLocal) rows.push(Local.localSlot);",
+    "if (Local.isLocalRow(row.instanceId, localInstance))",
+    "return Local.renderLocalRow({",
+    "view: mode,",
+    "selected: selectedRow === row,",
+    "select: () => setSelectedInstanceId(row.instanceId),",
+    "target: environmentId,",
+    "instance: localInstance,",
+    "providers: serverProviders,",
+    "readOnly: !offerLocal,",
+    "save: (next) =>",
+    "updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next),",
+    "}); // Fork (local model)"
   ]
 }

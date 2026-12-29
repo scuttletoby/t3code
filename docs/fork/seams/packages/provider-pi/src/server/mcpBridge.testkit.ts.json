@@ -1,0 +1,4 @@
+{
+  "why": "#3226: Run the shipped bridge with the managed profile’s real environment flags.",
+  "added": ["readonly environment?: NodeJS.ProcessEnv;", "...options.environment,"]
+}

@@ -1,0 +1,5 @@
+- Change: [Local model](../../local-model.md) in Settings → Providers checks memory and disk, downloads an isolated Pi and llama.cpp, then starts the model on demand.
+- Why: Run a coding thread on a gaming PC without a provider account or command-line setup.
+- Setting: none
+- Default: off
+- PR: [#3226](https://github.com/scuttletoby/t3code/issues/3226)
