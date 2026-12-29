@@ -594,6 +594,8 @@ mk_published() {
     mk_asset "$tag" "$name.blockmap" "map $name"
     sums+="$(sum_of "$name")  $name"$'\n'
   done
+  mk_asset "$tag" T3-Code-Mac.dmg "T3-Code-$mac-arm64.dmg"
+  sums+="$(sum_of "T3-Code-$mac-arm64.dmg")  T3-Code-Mac.dmg"$'\n'
   mk_asset "$tag" latest-mac.yml "$(feed "$mac")"
   mk_asset "$tag" SHA256SUMS "${sums%$'\n'}"
   jq --arg tag "$tag" --argjson id "$2" --arg at "${4:-2026-12-2${2}T00:00:00Z}" \
@@ -636,11 +638,13 @@ feed_ok() { # feed_ok TAG VERSION
 mac_whole() { # mac_whole TAG VERSION
   local name left
   feed_ok "$1" "$2" || return 1
-  for name in "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
+  [[ "$(body_of "$1" T3-Code-Mac.dmg)" == "$(body_of "$1" "T3-Code-$2-arm64.dmg")" ]] || return 1
+  [[ "$(grep -c '  T3-Code-Mac.dmg$' <<< "$(body_of "$1" SHA256SUMS)")" == 1 ]] || return 1
+  for name in T3-Code-Mac.dmg "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
     grep -qx "$(body_of "$1" "$name" | sha256sum | cut -d' ' -f1)  $name" <<< "$(body_of "$1" SHA256SUMS)" || return 1
   done
   grep -q "  t3-${1#v}-linux-x64.tar.gz$" <<< "$(body_of "$1" SHA256SUMS)" || return 1
-  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -v -- "-$2-arm64\." || true)"
+  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -vE -- "-$2-arm64\.|^T3-Code-Mac\.dmg$" || true)"
   [[ -z "$left" ]]
 }
 # Runs the follow-up's two steps: mac-sums, then mac-add.
@@ -934,6 +938,29 @@ if new_draft && (($(wc -c < "$root/api/notes") < 125000)) && [[ "$(tail -n 2 "$r
   pass "draft: notes over GitHub's limit are cut at a whole line"
 else
   fail "draft: notes over GitHub's limit are cut at a whole line"
+fi
+
+# A missed tag and a draft above the previous release, then a rebase replaying its change.
+new_upstream
+new_fork v0.1.8
+fork_tag v0.1.8-fork.1
+new_fork v0.1.9
+fork_tag v0.1.9-fork.1
+(cd "$root/work" && git commit -q --allow-empty -m "fix(web): show the account" \
+  && git commit -q --allow-empty -m "perf(ci): cache builds" && git push -q origin main)
+reset_api
+mkdir -p "$root/api/asset" "$root/api/rel"
+echo 100 > "$root/api/next_asset"
+echo '[{"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"},
+       {"draft":false,"prerelease":false,"tag_name":"v0.1.8-fork.1","published_at":"2026-01-01"}]' > "$root/api/releases.json"
+echo "Install" > "$root/notes.md"
+if run "$root/work" draft v0.1.9-fork.3 "$(git -C "$root/work" rev-parse HEAD)" "$root/notes.md" \
+  && grep -q 'since v0.1.8-fork.1' "$root/api/notes" && ! grep -q 'own change' "$root/api/notes" \
+  && grep -qx -- '- show the account' <<< "$(grep -A2 '^### In the app' "$root/api/notes")" \
+  && grep -qx -- '- cache builds' <<< "$(grep -A4 'Other changes' "$root/api/notes")"; then
+  pass "draft: shows app changes since the last publication across a rebase, missing release and draft"
+else
+  fail "draft: shows app changes since the last publication across a rebase, missing release and draft"
 fi
 
 # --- on-main -----------------------------------------------------------------------------------
