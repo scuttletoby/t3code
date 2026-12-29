@@ -1,12 +1,12 @@
 ---
 name: review
-description: Review a pull request with lenses picked by the changed paths (the repo's `review` rules), the state question every time, one or two independent lenses, at most two lens rounds, root-cause fixes and attacks that leave failing tests. Use before a non-trivial pull request merges, when asked to review code, or when picking review lenses for a change.
+description: Review a pull request with lenses picked by the changed paths (the repo's `review` rules), the state question every time, one or two independent lenses, at most two lens rounds, root-cause fixes and attacks that leave failing tests. Use for the nightly audit or when the owner asks for a review.
 ---
 
 # Review
 
-Goal: find bugs early and fix them at the root, so they cannot come back in a slightly different case. CI and lenses
-check side by side; the merge gate lets a head merge only when both pass. A lens is one separate read-only agent.
+**When:** Reviews run in the nightly audit and when the owner asks. Daytime PRs merge on green without a review.
+The goal is to find bugs and fix their root causes. Each lens is a separate read-only agent.
 
 This is the one general review skill. A project keeps only its facts, in two files, never in this text: the `review`
 block of its queue config (which paths are critical, normal or light, and which lenses each needs; read by the gate)
@@ -82,7 +82,7 @@ is not "failed to read". A run that did nothing never marks anything done.
 
 ## 3. Order
 
-Each step is done by another agent than the author.
+This order applies to projects that require review before merge. Each step is done by another agent than the author.
 
 1. **Author** (not a lens): why this approach and the rejected ones, the root cause and where else the pattern occurs
    (with the search used), every new check shown red on the old code and green on the fix, the failure table (§2).
@@ -172,7 +172,7 @@ Each step is done by another agent than the author.
    author runs it from an up-to-date checkout of the base branch, never from the pull request's worktree: it reads its
    settings and rules at the base tip and holds when its own code differs from the base tip's. Merging the base in to
    resolve a conflict makes a new head too. A project that wants a push to disarm makes its push command turn
-   auto-merge off. A pull request that is only behind its base is left to the queue, which updates it.
+   auto-merge off.
 
 ## 4. Lenses
 

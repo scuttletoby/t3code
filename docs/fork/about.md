@@ -199,9 +199,9 @@ Linked environments are upstream's (Settings → Labs). The fork makes work acro
   threads, one for sub-agents, and a pick per thread. Fewer tools per thread saves tokens and keeps
   agents away from tools they should not use. Settings → Fork → Tool profiles.
 - **Review rules and lenses.** A lens is one independent review of a pull request from one angle.
-  The repository says which lenses a pull request needs and CI enforces it; review rules say how
-  this machine runs them, and the Recommended preset turns the fork's defaults on. While on, agents
-  start the lenses a pull request still needs (`lens_start`), and each lens posts its result
+  The repository picks the lenses for a review. Review rules say how this machine runs them,
+  and the Recommended preset turns the fork's defaults on. During a review, agents can start
+  the remaining lenses (`lens_start`), and each lens posts its result
   (`lens_report`). Settings → Fork → Review rules.
 
 ### Playtesting
