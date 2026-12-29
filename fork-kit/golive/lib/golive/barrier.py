@@ -5,13 +5,14 @@ would continue until the lift. So a copy or switch raises it after its pre-copy,
 T3, and lifts it only once a T3 is verified again. A timeout lifts it and names the busy runs: nothing is cut off.
 `by` names the run that raised it, so a guard lifts only its own run's barrier. One nobody lifts lifts itself (2 h).
 
-A live build without the route (older than #2505) has no barrier: the caller waits for a quiet point as before.
+Upstream and fork builds before #2505 have no barrier. Only a manual update skips their quiet wait by default.
 """
 import base64, datetime, http.client, ipaddress, json, os, re, time
 
 from golive import journal, live, osadapter
+from golive.config import EXACT_VERSION
 
-RELEASE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-nightly\.[0-9]{8}\.[0-9]+(?:\.fork\.[0-9]+)?)?')
+RELEASE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-nightly\.([0-9]{8})\.[0-9]+(?:\.fork\.[0-9]+)?)?')
 FIRST_BARRIER = '0.1.18-nightly.20261219.6478.fork.13'  # first release with #2505
 ROUTE = '/api/fork/update-barrier'
 TOKEN = os.path.join('userdata', 'secrets', 'update-barrier-token.bin')
@@ -45,9 +46,15 @@ class StillBusy(journal.Refused):
 
 def _older_build(version):
     """Only recognize release versions. A missing route alone says nothing about barrier support."""
-    return (isinstance(version, str)
-            and RELEASE.fullmatch(version) is not None
-            and live.compare_versions(version, FIRST_BARRIER) < 0)
+    match = RELEASE.fullmatch(version) if isinstance(version, str) else None
+    if not match or not EXACT_VERSION.fullmatch(version):
+        return False
+    if date := match.group(1):
+        try:
+            datetime.date(int(date[:4]), int(date[4:6]), int(date[6:]))
+        except ValueError:
+            return False
+    return not live.fork_build(version) or live.compare_versions(version, FIRST_BARRIER) < 0
 
 
 def _call(home, server, method, path='', body=None):
@@ -131,6 +138,15 @@ def usable(cfg, server, owner_says_go, say):
             raise
         say(f'{e}; going on without it, on the owner\'s go')
         return False
+
+
+def needs_quiet(cfg, with_barrier, owner_says_go):
+    """Only skip the legacy quiet wait on a manual request once this run has confirmed the route is absent."""
+    if with_barrier or owner_says_go or cfg.manual_update:
+        return False
+    if cfg.quiet_command is None:
+        raise journal.Refused(NO_QUIET)
+    return True
 
 
 def _by(run_id, command=''):
@@ -233,13 +249,18 @@ def changed(run, cfg, server, with_barrier, quiet_now):
     """The last look at the work before the stop: None, or why T3 must not be stopped. quiet_now: an older T3's."""
     if with_barrier:
         return still_paused(run, cfg, server)
+    if cfg.manual_update:  # no barrier on this build, as established under the run lock
+        return None
     ok, detail = quiet_now()
     return None if ok else f'not quiet any more: {detail}'
 
 
 def refusal(run, cfg, adapter, why, say, post_error=None):
     """The error that ends a run before the stop, its barrier lifted (one that stays up is not a clean refusal)."""
-    held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
+    try:
+        held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
+    except Exception as e:
+        held = f'the update barrier could not be lifted: {type(e).__name__}: {e}'
     said = f'{why}; T3 was not stopped'
     if post_error:
         said += f'; then a post hook failed: {post_error}'

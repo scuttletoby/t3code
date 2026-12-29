@@ -512,8 +512,10 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
 - **Following newer releases (`golive.releaseBaseUrl` set):** any newer exact version T3 asks for is accepted
   (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
   live build, `update-request` starts `t3-golive switch` detached (both: once every run is paused at the
-  update barrier; manual: SSH clients included, as `--ssh-clients-ok`. A live build without the barrier: manual goes
-  now, as `--owner-says-go`; automatic waits for the quiet point, which needs `quietCommand`). An automatic one runs
+  update barrier, with SSH clients accepted for manual requests). Each copy and switch checks the running build
+  under its lock. When an upstream or older fork release has no barrier, a manual update skips the quiet wait and
+  an automatic update needs `quietCommand`. Only an explicit `--owner-says-go` can override a busy or unreadable
+  barrier. An automatic update runs
   with `--automatic`: when runs are still busy after `pauseWaitSeconds`, it lifts the barrier, waits until the calls it
   named end (T3 says so from its own events, `POST /api/fork/update-barrier/ended`; no timer, and nobody is paused
   meanwhile) and starts the switch again. A live build without that question: it refuses, naming them. Otherwise, once

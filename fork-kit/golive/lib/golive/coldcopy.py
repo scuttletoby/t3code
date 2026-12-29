@@ -1986,6 +1986,15 @@ def _hooks(run, name, paths, home):
     return None
 
 
+def refuse_after_hooks(run, cfg, adapter, why, say):
+    """Undo the host pause and lift this run's barrier independently, preserving the original refusal."""
+    try:
+        post_error = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
+    except Exception as e:
+        post_error = f'{type(e).__name__}: {e}'
+    return barrier.refusal(run, cfg, adapter, why, say, post_error=post_error)
+
+
 def _wait_started(cfg, adapter, version, old_pid):
     """T3 runs again: the service is active and its new server, of `version` (None: whatever build the service
     starts), wrote its runtime record."""
@@ -2358,9 +2367,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             say(_room_note(incomplete, kept)[2:])
         _free_check(cfg, _plan_total(cfg), incomplete, kept)  # before the wait: no use waiting hours for no room
         with_barrier = barrier.usable(cfg, server, owner_says_go, say)
-        if cfg.quiet_command is None and not owner_says_go and not with_barrier:
-            raise journal.Refused(barrier.NO_QUIET)
-        if not owner_says_go and not with_barrier:
+        if barrier.needs_quiet(cfg, with_barrier, owner_says_go):
             wait_quiet(cfg, server['version'], say)
             _free_check(cfg, _plan_total(cfg), incomplete, kept)  # and again after it: the wait may have taken hours
         # the wait may have taken hours: all of it again
@@ -2407,8 +2414,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             # before the marker: a run refused here leaves none behind for SSH launches to wait on
             failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
             if failed_hook is not None:
-                again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-                raise barrier.refusal(run, cfg, adapter, failed_hook, say, post_error=again)
+                raise refuse_after_hooks(run, cfg, adapter, failed_hook, say)
             say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
             error, lock, stopping, watch = None, None, False, None
             try:

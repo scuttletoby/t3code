@@ -936,8 +936,63 @@ class UpdateRequest(Published, SwitchBase):
         self.rehearsed()
         self.assertEqual(self.request()[0], 0)
         self.assertEqual(self.request(origin='automatic')[0], 0)
-        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok'],
+        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--manual-update', '--ssh-clients-ok'],
                                            [coldcopy.KIT_BIN, 'switch', '--here', '--automatic']])
+
+    def worker(self, argv):
+        out = io.StringIO()
+        unit = f't3-golive-{argv[1]}-20261228t000000z.service'
+        with (
+            mock.patch.object(check.osadapter, 'for_this_os', return_value=self.adapter),
+            mock.patch.object(self.adapter, 'own_unit', return_value=unit),
+            mock.patch.object(barrier, 'LIFT_WAIT', 0),
+        ):
+            code = check.main(argv[1:], out=out, err=out)
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertNotIn('stop', self.calls())
+        return out.getvalue()
+
+    def test_manual_workers_respect_the_replacement_servers_barrier(self):
+        target = '0.1.19-nightly.20261222.6600.fork.1'
+        self.configure(
+            targetVersion=target,
+            releaseBaseUrl='https://releases.example.test/download',
+            quietCommand=None,
+            pauseWaitSeconds=1,
+        )
+        self.m.stage_release(target)
+        self.m.set_report(dict(self.before, version=target))
+        sha = live.staged_build(self.m.stage, target)[1]
+        self.assertEqual(self.request(target)[0], 0)
+        self.rehearsed(targetVersion=target, targetSha256=sha)
+        self.assertEqual(self.request(target)[0], 0)
+        rollout, staged = self.detached()
+        self.assertEqual([rollout[1], staged[1]], ['rollout', 'switch'])
+
+        # Another update finished before either detached command took its lock.
+        replacement = fx.FakeBarrier(self.m)
+        self.m.switched(barrier.FIRST_BARRIER)
+        self.relink(barrier.FIRST_BARRIER)
+        self.adapter.guard_alive = False  # even a broken worker must not reach a stop
+        for worker, command in ((rollout, 'copy'), (staged, 'switch'), (rollout, 'switch')):
+            if worker == staged:
+                self.rehearsed(fromVersion=barrier.FIRST_BARRIER, targetVersion=target, targetSha256=sha)
+            with (
+                self.subTest(worker=worker[1], command=command, status='unreadable'),
+                mock.patch.object(replacement, 'answer', return_value=(503, None)),
+            ):
+                self.assertIn('HTTP 503', self.worker(worker))
+                self.assertEqual(self.last_run()['command'], command)
+                self.assertNotIn('pre', self.calls())
+            with self.subTest(worker=worker[1], command=command, status='busy'):
+                busy = [{'title': 'Long build', 'why': 'running'}]
+                replacement.busy = lambda: busy
+                self.assertIn('not every run paused', self.worker(worker))
+                self.assertIsNone(replacement.barrier)
+        looks = iter([[]])
+        replacement.busy = lambda: next(looks, busy)
+        self.assertIn('not paused any more', self.worker(staged))
+        self.assertIsNone(replacement.barrier)
 
     def test_an_old_build_serves_the_app_page_for_unknown_routes(self):
         def page(handler):
@@ -949,11 +1004,34 @@ class UpdateRequest(Published, SwitchBase):
             handler.wfile.write(b'<!doctype html><html></html>')
 
         get = fx.Answers.do_GET
-        self.rehearsed()
-        with mock.patch.object(fx.Answers, 'do_GET', page):
-            self.assertEqual(self.request()[0], 0)
-            self.assertFalse(barrier.there(config.load(), self.server()))
-        self.assertIn('--owner-says-go', self.detached()[0])
+        target = '0.1.19-nightly.20261222.6600.fork.1'
+        self.configure(targetVersion=target, quietCommand=None)
+        self.m.stage_release(target)
+        self.m.set_report(dict(self.before, version=target))
+        cfg, sha = config.load(), live.staged_build(self.m.stage, target)[1]
+        self.adapter.guard_alive = False
+        with mock.patch.object(fx.Answers, 'do_GET', page), mock.patch.object(barrier, 'LIFT_WAIT', 0):
+            for version in (fx.LIVE, '0.1.18-nightly.20261219.6478.fork.12', '0.1.18-nightly.20261222.6600', '0.1.18'):
+                with self.subTest(version=version):
+                    if version != fx.LIVE:
+                        self.m.switched(version)
+                        self.relink(version)
+                    self.rehearsed(fromVersion=version, targetVersion=target, targetSha256=sha)
+                    self.assertEqual(barrier.release(cfg, self.adapter), {'state': 'none'})
+                    code, said = self.request(target)
+                    self.assertEqual(code, 0, said)
+                    self.assertIn('not running any more', self.worker(self.detached()[-1]))
+            server = self.server()
+            for version in (
+                barrier.FIRST_BARRIER,
+                '0.1.19-nightly.20261222.6600.fork.1',
+                '0.1.18-dev',
+                '0.1.18-nightly.20261222.6600.fork',
+                '0.01.18',
+                '0.1.18-nightly.20261332.6600',
+            ):
+                with self.subTest(version=version), self.assertRaisesRegex(journal.Refused, 'HTTP 200'):
+                    barrier.there(cfg, dict(server, version=version))
 
     def test_the_first_barrier_build_is_not_legacy_on_a_missing_route(self):
         server = dict(self.server(), version='0.1.18-nightly.20261219.6478.fork.13')
@@ -986,7 +1064,7 @@ class UpdateRequest(Published, SwitchBase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.detached(), [
             [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--automatic'],
-            [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'],
+            [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--manual-update', '--ssh-clients-ok'],
         ])
         # Already live or downgrade or malformed: refused without launching anything.
         before = len(self.detached())
@@ -1078,7 +1156,7 @@ class ManualTakeover(Published, SwitchBase):
         self.assertIsNone(journal.unfinished(self.m.state))
         self.assertEqual(self.last_run()['end']['result'], 'refused')
         self.assertNotIn('stop', self.calls())
-        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok']])
+        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--manual-update', '--ssh-clients-ok']])
 
         # Newer version manual click also takes over a waiting automatic switch targeting an older version.
         newer = '0.2.0-nightly.20261221.9999.fork.2'
@@ -1091,7 +1169,7 @@ class ManualTakeover(Published, SwitchBase):
         self.assertIsInstance(box2['exc'], coldcopy.QuietSuperseded)
         self.assertIsNone(journal.unfinished(self.m.state))
         self.assertEqual(self.detached()[-1],
-                         [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'])
+                         [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--manual-update', '--ssh-clients-ok'])
 
     def test_manual_request_takes_over_automatic_rollout_waiting_in_copy_or_switch(self):
         self.configure(releaseBaseUrl='https://releases.example.test/download')
@@ -1110,7 +1188,7 @@ class ManualTakeover(Published, SwitchBase):
         self.assertIsNone(switch._active_locks(self.m.state))
         self.assertIsNone(journal.unfinished(self.m.state))
         self.assertEqual(self.detached()[-1],
-                         [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'])
+                         [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--manual-update', '--ssh-clients-ok'])
 
         # Case 2: automatic rollout waiting for quiet inside switch.run_switch (rehearsal already passed).
         self.rehearsed()
@@ -1123,7 +1201,7 @@ class ManualTakeover(Published, SwitchBase):
         self.assertIsInstance(box2['exc'], coldcopy.QuietSuperseded)
         self.assertIsNone(switch._active_locks(self.m.state))
         self.assertEqual(self.detached()[-1],
-                         [coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok'])
+                         [coldcopy.KIT_BIN, 'switch', '--here', '--manual-update', '--ssh-clients-ok'])
 
     def test_cross_process_sigusr1_interrupts_slow_quiet_command_promptly(self):
         self.rehearsed()
@@ -1259,7 +1337,7 @@ class ManualTakeover(Published, SwitchBase):
         self.assertEqual(req_box['result'][0], 0, req_box['result'][1])
         self.assertIsNone(journal.unfinished(self.m.state))
         self.assertEqual(self.detached(),
-                         [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok']])
+                         [[coldcopy.KIT_BIN, 'switch', '--here', '--manual-update', '--ssh-clients-ok']])
 
     def test_automatic_request_and_follow_do_not_disturb_waiting_automatic_run(self):
         self.configure(releaseBaseUrl='https://releases.example.test/download')
@@ -1286,21 +1364,30 @@ class ManualTakeover(Published, SwitchBase):
     def test_invalid_manual_request_does_not_cancel_waiting_automatic_run(self):
         self.configure(releaseBaseUrl='https://releases.example.test/download')
         self.rehearsed()
-        self.m.write('quiet.code', '1')
-        box, t = self.start_bg(lambda: self.switch(owner_says_go=False))
-        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
-        # Unpublished version, already-live version, and downgrade all refuse without touching the waiting run.
         self.unpublished = ('0.2.0-nightly.20261221.9999.fork.9',)
-        for bad, snippet in ((self.unpublished[0], 'does not publish'), (fx.LIVE, 'already runs here'),
-                             ('0.0.1', 'older than the live')):
+        requests = iter(
+            (
+                (self.unpublished[0], 'does not publish'),
+                (fx.LIVE, 'already runs here'),
+                ('0.0.1', 'older than the live'),
+            )
+        )
+
+        # Send each request while the automatic switch holds its quiet wait. Let it finish in this thread.
+        def quiet_now(cfg, version):
+            request = next(requests, None)
+            if request is None:
+                return True, 'quiet'
+            bad, snippet = request
             code, out = self.request(target=bad, origin='manual')
             self.assertEqual(code, 1, (bad, out))
             self.assertIn(snippet, out.splitlines()[0])
             self.assertIsNotNone(coldcopy.quiet_wait_holder(self.m.state))
-        self.m.write('quiet.code', '0')
-        t.join(timeout=5)
-        self.assertIsNone(box['exc'])
-        self.assertEqual(box['result']['verified'], fx.TARGET)
+            return False, 'busy'
+
+        with mock.patch.object(coldcopy, 'quiet_now', quiet_now):
+            self.assertEqual(self.switch()['verified'], fx.TARGET)
+        self.assertIsNone(next(requests, None))
 
     def test_killed_waiting_run_needs_no_settling_and_stale_marker_cannot_mislead(self):
         self.rehearsed()
@@ -1334,7 +1421,7 @@ class ManualTakeover(Published, SwitchBase):
         code, out = self.request(target=fx.TARGET, origin='manual')
         self.assertEqual(code, 0, out)
         self.assertEqual(self.detached(),
-                         [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok']])
+                         [[coldcopy.KIT_BIN, 'switch', '--here', '--manual-update', '--ssh-clients-ok']])
 
     def test_manual_request_fails_closed_when_waiting_run_does_not_release_lock_in_time(self):
         self.rehearsed()
@@ -2675,6 +2762,25 @@ class Barrier(SwitchBase):
         self.assertIsNone(self.barrier.barrier)
         self.assertFalse(barrier.needs_lift(self.last_run()))
         self.assertEqual(self.last_run()['end']['result'], 'failed')
+
+    def test_a_failed_marker_removal_and_lift_keep_the_refusal_and_allow_recovery(self):
+        self.adapter.guard_alive = False
+        with (
+            mock.patch.object(pause, 'unmark', side_effect=OSError('cannot unlink marker')),
+            mock.patch.object(barrier, 'release', side_effect=OSError('lift unavailable')) as lift,
+            self.assertRaisesRegex(RuntimeError, 'guard .*not running.*cannot unlink marker.*lift unavailable'),
+        ):
+            self.switch()
+        run = self.last_run()
+        self.assertEqual(run['end']['result'], 'failed')
+        self.assertRegex(run['end']['detail'], 'guard .*not running.*cannot unlink marker.*lift unavailable')
+        self.assertTrue(barrier.needs_lift(run))
+        self.assertIsNotNone(pause.read(self.m.state))
+        self.assertEqual(lift.call_args.args[-1], run['id'])
+        self.guard(run['id'])
+        self.assertIsNone(self.barrier.barrier)
+        self.assertIsNotNone(pause.read(self.m.state))
+        self.assertNotIn('stop', self.calls())
 
     def test_a_press_cannot_force_an_update_after_an_inconclusive_status(self):
         env = {'T3CODE_UPDATE_TARGET_VERSION': fx.TARGET, 'T3CODE_UPDATE_ORIGIN': 'manual'}

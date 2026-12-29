@@ -557,9 +557,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     has_migs = bool(rehearsal['migrations'])
     _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs, rehearsal=rehearsal)
     with_barrier = barrier.usable(cfg, server, owner_says_go, say)
-    if cfg.quiet_command is None and not owner_says_go and not with_barrier:
-        raise journal.Refused(barrier.NO_QUIET)
-    if not owner_says_go and not with_barrier:
+    if barrier.needs_quiet(cfg, with_barrier, owner_says_go):
         coldcopy.wait_quiet(cfg, server['version'], say)
         _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs, rehearsal=rehearsal)
     # the wait may have taken hours: again
@@ -749,8 +747,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         failed = f'stopped by {stops.names()}'
     failed = failed or _blind(cfg, adapter, server) or coldcopy.open_gap(cfg.home)
     if failed is not None:
-        again = coldcopy._hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-        raise barrier.refusal(run, cfg, adapter, failed, say, post_error=again)
+        raise coldcopy.refuse_after_hooks(run, cfg, adapter, failed, say)
     say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
     error, lock, noted, watch = None, None, 0, None
 
@@ -1504,6 +1501,7 @@ def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stde
         try:
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here', '--target', cfg.target_version]
                                  + (['--owner-says-go'] if owner_says_go else [])
+                                 + (['--manual-update'] if cfg.manual_update else [])
                                  + (['--ssh-clients-ok'] if ssh_clients_ok else [])
                                  + (['--automatic'] if automatic else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
@@ -1573,8 +1571,9 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         return refuse(str(e))
     if not manual and target_cfg.quiet_command is None and not with_barrier:
         return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
-    # The barrier pauses every run within minutes, so a press needs no going over busy ones; an older T3 has none.
-    go = manual and not with_barrier
+    # The worker may find a different build under its lock. Forward the origin, never an operator override.
+    target_cfg.manual_update = manual
+    go = False
     locks = _active_locks(target_cfg.state_dir)
     if locks is not None:
         if manual:
@@ -1735,6 +1734,7 @@ def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stder
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'switch', '--here']
                                  + (['--target', target] if target is not None else [])
                                  + (['--owner-says-go'] if owner_says_go else [])
+                                 + (['--manual-update'] if cfg.manual_update else [])
                                  + (['--ssh-clients-ok'] if ssh_clients_ok else [])
                                  + (['--automatic'] if automatic else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
