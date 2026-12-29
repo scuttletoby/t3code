@@ -2079,12 +2079,14 @@ const make = Effect.gen(function* () {
         if (request.awake === true) awakeKeys.set(request.key, reservation.untilMs);
         line.delete(request.key);
       });
-      // By their place in line, whatever order they came in.
-      const inLine = [...requests.entries()].sort(
-        ([left], [right]) =>
-          places[left]!.sinceMs - places[right]!.sinceMs ||
-          places[left]!.order - places[right]!.order,
-      );
+      // `enforce`: by their place in line, whatever order they came in.
+      const inLine = [...requests.entries()];
+      if (limits.enforce === true) {
+        inLine.sort(([left], [right]) => {
+          const [older, younger] = [places[left]!, places[right]!];
+          return older.sinceMs - younger.sinceMs || older.order - younger.order;
+        });
+      }
       for (const [index, request] of inLine) {
         // One wake per thread in a call: its other slot waits ask again next time.
         if (grantedThreads.has(request.threadId)) {

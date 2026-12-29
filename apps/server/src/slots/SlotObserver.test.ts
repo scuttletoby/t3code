@@ -3511,7 +3511,19 @@ describe("SlotGate enforce mode", () => {
         ]) {
           const world = enforceWorld(12_000);
           world.threads = TWO_RUNNING;
-          const kit = kitSaying({ type: "free", fits: 1 });
+          // Room for one writer, whatever it is asked with.
+          let asked = 0;
+          const kit = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: ({ pending }) =>
+                Effect.sync(() => {
+                  asked += 1;
+                  return (pending ?? []).length === 0 ? { type: "free", fits: 1 } : BUSY;
+                }),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
           const grants = yield* run(
             world,
             { waitFor: { enabled: true } },
@@ -3521,13 +3533,13 @@ describe("SlotGate enforce mode", () => {
               return yield* gate.grant(waits);
             }),
             null,
-            kit.layer,
+            kit,
           );
           assert.deepStrictEqual(
             grants.map((grant) => grant.type),
             waits.map((wait) => (wait === awake ? "granted" : "full")),
           );
-          assert.strictEqual(kit.asked.length, 1);
+          assert.strictEqual(asked, 1);
         }
       }),
     );
