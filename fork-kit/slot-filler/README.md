@@ -99,6 +99,11 @@ without printing it).
   condition in readyWhen/waitsFor as data"), and so is a field that looks like a dependency under a name the filler
   does not read (`readywhen`, `dependsOn`, `after`, `blockedBy`, ...). There is no "item done" condition: a
   `started/` record says an item started, not that its work landed; wait for its PR instead.
+  At the first merge wait in the queue, then in the backlog, the filler groups remaining `pr-merged`
+  dependencies from both fields by repository and PR number. One live GraphQL request reads up to 50 PRs.
+  State, head, draft and labels last only for this pass. The batch and individual retries for missing PRs
+  bypass gh-cache. A failed read leaves the item waiting. A new pass starts empty, including after a crash.
+  Check results still come from the separate check on the PR head.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to a calm one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
