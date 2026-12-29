@@ -78,6 +78,7 @@ class Archive(unittest.TestCase):
             return subprocess.run(
                 [job, self.archive, config, "/bin/sh", "-c", script, "drain", file],
                 capture_output=True,
+                check=False,
             )
 
         with self.assertRaises(FileNotFoundError):
@@ -118,7 +119,9 @@ class Archive(unittest.TestCase):
                 file.write_bytes(LINE * 2)
 
         with patch.object(vault.sources, "scan", sleep_after_scan):
-            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 1)
+            self.assertEqual(
+                vault.scheduled("after-drain", self.archive, self.cfg)[1], 1
+            )
         self.assertEqual(
             vault.scheduled("status", self.archive, self.cfg), ({"stale": 1}, 1)
         )
@@ -152,6 +155,21 @@ class Archive(unittest.TestCase):
             schedule()
         self.assertEqual(schedule("status")[1], 1)
         self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
+        path = self.archive / "provider-archive-receipt.json"
+        for partial in (
+            b"{",
+            vault.encode({"started": clock.return_value}),
+            vault.encode({"started": 1, "finished": 1}),
+            vault.encode(
+                {
+                    "started": clock.return_value,
+                    "finished": clock.return_value,
+                    "capture": {},
+                }
+            ),
+        ):
+            path.write_bytes(partial)
+            self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
         clock.return_value += 60
         file.write_bytes(b"{}\n")
         receipt, code = schedule()
@@ -470,14 +488,20 @@ class Archive(unittest.TestCase):
         (project / f"{other}.jsonl").write_text(json.dumps({"sessionId": other}) + "\n")
         history = sqlite3.connect(self.source("history") / "history.sqlite")
         self.addCleanup(history.close)
-        history.execute("CREATE TABLE sessions(machine,source,account,session_id,is_subagent)")
-        history.execute("INSERT INTO sessions VALUES('local','claude','one',?,0)", (ID,))
+        history.execute(
+            "CREATE TABLE sessions(machine,source,account,session_id,is_subagent)"
+        )
+        history.execute(
+            "INSERT INTO sessions VALUES('local','claude','one',?,0)", (ID,)
+        )
         history.commit()
         recovery = self.root / "cache/project"
         recovery.mkdir(parents=True)
         (project / f"{ID}.jsonl").rename(recovery / f"{ID}.jsonl")
         self.assertEqual(self.check()["missingNative"], 1)
-        self.cfg["sources"].append(dict(self.cfg["sources"][0], root=str(recovery.parent)))
+        self.cfg["sources"].append(
+            dict(self.cfg["sources"][0], root=str(recovery.parent))
+        )
         self.assertFalse(vault.incomplete(self.capture()))
         self.cfg["sources"].pop()
         (side / "result.txt").rename(self.root / "output")
@@ -495,7 +519,12 @@ class Archive(unittest.TestCase):
         db = self.t3()
         db.executescript("DELETE FROM orchestration_events")
         item = {"id": "m", "threadId": "t", "reason": "ordering lost before capture"}
-        request = dict(origin="local", owner="user", account="one", items=[item])
+        request = {
+            "origin": "local",
+            "owner": "user",
+            "account": "one",
+            "items": [item],
+        }
 
         def accept():
             return vault.run("accept-gaps", self.archive, request)
@@ -503,12 +532,18 @@ class Archive(unittest.TestCase):
         with self.assertRaises(ValueError):
             accept()
         self.assertEqual(self.capture()["promptGaps"], 1)
-        with patch.object(vault.Inventory, "verify", side_effect=OSError):
-            with self.assertRaises(OSError):
-                accept()
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            accept()
         self.assertEqual(self.check()["promptGaps"], 1)
         with self.assertRaises(ValueError):
-            vault.run("accept-gaps", self.archive, dict(request, items=[item, dict(item, id="absent")]))
+            vault.run(
+                "accept-gaps",
+                self.archive,
+                dict(request, items=[item, dict(item, id="absent")]),
+            )
         self.assertEqual(self.check()["promptGaps"], 1)
         for _ in range(2):
             accept()
@@ -523,7 +558,9 @@ class Archive(unittest.TestCase):
         """)
         for scan in (self.capture, self.check):
             result = scan()
-            self.assertEqual((result["promptGaps"], result["acceptedPromptGaps"]), (1, 1))
+            self.assertEqual(
+                (result["promptGaps"], result["acceptedPromptGaps"]), (1, 1)
+            )
             self.assertTrue(vault.incomplete(result))
         self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 1)
         self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 1)
@@ -534,6 +571,79 @@ class Archive(unittest.TestCase):
         self.assertEqual(self.capture()["promptGaps"], 2)
         with self.assertRaises(ValueError):
             accept()
+
+    def test_drain_captures_marked_updates_before_pruning(self):
+        db = self.t3()
+        self.cfg["maxAgeSeconds"] = 90000
+        clock = self.enterContext(patch("time.time", return_value=1700000000))
+
+        def drain():
+            result, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 0, result)
+            return result
+
+        drain()
+        self.assertIn("skipped", drain())  # Old metadata without updated_at.
+        db.executescript("""
+            ALTER TABLE orchestration_v2_projection_metadata ADD COLUMN updated_at;
+            UPDATE orchestration_v2_projection_messages SET payload_json =
+                json_set(payload_json, '$.text', 'edited');
+            INSERT INTO orchestration_events
+                SELECT 9,'9',2,payload_json,'message.updated','thread','t'
+                FROM orchestration_v2_projection_messages;
+            INSERT INTO orchestration_v2_projection_metadata
+                VALUES('event-log-prune-mark',9,'2023-11-14T22:13:20.125Z');
+        """)
+        clock.return_value += 0.5
+        self.assertEqual(drain()["capture"]["promptEvents"], 3)
+        self.assertEqual(drain(), {"skipped": 1, "ok": 1})
+
+        clock.return_value = 1700000000.125 + 86400
+        db.executescript("""
+            INSERT INTO orchestration_events VALUES(10,'10',2,'{}','node.updated','thread','t');
+            INSERT INTO orchestration_v2_projection_metadata
+                VALUES('event-log-pruned-through',9,NULL);
+            DELETE FROM orchestration_events WHERE sequence<=9;
+            UPDATE orchestration_v2_projection_metadata SET updated_at='2023-11-15T22:13:20.125Z'
+                WHERE projection_name='event-log-prune-mark';
+        """)
+        result = drain()
+        for phase in ("capture", "check"):
+            self.assertEqual(result[phase]["prunedEvents"], 3)
+            self.assertEqual(result[phase]["promptGaps"], 0)
+
+    def test_mark_during_capture_and_daily_fallback(self):
+        db = self.t3()
+        self.cfg["maxAgeSeconds"] = 90000
+        clock = self.enterContext(patch("time.time", return_value=1700000000))
+        scan = vault.sources.scan
+
+        def mark_after_scan(config, archive):
+            scan(config, archive)
+            if archive.write:
+                db.executescript("""
+                    ALTER TABLE orchestration_v2_projection_metadata ADD COLUMN updated_at;
+                    INSERT INTO orchestration_v2_projection_metadata
+                        VALUES('event-log-prune-mark',8,'2023-11-14T22:13:21Z');
+                """)
+                clock.return_value += 2
+
+        def drain():
+            return vault.scheduled("after-drain", self.archive, self.cfg)[0]
+
+        with patch.object(vault.sources, "scan", mark_after_scan):
+            self.assertIn("capture", drain())
+        self.assertIn("capture", drain())
+        self.assertIn("skipped", drain())
+        db.executescript("DELETE FROM orchestration_v2_projection_metadata;")
+        self.assertIn("skipped", drain())
+        db.executescript("DROP TABLE orchestration_v2_projection_metadata;")
+        self.assertIn("skipped", drain())
+        db.execute("BEGIN EXCLUSIVE")
+        self.assertIn("skipped", drain())
+        db.rollback()
+        clock.return_value += 86400
+        self.assertIn("capture", drain())
 
     def test_prune_between_capture_and_check_and_interrupted_rescan(self):
         db = self.t3()
