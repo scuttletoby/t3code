@@ -1128,20 +1128,24 @@ jobs:
           REF: ${{ needs.preflight.outputs.ref }}
         run: |
           set -euo pipefail
-          # Again after a connection error only (fork-git-retry.sh); the tag comes with its files, so a try may take minutes.
-          . .github/scripts/fork-git-retry.sh
-          GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$BASE_TAG:refs/upstream/$BASE_TAG"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          download="$repo/releases/latest/download"
           {
             echo "## Install this fork"
             echo
-            echo 'Under **Assets**, choose **-x64.exe** for Windows x64, **-arm64.dmg** for Apple silicon or **T3-Code-x86_64.AppImage** for Linux x64.'
-            echo "See the [install guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REF/docs/fork/README.md#install-the-fork-today) for checksums, security warnings, command-line downloads and how to keep existing data safe."
+            echo "Choose one download for the latest version. You don't need stock T3 Code."
             echo
-            echo "## Changes"
+            echo "- [Windows x64]($download/T3-Code-Windows.exe) — Open the installer."
+            echo "- [Mac with Apple silicon]($download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications."
+            echo "- [Linux x64]($download/T3-Code-x86_64.AppImage) — Make the file executable and open it."
             echo
-            echo "Upstream [$BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) with this fork's changes on top:"
+            echo "**Before opening**, check [SHA256SUMS]($download/SHA256SUMS) and read the [install guide]($repo/blob/main/docs/fork/README.md#install-the-fork-today) for security warnings. Already use T3 Code? Quit it and back up your data first. Windows can replace your app."
             echo
-            git log --reverse --format='- %s (%h)' "refs/upstream/$BASE_TAG..$REF"
+            echo "For this specific build, use **Assets** and the [guide for this version]($repo/blob/$REF/docs/fork/README.md#install-the-fork-today)."
+            echo
+            echo "## What's new"
+            echo
+            echo "[Upstream $BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) · [All fork changes]($repo/blob/$REF/FORK_CHANGES.md)"
           } > release-assets/release-notes.md
           cat release-assets/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -1308,6 +1312,18 @@ jobs:
           WORKFLOW_REF: ${{ github.workflow_ref }}
           REF: ${{ needs.preflight.outputs.ref }}
         run: bash .github/scripts/fork-release.sh on-main "$REF"
+
+      # Add fixed names only after checking the versioned files, without duplicating
+      # the large installers in the workflow artifact. Keep updater files intact.
+      - name: Add direct downloads
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ln -T T3-Code-*-x64.exe T3-Code-Windows.exe
+          ln -T T3-Code-*-arm64.dmg T3-Code-Mac.dmg
+          sha256sum -- T3-Code-Windows.exe T3-Code-Mac.dmg >> SHA256SUMS
+          sha256sum --check --quiet SHA256SUMS
 
       # Build provenance for the server archives and their checksums: signed for this workflow file
       # and ref by GitHub's OIDC token through Sigstore, and readable without a token. The PC agents
