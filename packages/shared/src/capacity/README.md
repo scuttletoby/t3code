@@ -58,7 +58,11 @@ amount(n) = mb of the first point with agents >= n; above the last point: ceil(l
 
 Ten idle agents hold one amount, not ten. The points are measured on the machine (the host kit: p99 of how much
 all agents together grew in 10 minutes, each counted up to its cost). An agent with no reading yet (`demandMb`
-null: just started) still owes its whole debt, so starts in a row never share one room. The rule file has no
+null: just started) still owes its whole debt, so starts in a row never share one room. An agent marked `starting`
+(#2523) does too, less what it uses, in both forms: its reader marks it for its first 10 minutes (`AGENT_SETTLE_MS`,
+`AGENT_SETTLE_SECONDS`). That is the time the points cover: they say what agents at any moment grow in the next 10
+minutes, which agents that all just started do not follow. Half of the writers measured peak within that time; a
+shorter window lets waves in before they grow, a longer one keeps memory free that agents do not use. The rule file has no
 points: the kit passes them in its mode `real` (`heavy.capacity.mode`, fork-kit/heavy/README.md), the server takes
 them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
 first-job allowance do not change.

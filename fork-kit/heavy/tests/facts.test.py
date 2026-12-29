@@ -2842,20 +2842,21 @@ class AgentCosts(Case):
         self.assertEqual(real_d['memory']['owedMb'], 3 * self.cost(WRITER))
         self.assertEqual(real_d['memory']['costMb'], self.cost(WRITER))
 
-    def test_scope_startup_debt_survives_refresh_and_a_whole_wave_settling(self):
+    def test_a_new_agent_owes_outside_the_shared_amount_until_its_scope_is_ten_minutes_old(self):
         self.shadow_machine()
-        paths = [self.m.root + AGENTS + '/' + self.unit(i) for i in range(2)]
-        for path in paths:
-            os.utime(path, (NOW_S, NOW_S))
-        # A fresh reader knows the ages without any T3 state. The live job owes 368 MB.
-        for age in (0, 6, 180, 2699):
-            self.assertEqual(self.ask_mode('real', after_s=age)[1], 6112, f'age {age}')
-        self.assertEqual(self.ask_mode('real', after_s=2706)[1], 1268)
-        # Three synchronized starts exceed the independent growth allowance. They may all
-        # peak late. Crossing the boundary together must not release the entire reserve.
+        born = lambda i, at_s: os.utime(self.m.root + AGENTS + '/' + self.unit(i), (at_s, at_s))
+        for i in range(2):
+            born(i, NOW_S)
+        # The age is the scope's: a reader with no memory (another cache each time, a restarted T3) says the same. The
+        # job owes 368, each new agent 3072 - 200.
+        for age in (0, 6, 180, 599):
+            self.assertEqual(self.ask_mode('real', after_s=age)[1], 368 + 2 * 2872, f'age {age}')
+        self.assertEqual(self.ask_mode('real', after_s=606)[1], 368 + 900)
+        # both settled in one moment: they share the amount (900 x 3 / 2), the one after them owes on its own
         self.m.agent(None, 200, unit=self.unit(2))
-        os.utime(self.m.root + AGENTS + '/' + self.unit(2), (NOW_S, NOW_S))
-        self.assertEqual(self.ask_mode('real', after_s=2712)[1], 368 + 3 * (3072 - 200))
+        born(2, NOW_S + 606)
+        self.assertEqual(self.ask_mode('real', after_s=612)[1], 368 + 1350 + 2872)
+        self.assertEqual(self.ask_mode('reserve', after_s=618)[1], 368 + 2 * 2872 + 2872)
 
     def test_read_only_gate_matches_t3_for_agent_light(self):
         # #2523 point 6: agent-light uses the same read-only gate as T3's readOnlyGate.

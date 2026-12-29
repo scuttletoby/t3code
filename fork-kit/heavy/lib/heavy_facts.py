@@ -92,8 +92,9 @@ CACHE_VERSION = 11                               # 3: reservations owedMb (#923)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 #                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
 #                                                 10: verified empty job slice and idle recovery timer (#2850)
-#                                                 11: agent startup and wave debt (#2523)
-AGENT_SETTLE_SECONDS = 45 * 60  # p90 time to peak for writers, rounded up (SlotGate)
+#                                                 11: agents marked `starting` (#2523)
+AGENT_SETTLE_SECONDS = 600                      # #2523: how long a new agent counts as `starting` (README.md there, as
+#                                                 `AGENT_SETTLE_MS` in slotObserve.ts): the time the shared amount covers
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -2343,29 +2344,20 @@ def owes_of(where, ticket, demand, now, heavy_box, scope):
     return owes if cr.is_num(owes) and owes >= 0 else None
 
 
-def mark_agent_starts(rule, pieces, now_s):
-    """Use the scope itself, even on the first reading after restart. A directory change can only
-    make it look younger. Never save paths in the facts cache. A burst larger than the independent
-    growth allowance within one sampling interval can peak together even after it joins the pool."""
-    agents = []
+def mark_agent_starts(pieces, now_s):
+    """#2523: an agent younger than AGENT_SETTLE_SECONDS is `starting`: it owes its cost less its use, outside the
+    amount all agents share. Its age is its scope folder's (a folder made inside only makes it younger), so it is right
+    on the first reading after a restart of T3 or of the kit; an age that cannot be read is young. The scope's path
+    never goes into the facts cache."""
     for piece in pieces:
-        scope = piece.pop('agentScope', None)
-        age = piece.pop('agentAge', None)
+        scope, age = piece.pop('agentScope', None), piece.pop('agentAge', None)
         if scope is not None:
             try:
                 age = now_s - os.stat(ROOT + scope).st_mtime
             except OSError:
                 age = 0
-        if age is not None:
-            agents.append((age, piece))
-            if age < AGENT_SETTLE_SECONDS:
-                piece['agentStage'] = 'starting'
-    agents.sort(key=lambda pair: pair[0])
-    kept = rule['growthRoom']['keptGrowths']
-    for i in range(kept, len(agents)):
-        if agents[i][0] - agents[i - kept][0] <= AGENT_RUN_SECONDS:
-            for _, piece in agents[i - kept:i + 1]:
-                piece.setdefault('agentStage', 'wave')
+        if age is not None and age < AGENT_SETTLE_SECONDS:
+            piece['starting'] = True
 
 
 def read_machine(rule, where, carry, now):
@@ -2497,7 +2489,7 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
-    mark_agent_starts(rule, pieces, now.timestamp())
+    mark_agent_starts(pieces, now.timestamp())
     # Missing managers and scopes that ended during the walk are normal. A closed subtree can hide agents.
     unreadable = next((e for e in errors if e.errno != errno.ENOENT), None)
     if unreadable:
@@ -2872,7 +2864,7 @@ def pending_pieces(rule, learned, pending, project):
         if mb is None:
             mb = cr.cost_of(rule, rk, kind_learned(rule, learned, raw, rk), None)['mb']
         total += count * mb
-        piece = {'kind': rk, 'demandMb': None, 'agentStage': 'starting'}
+        piece = {'kind': rk, 'demandMb': None, 'starting': True}
         piece['declaredMb'] = max(0, mb - spec['startMb']) if spec.get('plusDeclared') else mb
         pieces.extend([piece] * count)
     return pieces, total
