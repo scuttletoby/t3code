@@ -38,7 +38,7 @@ describe("Fork settings help: the default it names", () => {
       NodeFS.readFileSync(file, "utf8")
         .split("\n")
         .flatMap((line, index) =>
-          /Default: (?!\$\{)/.test(line)
+          /\bDefault: (?!\$\{)/.test(line)
             ? [`${NodePath.relative(settingsDir, file)}:${index + 1}`]
             : [],
         ),
