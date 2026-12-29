@@ -6,10 +6,10 @@ Set up GitHub before turning reviews on. Signing in alone leaves them off. An ol
 review block without a preset still selects the recommended preset.
 
 How this machine runs a review lens on a pull request: which provider driver, model and effort run
-it, and the state question every review asks. The repository's own config file says what a pull
-request needs (its lenses, critical paths, rounds) and the CI gate enforces it; this setting is only
-the machine's half. While it is on, the T3 tool `lens_start` (below) reads it; while it is off that
-tool is not listed, refused if called and not found by `tool_search`.
+it, and the state question every review asks. The repository config sets the lenses, critical paths
+and rounds for a review. Projects that require review before merge enforce these rules in CI.
+This setting controls how the machine runs those lenses. While it is on, the T3 tool `lens_start` (below) reads it.
+While it is off, T3 hides the tool from the tool list and `tool_search` and refuses calls to it.
 
 `preset` is `off` (nothing is listed, changed or checked) or `recommended`, which fills in the
 fork's defaults: Claude (`claudeAgent`) with `claude-opus-5-5` at `high` effort, the `approach` lens
