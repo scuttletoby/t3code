@@ -170,12 +170,21 @@ class Clones(Case):
         self.file(os.path.join(clone, '.vite-hooks', '_', 'pre-commit'))
         self.idle(clone)
         self.assertDeletes(self.planned(), clone)
-        self.file(os.path.join(clone, 'local', 'token.js'))
+        self.file(os.path.join(clone, 'local', 'index.js'))
         self.idle(clone)
         self.assertKept(self.planned(), clone, 'ignored files', 'local')
         self.assertDeletes(self.plan(self.clones_cfg(regenerable=['local'])), clone)
         with self.assertRaises(machine_file.MachineFileError):
             self.clones_cfg(regenerable=['local/x'])
+
+        cfg = self.clones_cfg(regenerable=['local', 'output'])
+        self.file(os.path.join(clone, 'output', 'sample-data', 'item'))
+        for pattern, entry in [('output/', 'output/'), ('output/*/item', 'output/sample-data/item')]:
+            with self.subTest(entry=entry), mock.patch.object(self.c.rules, 'CREDENTIAL_NAMES', ('sample-data',)):
+                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                self.assertIn('!! ' + entry, self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines())
+                self.idle(clone)
+                self.assertKept(self.plan(cfg), clone, 'ignored files', 'output')
 
     def test_what_is_no_clone_is_kept_and_named(self):
         clone = self.loose()
@@ -347,6 +356,16 @@ class Clones(Case):
         os.unlink(unreadable)
         self.idle(borrower)
         self.assertDeletes(self.planned(), source)
+
+        backup = os.path.join(self.work, 'backup.git')
+        self.git(self.work, 'clone', '-q', '--bare', '--shared', source, backup)
+        self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+        self.age(source, 8)
+        cfg = self.cfg(workFolders=[dict(root=self.work, approved=['source'], keep=['backup.git'])])
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+        self.assertKept(self.planned(), source, 'objects borrowed', 'backup.git')
 
     def test_deleted_merged_branch_needs_live_commit_proof_again_before_delete(self):
         clone = self.loose()
@@ -560,6 +579,20 @@ class WorkFolders(Case):
         self.git(history, 'reflog', 'expire', '--expire=now', '--all')
         self.age(history, 8)
         self.assertKept(self.plan(cfg), history, 'unreferenced commit')
+
+        os.unlink(os.path.join(clean, '.git', 'local-notes'))
+        self.git(clean, 'config', 'filter.unset.clean', "sed 's/^local:.*/local: default/'")
+        self.file(os.path.join(clean, '.gitattributes'), '*.txt filter=unset\n')
+        self.commit(clean, 'report.txt', 'local: default\n')
+        self.push(clean)
+        self.age(clean, 8)
+        item = self.assertDeletes(self.plan(cfg), clean)
+        report = self.file(os.path.join(clean, 'report.txt'), 'local: changed\n')
+        self.assertEqual(self.git(clean, '--no-optional-locks', 'status', '--porcelain'), '')
+        self.age(clean, 8)
+        self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+        self.assertTrue(os.path.isfile(report))
+        self.assertKept(self.plan(cfg), clean, 'working bytes differ from git', 'report.txt')
 
     def test_approval_and_output_names_are_literal_and_roots_are_exclusive(self):
         for key in ('regenerable', 'approved', 'move'):

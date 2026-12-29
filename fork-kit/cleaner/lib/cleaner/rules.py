@@ -5,15 +5,15 @@ may go at all is the guard's answer (guard.py), and every rule asks it.
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
 delete. `delete` is the only code in the kit that removes anything.
 """
-import bisect, calendar, errno, fnmatch, hashlib, heapq, json, os, re, shutil, stat, sys, tempfile, time
+import bisect, calendar, errno, fnmatch, hashlib, heapq, itertools, json, os, re, shutil, stat, sys, tempfile, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 from checkout_files import GENERATED_HOOKS, made_again
 
 from . import checkpoints, compress, dedupe, guard, idle, pack
-from .config import matches, must_keep_match
-from .facts import (DELETED, GITHUB_URL, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
-                    lonely, merged_seconds, origin_url, orphaned_worktree, reflog, remote_refs, remote_urls,
+from .config import REGENERABLE, matches, must_keep_match
+from .facts import (DELETED, GITHUB_URL, OID, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches,
+                    local_tags, lonely, merged_seconds, origin_url, orphaned_worktree, reflog, remote_refs, remote_urls,
                     remove_branch, remove_volume, remove_worktree, symbolic_refs, unconfirmed, worktree_list)
 from .guard import CREDENTIAL_NAMES, Refusal
 
@@ -1181,17 +1181,51 @@ def some(names):
     return ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
 
 
+def _output_tree(parent, name):
+    """Check a directory Git reported as one entry, without descending through links."""
+    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if guard.matches(entry.name, CREDENTIAL_NAMES):
+                    return False
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    if not _output_tree(fd, entry.name):
+                        return False
+                elif not stat.S_ISLNK(mode) and not (stat.S_ISREG(mode) and mode & stat.S_IRUSR):
+                    return False
+        return True
+    finally:
+        os.close(fd)
+
+
 def regenerable(repo, path, name):
-    """True when an entry git ignores is build output any tool makes again: a link (it holds nothing), or inside a
-    folder whose name is on the repository's list, exactly (the list holds plain folder names, never a pattern, so
-    no entry can make every ignored file build output). A credential-looking name is never build output."""
+    """Use the same path rules whether Git lists a directory or its contents."""
     parts = name.rstrip('/').split('/')
     if guard.matches(parts[-1], CREDENTIAL_NAMES):
         return False
-    if os.path.islink(os.path.join(path, name.rstrip('/'))):
-        return True
+    if any(guard.matches(part, CREDENTIAL_NAMES) for part in parts[:-1]):
+        return False
     folders = parts if name.endswith('/') else parts[:-1]
-    return any(part in repo.regenerable for part in folders) or made_again(name, GENERATED_HOOKS)
+    full = os.path.join(path, *parts)
+    try:
+        parent = _open_parent(full)
+        try:
+            mode = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                return True
+            generated = made_again(name, GENERATED_HOOKS)
+            if not generated and not any(part in repo.regenerable for part in folders):
+                return False
+            # As in the guard, installed packages and standard caches are opaque.
+            if stat.S_ISDIR(mode):
+                return (not generated and parts[-1] in REGENERABLE) or _output_tree(parent, parts[-1])
+            return stat.S_ISREG(mode) and bool(mode & stat.S_IRUSR)
+        finally:
+            os.close(parent)
+    except (OSError, RecursionError) as ex:
+        raise Unreadable(f'ignored entry {name}: {ex}') from None
 
 
 def tree_kind(path):
@@ -1404,6 +1438,42 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     return None
 
 
+def _filtered_change(path, files):
+    """Status compares filtered bytes. Check raw bytes only where Git can apply a filter."""
+    if not files:
+        return None
+    # A driver can itself be called "unset" or "unspecified". In that case check the ambiguous files too.
+    keys = git(path, 'config', '--null', '--name-only', '--list').split('\0')
+    drivers = {key[7:key.rfind('.')] for key in keys if key.startswith('filter.') and key.endswith(('.clean', '.process'))}
+    attrs = git(path, 'check-attr', '-z', '--stdin', 'filter', stdin='\0'.join(files) + '\0').split('\0')
+    if len(attrs) != 3 * len(files) + 1 or attrs[-1]:
+        raise Unreadable('check-attr: incomplete filter list')
+    for i, (name, oid) in enumerate(files.items()):
+        reported, attr, value = attrs[3 * i:3 * i + 3]
+        if reported != name or attr != 'filter':
+            raise Unreadable('check-attr: unexpected filter entry')
+        if value in ('unspecified', 'unset') and value not in drivers:
+            continue
+        try:
+            parent = _open_parent(os.path.join(path, name))
+            try:
+                fd = os.open(os.path.basename(name), NO_FOLLOW, dir_fd=parent)
+            finally:
+                os.close(parent)
+            with os.fdopen(fd, 'rb') as f:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise Unreadable('expected a regular file')
+                digest = hashlib.new('sha1' if len(oid) == 40 else 'sha256', f'blob {st.st_size}\0'.encode())
+                for chunk in iter(lambda: f.read(1 << 20), b''):
+                    digest.update(chunk)
+                if digest.hexdigest() != oid or os.fstat(fd).st_ctime_ns != st.st_ctime_ns:
+                    return name
+        except OSError as ex:
+            raise Unreadable(f'filtered file {name}: {ex.strerror}') from None
+    return None
+
+
 def only_here(facts, repo, path, kind, github, *, checked_others=False):
     """(refusal, git_dir): why the folder holds something that is only here (a change, an ignored file that is no
     build output, a hidden change, an unfinished git operation, refs of its own, a submodule's history; for a clone
@@ -1426,10 +1496,30 @@ def only_here(facts, repo, path, kind, github, *, checked_others=False):
     if precious:
         return Refusal('ignored files', some(precious)), None
     # `git status` does not show a change in a file marked skip-worktree (S) or assume-unchanged (lower case).
-    tags = [field.split(' ', 1) for field in git(path, 'ls-files', '-v', '-z').split('\0') if field]
-    hidden = [field[1] for field in tags if len(field) == 2 and (field[0] == 'S' or field[0].islower())]
+    hidden, files = [], {}
+    # With a clean status, stage zero names the committed blobs. Keep the index flags in the same query.
+    rows = git(path, 'ls-files', '-v', '--stage', '-z').split('\0')
+    if rows.pop():
+        raise Unreadable('ls-files: incomplete index')
+    for row in rows:
+        # The command reader normalizes line endings, so a newline may no longer name the original file.
+        meta, _, name = row.partition('\t')
+        info = meta.split()
+        if not name or '\n' in name or len(info) != 4 or info[3] != '0' or not OID.fullmatch(info[2]):
+            raise Unreadable('ls-files: unexpected index entry')
+        flag, mode, oid, _ = info
+        if flag == 'S' or flag.islower():
+            hidden.append(name)
+        elif flag != 'H' or mode not in ('100644', '100755', '120000', '160000'):
+            raise Unreadable('ls-files: unknown index flag or mode')
+        elif mode in ('100644', '100755'):
+            files[name] = oid
     if hidden:
         return Refusal('hidden from git status', some(hidden)), None
+    del rows
+    changed_file = _filtered_change(path, files)
+    if changed_file:
+        return Refusal('working bytes differ from git', changed_file), None
     git_dir = git(path, 'rev-parse', '--absolute-git-dir').strip()
     marks = [mark for mark in MARKS if os.path.lexists(os.path.join(git_dir, mark))]
     if marks:
@@ -1883,15 +1973,15 @@ def borrowed_from(cfg, strict=False):
             if strict:
                 raise Unreadable(f'{croot.root}: {ex.strerror}') from None
             continue                # the root itself is reported by plan_clones
-        for name in names:
+        for name, subdir in itertools.product(names, ('.git', '')):
             path = os.path.join(croot.root, name)
-            objects = os.path.join(path, '.git', 'objects')
+            objects = os.path.join(path, subdir, 'objects')
             alternates = os.path.join(objects, 'info', 'alternates')
             if os.path.islink(path):
                 continue
             try:
                 st = os.lstat(alternates)
-                if strict and (not stat.S_ISREG(st.st_mode) or os.path.realpath(alternates) != alternates):
+                if not stat.S_ISREG(st.st_mode) or os.path.realpath(alternates) != alternates:
                     raise Unreadable(f'{alternates}: not a regular file or reached through a link')
             except (FileNotFoundError, NotADirectoryError):
                 continue
