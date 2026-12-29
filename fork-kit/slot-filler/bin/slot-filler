@@ -2110,7 +2110,7 @@ class World:
         self.gh = lambda args: gh_json(cfg, args)
         self.gh_fresh = lambda args: gh_json(cfg, args, fresh=True)
         self.gh_label = lambda args: gh_json(cfg, args, fresh=True, login=True)
-        self.gh_partial = lambda args: gh_json(cfg, args, partial=True)
+        self.gh_partial = lambda args, fresh=False: gh_json(cfg, args, fresh=fresh, partial=True)
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
@@ -2183,6 +2183,8 @@ class Filler:
         self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
+        self.pending_merges = {}  # merge dependencies to read together on first use in fill()
+        self.merge_waits = set()   # requested this pass, including missing batch nodes
         self.fresh_prs = set()   # (repo, PR) the pick-time batch read (or tried to) this run (prefetch_prs)
         self.owner_briefs = {}   # brief path -> its text, for pr_owners, read once per run
         self.owner_started = None   # raw_items(started_dir) for pr_owners, read once per run
@@ -2698,9 +2700,15 @@ class Filler:
         key = (repo.lower(), n)
         if key in self.unconfirmed_prs and not fresh:
             raise RuntimeError(f'its confirming read failed this run: {self.unconfirmed_prs[key]}')
+        if key in self.pending_merges:
+            want, self.pending_merges = self.pending_merges, {}
+            self.merge_waits.update(want)
+            for dep in want:   # a missing node must not fall back to an earlier gh-cache answer
+                self.pr_cache.pop(dep, None)
+            self.read_pr_batch(want, fresh=True)
         if key not in self.pr_cache or fresh:
-            d = (self.w.gh_fresh if fresh else self.w.gh)(['pr', 'view', str(n), '-R', repo, '--json',
-                                                            'state,headRefOid,isDraft,labels'])
+            read = self.w.gh_fresh if fresh or key in self.merge_waits else self.w.gh
+            d = read(['pr', 'view', str(n), '-R', repo, '--json', 'state,headRefOid,isDraft,labels'])
             labels = d.get('labels') if isinstance(d.get('labels'), list) else None
             self.pr_cache[key] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None,
                                   'draft': d.get('isDraft'), 'repo': repo,
@@ -3459,10 +3467,29 @@ class Filler:
             if it.get('head') is None or it.get('backlog') or not pr_number_ok(it.get('pr')):
                 continue
             repo = self.item_repo(it)
-            if isinstance(repo, str) and ITEM_REPO_RE.match(repo) and (repo.lower(), it['pr']) not in self.fresh_prs:
-                want[(repo.lower(), it['pr'])] = repo
+            if isinstance(repo, str) and ITEM_REPO_RE.match(repo):
+                key = (repo.lower(), it['pr'])
+                if key not in self.fresh_prs and key not in self.pending_merges:
+                    want[key] = repo
+        self.read_pr_batch(want)
+
+    def merge_dependencies(self, items):
+        """The PRs whose merge the queue or backlog waits for, including waits checked inside a lens batch."""
+        want = {}
+        for it, *_ in items:
+            repo = self.item_repo(it)
+            if not isinstance(repo, str) or not ITEM_REPO_RE.match(repo):
+                continue
+            for rw in [*(it.get('waitsFor') or ()), it['readyWhen']]:
+                if rw['type'] == 'pr-merged':
+                    key = (repo.lower(), rw['pr'])
+                    if key not in self.merge_waits and key not in self.confirmed_prs:
+                        want[key] = repo
+        return want
+
+    def read_pr_batch(self, want, *, fresh=False):
         keys = sorted(want)
-        self.fresh_prs |= set(keys)
+        self.fresh_prs.update(keys)
         for at in range(0, len(keys), PR_BATCH):
             chunk, repos = keys[at:at + PR_BATCH], {}
             for r, n in chunk:
@@ -3474,7 +3501,8 @@ class Filler:
                                '{ nodes { name } } }' for n in nums)
                 parts.append(f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {prs} }}')
             try:
-                data = self.w.gh_partial(['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }'])['data']
+                args = ['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }']
+                data = self.w.gh_partial(args, fresh=fresh)['data']
                 if not isinstance(data, dict):
                     raise ValueError(f'no data in the answer ({str(data)[:60]})')
             except Exception as e:  # noqa: BLE001 - GitHub down or an odd answer: each PR is read alone
@@ -3485,7 +3513,7 @@ class Filler:
             for i, (r, nums) in enumerate(sorted(repos.items())):
                 for n in nums:
                     node = (data.get(f'r{i}') or {}).get(f'p{n}') if isinstance(data.get(f'r{i}'), dict) else None
-                    if not isinstance(node, dict):
+                    if not isinstance(node, dict) or node.get('state') not in ('OPEN', 'CLOSED', 'MERGED'):
                         continue          # a repository or PR GitHub did not give: that PR is read alone (pr())
                     labels = (node.get('labels') or {}).get('nodes') if isinstance(node.get('labels'), dict) else None
                     got[(r, n)] = {
@@ -7982,6 +8010,7 @@ class Filler:
         items.sort(key=lambda x: (*((0, self.holds[x[0]['id']].timestamp()) if self.overdue(x[0]['id']) else (1, 0)),
                                   -x[0]['priority'], x[1], x[0]['id']))
         backing = []
+        self.pending_merges = self.merge_dependencies(items)
         machines = set(self.cfg['machines'])
 
         waits = lambda it: self.waiting_work(it, wanted)  # noqa: E731

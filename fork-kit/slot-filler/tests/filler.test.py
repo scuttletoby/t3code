@@ -278,10 +278,12 @@ class FakeWorld:
             raise RuntimeError('gh: HTTP 502')
         return self.gh(args)
 
-    def gh_partial(self, args):
-        return self.gh(args, partial=True)
+    def gh_partial(self, args, fresh=False):
+        if fresh:
+            self.fresh_calls.append(args)
+        return self.gh(args, partial=True, fresh=fresh)
 
-    def gh(self, args, partial=False):
+    def gh(self, args, partial=False, fresh=False):
         self.gh_calls.append(args)
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
@@ -320,7 +322,7 @@ class FakeWorld:
                     continue
                 repo_prs, data[alias] = self.prs_of(['', f'repos/{owner}/{name}/']), {}
                 for pa, n in re.findall(r'(p\d+): pullRequest\(number: (\d+)\)', body):
-                    p = self.graphql_stale.get(int(n)) or repo_prs.get(int(n))
+                    p = (not fresh and self.graphql_stale.get(int(n))) or repo_prs.get(int(n))
                     if p is None:       # GitHub: null node plus an error, and gh exits 1
                         data[alias][pa] = None
                         errors.append(f'Could not resolve to a PullRequest with the number of {n}')
@@ -2356,9 +2358,16 @@ class WaitsFor(Base):
         """Half done (one of two PRs merged) waits and is work, logged once; all merged starts it."""
         self.w.prs[7] = {'state': 'MERGED', 'headRefOid': HEAD}
         self.w.prs[8] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.w.graphql_stale[8] = dict(green(), state='MERGED')
         self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}, {'type': 'pr-merged', 'pr': 8}])
+        self.w.prs[9] = dict(green(), state='MERGED')
+        self.item('w2', waitsFor=[{'type': 'pr-merged', 'pr': 8}], readyWhen={'type': 'pr-merged', 'pr': 9})
         for _ in range(3):
             self.run_filler()
+        reads = [a for a in self.w.gh_calls if a[:2] in (['api', 'graphql'], ['pr', 'view'])]
+        self.assertEqual([a[:2] for a in reads], [['api', 'graphql']] * 3)
+        self.assertEqual(reads, self.w.fresh_calls)
+        self.assertEqual(reads[0][-1].count('pullRequest('), 3)
         self.assertEqual(self.started_ids(), [])
         waits = [l for l in self.log_lines() if 'waiting w1' in l]
         self.assertEqual(waits, [waits[0]])
@@ -2366,7 +2375,7 @@ class WaitsFor(Base):
         self.assertEqual(self.dead_texts(), [])
         self.w.prs[8]['state'] = 'MERGED'
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
 
     def test_waits_for_holds_before_ready_when(self):
         self.w.prs[7] = green()
