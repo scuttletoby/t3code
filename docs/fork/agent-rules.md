@@ -57,8 +57,8 @@ enforces a rule, the tool is the authority.
   _Why: stale issues mislead._
 - A bug-fix body names **Cause:** (`file:line`) and **Regression test:** (red on the old code);
   [root-cause](../../fork-ci/actions/root-cause/README.md) checks. _Why: a one-case patch leaves the cause._
-- Update a PR behind main once, just before merging (`gh pr update-branch`), and wait for its CI; not on each base
-  move. On a conflict, merge main in locally: a new fix round. _Why: each update is a full CI run._
+- Never update a PR just because it is behind main. Merge main locally only to resolve a conflict, then treat
+  the resolution as a new fix round. _Why: each update runs CI again._
 - Reports and handoffs go in the PR or an issue. _Why: the repository holds current text._
 - Reviews follow the [review skill](../../fork-kit/review/SKILL.md) (weights, the state question, round limit);
   never restate it; its `plan` and `check` take `--settings .github/fork-review-kit.json` here. _Why: else the

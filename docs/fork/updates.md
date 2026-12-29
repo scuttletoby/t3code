@@ -189,13 +189,10 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   seam line upstream also has (`}`, `/**`) cannot be added by a pull request, only checked by
   fork-follow, so keep seam lines specific. A listed copy main's tip already has is spent too, not
   only one the branch's merge-base has: two branches from one main that each add the one listed
-  copy are each green, and once one merges the other is refused ("update the branch from its
-  base"). Neither seam check runs on `merge_group`. Two changes that are fine apart but not together
-  (a seam line in both, or a pending file each shrinks) are judged together because a pull request
-  that is behind main is updated from main once, right before it merges, and merges only after
-  that update's CI ([agent rules](agent-rules.md), #444): the later one's update runs both checks
-  again. Main's ruleset leaves "require up to date" (strict) off on purpose: the single update
-  before the merge gives the same check without an update on every move of main. A branch made before fork-follow last
+  copy can both pass. Once one merges, a fresh check of the other refuses it ("update the branch
+  from its base"). Neither seam check runs on `merge_group`, and main does not require branches
+  to be up to date. A green check can therefore predate the other merge. Follow the
+  [agent rules](agent-rules.md) if the changes conflict. A branch made before fork-follow last
   rebased main is refused with one "update the branch" error. Only `--from-upstream` (which fork-follow passes)
   runs it from an upstream commit and reads the head's list; without it a base with no list is
   refused, and an upstream that is itself a fork with a list is still judged by this fork's list.
@@ -216,13 +213,12 @@ the old main.
 
 For other pull requests, the base's list applies. Make two pull requests in order.
 
-1. **Announce** (list only, reviewed by the code lens: the list falls to the
-   `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
-   policy has it for a list-only change; a change that also touches a `gate` path needs the
-   merge-path and state lenses too): add the lines under `announced` in the file's entry,
+1. **Announce** (list only). For reviews, the [queue config](../../.github/fork-pr-queue.json)
+   assigns the code lens to the list and adds the merge-path and state lenses for changes that
+   also touch a `gate` path. Add the lines under `announced` in the file's entry,
    `docs/fork/seams/<upstream path>.json` ([seams/](seams/README.md)), with the day:
    `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day this pull request merges
-   (refresh it if the reviews took days): its run warns when the announcement it adds would be
+   (refresh it if the merge takes days): its run warns when the announcement it adds would be
    refused within 3 days. A file with no entry yet gets a new entry file with `"added": []`. The
    seam check allows an announced line like an `added` one. The seam-check tests (on the pull
    request's tree) refuse an announced line that is already in its file: a line
@@ -419,8 +415,8 @@ ones of the first patch that stopped. Then:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
 5. Push the rebased series as a branch of its own and get its head approved: a pull request adds the
    line `<branch head> <main commit the branch is up to date with> <note>` to
-   `.github/fork-follow-approved.txt` and goes through review like any other (that pull request shows
-   one line: the review reads the branch itself, at that head). Only a merged pull request changes the
+   `.github/fork-follow-approved.txt`. The pull request shows only one line, so the approval
+   review covers the branch itself at that head. Only a merged pull request changes the
    file; that is the fork's rule, kept by the merge queue, not one main's ruleset enforces. Merging a
    new approval starts fork-follow with the reviewed head. Hold the merge queue as it merges because
    a later merge can stop the move after publication. The run takes the branch from a `branch=<branch>`
