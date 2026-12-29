@@ -3768,7 +3768,121 @@ class AddItem(Base):
         text = 'Owner decision 2026-12-19: second'
         self.assertEqual(sf.owner_answer([newer, answer(text)]), text)
 
+    def test_owner_choices_guard_refuses_add_and_check_without_echoing_matched_text(self):
+        it = self.owner_project()
+        self.write('patterns', 'example-confidential\nre:secret[0-9]+\n')
+        for bad in (dict(it, id='example-confidential'),
+                    dict(it, ownerChoices={'type': 'ask-first', 'question': 'Use secret42?',
+                                           'options': ['Yes', 'No'], 'pick': 'No'})):
+            for check in (True, False):
+                rc, out, err = self.add(bad, check=check, as_json=check)
+                self.assertEqual(rc, 3)
+                self.assertIn('leak-guard', out + err)
+                self.assertNotIn('secret42', out + err)
+                self.assertNotIn('example-confidential', out + err)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_owner_choices_guard_private_exception_and_broken_file(self):
+        it = self.owner_project()
+        self.assertEqual(self.add(it, check=True)[0], 0)  # missing file
+        self.write('patterns', 'rows\n')
+        self.guard_settings['privateRepos'] = ['example/library']
+        self.assertEqual(self.add(it, check=True)[0], 3)
+        self.guard_settings['privateRepos'] = ['EXAMPLE/Lib']
+        self.assertEqual(self.add(it, check=True)[0], 0)
+        self.write('patterns', 're:[\n')
+        self.assertEqual(self.add(it, check=True)[0], 3)  # broken even for a private repo
+
+    def test_owner_choices_guard_holds_direct_question_and_tells_parent_once(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'secret42'], 'pick': 'A'}
+        self.write('patterns', 'secret42\n')
+        self.write('queue/job.json', json.dumps(it))
+        self.run_filler()
+        self.later()
+        self.assertEqual((self.issues, self.started_ids()), ([], []))
+        self.assertTrue(any('leak-guard' in line for line in self.log_lines()))
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'leak-guard' in text], ['thread-lib'])
+        self.assertNotIn('secret42', str(self.w.api.notified) + str(self.log_lines()))
+
+    def test_owner_choices_guard_rechecks_saved_comment_immediately_before_post(self):
+        it = self.owner_project()
+        self.assertEqual(self.add(it)[0], 0)
+        original = self.w.gh_fresh
+
+        def changed(args):
+            if '/comments?' in args[1]:
+                self.write('patterns', 'Rows\n')
+            return original(args)
+
+        self.w.gh_fresh = changed
+        self.run_filler()
+        self.later()
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'leak-guard' in text], ['thread-lib'])
+        self.w.gh_fresh = original
+        self.write('patterns', '')
+        self.later()
+        self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_mentions_are_inert_in_issues_and_comments(self):
+        it = self.owner_project()
+        it['ownerChoices']['entries'][0]['pick'] = '@somebody'
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertNotIn('@somebody', self.comments[0]['body'])
+        self.assertIn('@somebody', self.w.api.starts[0]['task']['task'])
+        other = dict(it, id='ask', ownerChoices={'type': 'ask-first', 'question': 'Ask @somebody?',
+                                                 'options': ['@somebody', 'Skip'], 'pick': 'Skip'})
+        self.assertEqual(self.add(other)[0], 0)
+        self.later()
+        self.assertEqual(len(self.issues), 2)
+        self.assertNotIn('@somebody', str(self.issues))
+
+    def test_owner_choices_close_answered_question_once_after_lost_close_reply(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.lose_close = True
+        self.later()
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertEqual(self.closes, [1])
+
+    def test_owner_choices_withdrawal_never_closes_an_unrelated_issue(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'job.json'))
+        self.issues[0]['body'] = 'Another issue'
+        self.later()
+        self.assertEqual(self.closes, [])
+
+    def test_owner_choices_close_withdrawn_question_after_lost_create_reply(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.lost_reply = True
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'job.json'))
+        self.later()
+        self.later()
+        self.assertEqual(self.closes, [1])
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(self.started_ids(), [])
+
     def owner_project(self):
+        with patch.object(sys, 'path', [os.path.join(os.path.dirname(KIT), 'agent-guards', 'lib'), *sys.path]):
+            from agent_guards import config
+        self.guard_settings = {'patternsFile': os.path.join(self.tmp, 'patterns'), 'privateRepos': []}
+        guard = patch.object(config, '_section', return_value=({'leakGuard': self.guard_settings}, None))
+        guard.start()
+        self.addCleanup(guard.stop)
+        self.closes, self.lose_close = [], False
         self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
         self.w.api.own = {'thread-lib': []}
         self.issues, self.comments, self.timeline = [], [], []
@@ -3785,8 +3899,18 @@ class AddItem(Base):
             if endpoint.endswith('/timeline'):
                 return self.timeline
             rows = self.comments if endpoint.endswith('/comments') else self.issues
+            if 'PATCH' in args:
+                self.assertIn('state=closed', args)
+                n = int(endpoint.split('/')[-1])
+                self.closes.append(n)
+                self.issues[n-1]['state'] = 'closed'
+                if self.lose_close:
+                    self.lose_close = False
+                    raise RuntimeError('lost reply')
+                return self.issues[n-1]
             if 'POST' not in args:
-                return rows if not endpoint.endswith('/1') else self.issues[0]
+                last = endpoint.split('/')[-1]
+                return self.issues[int(last)-1] if last.isdigit() else rows
             fields = dict(x.split('=', 1) for x in args if '=' in x)
             row = dict(fields, id=len(rows)+1, number=len(rows)+1, state='open', created_at=sf.iso(self.w.now()),
                        repository_url='https://api.github.com/repos/example/lib')
@@ -3837,6 +3961,7 @@ class AddItem(Base):
         self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
         self.later()
         self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.closes, [1])
         self.w.repos['example/lib'][7]['state'] = 'MERGED'
         self.later()
         self.assertEqual(self.started_ids(), ['job'])

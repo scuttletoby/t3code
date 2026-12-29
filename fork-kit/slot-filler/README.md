@@ -323,6 +323,13 @@ For both kinds that publish, set the item's `repo` explicitly and use that proje
 The repository must match the parent's configured repository. Only include text suitable for that repository.
 The filler posts the job id and the choices there. It never posts the job's brief or path.
 
+The filler checks the text at `add` (including `--check`) and again before posting. It uses
+[leak-guard's matcher and machine settings](../agent-guards/LEAK.md). A queue host needs the sibling
+agent-guards checkout or the installed guard library. A missing pattern file allows posts. A broken file
+blocks them even for a repository on the private list. A blocked post stays local and the filler tells
+the parent once. A listed job still runs, while an ask-first job waits. GitHub text uses a full-width
+`＠` so mentions do not notify people.
+
 **On a phone**, open **Choices made for you** in the project's GitHub Issues. The filler creates the list on
 first use. `slot-filler status` also prints the link. Each job has a dated comment with its choices, options and
 picks. To change one, add a new comment like `Change fix-login-42: use Grid for the default view`. The filler
@@ -332,7 +339,9 @@ Questions appear separately in T3's **Waiting on you** and as one GitHub issue p
 `status:needs-owner-decision` label. Reply with `Owner decision: your answer`. GitHub must identify the
 commenter as an owner, member or collaborator for either kind of reply. Closing a question without answering,
 a failed read and elapsed time all leave the job waiting. The filler adds an `owner-answered` condition to
-the job's other readiness checks and includes the actual answer in the task.
+the job's other readiness checks and includes the actual answer in the task. The filler closes its question
+issue after an answer or when the job leaves the queue, backlog and held folders. It checks the issue's
+repository, marker and current state before closing, including on retries.
 
 **Rollout and recovery.** Update the filler first, including `catch-up-rebase`, then nightly-audit and
 caretaker on each host that queues jobs. Older fillers reject unknown fields. During the gap, the new filler
