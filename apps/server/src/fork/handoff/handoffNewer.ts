@@ -9,6 +9,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 
+import { stateList } from "../orchestratorState.ts";
 import { queuedRunsInDeliveryOrder } from "../../orchestration-v2/QueuedRunOrder.ts";
 
 /** A longer message, or one with attachments, waits for its own turn. */
@@ -71,13 +72,16 @@ const firstLine = (text: string) => {
 };
 
 /** Part 1's line for them. */
-export const queuedMessagesLine = (messages: ReadonlyArray<NewerMessage>) =>
+export const queuedMessagesLine = (messages: ReadonlyArray<NewerMessage>, listBudget?: number) =>
   messages.length === 0
     ? "Queued messages: none."
     : [
         "Queued messages (newer than the notes; each arrives here in its own turn, in this order):",
-        ...messages.map(
+        ...stateList(
+          messages,
           (message) =>
             `- from ${message.from}: ${message.text.trim() === "" ? "text unread" : JSON.stringify(firstLine(message.text))}`,
+          "t3_queue",
+          listBudget,
         ),
       ].join("\n");

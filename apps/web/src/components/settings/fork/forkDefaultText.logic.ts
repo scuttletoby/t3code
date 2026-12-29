@@ -54,6 +54,7 @@ export const FORK_DEFAULT_TEXT = {
   playtest: onOff(D.playtest.enabled),
   assistant: onOff(D.assistant.enabled),
   stopFinishedChildren: onOff(D.stopFinishedChildren.enabled),
+  autoUnlinkFinishedPullRequests: onOff(D.autoUnlinkFinishedPullRequests),
   armedSweep: D.armedSweep.mode,
   mcpProfile: D.mcpProfile,
   mcpSubagentProfile: D.mcpSubagentProfile,

@@ -204,6 +204,7 @@ const harness = (state: {
   session?: { busy: boolean; ended: number; stuck?: boolean };
   /** The next `refuses` messages are refused, and so is every repeat of their command ids. */
   refuses?: number;
+  sizeRefusal?: boolean;
   /** The full read (the runs) fails; the size guard's cheap read does not. */
   runsUnread?: boolean;
   /** The relay's view: read as the records show it (default), missing, or failing. */
@@ -374,6 +375,16 @@ const harness = (state: {
         const { session } = state;
         if (command.type !== "message.dispatch") return Effect.void;
         const { commandId, type: commandType } = command;
+        if (state.sizeRefusal && command.freshContext === true) {
+          return Effect.fail(
+            new Orchestrator.OrchestratorCommandRejectedError({
+              commandId,
+              commandType,
+              cause:
+                "Message exceeds 120,000 characters after expanding quotes (it has 121,000). Shorten it and try again.",
+            }),
+          );
+        }
         if (rejected.has(commandId)) {
           return Effect.fail(
             new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
@@ -6148,6 +6159,43 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       // Once let go, the same ended run is not decided again: the queue goes on.
       expect(yield* ask(queueGate, childResult, last)).toBe(false);
     }),
+  );
+
+  it.effect(
+    "an input size refusal immediately frees the queue and stops automatic notes for that session",
+    () =>
+      Effect.gen(function* () {
+        const {
+          state,
+          starts,
+          queueGate,
+          refused,
+          sent,
+          events,
+          ended: spans,
+        } = yield* gated({
+          settings: on,
+          sizeRefusal: true,
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        yield* Queue.offer(events, runUpdated(ended));
+        yield* turns;
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(refused.count).toBe(1);
+        expect(spans.get("HandoffDispatch.noticeNotSent")).toBe(1);
+        expect(starts).toEqual([threadId]);
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        const later = run({ id: RunId.make("later"), ordinal: 3 });
+        state.data = { ...state.data, runs: [...state.data.runs, later] };
+        expect(yield* ask(queueGate, childResult, later)).toBe(false);
+        yield* Queue.offer(events, runUpdated(later));
+        yield* pass(2 * MINUTE_MS);
+        expect([
+          writes(sent).length,
+          refused.count,
+          spans.get("HandoffDispatch.noticeNotSent"),
+        ]).toEqual([1, 1, 1]);
+      }),
   );
 
   it.effect("handoff refused, queue still drains", () =>

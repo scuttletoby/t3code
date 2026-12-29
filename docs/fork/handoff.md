@@ -520,14 +520,22 @@ too; one that is still refused leaves a "Handoff not sent" notice on the thread.
 `handoff_now` on a thread at the size backstop is a size handoff here too. A read of the thread that
 fails is tried again each minute as well, for 30 tries.
 
+An input size refusal ends the attempt immediately. The queue continues and a notice explains
+why automatic handoffs have paused for that session. A person can still use **Hand off now**.
+
 ## The message
+
+T3 reserves 2,000 characters below the provider input limit and measures the message after
+expanding assistant quotes. It drops recent conversation first, then shortens lists at entry
+boundaries and names the tool that reads the rest. If the notes still cannot fit whole,
+the new session reads the original reply with `t3_thread_read`.
 
 The new session's first message has these parts:
 
 1. **T3's state**, read when it is sent: the handoff's number, the thread, the run it was made from,
    the model and effort of the new session, the open child tasks (and which wait for an approval or
-   an answer), its waits and scheduled tasks, the linked pull requests, watched or not, with their
-   state and checks, and the queued messages. An agent reads the same lists, but for the queue, at any
+   an answer), its waits and scheduled tasks, open and watched pull requests with their state
+   and checks, counts of other linked requests, and queued messages. An agent reads the same lists, but for the queue, at any
    time with the T3 tool `state_now` (no arguments, its own thread; in the `waits` group and the
    narrow `read` group).
    Both end with the output of each [`orchestratorState`](settings/server.orchestratorState.md)

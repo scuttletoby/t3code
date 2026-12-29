@@ -151,7 +151,12 @@ import {
   withoutQueued,
 } from "./handoffFacts.ts";
 import * as RecoveryCancels from "./recoveryCancels.ts";
-import { handoffMessageText } from "./handoffMessage.ts";
+import {
+  fitsHandoff,
+  HANDOFF_NOTES_IN_THREAD,
+  HANDOFF_RULES,
+  handoffMessageText,
+} from "./handoffMessage.ts";
 import { readStateLists } from "../orchestratorState.ts";
 import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
@@ -913,6 +918,30 @@ export const make = Effect.gen(function* () {
     };
   };
 
+  // Automatic turn ends share the same session and would otherwise spend another notes turn.
+  // Read its durable notice once after a restart. A manual handoff can still start a new session.
+  const tooLargeNotice = "Handoff not sent: the message exceeds the input limit.";
+  type Session = HandoffRecords["thread"]["activeProviderThreadId"];
+  const sizeRefusals = new Map<ThreadId, { session: Session; refused: boolean }>();
+  const sizeRefused = Effect.fn("HandoffService.sizeRefused")(function* (records: HandoffRecords) {
+    const { id, activeProviderThreadId: session } = records.thread;
+    const known = sizeRefusals.get(id);
+    if (known?.session === session) return known.refused;
+    if (Option.isNone(eventSink) || session === null) return false;
+    const { turnItems } = yield* projections.getThreadRecords(id, ["turnItems"], {
+      turnItemTypes: ["system_notice"],
+    });
+    const refused = turnItems.some(
+      (item) =>
+        item.type === "system_notice" &&
+        item.title === HANDOFF_NOT_SENT_TITLE &&
+        item.providerThreadId === session &&
+        item.message.startsWith(tooLargeNotice),
+    );
+    if (sizeRefusals.get(id) === known) sizeRefusals.set(id, { session, refused });
+    return refused;
+  });
+
   // Since when the orchestrator refuses the handoff of a thread's run (`tryRefusedAgain`).
   const refusedSince = new Map<ThreadId, { readonly runId: string; readonly sinceMs: number }>();
   const refusedTooLong = (threadId: ThreadId, run: OrchestrationV2Run, nowMs: number) => {
@@ -944,7 +973,8 @@ export const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     messageId: string,
     refused: HandoffRefused,
-    options?: {
+    options: {
+      readonly session: Session;
       readonly pause?: Effect.Effect<void>;
       /** Size handoffs can end unnamed background work after waiting; others cannot. */
       readonly canEndWork?: boolean;
@@ -953,12 +983,15 @@ export const make = Effect.gen(function* () {
       readonly onReleaseQueue?: () => void;
     },
   ) {
+    const tooLarge = /^Message exceeds [0-9,]+ characters after expanding quotes/.test(
+      refused.detail,
+    );
     const pause = options?.pause ?? Effect.sleep(HANDOFF_REFUSED_RETRY);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const seenBefore = refusedSince.get(threadId)?.runId === run.id;
     // After a restart past the wait window, give a size handoff one shot to call `endOldWork` for
     // unnamed background work before `refusedPastEnd` gives up.
-    if (!seenBefore && options?.canEndWork === true && !refused.endedWork) {
+    if (!tooLarge && !seenBefore && options?.canEndWork === true && !refused.endedWork) {
       refusedSince.set(threadId, { runId: run.id, sinceMs: nowMs });
       yield* Effect.logWarning("handoff refused; it is tried again", {
         threadId,
@@ -975,7 +1008,8 @@ export const make = Effect.gen(function* () {
       queueGate?.isHeld(threadId) === true &&
       run.completedAt !== null &&
       nowMs - DateTime.toEpochMillis(run.completedAt) >= 2 * HANDOFF_AGENT_WAIT_MS;
-    if (refusedPastEnd || refusedTooLong(threadId, run, nowMs)) {
+    if (tooLarge || refusedPastEnd || refusedTooLong(threadId, run, nowMs)) {
+      if (tooLarge) sizeRefusals.set(threadId, { session: options.session, refused: true });
       refusedSince.delete(threadId);
       endedWork.delete(threadId);
       waitedSince.delete(threadId);
@@ -984,7 +1018,10 @@ export const make = Effect.gen(function* () {
           threadId,
           messageId,
           runId: run.id,
-          message: `Handoff not sent: T3 refused it for ${HANDOFF_AGENT_WAIT_MS / 60_000} minutes (${refused.detail}). This session carries on; the next turn end decides again.`,
+          ...(tooLarge && { providerThreadId: options.session }),
+          message: tooLarge
+            ? `${tooLargeNotice} This session continues. Automatic handoffs are paused for this session. Use Hand off now to try again.`
+            : `Handoff not sent: T3 refused it for ${HANDOFF_AGENT_WAIT_MS / 60_000} minutes (${refused.detail}). This session carries on; the next turn end decides again.`,
         }),
       );
       return false;
@@ -1748,6 +1785,7 @@ export const make = Effect.gen(function* () {
         if (waitingOn.get(threadId)?.loop === waiting) waitingOn.delete(threadId);
         if (
           !(yield* tryRefusedAgain(threadId, run, ids.messageId, outcome, {
+            session: currentRead.records.thread.activeProviderThreadId,
             pause,
             canEndWork: reason === "size",
             settles: settledBy(currentRead.records.runs),
@@ -2366,6 +2404,8 @@ export const make = Effect.gen(function* () {
   ) {
     const thread = yield* readThread(threadId);
     if (thread === null) return undefined;
+    if (!pressed.has(threadId) && !requested.has(threadId) && (yield* sizeRefused(thread.records)))
+      return undefined;
     // Read as the handoff would find it: what queued waits behind it, as once it holds.
     const read = { ...thread, records: withoutQueued(thread.records) };
     const latest = latestStartedRun(read.records.runs);
@@ -2546,7 +2586,7 @@ export const make = Effect.gen(function* () {
         // Off or blocked: a handoff queued before that must not start later, on old notes.
         // A `pause` hold from this turn still arms its wait so turning handoff off mid-turn does
         // not strand the paused thread.
-        if (read === null) {
+        if (read === null || (trigger !== "asked" && (yield* sizeRefused(read.records)))) {
           yield* withStores(dropBehindWrite(threadId));
           const held = cleanPauseHolds.get(threadId);
           if (held?.next === "wait" && held.turnId === TurnId.make(runId)) {
@@ -2927,6 +2967,7 @@ export const make = Effect.gen(function* () {
             decision.reason === "size" && parseHandoffMessageId(threadId, messageId) !== null;
           if (
             !(yield* tryRefusedAgain(threadId, run, messageId, outcome, {
+              session: currentRead.records.thread.activeProviderThreadId,
               canEndWork,
               settles: settledBy(currentRead.records.runs),
               onReleaseQueue: () => {
@@ -3280,7 +3321,10 @@ export const make = Effect.gen(function* () {
             commandId: CommandId.make(commandId),
             messageId: MessageId.make(messageId),
             threadId,
-            text: message.text,
+            // Older versions could persist an over-budget handoff. Its notes remain in history.
+            text: fitsHandoff(message.text)
+              ? message.text
+              : [HANDOFF_NOTES_IN_THREAD, HANDOFF_RULES].join("\n\n"),
             attachments: [],
             createdBy: "agent",
             creationSource: "server",
@@ -3306,6 +3350,7 @@ export const make = Effect.gen(function* () {
             if (waitingOn.get(threadId)?.loop === waiting) waitingOn.delete(threadId);
             if (
               !(yield* tryRefusedAgain(threadId, run, messageId, outcome, {
+                session: currentRead.records.thread.activeProviderThreadId,
                 canEndWork: false,
                 heldFor: source.runId as RunId,
                 settles: settledBy(currentRead.records.runs),

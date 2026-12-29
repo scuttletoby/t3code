@@ -236,6 +236,7 @@ export const noticeHandoffNotSent = Effect.fn("HandoffDispatch.noticeNotSent")(
     readonly messageId: string;
     readonly runId: RunId | undefined;
     readonly message: string;
+    readonly providerThreadId?: OrchestrationV2Run["providerThreadId"];
   }) {
     yield* Effect.logWarning(input.message, {
       threadId: input.threadId,
@@ -262,7 +263,7 @@ export const noticeHandoffNotSent = Effect.fn("HandoffDispatch.noticeNotSent")(
             threadId: input.threadId,
             runId,
             nodeId: null,
-            providerThreadId: null,
+            providerThreadId: input.providerThreadId ?? null,
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,

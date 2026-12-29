@@ -53,6 +53,7 @@ import {
   UsagePacingAdvancedRows,
   UsagePacingPrimaryRows,
 } from "./UsagePacingSettings";
+import { FinishedPullRequestsRow } from "./FinishedPullRequestsRow";
 import { SidebarMemoryRow } from "./SidebarMemorySettings";
 import { UsageLimitsSettingsSection } from "./UsageLimitsSettings";
 
@@ -169,6 +170,7 @@ export function ForkSettingsPanel() {
         <OwnerQuestionsRow />
         <CalmSidebarRow />
         <SidebarMemoryRow />
+        <FinishedPullRequestsRow />
         <AssistantLookRow />
       </SettingsSection>
       <UsageLimitsSettingsSection />

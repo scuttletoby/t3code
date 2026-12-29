@@ -103,6 +103,7 @@ export const SERVER_SETTING_CLASSES = {
   threadRoles: machineName(),
   assistant: fleet(),
   stopFinishedChildren: fleet(),
+  autoUnlinkFinishedPullRequests: fleet(),
   childPullRequestWatch: fleet(),
   orchestratorState: machineMeaning("risky"),
   limitReportOnce: fleet(),

@@ -142,12 +142,33 @@ const prState = ({ snapshot }: NonNullable<PullRequests>[number]) =>
         `read ${snapshot.syncedAt}`,
       ].join(", ")})`;
 
+/** Bound whole entries, including multi-line titles. state_now still returns the full lists. */
+export function stateList<T>(
+  entries: ReadonlyArray<T>,
+  render: (entry: T) => string,
+  tool: string,
+  budget = Infinity,
+): string[] {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const line = render(entry);
+    budget -= line.length + 1;
+    if (budget < 0) {
+      lines.push(`+${entries.length - lines.length} more: ${tool}`);
+      break;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
 /** One line per list: open child tasks, open waits, scheduled tasks, watched PRs. */
 export function stateLines(input: {
   readonly subagents: OrchestrationV2ThreadProjection["subagents"];
   readonly pullRequests: PullRequests;
   readonly waits: StateWaits;
   readonly scheduledTasks: StateScheduledTasks;
+  readonly listBudget?: number;
 }): ReadonlyArray<string> {
   const { waits, scheduledTasks: scheduled } = input;
   const children = input.subagents.filter(
@@ -159,9 +180,12 @@ export function stateLines(input: {
       ? "Open child tasks: none."
       : [
           "Open child tasks (their results arrive here as messages):",
-          ...children.map(
+          ...stateList(
+            children,
             (child) =>
               `- ${child.title ?? child.prompt.slice(0, 80)} (task ${child.id}, thread ${child.childThreadId ?? "none"}, ${child.status === "waiting" ? "waits for an approval or an answer" : child.status})`,
+            "task_list",
+            input.listBudget,
           ),
         ].join("\n"),
     waits === "unread"
@@ -172,8 +196,11 @@ export function stateLines(input: {
           ? "Open waits: none."
           : [
               "Open waits (their wakes arrive here):",
-              ...waits.map(
+              ...stateList(
+                waits,
                 (wait) => `- ${wait.waitId}: ${wait.kind} ${wait.target} (${wait.state})`,
+                "wait_list",
+                input.listBudget,
               ),
             ].join("\n"),
     scheduled === "unread"
@@ -182,31 +209,54 @@ export function stateLines(input: {
         ? "Scheduled tasks for this thread: none."
         : [
             "Scheduled tasks for this thread (their runs arrive here):",
-            ...scheduled.map(
+            ...stateList(
+              scheduled,
               (task) => `- ${task.id} ${task.title}: ${whenRuns(task.schedule)}${nextRun(task)}`,
+              "list_scheduled_tasks",
+              input.listBudget,
             ),
           ].join("\n"),
     prs.length === 0
       ? "Watched PRs: none."
       : [
           "Watched PRs (their wakes arrive here):",
-          ...prs.map(
+          ...stateList(
+            prs,
             (pr) =>
               `- #${pr.number} ${pr.url}${prState(pr)}: checks ${pr.watch?.failedChecks.length ? `failed (${pr.watch.failedChecks.join(", ")})` : pr.watch?.passed ? "passed" : "pending"}`,
+            "list_thread_pull_requests",
+            input.listBudget,
           ),
         ].join("\n"),
   ];
 }
 
 /** The pull requests linked to the thread that it does not watch: no wake comes for them. */
-export function unwatchedPullRequestsLine(pullRequests: PullRequests): string {
+export function unwatchedPullRequestsLine(pullRequests: PullRequests, listBudget?: number): string {
   const unwatched = (pullRequests ?? []).filter(
     (pr) => pr.watch === undefined && pr.source !== "stack-dismissed",
   );
-  return unwatched.length === 0
-    ? "Linked PRs not watched: none."
-    : [
-        "Linked PRs not watched (no wake comes here for them):",
-        ...unwatched.map((pr) => `- #${pr.number} ${pr.url}${prState(pr)}`),
-      ].join("\n");
+  const listed =
+    listBudget === undefined ? unwatched : unwatched.filter((pr) => pr.snapshot?.state === "open");
+  const finished = unwatched.filter(
+    (pr) => pr.snapshot?.state === "merged" || pr.snapshot?.state === "closed",
+  ).length;
+  const unknown = unwatched.length - listed.length - finished;
+  return [
+    ...(listed.length === 0
+      ? ["Linked PRs not watched: none."]
+      : [
+          "Linked PRs not watched (no wake comes here for them):",
+          ...stateList(
+            listed,
+            (pr) => `- #${pr.number} ${pr.url}${prState(pr)}`,
+            "list_thread_pull_requests",
+            listBudget,
+          ),
+        ]),
+    ...(listBudget !== undefined && finished > 0
+      ? [`${finished} merged/closed PRs not listed: list_thread_pull_requests`]
+      : []),
+    ...(unknown > 0 ? [`${unknown} PRs with unknown state: list_thread_pull_requests`] : []),
+  ].join("\n");
 }

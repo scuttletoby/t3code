@@ -38,6 +38,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as FinishedTests from "../fork/finishedPullRequests.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
@@ -279,6 +280,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
 
   const seededReactor = Layer.effectDiscard(seedThreads(options.threads)).pipe(
     Layer.provideMerge(PullRequestSyncReactor.layer),
+    Layer.provideMerge(FinishedTests.testLayer),
     Layer.provideMerge(layerDependencies),
   );
 
@@ -603,6 +605,7 @@ describe("PullRequestSyncReactor", () => {
           (yield* Ref.get(fixture.syncCommands)).map((command) => command.snapshot.state),
           ["merged"],
         );
+        yield* FinishedTests.verifyMerged(fixture.domainEvents, ThreadId.make("agent"));
       }).pipe(Effect.provide(fixture.layer));
     }),
   );
@@ -652,6 +655,9 @@ describe("PullRequestSyncReactor", () => {
           makeLink(7),
         ],
       });
+      const threads = FinishedTests.oldThreads(settledThread, makeThread("empty"));
+      const previous = yield* makeHarness({ threads });
+      yield* FinishedTests.verifyBackfill.pipe(Effect.provide(previous.layer));
       const fixture = yield* makeHarness({
         threads: [settledThread],
       });

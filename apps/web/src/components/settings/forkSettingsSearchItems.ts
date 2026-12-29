@@ -346,6 +346,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "unlink-finished-pull-requests",
+    title: "Remove finished PRs from threads",
+    to: FORK_PAGE,
+    searchTerms: ["unlink merged closed pull requests history"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "stop-finished-children",
     title: "Stop finished sub-agents",
     to: FORK_PAGE,

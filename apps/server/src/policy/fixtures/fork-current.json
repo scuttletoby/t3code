@@ -56,6 +56,10 @@
       "value": "",
       "locked": true
     },
+    "autoUnlinkFinishedPullRequests": {
+      "value": true,
+      "locked": true
+    },
     "childPullRequestWatch": {
       "value": false,
       "locked": true
