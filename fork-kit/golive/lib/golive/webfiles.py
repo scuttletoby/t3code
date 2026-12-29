@@ -32,10 +32,10 @@ def _link(home):
     return os.path.join(home, 'runtime', LINK)
 
 
-def _read(path):
+def _read(path, limit=MAX_PAGE):
     try:
         with open(path, 'rb') as f:
-            return f.read(MAX_PAGE)
+            return f.read(limit)
     except OSError:
         return None
 
@@ -71,22 +71,36 @@ def live_version(home, server):
     return version if fits and os.path.isdir(client) and same_server(server['binary'], client) else None
 
 
-def client(home, server):
-    """The web folder in use: the linked one, or the server's own."""
-    return (os.path.realpath(_link(home)) if live_version(home, server)
-            else os.path.join(os.path.dirname(server['binary']), 'client'))
+def verified_client(home, server):
+    """Linked version and runtime stamp for follow. Only an absent link lets the server's own stamp stand alone."""
+    try:
+        os.lstat(_link(home))
+    except FileNotFoundError:
+        return None, _read(os.path.join(os.path.dirname(server['binary']), 'client', RUNTIME_STAMP), 1024)
+    except OSError:
+        return None, None
+    web = live_version(home, server)
+    if web is None:
+        return None, None
+    stamp, why = _read_back(home, server)
+    return (web, stamp) if why is None and linked(home) == web else (None, None)
 
 
-def not_served(home, server):
-    """None when the live server serves the linked build's page and stamp, else why not."""
+def _read_back(home, server):
+    """The stamp actually served alongside the linked page, or why the read-back failed."""
     folder = os.path.realpath(_link(home))
     for path, name in (('/', 'index.html'), (f'/{RUNTIME_STAMP}', RUNTIME_STAMP)):
         want, (got, why) = _read(os.path.join(folder, name)), live.page(server, path, MAX_PAGE)
         if not want:
-            return f'{folder} has no {name}'
+            return None, f'{folder} has no {name}'
         if got != want:
-            return why or f'the server serves another {name}'
-    return None
+            return None, why or f'the server serves another {name}'
+    return got, None
+
+
+def not_served(home, server):
+    """None when the live server serves the linked build's page and stamp, else why not."""
+    return _read_back(home, server)[1]
 
 
 def already_live(home, server, version):

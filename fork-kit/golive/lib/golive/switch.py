@@ -1439,11 +1439,20 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
     stops before the switch verifies. Holds `<stateDir>/rollout.lock` across all phases."""
     cfg = cfg.with_automatic(automatic)
     with rollout_lock(cfg.state_dir, owner_label=f'rollout {cfg.target_version}'):
+        if cfg.release_base_url and not cfg.target_asked:
+            try:
+                server = live.live_server(cfg.home, adapter.service()['mainPid'])
+            except (osadapter.AdapterError, live.NotLive) as e:
+                raise journal.Refused(str(e)) from e
+            if why := cfg.names_no_move(server['version']):
+                raise journal.Refused(f'{why}; nothing was changed')
         prune.run_prune(cfg, say=say)
         binary, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
         if web := webfiles.go_live(cfg, adapter, say):
             return {'webFiles': web}
         code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=ssh_clients_ok)
+        if code == 0 and result.get('moveNeedsTarget'):
+            raise journal.Refused(result['moveNeedsTarget'])
         if code == 0 and result.get('nothing') == 'already-on-target':
             return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
         if code != 0 or result.get('nothing'):
@@ -1504,7 +1513,8 @@ def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stde
     if not here:
         unit = f't3-golive-rollout-{coldcopy._stamp().lower()}'
         try:
-            adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here', '--target', cfg.target_version]
+            adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here']
+                                 + (['--target', target] if target is not None else [])
                                  + (['--owner-says-go'] if owner_says_go else [])
                                  + (['--ssh-clients-ok'] if ssh_clients_ok else [])
                                  + (['--automatic'] if automatic else []),
@@ -1600,9 +1610,8 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         binary, sha = live.staged_build(target_cfg.stage_dir, asked)
     except live.NotLive:
         binary, sha = None, None
-    if sha is not None and webfiles.fits(target_cfg, adapter, asked) is not None:
-        print(f'golive: t3 {asked}: web files only, no restart', file=out)  # the rollout below does it
-    elif sha is not None:
+    web_only = sha is not None and webfiles.fits(target_cfg, adapter, asked) is not None
+    if sha is not None and not web_only:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
             return refuse(f't3 {asked} already runs here')
@@ -1624,7 +1633,7 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         if can_switch:
             return main_switch(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual,
                                target=(asked if asked != cfg.target_version else None), automatic=not manual)
-    elif not target_cfg.release_base_url:
+    elif sha is None and not target_cfg.release_base_url:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
             return refuse(f't3 {asked} already runs here')
@@ -1633,8 +1642,11 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     _, why = _rollout_precheck(target_cfg, adapter, asked, manual)
     if why is not None:
         return refuse(why)
-    return main_rollout(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual, target=asked,
+    code = main_rollout(target_cfg, adapter, False, go, out, out, ssh_clients_ok=manual, target=asked,
                         automatic=not manual)
+    if code == 0 and web_only:
+        print(f'golive: t3 {asked}: web files only, no restart', file=out)
+    return code
 
 
 def _has_barrier(cfg, adapter):
@@ -1663,16 +1675,11 @@ def _went_back(runs, version):
 RUNTIME_STAMP = webfiles.RUNTIME_STAMP  # written into every release by .github/scripts/fork-contracts-stamp.cjs
 
 
-def _runs_the_same(cfg, running, version):
-    """Whether release `version` runs the same code as what is live: the stamp file in the web folder in use (the
-    running build's own, or that of a web-only release, which has the running build's server) is the file the
-    release's SHA256SUMS lists. False for no stamp, an unreadable one or any doubt."""
-    path = os.path.join(webfiles.client(cfg.home, running), RUNTIME_STAMP)
+def _runs_the_same(cfg, stamp, version):
+    """Whether the live client's runtime stamp matches the file listed in the release's SHA256SUMS."""
+    if not stamp or not re.fullmatch(rb'[0-9a-f]{64}\n', stamp):
+        return False
     try:
-        with open(path, 'rb') as f:
-            stamp = f.read(1024)
-        if not re.fullmatch(rb'[0-9a-f]{64}\n', stamp):
-            return False
         sums = stage_mod._download_bytes(stage_mod.asset_url(cfg.release_base_url, version, 'SHA256SUMS'),
                                          stage_mod.MAX_SUMS_BYTES)
         listed = stage_mod._parse_sums(sums.decode('utf-8'))
@@ -1716,14 +1723,14 @@ def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
         running = None
     if running is not None and live.compare_versions(running['version'], version) >= 0:
         return say(0, f't3 {running["version"]} runs here: {version} or newer is live')
-    web = webfiles.already_live(cfg.home, running, version) if running is not None else None
-    if web is not None:
+    web, stamp = webfiles.verified_client(cfg.home, running) if running is not None else (None, None)
+    if web is not None and live.compare_versions(web, version) >= 0:
         return say(0, f'the web files of t3 {web} are live beside the server t3 {running["version"]}: web files only, '
                       'no restart')
     gone_back = _went_back(runs, version)
     if gone_back is not None:
         return say(1, gone_back)
-    if running is not None and _runs_the_same(cfg, running, version):
+    if running is not None and _runs_the_same(cfg, stamp, version):
         return say(0, f't3 {version} runs the same code as t3 {running["version"]}, which runs here: skipped, no restart')
     asked = {'T3CODE_UPDATE_TARGET_VERSION': version, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
     if update_request(cfg, adapter, asked, out, err) != 0:

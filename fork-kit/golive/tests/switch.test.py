@@ -620,6 +620,19 @@ class Refusals(SwitchBase):
         self.rehearsed()
         self.configure(targetVersion='0.1.8', releaseBaseUrl='https://releases.example.test/download')
         self.refused('0.1.8 is behind', '--target <version>')
+        out = io.StringIO()
+        for target in (None, '0.1.8'):
+            with self.subTest(target=target):
+                self.assertEqual(switch.main_rollout(config.load(), self.adapter, False, False, out, out,
+                                                     target=target), 0)
+                argv = self.m.calls('fake-adapter-calls.jsonl')[-1][2]
+                self.assertEqual(argv[3:], ['--target', target] if target else [])
+        with mock.patch.object(switch.prune, 'run_prune') as prune, \
+                mock.patch.object(stage, 'ensure_staged', return_value=('t3', '0' * 64, False)) as stage_build:
+            with self.assertRaisesRegex(journal.Refused, '0.1.8 is behind.*--target'):
+                switch.run_rollout(config.load(), self.adapter, say=self.said.append)
+            prune.assert_not_called()
+            stage_build.assert_not_called()
         old = config.load().with_target('0.1.8')
         staged = mock.patch.object(stage, 'ensure_staged', return_value=('t3', '0' * 64, False))
         for move in (switch.run_switch, switch.run_rollout):
@@ -1565,7 +1578,19 @@ class WebOnly(Published, SwitchBase):
         def press():
             out = io.StringIO()
             env = {'T3CODE_UPDATE_TARGET_VERSION': self.first, 'T3CODE_UPDATE_ORIGIN': 'manual'}
-            return switch.update_request(config.load(), self.adapter, env, out, out), out.getvalue()
+            return switch.update_request(config.load(), self.adapter, env, out, io.StringIO()), out.getvalue()
+
+        marker = self.m.write('home/runtime/.restart-pending', '')
+        with self.subTest('precheck'):
+            code, said = press()
+            self.assertEqual(code, 1)
+            self.assertIn('markers present', said.splitlines()[0])
+        os.unlink(marker)
+        failure = switch.osadapter.AdapterError('could not start rollout')
+        with self.subTest('launch'), mock.patch.object(self.adapter, 'run_detached', side_effect=failure):
+            code, said = press()
+            self.assertEqual(code, 1)
+            self.assertIn(str(failure), said.splitlines()[0])
         code, said = press()
         self.assertEqual(code, 0, said)
         self.assertIn(f'golive: t3 {self.first}: web files only, no restart', said)
@@ -1578,14 +1603,22 @@ class WebOnly(Published, SwitchBase):
 
     def test_follow_compares_a_release_with_the_web_files_that_are_live(self):
         self.release(self.first)
-        self.rollout(self.first)
-        stamps = {n: hashlib.sha256(v.encode()).hexdigest() for n, v in ((2, self.first), (3, fx.LIVE))}
+        self.kill_after('web-link', 'done', run=lambda: self.rollout(self.first))
 
         def sums(url, max_bytes):  # .2 changes nothing against .1; .3 takes the web change back
             version = url.rsplit('/', 2)[-2][1:]
-            stamp = hashlib.sha256(f'{stamps[int(version[-1])]}\n'.encode()).hexdigest()
+            runtime = self.web(fx.LIVE if version == self.third else self.first)['client/runtime.sha256']
+            stamp = hashlib.sha256(runtime.encode()).hexdigest()
             return f'{"0" * 64}  t3-{version}-{live.platform_key()}.tar.gz\n{stamp}  runtime.sha256\n'.encode()
         with mock.patch.object(stage, '_download_bytes', side_effect=sums):
+            self.m.serves_link = False
+            self.assertEqual((self.linked(), self.page()), (self.first, f'<p>{fx.LIVE}</p>'))
+            for version in (self.first, self.second, self.third):
+                with self.subTest(unserved=version):
+                    code, said = self.follow(version)
+                    self.assertEqual(code, switch.FOLLOW_LATER, said)
+            self.m.serves_link = True
+            self.assertEqual(self.follow(self.first)[0], 0)
             code, said = self.follow(self.second)
             self.assertEqual(code, 0)
             self.assertIn('runs the same code', said)
