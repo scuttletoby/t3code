@@ -2,7 +2,7 @@
 
 T3 Fleet is a fork of [T3 Code](https://github.com/pingdotgg/t3code) that coordinates coding agents across the computers you own and the AI subscriptions you already pay for.
 
-[Download the fork](https://github.com/scuttletoby/t3code/releases/latest) · [Choose the right file and set up your first account](../docs/fork/README.md#install-the-fork-today)
+[Download the fork](../docs/fork/download.md) · [Install and set up your first account](../docs/fork/README.md#install-the-fork-today)
 
 We built it because we kept running into the same problem. With five agents working across two computers, we'd wait twenty minutes for a change before spotting a question in another tab. The agent had been waiting for us the whole time.
 

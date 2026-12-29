@@ -1,9 +1,10 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { resolveGitHubPublishConfig } from "./build-desktop-artifact.ts";
+import { createBuildConfig, resolveGitHubPublishConfig } from "./build-desktop-artifact.ts";
 import { releaseRepositoryDefine, resolveReleaseRepository } from "./lib/release-repository.ts";
 
 const desktopFeedRepository = (env: Record<string, string>) =>
@@ -13,6 +14,25 @@ const desktopFeedRepository = (env: Record<string, string>) =>
   );
 
 describe("release repository build setting", () => {
+  effectIt.effect("Linux fork feeds advertise only the AppImage the fork publishes", () =>
+    Effect.gen(function* () {
+      for (const version of ["0.1.9-fork.2", "0.1.9-nightly.20261222.6600.fork.2", "0.1.9"]) {
+        const config = yield* createBuildConfig(
+          "linux",
+          "AppImage",
+          version,
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        expect(config.linux).toMatchObject({
+          target: version === "0.1.9" ? ["AppImage", "deb"] : ["AppImage"],
+        });
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it("is empty (the upstream default) when unset or blank", () => {
     expect(resolveReleaseRepository({})).toBe("");
     expect(resolveReleaseRepository({ T3CODE_DESKTOP_UPDATE_REPOSITORY: "  " })).toBe("");
