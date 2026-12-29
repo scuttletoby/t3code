@@ -8,20 +8,21 @@ generated. Part of fork-kit/agent-guards; the files are the machine file's "agen
   lines, or would put the file over its cap without making it smaller (a capped-notes file: run
   `budgeted-files roll NAME` first). A write to a rolled-notes archive is refused: archives are never edited or
   deleted. A part the config no longer lists may be removed, and a file put back from a backup may be written.
-  For every call it lets through (Bash and Monitor too) it records the listed files' signatures:
-  <stateDir>/calls/<session>.<call>.json (taken by PostToolUse; one a cut-off call left goes after a day).
-- PostToolUse (Write/Edit/MultiEdit/Bash/Monitor): for each listed file THIS call changed (its signature differs
-  from the record), blocks with the reason if a generated part is not what the generator wrote, or the file is over
-  its cap, for a part this call changed (one the file had before it). A change made before the call, or after it, is
-  never blamed on it; one another session (or the generator, on a file over its cap) makes while this call runs is.
+  Records the target's signature (Bash and Monitor: all listed files) in the active call table.
+  Both sides remember an overlap. Pre-only provider hooks never leave an open call.
+- PostToolUse: checks what changed since PreToolUse. Blocks for a broken budget on the target, or for Bash and
+  Monitor only if no other session had a call open. Otherwise only `budgeted-files check` can report an ambiguous
+  shell write.
   A change made after a call returns (a background command) or by a call that failed is reported by `check` only.
+- PostToolUseFailure, PermissionDenied and PostToolBatch: forget finished calls, including a denial by another
+  hook or an interruption that sent no individual failure event. Stop clears the agent's remaining calls.
 - SessionStart: starts `budgeted-files generate --if-older <minIntervalSeconds>` in the background, so a session
   reads parts at most that old (the timer keeps them fresh too); it adds nothing to the context.
 
 Memory indexes are memory-index-guard's. Never fails a tool call because of its own error (exit 0 on anything
 unexpected). Tests: fork-kit/agent-guards/tests/budgeted-files.test.py
 """
-import fnmatch, json, os, subprocess, sys, time
+import fnmatch, json, os, subprocess, sys
 
 NAME = 'budgeted-files-guard'
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -81,23 +82,25 @@ def new_text(tool, ti, old):
 
 WRITE_TOOLS = ('Write', 'Edit', 'MultiEdit')
 WATCHED = WRITE_TOOLS + ('Bash', 'Monitor')
-CALL_DAYS = 1      # a call record a PostToolUse never took (the call was cut off) goes after this long
+ACTIVE = '.active-calls'   # old calls/*.json have no owner and are never consulted
 
 
-def call_file(c, data):
-    """The record of one tool call (its files' signatures before it), or None without a session or call id."""
-    sid = ''.join(ch for ch in str(data.get('session_id') or '') if ch.isalnum() or ch == '-')[:64]
-    tid = ''.join(ch for ch in str(data.get('tool_use_id') or '') if ch.isalnum() or ch in '-_')[:80]
-    return os.path.join(c['stateDir'], 'calls', f'{sid}.{tid}.json') if sid and tid else None
+def process_start(pid):
+    """The settings command execs the guard, so its parent is the session. Reject reused PIDs and zombies on Linux."""
+    if pid <= 1:   # orphaned before the hook could record its parent
+        return None
+    try:
+        if sys.platform.startswith('linux'):
+            with open(f'/proc/{pid}/stat') as f:
+                fields = f.read().rsplit(')', 1)[1].split()
+            return fields[19] if fields[0] != 'Z' else None
+        os.kill(pid, 0)
+        return 'alive'
+    except (OSError, IndexError):
+        return None
 
 
-def record(b, c, data):
-    """Before a call: the signature of every listed file, so the check after it sees what this call changed and
-    never blames this session for another session's change or the generator's run."""
-    files = [f for f in c['files'] if f['kind'] != 'memory-index']
-    cf = call_file(c, data) if files else None
-    if not cf:
-        return
+def snapshot(b, files):
     sigs = {}
     for f in files:
         path = b.resolve(f['path'])
@@ -109,31 +112,108 @@ def record(b, c, data):
             except OSError:
                 parts = {}
             sigs[f['name']]['parts'] = {p: b.digest(body) for p, body in parts.items()}
-    try:
-        b.write(cf, json.dumps(sigs) + '\n', mode=0o600, sync=False)   # lives for one call: no fsync
-        old = time.time() - CALL_DAYS * 86400
-        for e in os.scandir(os.path.dirname(cf)):
-            if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < old:
-                os.unlink(e.path)
-    except OSError:
-        pass
+    return sigs
 
 
-def pre(b, c, data):
+def completed(data, calls):
+    """IDs with a final result. A later call can also see a result whose hooks were interrupted. A parallel
+    sibling starting is not by itself evidence that an earlier call finished."""
+    event = data['hook_event_name']
+    if event == 'PostToolBatch':
+        return {call.get('tool_use_id') for call in data.get('tool_calls', [])}
+    done = {data.get('tool_use_id')}
+    if event != 'PreToolUse' or not any(call['session'] == data['session_id'] for call in calls.values()):
+        return done
+    path = data.get('transcript_path')
+    if path:
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - (1 << 20)))
+                for line in f:
+                    if b'"tool_result"' not in line:
+                        continue
+                    try:
+                        blocks = json.loads(line).get('message', {}).get('content', [])
+                    except (ValueError, AttributeError):   # partial or unrelated line
+                        continue
+                    if isinstance(blocks, list):
+                        done.update(b.get('tool_use_id') for b in blocks if isinstance(b, dict)
+                                    and b.get('type') == 'tool_result')
+        except OSError:
+            pass
+    return done
+
+
+def update_calls(b, c, data, files):
+    """One atomic table of just the open calls. Keep the lock across both snapshots, never across tool execution."""
+    event, sid, tid = data['hook_event_name'], data.get('session_id'), data.get('tool_use_id')
+    if not sid:
+        return None
+    state = c['stateDir']
+    path = os.path.join(state, ACTIVE + '.json')
+    pre = event == 'PreToolUse'
+    provider = os.environ.get('PROVIDER_HOOKS')
+    if not pre and not os.path.exists(path):
+        return None
+    with b.Lock(state, 'calls', wait=2, retry=0.005) as lock:
+        if not lock.held:
+            return None
+        calls = b.load_state(state, ACTIVE)
+        done = completed(data, calls)
+        agent, prompt = data.get('agent_id'), data.get('prompt_id')
+        before, overlap, changed = None, False, False
+        for key, call in list(calls.items()):
+            same = call['session'] == sid
+            new_turn = pre and prompt and call['prompt'] and prompt != call['prompt']
+            ended = same and (call['id'] in done or event in ('SessionStart', 'SessionEnd') or
+                              (agent == call['agent'] and (event == 'Stop' or new_turn)))
+            if ended or (pre and process_start(call['pid']) != call['start']):
+                if event == 'PostToolUse' and (not call['overlap'] or data.get('tool_name') in WRITE_TOOLS):
+                    before = call['files']
+                del calls[key]
+                changed = True
+            elif pre and not same:
+                overlap = True
+                if not call['overlap']:
+                    call['overlap'] = changed = True
+        # The provider bridge only carries PreToolUse. It may overlap an existing reader, but there is no
+        # matching Post to consume a snapshot, even for a successful command.
+        if pre and tid and not provider:
+            pid = os.getppid()
+            start = process_start(pid)
+            if start is not None:
+                calls[f'{sid}:{tid}'] = dict(session=sid, id=tid, agent=agent, prompt=prompt, pid=pid,
+                                             start=start, files=snapshot(b, files), overlap=overlap)
+                changed = True
+        if changed:
+            if calls:
+                b.write(path, json.dumps(calls) + '\n', mode=0o600, sync=False)
+            else:
+                os.unlink(path)
+        if before:
+            return post(b, c, files, before)
+    return None
+
+
+def tool_call(b, c, data):
     tool, ti = data.get('tool_name'), data.get('tool_input') or {}
     if tool not in WATCHED:
         return None
-    out = check_write(b, c, tool, ti, data.get('cwd')) if tool in WRITE_TOOLS else None
-    if out is None:
-        record(b, c, data)
-    return out
-
-
-def check_write(b, c, tool, ti, cwd):
-    hit = target(b, c['files'], ti.get('file_path') or '', cwd)
-    if not hit:
+    pre = data['hook_event_name'] == 'PreToolUse'
+    files = [f for f in c['files'] if f['kind'] != 'memory-index']
+    if tool in WRITE_TOOLS:
+        hit = target(b, files, ti.get('file_path') or '', data.get('cwd'))
+        if pre and hit:
+            out = check_write(b, tool, ti, *hit)
+            if out:
+                return out
+        files = [hit[0]] if hit and hit[1] == 'file' else []
+    if pre and not files:
         return None
-    f, what = hit
+    return update_calls(b, c, data, files)
+
+
+def check_write(b, tool, ti, f, what):
     if what == 'archive':
         return deny(f'{ti.get("file_path")} is an archive of notes rolled out of {f["path"]}: it is never edited or '
                     f'deleted. Write new notes in {f["path"]}.')
@@ -164,24 +244,10 @@ def check_write(b, c, tool, ti, cwd):
     return None
 
 
-def post(b, c, data):
-    """After a call: for each listed file this call changed (its signature differs from the record made before
-    it), block with the reason when a generated part is not what the generator wrote or the file is over its
-    cap. No record (no call id, or the PreToolUse entry missing): nothing, rather than blame the wrong session."""
-    if data.get('tool_name') not in WATCHED:
-        return None
-    cf = call_file(c, data)
-    if not cf:
-        return None
-    try:
-        with open(cf) as fh:
-            before = json.load(fh)
-        os.unlink(cf)
-    except (OSError, ValueError):
-        return None
+def post(b, c, files, before):
     msgs = []
-    for f in c['files']:
-        if f['kind'] == 'memory-index' or f['name'] not in before:
+    for f in files:
+        if f['name'] not in before:
             continue
         path = b.resolve(f['path'])
         sig = b.signature(path)
@@ -239,7 +305,7 @@ def start(b, c, data):
 
 def main():
     if sys.argv[1:]:
-        sys.stderr.write('usage: budgeted-files-guard (hook: PreToolUse, PostToolUse or SessionStart JSON on stdin)\n')
+        sys.stderr.write('usage: budgeted-files-guard (hook event JSON on stdin)\n')
         return 1
     out, data, problem = None, None, None
     try:
@@ -251,7 +317,12 @@ def main():
         data = json.load(sys.stdin)
         ev = data.get('hook_event_name')
         if b is not None:
-            out = {'PreToolUse': pre, 'PostToolUse': post, 'SessionStart': start}.get(ev, lambda *_: None)(b, c, data)
+            if ev in ('PreToolUse', 'PostToolUse'):
+                out = tool_call(b, c, data)
+            elif ev in ('PostToolUseFailure', 'PermissionDenied', 'PostToolBatch', 'Stop', 'SessionStart', 'SessionEnd'):
+                update_calls(b, c, data, [])
+                if ev == 'SessionStart':
+                    out = start(b, c, data)
     except Exception:  # noqa: BLE001 - never break a tool call because of this guard
         out = None
     if problem:
