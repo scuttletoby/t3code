@@ -732,7 +732,7 @@ def _database_paths(pattern):
 
 class Threads:
     """Which folders T3's threads and projects work in, read only from its databases. `folders`: [(folder, when its
-    thread ended or None while it has not, name)]; `projects`: [folder]."""
+    thread ended or None while it has not, name, threads consulted for that decision)]; `projects`: [folder]."""
 
     def __init__(self, patterns):
         self.folders, self.projects = [], []
@@ -804,26 +804,28 @@ class Threads:
                     rows[key]['live'] = True
         for key, row in rows.items():
             if row['folder']:
-                self.folders.append((same(row['folder']), self._ended(rows, key), key))
+                when, lineage = self._ended(rows, key)
+                self.folders.append((same(row['folder']), when, key, lineage))
         if 'projection_projects' in tables:
             self.projects += [same(folder) for folder, in db.execute(
                 'SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL AND workspace_root IS NOT NULL')]
 
     def _ended(self, rows, key):
         """When the thread ended: deleted, archived or settled, with no run under way; its last run when that is
-        later. A subagent nobody settled ends with its parent."""
+        later. A subagent nobody settled ends with its parent. Return the visited IDs too so an event for any
+        thread it depends on revisits the checkout."""
         seen, last = set(), 0.0
         while key in rows and key not in seen:
             seen.add(key)
             row = rows[key]
             if row['live']:
-                return None
+                return None, seen
             last = max(last, row['last'])
             marks = [seconds(mark) for mark in (*row['marks'], row['settled']) if mark]
             if marks:
-                return max(last, *marks)
+                return max(last, *marks), seen
             key = row['parent']
-        return None
+        return None, seen
 
     def ended(self, path, root):
         """When the last thread that worked in `path` ended, None when no thread is known. A thread's folder counts
@@ -833,7 +835,7 @@ class Threads:
             if near(folder, path, root):
                 raise Keep('a T3 project lives in it')
         times = []
-        for folder, when, name in self.folders:
+        for folder, when, name, _ in self.folders:
             if near(folder, path, root):
                 if when is None:
                     raise Keep(f'its thread has not ended ({name})')
@@ -1389,7 +1391,8 @@ def picker(threads=(), paths=(), branches=()):
         me, root = same(checkout.path), same(checkout.root)
         if any(near(p, me, root) for p in wanted):
             return True
-        if any(key in threads and near(folder, me, root) for folder, _, key in run.threads.folders):
+        if threads and any(not lineage.isdisjoint(threads) and near(folder, me, root)
+                           for folder, _, _, lineage in run.threads.folders):
             return True
         if branches:
             done = run_git(checkout.path, 'symbolic-ref', '-q', '--short', 'HEAD')

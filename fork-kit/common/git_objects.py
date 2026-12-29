@@ -24,7 +24,11 @@ class Local:
             try:
                 self.lists[common] = self._read(cwd, **options)
             except self.unreadable as ex:
-                self.lists[common] = str(ex)
+                # A lost working directory says nothing about siblings. Preserve the cause for the caller's
+                # disappearance check, and remember repository failures so we don't repeat an expensive scan.
+                if not isinstance(ex.__context__, FileNotFoundError) and os.path.isdir(cwd):
+                    self.lists[common] = str(ex)
+                raise
         answer = self.lists[common]
         if isinstance(answer, str):
             raise self.unreadable(answer)

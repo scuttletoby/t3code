@@ -224,14 +224,18 @@ class Deletes(Case):
         self.git(seed, 'push', '-q', 'origin', 'refs/pull/*:refs/pull/*')
         pushed, mine = self.worktree('pushed', 'done'), self.worktree('mine', 'open')
         self.commit(mine, 'only-here.txt')
-        real, said = tool.run_git, []
+        real, said, inventories = tool.run_git, [], []
 
         def failing(cwd, *args, stdin=None):
             done = real(cwd, *args, stdin=stdin)
             said.append(done.stderr)
-            return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr) if '--batch-all-objects' in args else done
+            if '--batch-all-objects' in args:
+                inventories.append(cwd)
+                return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr)
+            return done
         with mock.patch.object(tool, 'run_git', failing):
             self.kept(pushed, 'could not read', code=1)
+        self.assertEqual(len(inventories), 1)
 
         def watched(cwd, *args, stdin=None):
             done = real(cwd, *args, stdin=stdin)
@@ -647,6 +651,28 @@ class TakenOff(Case):
 
 
 class Events(Case):
+    def test_a_parent_event_revisits_the_checkouts_that_end_with_it(self):
+        parent = self.thread(None)
+        sub = {'relationshipToParent': 'subagent', 'parentThreadId': parent}
+        child = self.thread(self.clone('child', thread=False), lineage=sub)
+        nested = dict(sub, parentThreadId=child)
+        self.thread(self.clone('nested', thread=False), lineage=nested)
+        self.thread(self.clone('pinned', thread=False), lineage=sub, pinnedAt=stamp(self.now))
+        self.thread(self.clone('running', thread=False), lineage=nested, run='running')
+        self.thread(self.clone('shared', thread=False), lineage=sub)
+        self.thread(os.path.join(self.root, 'shared'))
+        self.thread(self.clone('other', thread=False), self.now - DAY, lineage=dict(sub, relationshipToParent='fork'))
+        code, text = self.event(thread=[child])
+        self.assertEqual(code, 0, text)
+        self.assertIn('has not ended', text)
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute('UPDATE orchestration_v2_projection_threads SET archived_at = ? WHERE thread_id = ?',
+                       (stamp(self.now - DAY), parent))
+        code, text = self.event(thread=[parent])
+        self.assertEqual((code, sorted(os.listdir(self.root))), (0, ['other', 'pinned', 'running', 'shared']), text)
+        self.assertIn('total: deleted 2, kept 1', text)
+        self.assertIn('total: deleted 0, kept 1', self.event(thread=[parent])[1])
+
     def test_an_event_judges_only_what_it_names_and_again_finds_nothing(self):
         mine, other = self.clone('mine'), self.clone('other')
         key = self.thread(mine, self.now - 60)
@@ -1135,6 +1161,18 @@ class Stops(Case):
             code, text = self.run_tool()
         self.assertEqual(code, 0, text)
         self.assertIn(f'gone during the scan: {path}\n', text)
+
+        # Gone after discovering the common git directory. A sibling still needs the object list.
+        first, second = self.worktree('first', 'one'), self.worktree('second', 'two')
+
+        def during_inventory(cwd, *args, **more):
+            if cwd == first and '--batch-all-objects' in args:
+                shutil.rmtree(first)
+            return git(cwd, *args, **more)
+        with mock.patch.object(tool, 'run_git', during_inventory):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(second)), (0, False), text)
+        self.assertIn(f'gone during the scan: {first}\n', text)
 
         path = self.clone('one')
         code, text = run(lambda: shutil.rmtree(os.path.join(path, '.git')))  # it is there, something inside is not

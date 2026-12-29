@@ -18,10 +18,11 @@ checkout-cleanup run [--config FILE]                 # every checkout in the roo
 ... --dry-run                                        # print what it would delete and why the rest stays; changes nothing
 ```
 
-`event` takes `--thread`, `--branch` and `--path` as often as needed and judges only the checkouts they name: the
-folders T3's database (read now, never the event's copy) gives the thread, the checkouts whose HEAD is on the
-branch, the checkout at, in or around the folder. `run` judges all of them by the same rules. Either one first
-finishes any delete an earlier run stopped half-way, and waits for a run that is on.
+`event` takes `--thread`, `--branch` and `--path` as often as needed. A thread event checks the thread's own
+folders and those of subagents that end with it, including nested subagents. It reads these from T3's current
+database. A branch event checks every checkout whose HEAD is on the branch. A path event checks the checkout
+at, in or around the folder. `run` judges all checkouts by the same rules. Either command waits for any running
+cleanup and finishes any delete an earlier run stopped half-way before judging new checkouts.
 
 ## When a checkout goes
 
