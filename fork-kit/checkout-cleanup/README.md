@@ -39,9 +39,10 @@ patterns when it has them. It goes only when **all** of this holds; every other 
 | nobody needs it   | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                                                             |
 | it may be deleted | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                                                                 |
 
-The search for borrowers also checks excluded names and nested checkouts within each root's depth. It skips
-links and Git internals when walking folders. Only the outer checkout is a deletion candidate. If the search
-cannot read a folder or determine which object store a checkout uses, it keeps the clones.
+Within each root's depth the search for dependencies includes excluded names, nested checkouts and bare
+repositories. It skips links and Git internals when walking folders. Only the outer checkout is a deletion
+candidate. A clone or worktree stays if another checkout needs a Git directory or object store anywhere
+inside it. Unreadable or changing Git paths also prevent removal.
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. **A partial clone** (`--filter`) lacks most commits a remote names; git, asked for a missing object,
@@ -173,10 +174,11 @@ sparse or compacted.
 - **it stops half-way:** a delete first writes a journal (`stateDir/deleting/`), renames the checkout to
   `.checkout-cleanup-deleting-<name>` beside it, looks once more (git, reflogs, files, T3's threads read again,
   processes and borrowers), logs which ignored paths go, then marks the journal and removes the folder.
-  Any event can resume the delete. Before removal it checks again for borrowers of both names and verifies
-  that any worktree registration still belongs to this checkout and has the same history. A borrower of the
-  renamed folder prevents even a move back. An uncertain or changed registration, or a renamed folder with
-  no journal, needs inspection and gives exit 1.
+  Any event can resume the delete within the original root and current depth and name limits. Recovery
+  checks the remaining checkout under today's rules, including its history, files and worktree registration.
+  It checks dependencies at both names. A checkout using the renamed folder prevents even a move back,
+  including a registered worktree outside the roots. Once removal may have begun, any remainder that
+  fails these checks stays with its journal for inspection (exit 1).
 - **a program opens a file in it during a run:** processes are listed anew right before the rename and right after it, so
   the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
 - **a journal is from an older version:** an intact, unchecked move is put back for fresh judgment. A checked
@@ -202,7 +204,9 @@ Exit 0: done. 1: something could not be read, failed, or is half deleted. 2: ref
 - A commit no reflog names (`git reflog expire`, a deleted branch of a clone that `HEAD` was never on) is not seen.
 - Files a container has open are seen only under the same path, and only when the container's processes can be read.
 - T3's own snapshots of a thread's files (`refs/t3/`) go with a clone; its thread is over by then.
-- A clone outside the roots that borrows objects from one inside (`git clone --shared`) is not seen.
+- Unregistered borrowers outside the roots or below the configured depth are not seen. The tool rechecks
+  the directories, Git pointers and alternates it read, including missing files. Git writers do not take the
+  cleanup lock. A change after the final check can still race a rename or removal.
 - Agents that work in a folder T3 was not told about count as "no thread known": such a checkout goes only when GitHub
   says its pull request ended, and a process working in it keeps it.
 - `githubCommand` is given the time a git command has (180 s) to answer.

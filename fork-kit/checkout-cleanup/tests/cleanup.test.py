@@ -401,7 +401,7 @@ class Deletes(Case):
         with mock.patch.object(tool.os, 'lstat', side_effect=lstat_with_junction), \
                 mock.patch.object(tool, 'remove_tree', side_effect=spy_remove):
             code, text = self.run_tool()
-        self.assertEqual((code, os.path.exists(path)), (0, False), text)
+        self.assertEqual((code, os.path.exists(path)), (1, True), text)
         self.assertNotIn(os.path.normpath(admin), removed)
         self.assertTrue(os.path.isdir(admin), 'junction admin dir should not be removed')
 
@@ -929,13 +929,15 @@ class Keeps(Case):
                              self.git(lender, 'rev-parse', 'HEAD'))
         self.section['roots'][0]['depth'] = 2
         outer = self.clone('outer')
-        for case in ('nested', 'separate', 'quoted', 'info', 'subtree', 'root'):
+        for case in ('nested', 'separate', 'quoted', 'info', 'subtree', 'root', 'bare'):
             with self.subTest(case):
                 lender = self.clone('lender-' + case)
                 self.section['roots'][0]['match'] = [os.path.basename(lender)]
                 base = outer if case == 'nested' else self.root
                 other = os.path.join(base, case)
                 extra = ['--separate-git-dir', self.at('store')] if case == 'separate' else []
+                if case == 'bare':
+                    extra = ['--bare']
                 self.git(self.top, 'clone', '-q', '--shared', *extra, lender, other)
                 info = os.path.join(other, '.git', 'objects', 'info')
                 if case == 'quoted':
@@ -978,6 +980,38 @@ class Keeps(Case):
         self.git(tree, 'reset', '-q', '--hard', 'HEAD~1')
         shutil.rmtree(tree)
         self.stays(owner, 'a worktree hangs off it')
+
+        for case in ('embedded', 'worktree', 'admin', 'linked-first', 'linked-last'):
+            with self.subTest(case):
+                self.root = self.at('home', case)
+                os.mkdir(self.root)
+                self.section['roots'] = [{'path': self.root, 'match': ['target']}]
+                target = self.worktree('target') if case == 'worktree' else self.clone('target')
+                store = os.path.join(target, 'node_modules', 'cache', 'store')
+                other = os.path.join(self.root, 'other')
+                if case == 'embedded':
+                    other = store
+                    self.git(self.top, 'clone', '-q', '--bare', self.url(), other)
+                elif case in ('worktree', 'admin'):
+                    if case == 'admin':
+                        store = os.path.join(target, '.git', 'extra', 'store')
+                    os.makedirs(os.path.dirname(store))
+                    self.git(self.top, 'clone', '-q', '--separate-git-dir', store, self.url(), other)
+                    self.commit(other, 'private')
+                else:
+                    sibling = self.at('home', case + '-root')
+                    other = os.path.join(sibling, 'other')
+                    self.section['roots'].insert(int(case == 'linked-last'), {'path': sibling})
+                    self.git(self.top, 'clone', '-q', '--shared', target, other)
+                    objects = os.path.join(other, '.git', 'objects')
+                    shutil.rmtree(objects)
+                    os.symlink(os.path.join(target, '.git', 'objects'), objects)
+                self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+                dry = self.event(False, path=[target])[1]
+                _, text = self.event(path=[target])
+                self.assertNotIn(f'would delete {target}', dry)
+                self.assertTrue(os.path.isdir(target), text)
+                self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
 
     def test_what_is_only_on_this_machine_or_cannot_be_asked(self):
         near = self.clone('near')
@@ -1114,7 +1148,8 @@ class Stops(Case):
         return half, record
 
     def test_a_borrower_appearing_during_a_delete_keeps_its_object_store(self):
-        for stage in ('judge', 'checked', 'before', 'after', 'original', 'checked-original'):
+        for stage in ('judge', 'checked', 'before', 'after', 'original', 'checked-original', 'bare', 'separate',
+                      'store', 'info', 'alternates', 'new-alternates', 'gitfile', 'common'):
             with self.subTest(stage):
                 self.root = self.at('home', stage)
                 os.mkdir(self.root)
@@ -1141,9 +1176,48 @@ class Stops(Case):
         if stage in ('judge', 'checked'):
             with mock.patch.object(tool.Run, 'judge', late), mock.patch.object(tool, 'write_json', mark):
                 code, text = self.event(path=[path])
+        elif stage in ('store', 'info', 'alternates', 'new-alternates', 'gitfile', 'common'):
+            half, record = self.interrupt(path, True)
+            admin = self.at(stage + '-admin') if stage == 'gitfile' else os.path.join(other, '.git')
+            extra = ['--separate-git-dir', admin] if stage == 'gitfile' else []
+            self.git(self.top, 'clone', '-q', *extra, self.url(), other)
+            objects = os.path.join(admin, 'objects')
+            info = os.path.join(objects, 'info')
+            if stage == 'info':
+                shutil.rmtree(info)
+            elif stage == 'alternates':
+                self.write(os.path.join(info, 'alternates'), os.path.join(self.hub, 'objects') + '\n')
+            read = tool.alternates
+
+            def change(store):
+                yield from read(store)
+                if store != objects:
+                    return
+                moved = os.path.join(half, '.git')
+                if stage == 'gitfile':
+                    self.write(os.path.join(other, '.git'), f'gitdir: {moved}\n')
+                elif stage == 'common':
+                    self.write(os.path.join(admin, 'commondir'), moved + '\n')
+                else:
+                    if stage == 'store':
+                        os.rename(objects, self.at('saved-objects'))
+                    self.write(os.path.join(info, 'alternates'), os.path.join(moved, 'objects') + '\n')
+                self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+
+            with mock.patch.object(tool, 'alternates', change):
+                code, text = self.event(thread=['unrelated'])
+            self.assertTrue(os.path.isfile(record), text)
         else:
-            half, _ = self.interrupt(path, stage in ('after', 'checked-original'))
-            borrow(half)
+            half, _ = self.interrupt(path, stage not in ('before', 'original'))
+            if stage == 'bare':
+                self.git(self.top, 'clone', '-q', '--bare', '--shared', half, other)
+            elif stage == 'separate':
+                store = os.path.join(half, 'node_modules', 'store')
+                os.makedirs(os.path.dirname(store))
+                self.git(self.top, 'clone', '-q', '--separate-git-dir', store, self.url(), other)
+                self.commit(other, 'private')
+            else:
+                borrow(half)
             if stage.endswith('original'):
                 self.write(
                     os.path.join(other, '.git', 'objects', 'info', 'alternates'),
@@ -1191,15 +1265,10 @@ class Stops(Case):
         self.assertEqual((code, os.path.isdir(admin)), (1, True), text)
 
     def test_a_delete_stopped_half_way_is_finished_or_put_back_by_the_next_run(self):
-        path, half = self.clone(), os.path.join(self.root, tool.DELETING + 'one')
-
-        def power_cut(gone):
-            os.unlink(os.path.join(gone, 'a.txt'))
-            raise KeyboardInterrupt
-        with mock.patch.object(tool, 'remove_tree', power_cut), self.assertRaises(KeyboardInterrupt):
-            self.run_tool()
-        self.assertEqual(os.listdir(self.root), [tool.DELETING + 'one'])     # looked at again, removal under way
-        code, text = self.event(thread=['nothing'])        # any later run, an event's for another thread too
+        path = self.clone()
+        half, _ = self.interrupt(path, True)
+        shutil.rmtree(half)  # removal completed, only the journal is left
+        code, text = self.event(thread=['nothing'])
         self.assertEqual((code, os.listdir(self.root)), (0, []), text)
         self.assertIn(f'finished the delete an earlier run stopped in: {path}', text)
         self.assertEqual(os.listdir(self.at('home', '.local', 'state', 'fork-kit', 'checkout-cleanup', 'deleting')), [])
@@ -1216,6 +1285,45 @@ class Stops(Case):
         # A half-deleted folder with no journal (an older run's) is named for a person and never judged.
         os.rename(path, half)
         self.kept(half, 'half deleted', code=1)
+
+        for stage in ('intact', 'partial', 'private', 'policy', 'depth', 'match', 'parent', 'root', 'worktree'):
+            with self.subTest(stage):
+                self.root = self.at('home', stage)
+                os.mkdir(self.root)
+                root = {'path': self.root, 'depth': 2}
+                self.section = {'roots': [root], 'stateDir': self.at('state-' + stage), 'minFreeGB': 0}
+                path = self.worktree('sub/a') if stage == 'worktree' else self.clone('sub/a')
+                if stage == 'policy':
+                    self.github(path, [])
+                    self.write(os.path.join(path, 'node_modules', 'mine'), 'keep')
+                half, record = self.interrupt(path, stage != 'depth')
+                if stage == 'partial':
+                    os.unlink(os.path.join(half, 'a.txt'))
+                elif stage == 'private':
+                    self.commit(half, 'private')
+                    commit = self.git(half, 'rev-parse', 'HEAD')
+                    self.git(half, 'reset', '--hard', 'HEAD~1')
+                elif stage == 'policy':
+                    self.section['notRegenerableByRepository'] = {'o/r': ['node_modules']}
+                elif stage == 'depth':
+                    root['depth'] = 1
+                    other = os.path.join(self.root, 'sub', 'b')
+                    self.git(self.top, 'clone', '-q', '--shared', half, other)
+                elif stage == 'match':
+                    root['match'] = ['other']
+                elif stage == 'parent':
+                    self.git(self.root, 'init', '-q', 'sub')
+                elif stage == 'root':
+                    root['path'] = os.path.dirname(path)
+                elif stage == 'worktree':
+                    self.write(os.path.join(half, 'mine'), 'keep')
+                code, text = self.event(thread=['unrelated'])
+                kept = stage != 'intact'
+                self.assertEqual((code, os.path.isdir(half), os.path.isfile(record)), (int(kept), kept, kept), text)
+                if stage == 'private':
+                    self.git(half, 'cat-file', '-e', commit)
+                elif stage == 'depth':
+                    self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
 
     def test_a_change_or_a_new_thread_during_the_check_puts_the_checkout_back(self):
         path, judge = self.clone(), tool.Run.judge
@@ -1276,14 +1384,21 @@ class Stops(Case):
         self.kept(path, 'only a reflog has')
 
     def test_a_worktree_added_during_deletion_keeps_the_owner_even_on_recovery(self):
-        for stopped in ('before', 'after'):
+        for stopped in ('before', 'after', 'live'):
             with self.subTest(stopped):
+                self.root = self.at('home', 'root-' + stopped)
+                os.mkdir(self.root)
+                self.section.update(roots=[{'path': self.root}], stateDir=self.at('state-' + stopped))
                 path = self.clone(stopped)
-                half, _ = self.interrupt(path, stopped == 'after')
+                half, record = self.interrupt(path, stopped == 'after')
                 tree = self.at('home', stopped)
                 self.git(half, 'worktree', 'add', '-q', '--detach', tree)
-                shutil.rmtree(tree)
+                if stopped != 'live':
+                    shutil.rmtree(tree)
                 self.event(thread=['nothing'])
+                if stopped == 'live':
+                    self.assertTrue(os.path.isfile(record), self.lines)
+                    self.git(tree, 'cat-file', '-e', 'HEAD^{commit}')
                 kept = path if stopped == 'before' else half
                 self.assertTrue(os.path.isfile(os.path.join(kept, '.git', 'worktrees', stopped, 'logs', 'HEAD')))
 
