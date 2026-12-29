@@ -1002,11 +1002,17 @@ USAGE = """fork-align: keep project repositories and this machine in line with t
 
 Settings: the machine file's "fork-align" section (fork-kit/gardener/README.md, fork-align)."""
 
+KITS_HELP = kit_install.ROOT_HELP + ' Leave fork-align kits to that timer too.'
+USAGE += '\n' + KITS_HELP
+
 
 def main(argv):
-    if not argv or argv[0] in ('-h', '--help', 'help'):
+    if not argv or argv[0] in ('-h', '--help', 'help') or argv in (['kits', '-h'], ['kits', '--help']):
         print(USAGE)
         return 0
+    if argv[0] == 'kits' and os.geteuid() != 0:
+        print('fork-align: kits runs as root. ' + KITS_HELP, file=sys.stderr)
+        return 1
     try:
         cfg = load()
     except MachineFileError as e:
@@ -1027,9 +1033,6 @@ def main(argv):
                 return 1
             return 0
         if cmd == 'kits' and argv[1:] in ([], ['--apply']):
-            if argv[1:] and os.geteuid() != 0:
-                print('fork-align: kits --apply runs as root', file=sys.stderr)
-                return 1
             s = apply_kits(cfg, dry_run=not argv[1:])
             print(json.dumps(s, indent=1, sort_keys=True))
             return 2 if any(k.get('result') in ('failed', 'rolled-back') and k.get('at') == s.get('at')

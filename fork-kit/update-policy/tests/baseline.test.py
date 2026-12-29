@@ -346,6 +346,15 @@ class Baseline(fx.HostCase):
             baseline.run(self.host, self.m, lambda: s)
         self.assertIsNone(self.m.read_state()['lastAlertError'])
 
+    def test_drift_alert_failure_is_visible_while_a_tick_holds_the_lock(self):
+        s = fx.make_settings(alertCommand=['/usr/local/bin/notify'], baseline={'ports': []})
+        self.ports(tcp=[('00000000:1F90', '00000000:0000', '0A', 1)])
+        with self.m.lock(), mock.patch('builtins.print'):
+            for error in ('exit 7', None):
+                self.m.alert_error = error
+                baseline.run(self.host, self.m, lambda: s)
+                self.assertEqual(self.m.read_state('drift').get('lastAlertError'), error)
+
     def test_a_machine_file_it_cannot_use_is_drift(self):
         def broken():
             raise fx.settings.MachineFileError('/etc/fork-kit/machine.json: no "update-policy" section')

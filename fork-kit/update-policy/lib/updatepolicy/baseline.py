@@ -422,4 +422,8 @@ def run(host, m, read_settings):
                     st = m.read_state()
                     st['lastAlertError'] = err
                     m.write_state(st)
+                elif err:
+                    m.write_state({'lastAlertError': err}, 'drift')
+        if not err and m.read_state('drift').get('lastAlertError'):
+            m.write_state({}, 'drift')
     return 1 if lines else 0

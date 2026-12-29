@@ -18,6 +18,9 @@ model-guard-install until its own folder goes, so a stopped uninstall is finishe
 """
 import argparse, contextlib, fcntl, hashlib, importlib.util, json, os, re, shutil, stat, subprocess, sys, tempfile
 
+ROOT_HELP = ('On hosts without full sudo, the root timer (fork-align-kits.timer) installs '
+             'configured kit upgrades. Agents must not run installers with sudo.')
+
 sys.dont_write_bytecode = True   # also when run without -B: a __pycache__ in a version folder is not in its manifest
 
 PREFIX = ''          # tests only: every fixed path below is read under this folder
@@ -310,7 +313,7 @@ def install(a, stop_after=None):
             raise SystemExit(f'stopped after {step} (test)')
 
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     if not SHA_RE.match(a.sha or ''):
         raise Refused('--sha must be the full 40-character release commit')
     missing = missing_sources(a.source or '')
@@ -410,7 +413,7 @@ def uninstall(stop_after=None):
             raise SystemExit(f'stopped after {step} (test)')
 
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     _, _, drop_in = managed_paths(load_guard(OWN_LIB))
     with install_lock():
         if os.path.lexists(p(drop_in)):
@@ -447,9 +450,10 @@ def uninstall(stop_after=None):
 
 
 def main(argv, stop_after=None):
-    ap = argparse.ArgumentParser(prog='model-guard-install', description=__doc__.split('\n\n')[0])
+    ap = argparse.ArgumentParser(prog='model-guard-install', description=__doc__.split('\n\n')[0],
+                                 epilog=ROOT_HELP)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    i = sub.add_parser('install')
+    i = sub.add_parser('install', epilog=ROOT_HELP)
     i.add_argument('--source', required=True)
     i.add_argument('--sha', required=True)
     sub.add_parser('uninstall')
