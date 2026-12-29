@@ -83,10 +83,10 @@ export function OwnerQuestionAnswer({
     if (outcome.labelLeft !== null) {
       toastManager.add({
         type: "warning",
-        title: `Answer posted; the label ${rule.label} is still on the issue`,
+        title: "Answer posted, but the issue is still marked as needing an answer",
         description:
           "reason" in outcome.labelLeft
-            ? "You may not change this issue's labels from here."
+            ? "You don’t have permission to change labels on this issue."
             : readableFailure(
                 squashAtomCommandFailure(outcome.labelLeft.failure),
                 "The tracker refused it.",

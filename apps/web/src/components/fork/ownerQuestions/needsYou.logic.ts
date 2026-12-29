@@ -24,8 +24,6 @@ export interface SignedOutProvider {
   readonly providerName: string;
   /** What the owner does, in one sentence. */
   readonly step: string;
-  /** The machine's own words about it, when it gave some. */
-  readonly detail: string | null;
 }
 
 export interface NeedsYouView {
@@ -54,10 +52,10 @@ export function isSignedOut(provider: ServerProvider): boolean {
   );
 }
 
-function signInStep(provider: ServerProvider, machineLabel: string): string {
+function signInStep(provider: ServerProvider): string {
   return provider.setup?.canAuthenticate === true || provider.driver === "antigravity"
-    ? `Sign in to it from its provider settings on ${machineLabel}.`
-    : `Sign in with its CLI on ${machineLabel}, then refresh it in its provider settings.`;
+    ? "Open provider settings to sign in."
+    : "Sign in from a terminal on that machine, then refresh provider status in settings.";
 }
 
 /**
@@ -100,8 +98,7 @@ export function needsYou(
         machineLabel: machine.label,
         instanceId: provider.instanceId,
         providerName: providerName(provider),
-        step: signInStep(provider, machine.label),
-        detail: provider.message?.trim() || null,
+        step: signInStep(provider),
       });
     }
   }
