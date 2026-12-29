@@ -156,12 +156,13 @@ import {
   HANDOFF_NOTES_IN_THREAD,
   HANDOFF_RULES,
   handoffMessageText,
+  needsHandoffHistory,
 } from "./handoffMessage.ts";
 import { readStateLists } from "../orchestratorState.ts";
 import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import * as ThreadQueueGate from "../threadQueueGate.ts";
-import { newerMessages } from "./handoffNewer.ts";
+import { queuedSenders } from "./handoffNewer.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
 import { readHandoffRuns } from "./handoffRuns.ts";
 import { makeThreadMcpProfiles } from "../claudeMcpProfile.ts";
@@ -1412,7 +1413,7 @@ export const make = Effect.gen(function* () {
     const records =
       queued === undefined && queueGate?.isHeld(threadId) !== true ? all : withoutQueued(all);
     // Alone in the queue it says that newer ones may follow; sent after its turn, only what waits.
-    const waiting = newerMessages(all, queued);
+    const waiting = queuedSenders(all, queued);
     const newer =
       queued === undefined && (records === all || waiting.length === 0) ? undefined : waiting;
     const limitHit = yield* lastRunLimitHit(threadId, records.runs);
@@ -1431,7 +1432,7 @@ export const make = Effect.gen(function* () {
       queued,
       hasQueuedRun: all.runs.some((candidate) => candidate.status === "queued"),
       queuedUserSend: hasQueuedInteractiveUserSend(all.runs, all.messages),
-      newerMessages: newer,
+      queuedSenders: newer,
       limitHitRunId,
       autoResume: current.autoResumeLimitedThreads,
     };
@@ -1631,11 +1632,14 @@ export const make = Effect.gen(function* () {
             const recent = newest.filter(
               (other) => oldest === undefined || other.ordinal >= oldest.ordinal,
             );
+            const writes = recent.filter(isWrite);
+            // With notes, only a message steered into a write turn needs to be carried separately.
+            const onlySteered = !needsHandoffHistory(agent, command, read.limitHitRunId === run.id);
             const more = yield* projections.getThreadRecords(
               threadId,
               ["attempts", "subagents", "turnItems"],
               {
-                turnItemRunIds: recent.map((recentRun) => recentRun.id),
+                turnItemRunIds: (onlySteered ? writes : recent).map((recentRun) => recentRun.id),
                 omitSettledSubagents: true,
               },
             );
@@ -1645,11 +1649,13 @@ export const make = Effect.gen(function* () {
               [readStateLists({ waits, scheduled, ...ids }), sourceLinesFor(ids, run.id)],
               { concurrency: "unbounded" },
             );
+            const turnItems = withoutWriteTurns(writes, more.turnItems);
             return handoffMessageText({
+              hasSteeredExchange: onlySteered && turnItems.length > 0,
               records: {
                 ...read.records,
                 ...more,
-                turnItems: withoutWriteTurns(recent.filter(isWrite), more.turnItems),
+                turnItems,
               },
               sourceRunId: run.id,
               number: firstSends.size + 1,
@@ -1664,7 +1670,7 @@ export const make = Effect.gen(function* () {
                 : {}),
               command,
               agent,
-              newerMessages: read.newerMessages,
+              queuedSenders: read.queuedSenders,
               waits: lists.waits,
               scheduledTasks: lists.scheduledTasks,
               stateSources: stateSourceLines,
@@ -1963,7 +1969,7 @@ export const make = Effect.gen(function* () {
         ...read,
         // As the write turn's end finds the thread.
         records: recordsAtRunEnd(started, write.id),
-        newerMessages: newerMessages(read.records, undefined),
+        queuedSenders: queuedSenders(read.records, undefined),
       },
       "size",
       undefined,
