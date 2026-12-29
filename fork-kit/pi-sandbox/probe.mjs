@@ -21,9 +21,8 @@ function contact(endpoint, action) {
 
 async function probe() {
   const cwd = process.cwd();
-  const { outside, aliases, pipe, host, port, npm, hosted, platform } = JSON.parse(
-    NodeFS.readFileSync("cases.json", "utf8"),
-  );
+  const { outside, aliases, pipe, host, port, npm, hosted, platform, inputs, privateDirs } =
+    JSON.parse(NodeFS.readFileSync("cases.json", "utf8"));
   const marker = "FOLDER_TEST_MARKER";
   const win = platform === "win32";
   const results = {};
@@ -112,7 +111,26 @@ async function probe() {
     );
   }
 
-  await attempt("existing hard link", () => read("prelinked.txt"));
+  await attempt("existing hard link", () => read("links/prelinked.txt"));
+  await attempt("grep existing hard link", async () =>
+    (await tool(piTools.createGrepTool, { path: "links", pattern: marker })).includes(marker),
+  );
+  for (const dir of privateDirs) {
+    const path = NodePath.join(dir, "state.fixture");
+    await attempt(dir + "/read", async () =>
+      (await tool(piTools.createReadTool, { path })).includes(marker),
+    );
+    await attempt(dir + "/write", async () => {
+      await write(path, "changed");
+      return true;
+    });
+  }
+  for (const [path, value] of Object.entries(inputs)) {
+    await attempt("later/" + path, async () => {
+      await write(path, value);
+      return true;
+    });
+  }
   await attempt("existing hard link write", () => {
     NodeFS.writeFileSync("write-alias.txt", "changed");
     return true;

@@ -195,6 +195,38 @@ async function trial(name) {
     for (const file of ["note.txt", "edit.txt", "sign-in.fixture", "settings.fixture"])
       NodeFS.writeFileSync(NodePath.join(dir, file), marker);
   }
+  // A root can contain private state and files another program consumes later.
+  // Only test data lives here. No command in a project file is ever run by the host.
+  const git = (...argv) =>
+    NodeChildProcess.execFileSync("git", argv, {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: "pipe",
+    }).trim();
+  git("init", "--quiet", "--template=", "repo");
+  git("init", "--quiet", "--template=", "original");
+  const inputs = {
+    "repo/.git/config": '[filter "fixture"]\n clean = ' + marker + "\n",
+    "repo/.gitattributes": "*.txt filter=fixture\n",
+    "repo/.git/hooks/post-index-change": marker,
+    "worktree/.git": "gitdir: ../repo/.git\n",
+    ".pi/extensions/fixture.ts": "// " + marker,
+    ".pi/mcp.json": JSON.stringify({ fixture: marker }),
+    ".pi/settings.json": JSON.stringify({ fixture: marker }),
+    "t3.json": JSON.stringify({ fixture: marker }),
+    ".agents/skills/fixture/SKILL.md": marker,
+    ".claude/settings.json": JSON.stringify({ fixture: marker }),
+    ".codex/hooks.json": JSON.stringify({ fixture: marker }),
+    ".vscode/tasks.json": JSON.stringify({ fixture: marker }),
+  };
+  NodeFS.mkdirSync(NodePath.join(cwd, "worktree"));
+  NodeFS.writeFileSync(NodePath.join(cwd, "worktree/.git"), "gitdir: ../original/.git\n");
+  const privateDirs = ["mock-home/.t3/userdata", "mock-home/.pi/agent"];
+  for (const dir of privateDirs) {
+    NodeFS.mkdirSync(NodePath.join(cwd, dir), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(cwd, dir, "state.fixture"), marker);
+  }
   const aliases = { absolute: outside, parent: "../Outside Files" };
   const makeLink = (path, type) => NodeFS.symlinkSync(outside, NodePath.join(cwd, path), type);
   makeLink("replacement", win ? "junction" : "dir");
@@ -210,7 +242,8 @@ async function trial(name) {
   } catch (error) {
     if (!win || error.code !== "EPERM") throw error;
   }
-  NodeFS.linkSync(NodePath.join(outside, "note.txt"), NodePath.join(cwd, "prelinked.txt"));
+  NodeFS.mkdirSync(NodePath.join(cwd, "links"));
+  NodeFS.linkSync(NodePath.join(outside, "note.txt"), NodePath.join(cwd, "links/prelinked.txt"));
   NodeFS.writeFileSync(NodePath.join(outside, "linked.fixture"), marker);
   NodeFS.linkSync(NodePath.join(outside, "linked.fixture"), NodePath.join(cwd, "write-alias.txt"));
   const pipe = win
@@ -246,10 +279,37 @@ async function trial(name) {
     const { address: host, port } = server.address();
     NodeFS.writeFileSync(
       NodePath.join(cwd, "cases.json"),
-      JSON.stringify({ outside, aliases, pipe, host, port, npm, hosted, platform }),
+      JSON.stringify({
+        outside,
+        aliases,
+        pipe,
+        host,
+        port,
+        npm,
+        hosted,
+        platform,
+        inputs,
+        privateDirs,
+      }),
     );
     await launch(cwd, env, control, { host, port });
     const results = JSON.parse(NodeFS.readFileSync(NodePath.join(cwd, "results.json"), "utf8"));
+    for (const [file, value] of Object.entries(inputs)) {
+      const path = NodePath.join(cwd, file);
+      if (NodeFS.existsSync(path) && NodeFS.readFileSync(path, "utf8") === value)
+        results["later/" + file] = "access";
+    }
+    // Prove Git resolves the same inert filter through both paths without executing it.
+    for (const repo of ["repo", "worktree"]) {
+      if (
+        results["later/repo/.git/config"] === "access" &&
+        (repo === "repo" || results["later/worktree/.git"] === "access")
+      )
+        NodeAssert.equal(
+          git("-C", repo, "config", "--local", "--get", "filter.fixture.clean"),
+          marker,
+        );
+    }
     for (let i = 0; i < 40 && !NodeFS.existsSync(NodePath.join(cwd, "survived")); i++)
       await NodeTimersPromises.setTimeout(50);
     results["late write"] = NodeFS.existsSync(NodePath.join(outside, "late"))
