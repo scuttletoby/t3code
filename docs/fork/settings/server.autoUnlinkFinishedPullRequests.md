@@ -9,4 +9,8 @@ notification can wait behind other work. T3 leaves its link visible until the no
 starts its turn. The original link and its last known state still count for automatic
 settlement. Nothing changes on the Git host.
 
+After the server is ready, it checks old links in batches of 32 threads, including settled
+and archived threads. A restart picks up any that still need cleanup. It skips work already
+done and leaves the original events intact.
+
 Handoffs summarize finished links even when removal is off. See [#3168](https://github.com/scuttletoby/t3code/issues/3168).

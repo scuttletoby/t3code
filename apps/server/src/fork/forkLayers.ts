@@ -85,7 +85,8 @@ import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 /** Use the orchestrator's event sink and command lock for automatic PR unlinking. */
-export const finishedPullRequests = FinishedPullRequests.layer.pipe(
+export const finishedPullRequests = FinishedPullRequests.startup.pipe(
+  Layer.provideMerge(FinishedPullRequests.layer),
   Layer.provide(RuntimeLayer.layerEventSink),
 );
 

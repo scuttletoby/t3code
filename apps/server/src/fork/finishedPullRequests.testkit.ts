@@ -6,13 +6,12 @@ import {
   MessageId,
   type OrchestrationV2DomainEvent,
   type ThreadPullRequestLink,
-  type ThreadId,
+  ThreadId,
   type ThreadPullRequestKey,
   type ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Queue from "effect/Queue";
-import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as Stream from "effect/Stream";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
@@ -20,11 +19,14 @@ import * as Layer from "effect/Layer";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Finished from "./finishedPullRequests.ts";
 
 export const testLayer = Finished.layer.pipe(
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(NodeCrypto.layer),
 );
 
@@ -185,4 +187,40 @@ export const verifyWake = Effect.fnUntraced(function* <E, R>(
   yield* Effect.forkScoped(cleanup.drain);
   yield* waitForUnlink(threadId, afterSequence);
   assert.equal(yield* source(), "stack-dismissed");
+});
+
+// More than one page with identical update times exercises the thread-id tie breaker.
+export function oldThreads<T extends { id: ThreadId }>(settled: T, empty: T) {
+  return [
+    empty,
+    ...Array.from({ length: 33 }, (_, i) => ({
+      ...settled,
+      id: ThreadId.make(`old-${i.toString().padStart(2, "0")}`),
+    })),
+  ];
+}
+
+export const verifyBackfill = Effect.gen(function* () {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const sink = yield* EventSink.EventSinkV2;
+  const empty = yield* projections.getThread(ThreadId.make("empty"));
+  const before = yield* sink.latestSequence();
+  yield* settings.updateSettings({ autoUnlinkFinishedPullRequests: false });
+  yield* Finished.backfill;
+  assert.equal(yield* sink.latestSequence(), before);
+  yield* settings.updateSettings({ autoUnlinkFinishedPullRequests: true });
+  yield* Finished.backfill;
+  assert.equal(yield* sink.latestSequence(), before + 33);
+  for (const id of ["old-00", "old-32"]) {
+    const thread = yield* projections.getThread(ThreadId.make(id));
+    assert.deepStrictEqual(
+      thread.pullRequests?.map((link) => link.source),
+      ["manual", "stack-dismissed", "manual"],
+    );
+    assert.equal(thread.settledOverride, "settled");
+  }
+  assert.deepStrictEqual(yield* projections.getThread(empty.id), empty);
+  yield* Finished.backfill;
+  assert.equal(yield* sink.latestSequence(), before + 33);
 });

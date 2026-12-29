@@ -1,17 +1,19 @@
-/** Fork #3168. The watch and its wake commit together. A wake still in the queue is
+/** The watch and its wake commit together. A wake still in the queue is
  * validated against the visible link when its turn starts, even after the watch ends. */
-import type {
-  OrchestrationV2DomainEvent,
+import {
+  type OrchestrationV2DomainEvent,
   ThreadId,
-  ThreadPullRequestLink,
+  type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import {
@@ -20,6 +22,8 @@ import {
 } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ServerLifecycleEvents } from "../serverLifecycleEvents.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   legacyThreadPullRequestKey,
@@ -149,18 +153,20 @@ export const make = Effect.gen(function* () {
     scheduled.add(threadId);
     Queue.offerUnsafe(queue, threadId);
   };
+  const tryCheck = (threadId: ThreadId) =>
+    check(threadId).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not unlink finished pull requests", { threadId, cause }),
+      ),
+    );
   const drain = Effect.forever(
     Effect.gen(function* () {
       const threadId = yield* Queue.take(queue);
       scheduled.delete(threadId);
-      yield* check(threadId).pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("Could not unlink finished pull requests", { threadId, cause }),
-        ),
-      );
+      yield* tryCheck(threadId);
     }),
   );
-  return { check, observe, drain };
+  return { check, observe, drain, tryCheck };
 });
 
 export class FinishedPullRequests extends Context.Reference<
@@ -175,3 +181,53 @@ export const layer = Layer.effect(
     return service;
   }),
 ).pipe(Layer.provide(Layer.merge(ThreadCommandExecutor.layer, IdAllocator.layer)));
+
+// Keyset pagination over migration 124's partial index includes settled and archived threads.
+// No cursor to persist. On restart already dismissed links cost only the indexed page read.
+// The SQL is a prefilter only. Always re-read the projection under the thread command lock.
+export const backfill = Effect.gen(function* () {
+  const service = yield* FinishedPullRequests;
+  if (!service) return;
+  const settings = yield* ServerSettingsService;
+  const sql = yield* SqlClient.SqlClient;
+  let updatedAt = "";
+  let threadId = "";
+  const batchSize = 32;
+  while ((yield* settings.getSettings).autoUnlinkFinishedPullRequests) {
+    const rows = yield* sql<{ thread_id: string; updated_at: string; candidate: number }>`
+      SELECT thread_id, updated_at, EXISTS(
+        SELECT 1 FROM json_each(payload_json, '$.pullRequests') AS link
+        WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+          AND json_extract(link.value, '$.watch') IS NULL
+          AND json_extract(link.value, '$.snapshot.state') IN ('merged', 'closed')
+      ) AS candidate
+      FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL
+        AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL
+        AND (updated_at, thread_id) > (${updatedAt}, ${threadId})
+      ORDER BY updated_at, thread_id LIMIT ${batchSize}
+    `.pipe(NodeSqliteClient.readOnly);
+    for (const row of rows) {
+      if (row.candidate) yield* service.tryCheck(ThreadId.make(row.thread_id));
+      updatedAt = row.updated_at;
+      threadId = row.thread_id;
+    }
+    if (rows.length < batchSize) return;
+    yield* Effect.yieldNow;
+  }
+});
+
+export const startup = Layer.effectDiscard(
+  Effect.gen(function* () {
+    if ((yield* WorkAdmission).heldFromBoot) return;
+    const lifecycle = yield* ServerLifecycleEvents;
+    yield* forkParked(
+      lifecycle.awaitReady.pipe(
+        Effect.andThen(backfill),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not clean up old pull request links", { cause }),
+        ),
+      ),
+    );
+  }),
+);
