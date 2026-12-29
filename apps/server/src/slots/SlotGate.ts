@@ -12,6 +12,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import type {
+  SlotKitObservation,
   SlotRuleObservation,
   SlotRuleStatus,
   WaitToolFailure,
@@ -240,6 +241,12 @@ export const askedEvery = (everyMs: number) => ({
  * the same way). The window starts when the failed ask ends.
  */
 export const KIT_RETRY_AFTER = Duration.seconds(30);
+/**
+ * How long a kit `busy` answer may be reused in `acquire` for an ask at least as large, so a
+ * burst of starts while the kit is busy does not spawn `heavy facts --fresh` once per caller under
+ * the gate's lock. Never used to allow, never used by `grant()`.
+ */
+export const KIT_BUSY_HOLD = Duration.seconds(1);
 /**
  * Fork: the kit's learned agent costs and tier (`kitReading`) are asked again at most this often. A
  * filler on another machine reads them each pass; they change only when an agent run ends.
@@ -625,13 +632,13 @@ const make = Effect.gen(function* () {
         entry.kind === "slotWait" &&
         needsIdleWake(entry.threadId, entry.awake, input.visible, input.kept);
       // The host kit refused it and it has not asked again: only a smaller ask, which the kit may
-      // still admit, passes it. One as large waits behind it.
+      // still admit, passes it. One as large waits behind it. Leave `offeredAtMs` alone so smaller
+      // asks neither reset an active hold nor revive an expired one.
       if (
         input.limits.enforce === true &&
         entry.kitRefusedAtMs !== null &&
         input.askMb < startsMb(entry.askKind, idleWait ? 1 : 0, input.nowMs)
       ) {
-        entry.offeredAtMs = null;
         continue;
       }
       // A slot kept for it that it did not come back for: the next waiter goes (till it asks).
@@ -882,16 +889,21 @@ const make = Effect.gen(function* () {
     }
   };
 
-  /** `AGENT_SETTLE_MS` not over: by the age of its own scope, else since its run was first seen. */
+  /**
+   * `AGENT_SETTLE_MS` not over: by the age of its own scope, or (when this gate started its present
+   * run) on the monotonic clock since it started (covers a reused scope and a forward clock jump).
+   * Without a scope age, falls back to when its run was first seen.
+   */
   const isStarting = (
     threadId: string,
     read: { readonly startedAtMs: ReadonlyMap<string, number | null> } | null,
     readMs: number,
     nowMs: number,
   ): boolean => {
+    const start = runStarts.get(threadId);
+    if (start?.gateStarted === true && readMs - start.startedAtMs < AGENT_SETTLE_MS) return true;
     const madeAtMs = read?.startedAtMs.get(threadId) ?? null;
     if (madeAtMs !== null) return nowMs - madeAtMs < AGENT_SETTLE_MS;
-    const start = runStarts.get(threadId);
     return start === undefined || readMs - start.startedAtMs < AGENT_SETTLE_MS;
   };
 
@@ -930,6 +942,17 @@ const make = Effect.gen(function* () {
   let kitUnavailable = false;
   /** While the kit gives no answer: not asked again before this time (`KIT_RETRY_AFTER`). */
   let kitRetryAtMs = 0;
+  /**
+   * Last kit `busy` refusal (monotonic time + total asked MB), reused in `acquire` for at most
+   * `KIT_BUSY_HOLD` for an ask at least as large; cleared on `free`, `unavailable`, or leaving
+   * `enforce` mode.
+   */
+  let kitBusy: {
+    readonly atMonoMs: number;
+    readonly mb: number;
+    readonly detail: string;
+    readonly said: SlotKitObservation;
+  } | null = null;
 
   /**
    * A decision only wakes the writer, a fiber of its own that writes the newest peaks (the whole
@@ -1592,11 +1615,15 @@ const make = Effect.gen(function* () {
     starting: ReadonlyArray<Pick<StartingEntry, "kind">>,
     held: number,
     batch: number,
+    options?: { readonly reuseBusy?: boolean; readonly recordBusy?: boolean },
   ) {
     const kind = knownKind(input.kind);
     const nowMs = yield* Clock.currentTimeMillis;
     const noLimit = { room: Number.POSITIVE_INFINITY, refused: null };
-    if (kitUnavailable && nowMs < kitRetryAtMs) return noLimit;
+    if (kitUnavailable && nowMs < kitRetryAtMs) {
+      kitBusy = null;
+      return noLimit;
+    }
     yield* kitCostsAt(nowMs);
     const costMb = (of: string) => startMb(of, nowMs);
     // Each pending start once, by kind; a held slot and a batch's later start are writers.
@@ -1607,8 +1634,23 @@ const make = Effect.gen(function* () {
     if (batch + held > 0) counts.set(WRITER_KIND, (counts.get(WRITER_KIND) ?? 0) + batch + held);
     const pending = [...counts].map(([of, count]) => ({ kind: of, count, mb: costMb(of) }));
     const mb = pending.reduce((sum, entry) => sum + entry.count * entry.mb, costMb(kind));
+    const askMonoMs = yield* monotonicMs;
+    if (options?.reuseBusy === true && kitBusy !== null) {
+      if (askMonoMs - kitBusy.atMonoMs >= Duration.toMillis(KIT_BUSY_HOLD)) {
+        kitBusy = null;
+      } else if (mb >= kitBusy.mb) {
+        return {
+          room: 0,
+          refused: {
+            refusal: kitRefusalOf(input.targetInstanceId, mb, kitBusy.detail),
+            said: kitBusy.said,
+          },
+        };
+      }
+    }
     const answer = yield* kitFacts.ask({ kind, mb: costMb(kind), pending });
     if (answer.type === "unavailable") {
+      kitBusy = null;
       kitRetryAtMs = (yield* Clock.currentTimeMillis) + Duration.toMillis(KIT_RETRY_AFTER);
       if (!kitUnavailable) {
         kitUnavailable = true;
@@ -1623,16 +1665,24 @@ const make = Effect.gen(function* () {
       kitUnavailable = false;
       yield* Effect.logInfo("agent slots: the host kit's heavy facts answers again");
     }
-    if (answer.type === "absent") return noLimit;
+    if (answer.type === "absent") {
+      kitBusy = null;
+      return noLimit;
+    }
     if (answer.type === "free") {
+      kitBusy = null;
       const waiting = pending.reduce((sum, entry) => sum + entry.count, 0);
       return { room: Math.max(1, (answer.fits ?? 1) - waiting), refused: null };
+    }
+    const said = answer.said ?? { detail: answer.reason };
+    if (options?.recordBusy === true) {
+      kitBusy = { atMonoMs: askMonoMs, mb, detail: answer.reason, said };
     }
     return {
       room: 0,
       refused: {
         refusal: kitRefusalOf(input.targetInstanceId, mb, answer.reason),
-        said: answer.said ?? { detail: answer.reason },
+        said,
       },
     };
   });
@@ -1740,6 +1790,7 @@ const make = Effect.gen(function* () {
         ? null
         : effectiveSlotLimits(settings.value.agentSlots);
       const place = input.place;
+      if (limits?.enforce !== true) kitBusy = null;
       if (Option.isNone(settings) || limits === null) {
         if (place !== undefined) line.delete(place.key);
         return asDecided({ type: "allow", token: null }, []);
@@ -1941,6 +1992,7 @@ const make = Effect.gen(function* () {
           ],
           others.length,
           alsoNeeds.length + (alsoNeeds.length === 0 ? firstAheadWakes : ahead.extraWakes),
+          { reuseBusy: true, recordBusy: true },
         );
         if (refused !== null) {
           if (own !== undefined) {
@@ -2003,6 +2055,7 @@ const make = Effect.gen(function* () {
       const limits = Option.isNone(settings)
         ? null
         : effectiveSlotLimits(settings.value.agentSlots);
+      if (limits?.enforce !== true) kitBusy = null;
       if (Option.isNone(settings) || limits === null) {
         return requests.map((): SlotGrant => ({ type: "off" }));
       }
@@ -2063,7 +2116,7 @@ const make = Effect.gen(function* () {
         | {
             room: number;
             readonly refused: string | null;
-            readonly held: ReadonlySet<string>;
+            readonly held: Set<string>;
             readonly ahead: Set<string | undefined>;
             aheadWakes: number;
           }
@@ -2183,6 +2236,7 @@ const make = Effect.gen(function* () {
               ],
               others.length,
               ahead.extraWakes,
+              { reuseBusy: false, recordBusy: true },
             );
             kitSaid = {
               room,
@@ -2202,6 +2256,18 @@ const make = Effect.gen(function* () {
             place.kitRefusedAtMs = nowMs;
             place.offeredAtMs = null;
             const detail = said.refused ?? `room for ${said.room} more, this needs ${needed}`;
+            // A refused re-ask keeps its live hold; if the kit was not told of it, count it once
+            // against the remaining room so no younger waiter in this sweep takes its slot.
+            if (!said.held.has(request.threadId)) {
+              const ownOlds = onePerThread(
+                reservations.filter((reservation) => reservation.threadId === request.threadId),
+              );
+              if (ownOlds.length > 0) {
+                const ownOldWakes = pendingWakes(ownOlds, visible, kept, heldRead.woken).length;
+                said.room = Math.max(0, said.room - (ownOlds.length + ownOldWakes));
+                said.held.add(request.threadId);
+              }
+            }
             const refusal = kitRefusalOf(
               (request.account ?? "") as ProviderInstanceId,
               startsMb(undefined, wakes, nowMs),
@@ -2345,6 +2411,7 @@ const make = Effect.gen(function* () {
   const sample = Effect.gen(function* () {
     const settings = yield* readSettings;
     const mode = Option.isNone(settings) ? "fixed" : agentSlotsMode(settings.value.agentSlots);
+    if (mode !== "enforce") kitBusy = null;
     if (mode === "fixed") {
       // Nothing reads what was noted of the starts, and no decision drops it: ended ones go here.
       if (kinds.size + tokenStartMono.size + pendingStartMono.size < NOTED_STARTS_MAX) return;
