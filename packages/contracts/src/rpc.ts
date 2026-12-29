@@ -450,6 +450,7 @@ import {
   ProviderConsumeResetCreditResult,
 } from "./providerUsageLimits.ts";
 import { WsRemoteTaskProviders } from "./forkRemoteTaskProvider.ts";
+import { WsLocalModelRpc } from "./forkLocalModel.ts";
 import { WsForkFleetUsageRpc } from "./forkFleetUsage.ts"; // Fork (fleet usage)
 import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import { WrappedHistory, WrappedReadError } from "./wrapped.ts";
@@ -2899,6 +2900,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetHostResourcesRpc,
   WsRemoteTaskProviders,
+  WsLocalModelRpc,
   WsForkFleetUsageRpc, // Fork (fleet usage)
   WsServerGetProcessResourceHistoryRpc,
   WsServerGetResourceTelemetryHistoryRpc,

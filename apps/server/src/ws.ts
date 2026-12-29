@@ -385,6 +385,7 @@ import {
 import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import { localModelCommand } from "@t3tools/provider-pi/server/driver";
 import * as ForkFleetUsage from "./fork/fleetUsage/fleetUsage.ts"; // Fork (fleet usage)
 import { requestUrl } from "./requestUrl.ts";
 import * as ForkMcpProfileFacts from "./fork/mcpProfileFacts.ts"; // Fork (MCP profile facts)
@@ -4496,6 +4497,7 @@ const layerWsRpc = (
             }),
           [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
           "fork.remoteTaskProviders": peerThreadRelay.providers,
+          "fork.localModel": (input) => localModelCommand(config.stateDir, input),
           "fork.fleetUsage": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)
           [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
           "fork.mcpProfileFacts": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)

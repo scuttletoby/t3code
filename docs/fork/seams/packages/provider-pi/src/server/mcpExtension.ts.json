@@ -1,8 +1,9 @@
 {
-  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: the extension puts piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS (added in mcpExtensionSource.ts) in its own system prompt section, or before T3's instructions when a full prompt override bypasses Pi's sections.",
+  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: the extension puts piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS (added in mcpExtensionSource.ts) in its own system prompt section, or before T3's instructions when a full prompt override bypasses Pi's sections. #3226: Use deferred discovery for the managed llama.cpp completion endpoint when Pi has tool search.",
   "added": [
     "const AGENT_WORKFLOW_INSTRUCTIONS = piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS; // Fork",
     "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
-    "event = { ...event, systemPrompt: event.systemPrompt + \"\\n\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };"
+    "event = { ...event, systemPrompt: event.systemPrompt + \"\\n\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };",
+    "if (hasToolSearch && env(\"T3_PI_MANAGED_LOCAL\") === \"1\") ctx = undefined;"
   ]
 }

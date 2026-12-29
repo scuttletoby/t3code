@@ -1,3 +1,4 @@
+import { checkLocalSetup } from "./fork/localModelSettings.testkit";
 import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -31,6 +32,7 @@ const state = vi.hoisted(() => ({
   updateSettings: vi.fn(),
   updateModelPreferences: vi.fn(),
   mutateProviderInstance: vi.fn(),
+  localModel: vi.fn(),
   confirm: vi.fn<() => Promise<boolean>>(),
   openInstance: vi.fn(),
 }));
@@ -72,6 +74,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
   useAtomCommand: ((command: { label?: string }) =>
     ({
       refresh: state.refresh,
+      "environment-data:fork:local-model": state.localModel,
       update: state.updateProvider,
       uninstall: state.uninstall,
       "accept-url-auth": state.acceptUrlAuth,
@@ -243,6 +246,9 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it("offers a local model without a sign-in and saves only the chosen profile", () =>
+    checkLocalSetup(setup, panel, environmentId, state));
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);

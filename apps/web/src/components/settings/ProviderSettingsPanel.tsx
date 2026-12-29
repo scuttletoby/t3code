@@ -1,3 +1,4 @@
+import * as Local from "./fork/LocalModel";
 import { backgroundActivityOverrideSettings } from "@t3tools/client-runtime/provider-advanced";
 import { isProviderUpdateActive } from "@t3tools/client-runtime/provider-update";
 import { SettingsGroup } from "./SettingsGroup";
@@ -525,7 +526,12 @@ export function EnvironmentProviderSettings({
     },
   );
 
-  const rows = deriveProviderInstanceRows(settings, serverProviders, openInstanceId);
+  const rows = [...deriveProviderInstanceRows(settings, serverProviders, openInstanceId)];
+  const localInstance = settings.providerInstances?.[Local.localSlot.instanceId];
+  const allowed = managedPolicy?.limits?.providers?.allowedDrivers;
+  const offerLocal =
+    canAddProvider && canManageProviders && (!allowed || allowed.includes(Local.localDriver));
+  if (!localInstance && offerLocal) rows.push(Local.localSlot);
   // A provider that was asked for but is gone is not swapped for another account.
   const openRow = rows.find(
     (row) => openInstanceId === undefined || row.instanceId === openInstanceId,
@@ -653,7 +659,20 @@ export function EnvironmentProviderSettings({
       supportsProjectProviderOverrides,
     );
 
+  const renderLocal = (row: ProviderInstanceRowModel, view: "list" | "editor") =>
+    Local.renderLocalRow({
+      view,
+      selected: openRow === row,
+      select: () => onOpenInstance(row.instanceId),
+      target: environmentId,
+      instance: localInstance,
+      providers: serverProviders,
+      readOnly: !offerLocal,
+      save: (next) =>
+        updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next),
+    });
   const renderRow = (row: ProviderInstanceRowModel) => {
+    if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, "list");
     const enablement = enablementOf(row);
     return (
       <ProviderInstanceRow
@@ -673,6 +692,7 @@ export function EnvironmentProviderSettings({
   };
 
   const renderOpenProvider = (row: ProviderInstanceRowModel) => {
+    if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, "editor");
     const enablement = enablementOf(row);
     return (
       <ProviderInstanceEntry

@@ -1,3 +1,4 @@
+import { LOCAL_MODEL_INSTANCE } from "@t3tools/contracts/rpc";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -244,6 +245,8 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       if (options?.focusComposer !== false) scheduleComposerFocus();
       return;
     }
+    if (instanceId === LOCAL_MODEL_INSTANCE && shownInstanceId !== instanceId)
+      handleRuntimeModeChange("approval-required");
     setComposerDraftModelSelection(composerDraftTarget, nextModelSelection, {
       explicit: true,
       replaceOptions: true,
