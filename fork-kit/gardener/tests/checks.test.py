@@ -1240,6 +1240,28 @@ class EfficiencyDone(Check):
         with open(self.calls) as f:
             self.assertIn('labels(', json.loads(f.readline())[3])
 
+    def test_rewritten_source_counts_the_closing_pr_but_not_mentions_or_reverts(self):
+        guard = 'Enforced by: fork-kit/kit-a/tests/guard.test.py'
+        self.git(self.root, 'checkout', '-q', self.old)
+        self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'new base')
+        self.write('fork-kit/kit-a/tool', 'v2')
+        self.git(self.root, 'commit', '-qam', 'speed up the tool (#11) (#21)')
+        for subject in ('fix issue #22 (#23)', 'Revert "another fix (#22)"', 'unrelated upstream change (#22)'):
+            self.git(self.root, 'commit', '-q', '--allow-empty', '-m', subject)
+        self.install('kit-a', self.release(self.git(self.root, 'rev-parse', 'HEAD')))
+        self.git(self.root, 'checkout', '-q', self.kit_merge)
+        self.git(self.root, 'commit', '-q', '--amend', '-m', 'speed up the tool (#11) (#21)')
+        fixed = self.git(self.root, 'rev-parse', 'HEAD')
+        self.write('fork-kit/kit-a/tool', 'v3')
+        self.git(self.root, 'commit', '-qam', 'another fix (#22)')
+        missing = self.git(self.root, 'rev-parse', 'HEAD')
+        gh = self.fake_gh([self.issue(11, self.pr(21, fixed), body=guard),
+                           self.issue(12, self.pr(22, missing), body=guard)])
+        found = self.run_check('efficiency-done', {'labels': ['area:speed']}, gh=gh)
+        self.assertEqual([(f['id'], f['where']) for f in found],
+                         [('efficiency-done.not-installed', '#12'), ('efficiency-done.summary', '')])
+        self.assertIn('1 done', found[-1]['text'])
+
     def test_closed_efficiency_issues_must_be_merged_installed_here_and_enforced(self):
         guard = 'Enforced by: `fork-kit/kit-a/tests/guard.test.py`'
         later = self.commit('fork-kit/kit-a/tool', 'v3')     # merged after the release this machine runs
