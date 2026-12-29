@@ -1,0 +1,25 @@
+{
+  "why": "#3226: Local model setup messages in the web translation catalog.",
+  "added": [
+    "\"a135458db20815f8\": \"Modelo local\",",
+    "\"2ff1149c36eb04b0\": \"Ejecutar en este equipo\",",
+    "\"82e59da116392485\": \"No necesitas una cuenta. El modelo sirve para cambios pequeños y primeros borradores de pruebas. Revisa su trabajo. En modo Supervisado, pide permiso antes de editar archivos o ejecutar comandos. Puede leer archivos fuera del proyecto.\",",
+    "\"127540e8e949aea8\": \"Comprobando este equipo…\",",
+    "\"881e6b17fe70e515\": \"Usar el modelo local\",",
+    "\"5a434015b78192cd\": \"Archivos locales\",",
+    "\"aa64f9cd61775d8d\": \"Elige «Modelo local» en un hilo nuevo. El modelo se inicia con el primer mensaje y se detiene tras cinco minutos de inactividad.\",",
+    "\"6e8664b1ce8d4d21\": \"Se conservan los archivos para que puedas reanudar la descarga.\",",
+    "\"688280f8a1e75025\": \"Desactivar\",",
+    "\"ad96fcad1726dc15\": \"Volver a la configuración\",",
+    "\"7373239d167131b6\": \"Pausar la descarga\",",
+    "\"06bbe08ee549a58f\": \"Usar todos los recursos de este equipo\",",
+    "\"88b3992cf2bb2f40\": \"Esta opción está desactivada de forma predeterminada para dejar recursos disponibles para otros programas. Si la activas, es posible que se descargue un modelo más grande.\",",
+    "\"1ef7bfd4242b038b\": \"No se pudo comprobar este equipo. Asegúrate de que el servidor admita modelos locales.\",",
+    "\"b33170f529f000d0\": \"Este equipo\",",
+    "\"d33fc53d4d29bd0a\": [\"Quedan \", [\"size\"], \" GB por descargar.\"],",
+    "\"201d23b39a70d0df\": \"Reanudar\",",
+    "\"0ba7023dd9ccd3b7\": \"Modelo local\",",
+    "\"0eb81519071c2973\": \"Detener el modelo\",",
+    "\"abe3c1a5956168f0\": \"Recomendado para este equipo. \","
+  ]
+}
