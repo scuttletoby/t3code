@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import type * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import type * as FileSystem from "effect/FileSystem";
@@ -36,11 +37,15 @@ function markOutage(root: string, kind: Kind) {
   }
 }
 
+class LogArchiveOpenError extends Schema.TaggedError<LogArchiveOpenError>()("LogArchiveOpenError", {
+  cause: Schema.Defect(),
+}) {}
+
 export const openLogArchive = (file: string, kind: Kind) =>
   Clock.clockWith((clock) =>
     Effect.tryPromise({
       try: () => open(file, kind, clock),
-      catch: (cause) => new Error("Log archive unavailable", { cause }),
+      catch: (cause) => new LogArchiveOpenError({ cause }),
     }).pipe(
       Effect.catch(() =>
         Effect.logWarning(
