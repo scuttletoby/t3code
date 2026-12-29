@@ -3697,7 +3697,8 @@ class AddItem(Base):
 
     def spec(self, iid, kind='writer', **extra):
         brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
-        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief}
+        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief,
+              'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
         it.update(extra)
         return it
 
@@ -3710,6 +3711,136 @@ class AddItem(Base):
     def queue_names(self, d=None):
         d = d or self.q
         return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_owner_choices_required_with_actionable_guidance(self):
+        self.cfg['ownerChoicesGuidance'] = 'Ask about changes to membership.'
+        it = self.spec('new')
+        del it['ownerChoices']
+        for bad in (it, dict(it, ownerChoices={'type': 'none', 'reason': ' '}),
+                    dict(it, ownerChoices={'type': 'listed', 'entries': []}),
+                    dict(it, ownerChoices={'type': 'ask-first', 'question': 'When?', 'options': ['Now'], 'pick': 'Now'})):
+            rc, out, err = self.add(bad)
+            self.assertEqual(rc, 3)
+            for s in ('ownerChoices', 'none', 'listed', 'ask-first', 'money', 'membership', 'In doubt, ask'):
+                self.assertIn(s, err)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_owner_choices_old_files_run_and_status_counts_all_three_folders(self):
+        for iid, folder in [('q', self.q), ('b', os.path.join(self.tmp, 'backlog')),
+                            ('h', os.path.join(self.q, 'held'))]:
+            self.item(iid, folder=folder)
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('without ownerChoices: 3', out.getvalue())
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b', 'h', 'q'])
+
+    def test_owner_choices_old_kit_retry_across_upgrade(self):
+        for iid, title in [('na-demo-20261219-pr1-a', 'Nightly audit lens demo pr1'),
+                           ('care-demo-red-1-aaaaaaa', 'red #1: Fix typo')]:
+            it = self.spec(iid, title=title)
+            del it['ownerChoices']
+            rc, out, err = self.add(it)
+            self.assertEqual(rc, 0, err)
+            self.assertIn('upgrade', out)
+            self.assertEqual(self.add(dict(it, ownerChoices={'type': 'none', 'reason': 'Routine maintenance.'}))[0], 0)
+
+    def owner_project(self):
+        self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.issues, self.comments, self.timeline = [], [], []
+        self.offline = self.lost_reply = False
+
+        def gh(args):
+            self.assertEqual(args[0], 'api')
+            endpoint = args[1].split('?')[0]
+            self.assertTrue(endpoint.startswith('repos/example/lib/issues'), args)
+            if self.offline:
+                raise RuntimeError('offline')
+            if endpoint.endswith('/timeline'):
+                return self.timeline
+            rows = self.comments if endpoint.endswith('/comments') else self.issues
+            if 'POST' not in args:
+                return rows if not endpoint.endswith('/1') else self.issues[0]
+            fields = dict(x.split('=', 1) for x in args if '=' in x)
+            row = dict(fields, id=len(rows)+1, number=len(rows)+1, state='open', created_at=sf.iso(self.w.now()),
+                       repository_url='https://api.github.com/repos/example/lib')
+            rows.append(row)
+            if self.lost_reply and (rows is self.comments or 'labels[]' in fields):
+                self.lost_reply = False
+                raise RuntimeError('lost reply')
+            return row
+
+        self.w.gh_fresh = gh
+        return self.spec('job', machines=['local'], parentThreadId='thread-lib', repo='example/lib',
+                         ownerChoices={'type': 'listed', 'entries': [
+                             {'choice': 'Default view', 'options': ['Grid', 'Rows'], 'pick': 'Rows'}]})
+
+    def later(self):
+        now = self.w.now() + datetime.timedelta(minutes=6)
+        self.w.now = lambda: now
+        self.run_filler()
+
+    def test_owner_choices_list_survives_queue_only_restart_and_outage_after_start(self):
+        it = self.owner_project()
+        self.item('job', **{k: v for k, v in it.items() if k != 'id'})  # only the queue write survived
+        self.offline = True
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.offline = False
+        self.later()
+        self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_list_replay_after_lost_reply_and_change_delivery(self):
+        it = self.owner_project()
+        self.lost_reply = True
+        for _ in range(2):
+            self.assertEqual(self.add(it)[0], 0)
+        self.assertFalse(self.issues)  # no network under add
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('Rows', self.w.api.starts[0]['task']['task'])
+        self.later()
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(len(self.comments), 1)
+        for word in ('2026-11-21', 'Default view', 'Grid', 'Rows', 'job'):
+            self.assertIn(word, self.comments[0]['body'])
+        self.comments.extend([dict(id=i, body='Change job: use Grid', author_association=who,
+                                   created_at=sf.iso(self.w.now())) for i, who in [(2, 'NONE'), (3, 'OWNER')]])
+        self.w.api.notify_refuse = 'busy'
+        self.later()
+        self.w.api.notify_refuse = None
+        self.later()
+        self.later()
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'use Grid' in text], ['thread-lib'])
+
+    def test_owner_choices_reject_cross_project_publication(self):
+        it = self.owner_project()
+        del it['repo']
+        self.assertEqual(self.add(it)[0], 3)
+        self.assertEqual(self.add(dict(it, repo='example/app'))[0], 3)
+
+    def test_owner_choices_question_replay_closed_unanswered_and_trusted_decision(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        for _ in range(2):
+            self.assertEqual(self.add(it)[0], 0)
+        self.lost_reply = True
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.issues[0]['labels[]'], 'status:needs-owner-decision')
+        self.issues[0]['state'] = 'closed'
+        self.timeline.extend([dict(event='commented', body='Owner decision: A', author_association='NONE'),
+                              dict(event='commented', body='Owner decision: ', author_association='OWNER')])
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.issues), 1)
+        self.timeline.append(dict(event='commented', body='**Owner decision:** B instead', author_association='OWNER',
+                                  created_at=sf.iso(self.w.now())))
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('B instead', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(len(self.issues), 1)
 
     def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
         it = self.spec('w1', priority=3, machines=['local', 'north'], readyWhen={'type': 'none'}, delivery='bundle')
@@ -6922,6 +7053,7 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])     # l7 still waits for green
         rec = self.started('fix-red-7-a1b2c3d')
+        self.assertEqual(rec['ownerChoices']['type'], 'none')
         self.assertEqual((rec['kind'], rec['pr'], rec['priority']), ('writer', 7, 4))
         self.assertNotIn('machines', rec)          # placed by memory like any item: no machine list (#882 d)
         self.assertEqual(rec['readyWhen'], {'type': 'pr-red', 'pr': 7, 'head': HEAD})
@@ -9617,6 +9749,7 @@ class Memory(Base):
         self.run_filler()
         with open(os.path.join(self.q, 'started', f'lens-7-code-{HEAD[:7]}.json')) as f:
             rec = json.load(f)
+        self.assertEqual(rec['ownerChoices']['type'], 'none')
         self.assertNotIn('machines', rec)
         self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
 

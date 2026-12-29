@@ -3351,6 +3351,7 @@ class Filler:
             f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, text=text))
         os.replace(brief + '.tmp', brief)
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
+                'ownerChoices': {'type': 'none', 'reason': 'Review only.'},
                 'brief': brief, 'priority': lw.get('priority', 0), 'pr': pr, 'lens': lens['lens'],
                 'readyWhen': {'type': 'pr-green', 'pr': pr, 'head': head}}
         if 'maxRounds' not in lw:   # an entry's own maxRounds is its cap (above), not dispatchCheck.roundCap
@@ -4076,6 +4077,7 @@ class Filler:
                         (f'\nKnown about these failures (gardener repair record):\n{advice}' if advice else ''))
             os.replace(brief + '.tmp', brief)
             item = {'id': iid, 'title': f'Fix the red CI of {self.pr_label(n, repo)} ({head[:7]})', 'kind': 'writer',
+                    'ownerChoices': {'type': 'none', 'reason': 'Repair failing checks.'},
                     'pr': n, 'brief': brief, 'priority': priority,
                     'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
                     'fixRed': {'pr': n, 'head': head, 'for': [w[0] for w in ws]}}
@@ -4281,6 +4283,7 @@ class Filler:
                         f.write(text + (f'\nKnown about these failures (gardener repair record):\n{advice}'
                                         if advice else ''))
                     os.replace(path + '.tmp', path)
+                    it['ownerChoices'] = {'type': 'none', 'reason': 'Review or repair an existing pull request.'}
                     it['brief'] = path
                     with contextlib.suppress(FileNotFoundError):   # wanted again: no longer cancelled
                         os.remove(os.path.join(a['cancelledDir'], it['id'] + '.json'))
