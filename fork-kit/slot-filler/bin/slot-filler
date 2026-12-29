@@ -2106,7 +2106,7 @@ class World:
         self.gh = lambda args: gh_json(cfg, args)
         self.gh_fresh = lambda args: gh_json(cfg, args, fresh=True)
         self.gh_label = lambda args: gh_json(cfg, args, fresh=True, login=True)
-        self.gh_partial = lambda args: gh_json(cfg, args, partial=True)
+        self.gh_partial = lambda args, fresh=False: gh_json(cfg, args, fresh=fresh, partial=True)
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
@@ -2179,6 +2179,8 @@ class Filler:
         self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
+        self.pending_merges = {}  # merge dependencies to read together on first use in fill()
+        self.merge_waits = set()   # requested this pass, including missing batch nodes
         self.fresh_prs = set()   # (repo, PR) the pick-time batch read (or tried to) this run (prefetch_prs)
         self.owner_briefs = {}   # brief path -> its text, for pr_owners, read once per run
         self.owner_started = None   # raw_items(started_dir) for pr_owners, read once per run
@@ -2671,9 +2673,15 @@ class Filler:
         key = (repo.lower(), n)
         if key in self.unconfirmed_prs and not fresh:
             raise RuntimeError(f'its confirming read failed this run: {self.unconfirmed_prs[key]}')
+        if key in self.pending_merges:
+            want, self.pending_merges = self.pending_merges, {}
+            self.merge_waits.update(want)
+            for dep in want:   # a missing node must not fall back to an earlier gh-cache answer
+                self.pr_cache.pop(dep, None)
+            self.read_pr_batch(want, fresh=True)
         if key not in self.pr_cache or fresh:
-            d = (self.w.gh_fresh if fresh else self.w.gh)(['pr', 'view', str(n), '-R', repo, '--json',
-                                                            'state,headRefOid,isDraft,labels'])
+            read = self.w.gh_fresh if fresh or key in self.merge_waits else self.w.gh
+            d = read(['pr', 'view', str(n), '-R', repo, '--json', 'state,headRefOid,isDraft,labels'])
             labels = d.get('labels') if isinstance(d.get('labels'), list) else None
             self.pr_cache[key] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None,
                                   'draft': d.get('isDraft'), 'repo': repo,
@@ -3432,10 +3440,29 @@ class Filler:
             if it.get('head') is None or it.get('backlog') or not pr_number_ok(it.get('pr')):
                 continue
             repo = self.item_repo(it)
-            if isinstance(repo, str) and ITEM_REPO_RE.match(repo) and (repo.lower(), it['pr']) not in self.fresh_prs:
-                want[(repo.lower(), it['pr'])] = repo
+            if isinstance(repo, str) and ITEM_REPO_RE.match(repo):
+                key = (repo.lower(), it['pr'])
+                if key not in self.fresh_prs and key not in self.pending_merges:
+                    want[key] = repo
+        self.read_pr_batch(want)
+
+    def merge_dependencies(self, items):
+        """The PRs whose merge the queue or backlog waits for, including waits checked inside a lens batch."""
+        want = {}
+        for it, *_ in items:
+            repo = self.item_repo(it)
+            if not isinstance(repo, str) or not ITEM_REPO_RE.match(repo):
+                continue
+            for rw in [*(it.get('waitsFor') or ()), it['readyWhen']]:
+                if rw['type'] == 'pr-merged':
+                    key = (repo.lower(), rw['pr'])
+                    if key not in self.merge_waits and key not in self.confirmed_prs:
+                        want[key] = repo
+        return want
+
+    def read_pr_batch(self, want, *, fresh=False):
         keys = sorted(want)
-        self.fresh_prs |= set(keys)
+        self.fresh_prs.update(keys)
         for at in range(0, len(keys), PR_BATCH):
             chunk, repos = keys[at:at + PR_BATCH], {}
             for r, n in chunk:
@@ -3447,7 +3474,8 @@ class Filler:
                                '{ nodes { name } } }' for n in nums)
                 parts.append(f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {prs} }}')
             try:
-                data = self.w.gh_partial(['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }'])['data']
+                args = ['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }']
+                data = self.w.gh_partial(args, fresh=fresh)['data']
                 if not isinstance(data, dict):
                     raise ValueError(f'no data in the answer ({str(data)[:60]})')
             except Exception as e:  # noqa: BLE001 - GitHub down or an odd answer: each PR is read alone
@@ -3458,7 +3486,7 @@ class Filler:
             for i, (r, nums) in enumerate(sorted(repos.items())):
                 for n in nums:
                     node = (data.get(f'r{i}') or {}).get(f'p{n}') if isinstance(data.get(f'r{i}'), dict) else None
-                    if not isinstance(node, dict):
+                    if not isinstance(node, dict) or node.get('state') not in ('OPEN', 'CLOSED', 'MERGED'):
                         continue          # a repository or PR GitHub did not give: that PR is read alone (pr())
                     labels = (node.get('labels') or {}).get('nodes') if isinstance(node.get('labels'), dict) else None
                     got[(r, n)] = {
@@ -7951,6 +7979,7 @@ class Filler:
         items.sort(key=lambda x: (*((0, self.holds[x[0]['id']].timestamp()) if self.overdue(x[0]['id']) else (1, 0)),
                                   -x[0]['priority'], x[1], x[0]['id']))
         backing = []
+        self.pending_merges = self.merge_dependencies(items)
         machines = set(self.cfg['machines'])
 
         waits = lambda it: self.waiting_work(it, wanted)  # noqa: E731
@@ -8024,7 +8053,8 @@ class Filler:
                 else:
                     waits(it)
                 continue
-            asked, it = it, self.usage_fallback(it)
+            picks = {}
+            asked, it = it, self.usage_fallback(it, picks)
             allowed = it.get('machines') or list(self.cfg['machines'])
             fitting = [name for name in allowed if name not in self.offline and self.takes(name, it['kind']) and not (
                 self.isolation_on(it, name) == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name)]
@@ -8095,12 +8125,8 @@ class Filler:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
                 continue
             for _, _, name in ranked:
-                r = self.gate(name, it)
-                account = skipped = None
-                if not r:
-                    account, skipped = self.pick_account(name, it)
-                    if account is None:
-                        r = skipped
+                account, skipped = picks.get(name) or self.pick_account(name, it)
+                r = skipped if account is None else self.gate(name, it)
                 if r:
                     reasons.append(r)
                     continue
@@ -8128,7 +8154,7 @@ class Filler:
                     backing.append((it, backed))
         return backing
 
-    def usage_fallback(self, it):
+    def usage_fallback(self, it, picks):
         """The item as it starts: itself, or, when it names one account of `usageFallback` (by "account", else by
         "provider"), its kind is one of the fallback's, and that account has no usage left on any online machine that
         could run the item (or no machine has the account at all), a copy that runs as the fallback's account, model
@@ -8160,13 +8186,15 @@ class Filler:
                 continue
             if self.lacks(name, it):
                 continue
-            account, why = self.pick_account(name, it)
+            picks[name] = self.pick_account(name, it)
+            account, why = picks[name]
             if account is not None:
                 return it
             (out_of_usage if runs else no_account).append(why)
         whys = out_of_usage or ([] if offline else no_account)
         if not whys:
             return it
+        picks.clear()     # only the original item can reuse its account checks on these machines
         out = {k: v for k, v in it.items() if k != 'provider'}
         out.update(account=fb['account'], model=fb['model'], effort=fb['effort'], fellBackFrom=accts[0])
         if fb.get('machines'):
@@ -8189,7 +8217,7 @@ class Filler:
                 backing.append((it, backed))
             return
         active = [name for _, _, name in ranked]
-        cap_cache = {}
+        capacity_ok = set()
         skipped_entries = list(filtered)
         wait_reasons = list(reasons) + list(filtered)
         for entry in candidates:
@@ -8198,11 +8226,6 @@ class Filler:
             model = entry.get('model') or ''
             entry_reasons = []
             for name in list(active):
-                if name not in cap_cache:
-                    cap_cache[name] = self.gate(name, it)
-                if cap_cache[name]:
-                    entry_reasons.append(cap_cache[name])
-                    continue
                 instances = self.provider_instances_on(name, prov, entry)
                 if not instances:
                     entry_reasons.append(f'no {prov} instance on {name}')
@@ -8214,6 +8237,14 @@ class Filler:
                     if r:
                         entry_reasons.append(r)
                         continue
+                    # Only a usable model can claim memory. All models for this item need the same MB here.
+                    if name not in capacity_ok:
+                        r = self.gate(name, it)
+                        if r:
+                            entry_reasons.append(r)
+                            active.remove(name)
+                            break
+                        capacity_ok.add(name)
                     tc = {'jobKind': jk, 'provider': prov, 'instance': inst, 'model': entry.get('model'),
                           'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
