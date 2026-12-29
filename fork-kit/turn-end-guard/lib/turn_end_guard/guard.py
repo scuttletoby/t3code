@@ -12,7 +12,7 @@ inside it (a `claude -p` in one of its shells) inherits the thread id but is let
 """
 import datetime, fcntl, hashlib, json, os, pwd, re, subprocess, tempfile, time
 
-from . import owed
+from . import archive, owed
 
 NAME = 'turn-end-guard'
 CONFIG_VERSION = 1
@@ -250,7 +250,7 @@ def read_ledger(path):
         return '', [], False
     too_big = len(raw) > LEDGER_MAX
     if too_big:
-        raw = raw[:LEDGER_MAX].rsplit(b'\n', 1)[0]     # never a line cut in half
+        raw = raw[:raw.rfind(b'\n', 0, LEDGER_MAX) + 1]     # never a line cut in half
     text = raw.decode('utf-8', errors='replace')
     items = []
     for n, line in enumerate(text.splitlines(), 1):
@@ -705,16 +705,19 @@ def describe_wait(w):
     return clip(' '.join(str(x) for x in (w.get('kind'), what) if x) or 'wait', 80)
 
 
-def judge(thread, project, paths, event, now, check_owed=True):
+def judge(thread, project, paths, event, now, check_owed=True, record=True):
     """(blocking items, warnings). Each item is (key, text): the text one line the agent can act on, the key what
     the item is without line numbers or wording that changes while the agent works on it (the loop guard compares
     the set of keys). `check_owed`: also read the final reply for work still owed (off after it blocked once)."""
     items, warns = [], []
     ledger = paths.ledger(thread)
+    problem = archive.compact(ledger) if record else None
     text, lines, too_big = read_ledger(ledger)
     if too_big:
-        warns.append(f'{ledger} is larger than {LEDGER_MAX >> 10} KiB: lines after that are NOT checked; move done '
-                     'lines and notes out of it')
+        items.append(('ledger-size', f'{ledger} exceeds {LEDGER_MAX >> 10} KiB, so later lines are unchecked. '
+                      'Move notes or completed work out of the ledger.' + (f' {problem}' if problem else '')))
+    elif problem:
+        warns.append(problem)
     reply = owed.final_reply(event) if check_owed else ''
     owed_line = owed.owed_phrase(reply, project.get('ownerHeadings'))
     waits, wait_err = (None, None)
@@ -823,6 +826,8 @@ def judge(thread, project, paths, event, now, check_owed=True):
             continue
         ended = ended_at(w)
         if ended is not None and ended < horizon:
+            continue
+        if archive.mentions(ledger, w['id']):
             continue
         wid = clip(w['id'], 60)
         items.append(('wait\0' + w['id'], f'wait {wid} ({describe_wait(w)}) ended without waking you '
@@ -1116,7 +1121,7 @@ def _decide(event, environ, paths, now, record):
         warns.append(nest_note)
     session = str(event.get('session_id') or '-')
     new_turn = event.get('stop_hook_active', True) is False     # explicitly false; a missing key keeps counting
-    found, more = judge(thread, project, paths, event, now,
+    found, more = judge(thread, project, paths, event, now, record=record,
                         check_owed=not (record and owed_asked(paths, thread, session, now, new_turn)))
     warns += more
     note = f'{NAME}: ' + '; '.join(warns) if warns else None
