@@ -33,6 +33,7 @@ import type { InstancePace } from "../usage/UsagePacer.ts";
 import { makeWorkAdmissionGate, memoryDrainStore, WorkAdmission } from "../workAdmission.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as DelegateChecks from "./delegateChecks.ts";
+import { FillerStart } from "./fillerParentRun.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { STARTER_MCP_PROFILES_FILE } from "./starterMcpProfiles.ts";
@@ -599,10 +600,12 @@ describe("fork delegation checks: a child's own options", () => {
     "the task's role reaches the slot gate as its kind; no role or target is a writer",
     () => {
       const asked: Array<string | undefined> = [];
+      const callers: Array<ThreadId | null> = [];
       const gate = Layer.mock(SlotGate.SlotGate)({
         acquire: (input) =>
           Effect.sync(() => {
             asked.push(input.kind);
+            callers.push(input.callerThreadId);
             return { type: "allow" as const, token: null };
           }),
         release: () => Effect.void,
@@ -635,6 +638,12 @@ describe("fork delegation checks: a child's own options", () => {
         // Literal names: the capacity rule's kinds (capacity-rule.json).
         const [light, writer] = ["agent-light", "agent-writer"];
         assert.deepStrictEqual(asked, [light, light, writer, writer, writer]);
+        assert.isTrue(callers.every((id) => id === callerThreadId));
+        // A filler starts under the parent but cannot spend its slot or pass its waiting wake.
+        yield* checks
+          .afterWorkspace({ isRetry: false, callerThreadId, target: given })
+          .pipe(Effect.provideService(FillerStart, true));
+        assert.isNull(callers.at(-1));
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(pacingOff("off"), gate)));
     },
   );

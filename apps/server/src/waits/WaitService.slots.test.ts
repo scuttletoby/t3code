@@ -216,6 +216,9 @@ describe("WaitService slot waits", () => {
               [T3, "waiting", false],
             ],
           );
+          // A queued message may reach the model much later. Never restart its countdown.
+          assert.include(send.sent[0]!.text, after[0]!.reservedUntil!);
+          assert.notInclude(send.sent[0]!.text, "within 60 s");
           // Its woken run shows: another thread finds no slot; T1 starts its agent in its slot.
           world.running = [T1];
           assert.strictEqual(yield* delegate(OUTSIDER), "refuse");
@@ -307,7 +310,7 @@ describe("WaitService slot waits", () => {
         assert.strictEqual(result.state, "met");
         if (result.state === "met") {
           assert.strictEqual(result.outcome, "free");
-          assert.include(result.detail, "held for this thread for 60 s");
+          assert.include(result.detail, "reserved until 2026-11-14T12:01:00.000Z");
         }
         assert.deepStrictEqual(stored(store.files), []);
         assert.strictEqual(yield* delegate(OUTSIDER), "refuse");

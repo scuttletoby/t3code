@@ -246,12 +246,12 @@ const stateSettings = (settings: ServerSettings): WaitStateSettings => ({
     effectiveSlotLimits(settings.agentSlots) === null ? 0 : settings.agentSlots.reserveSeconds,
 });
 
-/** A slot wait's answer when the gate gave or refused a slot (`atRegister`: the call's own answer). */
-const slotJudgement = (
-  grant: SlotGrant,
-  settings: ServerSettings,
-  atRegister: boolean,
-): Judgement => {
+// A message may sit behind another turn long after dispatch. Its deadline never moves.
+const slotDeadline = (untilMs: number) =>
+  `This thread's slot was reserved until ${iso(untilMs)}. Try delegate_task or t3_thread_send now. If memory is full, wait_for {"kind":"slot"} again.`;
+
+/** A slot wait's answer when the gate gave or refused a slot. */
+const slotJudgement = (grant: SlotGrant, settings: ServerSettings): Judgement => {
   const seconds = settings.agentSlots.reserveSeconds;
   switch (grant.type) {
     case "off":
@@ -265,11 +265,7 @@ const slotJudgement = (
         type: "met",
         outcome: "free",
         detail:
-          seconds === 0
-            ? "Call delegate_task or t3_thread_send now."
-            : atRegister
-              ? `A slot is free and held for this thread for ${seconds} s: call delegate_task or t3_thread_send now.`
-              : `Call delegate_task or t3_thread_send within ${seconds} s; the slot is held for this thread.`,
+          seconds === 0 ? "Call delegate_task or t3_thread_send now." : slotDeadline(grant.untilMs),
       };
     case "full":
       return { type: "notYet", detail: `No free slot yet: ${slotRefusalReason(grant.decision)}.` };
@@ -755,7 +751,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     if (grant?.type === "granted") yield* gate.keep([waitId]);
     return grant === undefined
       ? ({ type: "notYet" } satisfies Judgement)
-      : slotJudgement(grant, settings, true);
+      : slotJudgement(grant, settings);
   });
 
   /**
@@ -1958,7 +1954,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
         wait.id,
         grant === undefined
           ? ({ type: "notYet" } satisfies Judgement)
-          : slotJudgement(grant, settings, false),
+          : slotJudgement(grant, settings),
       ] as const;
     });
     const freed = waiting.flatMap((wait, index) => {
@@ -2342,13 +2338,12 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
               effectiveUntilMs > sendNow &&
               effectiveReserveSeconds > 0
             ) {
-              const remainingSeconds = Math.max(1, Math.ceil((effectiveUntilMs - sendNow) / 1000));
               holdOutcomes.set(wait.id, { reservedUntil: iso(effectiveUntilMs) });
               waitsForMessage.push({
                 ...wait,
                 result: {
                   ...wait.result!,
-                  detail: `Call delegate_task or t3_thread_send within ${remainingSeconds} s; the slot is held for this thread.`,
+                  detail: slotDeadline(effectiveUntilMs),
                 },
               });
             } else {
