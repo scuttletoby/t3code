@@ -4,6 +4,7 @@
     "fork-kit/gardener/tests/checks.test.py",
     "fork-kit/gardener/tests/ci_cost.test.py",
     "fork-kit/gardener/tests/install.test.py",
+    "fork-kit/gardener/tests/ledger.test.py",
     "fork-kit/gardener/tests/queue_wait.test.py",
     "fork-kit/gardener/tests/repairs.test.py",
     "fork-kit/gardener/tests/report.test.py",
@@ -17,6 +18,7 @@
         "fork-kit/agent-guards/**",
         "fork-kit/claude-settings/**",
         "fork-kit/cleaner/**",
+        "fork-kit/common/measurement.py",
         "fork-kit/gardener/**",
         "fork-kit/heavy/**"
       ],

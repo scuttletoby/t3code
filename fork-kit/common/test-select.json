@@ -7,6 +7,7 @@
     "fork-kit/common/tests/hosted_jobs.test.py",
     "fork-kit/common/tests/kit_install.test.py",
     "fork-kit/common/tests/machine_file.test.py",
+    "fork-kit/common/tests/measurement.test.py",
     "fork-kit/common/tests/t3_api.test.py",
     "fork-kit/common/tests/t3_codex_usage_relay.test.py"
   ],

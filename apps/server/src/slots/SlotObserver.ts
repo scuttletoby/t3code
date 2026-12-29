@@ -55,6 +55,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+import { measurementWriter } from "../fork/measurement.ts";
 
 /** The machine the rule reads; `null` is the real one. Tests put a fake here. */
 export const SlotCapacityHost = Context.Reference<CapacityHost | null>(
@@ -173,11 +174,12 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
     onNone: () => undefined,
     onSome: ({ logsDir }) => {
       try {
-        return new RotatingFileSink({
+        const sink = new RotatingFileSink({
           filePath: `${logsDir}/${OBSERVE_LOG_FILE}`,
           maxBytes: OBSERVE_LOG_MAX_BYTES,
           maxFiles: OBSERVE_LOG_MAX_FILES,
         });
+        return { sink, record: measurementWriter(`${logsDir}/${OBSERVE_LOG_FILE}`, "slots") };
       } catch {
         return undefined;
       }
@@ -449,9 +451,22 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
           ? ruleObservation
           : { ...ruleObservation, rule: "refuse" as const, reason: "kit", kit };
       if (observeLog !== undefined) {
+        const { today, rule, reason, level, costMb, owedMb, freeMb, marginMb } = observation;
+        observeLog.record({
+          at,
+          today,
+          rule,
+          reason,
+          level,
+          costMb,
+          owedMb,
+          freeMb,
+          marginMb,
+          kind: decision.kind,
+        });
         yield* encodeLogLine({ ...observation, kind: decision.kind }).pipe(
           Effect.flatMap((line) =>
-            Effect.try({ try: () => observeLog.write(`${line}\n`), catch: () => "unwritten" }),
+            Effect.try({ try: () => observeLog.sink.write(`${line}\n`), catch: () => "unwritten" }),
           ),
           Effect.ignore,
         );

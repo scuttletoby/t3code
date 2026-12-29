@@ -40,6 +40,7 @@
         "apps/server/src/serviceLauncher.ts",
         "apps/server/src/usage/UsagePacingGate.ts",
         "docs/fork/**",
+        "fork-kit/common/measurement.py",
         "fork-kit/common/pc_in_use.py",
         "fork-kit/slot-filler/**",
         "packages/shared/src/capacity/capacity-rule.json"
