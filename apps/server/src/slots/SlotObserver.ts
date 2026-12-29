@@ -32,6 +32,7 @@ import {
   readMachine,
   withBoxLimits,
   readPieceDemand,
+  readPieceStartedAt,
   type CapacityHost,
 } from "@t3tools/shared/capacityReadings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -226,7 +227,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       piece.scope === undefined || userRoot === null
         ? null
         : `${userRoot}${slicePath(piece.scope.slice)}`;
-    const [machine, demands] = await Promise.all([
+    const [machine, demands, startedAtMs] = await Promise.all([
       agentsBox === null ? whole : withBoxLimits(host, whole, agentsBox),
       // A piece reads four files: a group of pieces keeps at most `CGROUPS_AT_ONCE` files open.
       inGroups(pieces, CGROUPS_AT_ONCE / 4, (piece) => {
@@ -234,6 +235,12 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         return path === null || piece.scope === undefined
           ? Promise.resolve(null)
           : readPieceDemand(host, whole.cgroup, `${path}/${piece.scope.unit}`);
+      }),
+      inGroups(pieces, CGROUPS_AT_ONCE, (piece) => {
+        const path = piecePath(piece);
+        return path === null || piece.scope === undefined
+          ? Promise.resolve(null)
+          : readPieceStartedAt(host, whole.cgroup, `${path}/${piece.scope.unit}`);
       }),
     ]);
     // Each agent runs in its scope under a cap below the machine's memory (the box's or one above
@@ -262,7 +269,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
     const box = [...boxes].at(-1);
     const boxPsi = box === undefined ? null : await readBoxPsi(host, machine, box);
     const facts = capacityFactsOf(machine, { pieceCaps, pieces: read, boxPsi });
-    return { machine, facts, boxes };
+    return { machine, facts, boxes, startedAtMs };
   };
   const readFacts = async (pieces: ReadonlyArray<OwnPiece>): Promise<CapacityFacts> =>
     (await readAll(pieces)).facts;
@@ -304,10 +311,9 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
   const readings = (pieces: ReadonlyArray<OwnPiece>) => timed(() => readFacts(pieces));
 
   /**
-   * `enforce`, on the decision path and on the gate's timer: the machine, the demand of each agent
-   * that shows a run (by thread; `null` when its scope is unknown or gone), the OOM kill counters
-   * (the kernel's, and each agents' slice's: those of the running agents and `knownSlices`) and the
-   * tier, within the time limit. `null`: nothing could be read (busy, slow or failed).
+   * `enforce`: the machine, each running agent's demand and when its scope was made (by thread;
+   * `null`: not known), the OOM kill counters (the kernel's and each agents' slice's) and the tier,
+   * within the time limit. `null`: nothing could be read (busy, slow or failed).
    */
   const enforceReading = Effect.fn("SlotObserver.enforceReading")(function* (
     threadIds: ReadonlyArray<string>,
@@ -317,7 +323,9 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       agentScope.ownScope === undefined ? Effect.undefined : agentScope.ownScope(threadId),
     );
     const read = yield* timed(async () => {
-      const { machine, facts, boxes } = await readAll(scopes.map((scope) => ({ scope })));
+      const { machine, facts, boxes, startedAtMs } = await readAll(
+        scopes.map((scope) => ({ scope })),
+      );
       const demand = new Map(
         threadIds.map((threadId, index) => [threadId, facts.pieces?.[index]?.demandMb ?? null]),
       );
@@ -343,6 +351,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       return {
         facts,
         demand,
+        startedAtMs: new Map(threadIds.map((id, index) => [id, startedAtMs[index] ?? null])),
         oomKills,
         agentKills: Object.keys(agentKills).length === 0 ? null : agentKills,
         besideOoms,

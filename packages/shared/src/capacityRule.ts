@@ -147,6 +147,11 @@ export interface CapacityPiece {
   readonly demandMb: number | null;
   readonly declaredMb?: number;
   readonly unlearned?: boolean;
+  /**
+   * An agent younger than its reader's settle window (`AGENT_SETTLE_MS`): it owes its cost less its
+   * use outside what all agents share (`agentGrowth`, or the kept growths).
+   */
+  readonly starting?: boolean;
   /** Seconds it has run (absent: just started, or the age is not known). Not used by the rule. */
   readonly runSeconds?: number;
   /**
@@ -211,6 +216,7 @@ interface Readings extends PressureReadings {
     readonly unread: boolean;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
+    readonly starting: boolean;
     readonly owesMb: number | null;
   }>;
   readonly reservedMb: number;
@@ -248,6 +254,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
       unread: !measured,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
+      starting: record.starting === true,
       owesMb: isFiniteNumber(owes) && owes >= 0 && owes <= totalMb ? Math.ceil(owes) : null,
     };
   });
@@ -521,6 +528,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       cost: pieceCost,
       demandMb: piece.demandMb,
       unread: piece.unread,
+      starting: piece.starting,
       owesMb: piece.owesMb,
     };
   });
@@ -615,7 +623,8 @@ function agentGrowthMb(points: ReadonlyArray<AgentGrowthPoint>, agents: number):
 
 /**
  * What live pieces may still grow (README.md "The rule"; "One amount for all agents" with
- * `agentGrowth`, where an agent not read yet still owes its whole debt: starts never share a room).
+ * `agentGrowth`, where an agent not read yet still owes its whole debt: starts never share a room; a `starting` one
+ * does in both forms).
  */
 function owedOf(
   rule: CapacityRule,
@@ -625,6 +634,7 @@ function owedOf(
     readonly cost: Cost;
     readonly demandMb: number;
     readonly unread: boolean;
+    readonly starting: boolean;
     readonly owesMb: number | null;
   }>,
 ): { readonly owedMb: number; readonly debts: ReadonlyArray<number> } {
@@ -638,13 +648,16 @@ function owedOf(
   });
   if (rule.agentGrowth !== undefined && rule.agentGrowth.length > 0) {
     const pooledMb = sumOf(
-      debts.filter((_, index) => live[index]!.group === "agent" && !live[index]!.unread),
+      debts.filter((_, index) => {
+        const piece = live[index]!;
+        return piece.group === "agent" && !piece.unread && !piece.starting;
+      }),
     );
     const amountMb = agentGrowthMb(rule.agentGrowth, agents);
     return { owedMb: sumOf(debts) - pooledMb + Math.min(pooledMb, amountMb), debts };
   }
   const usual = live.map((piece, index) => {
-    if (piece.group === "job") return debts[index]!;
+    if (piece.group === "job" || piece.starting) return debts[index]!;
     return Math.min(debts[index]!, Math.max(0, usualMbOf(rule, piece.kind) - piece.demandMb));
   });
   const rests = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);

@@ -118,6 +118,44 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         }),
     );
 
+    it.live(
+      "a cold start price from the kit is omitted so it never replaces a cost T3 has learned",
+      () =>
+        Effect.gen(function* () {
+          const dir = scratch();
+          // New kit with costLearned: false is omitted; costLearned: true is kept even at startMb.
+          const newKit = kitIn(
+            dir,
+            [
+              `case "$3" in`,
+              `  agent-writer) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":768,"costLearned":false}}' "$now" ;;`,
+              `  agent-light) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":384,"costLearned":true}}' "$now" ;;`,
+              `esac`,
+            ].join("\n"),
+          );
+          const fromNew = yield* KitFacts.readKit(newKit, UID, [
+            "agent-writer",
+            "agent-light",
+          ]).pipe(Effect.provide(realRunner));
+          assert.deepStrictEqual(fromNew, { costs: { "agent-light": 384 }, tier: "full" });
+          // Old kit without costLearned: startMb (cold start) is omitted, a different learned cost is kept.
+          const oldKit = kitIn(
+            dir,
+            [
+              `case "$3" in`,
+              `  agent-writer) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":768}}' "$now" ;;`,
+              `  agent-light) printf '{"v":1,"free":true,"at":"%s","tier":"full","memory":{"costMb":256}}' "$now" ;;`,
+              `esac`,
+            ].join("\n"),
+          );
+          const fromOld = yield* KitFacts.readKit(oldKit, UID, [
+            "agent-writer",
+            "agent-light",
+          ]).pipe(Effect.provide(realRunner));
+          assert.deepStrictEqual(fromOld, { costs: { "agent-light": 256 }, tier: "full" });
+        }),
+    );
+
     it.live("what all agents grow together is read only from a kit that decides by it", () =>
       Effect.gen(function* () {
         const dir = scratch();
@@ -160,10 +198,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           `printf '{"v":1,"free":true,"at":"%s","fits":{"agent-writer":2}}' "$now"`,
         );
         const answer = yield* askReal(path);
-        assert.deepStrictEqual(answer, { type: "free" });
+        assert.deepStrictEqual(answer, { type: "free", fits: 2 });
         assert.strictEqual(
           NodeFS.readFileSync(NodePath.join(dir, "asked"), "utf8").trim(),
-          "facts --kind agent-writer --mb 1537",
+          "facts --kind agent-writer --mb 1537 --fresh",
         );
         assert.strictEqual(NodeFS.readFileSync(NodePath.join(dir, "cwd"), "utf8").trim(), "/");
       }),
@@ -209,9 +247,9 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             answers.map((answer) => answer.type),
             ["free", "free", "free", "free", "free"],
           );
-          const summed = "facts --kind agent-writer --mb 5504"; // 1664 + 2 x 1664 + 512
+          const summed = "facts --kind agent-writer --mb 5504 --fresh"; // 1664 + 2 x 1664 + 512
           const byKind =
-            "facts --kind agent-writer --mb 1664 --pending agent-writer=2,agent-light=1";
+            "facts --kind agent-writer --mb 1664 --pending agent-writer=2,agent-light=1 --fresh";
           assert.deepStrictEqual(NodeFS.readFileSync(calls, "utf8").trim().split("\n"), [
             summed, // the form is not known yet: the form every kit reads
             byKind, // its answer said it accepts them

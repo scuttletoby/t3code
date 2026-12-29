@@ -894,6 +894,12 @@ export function enforceStep(
   };
 }
 
+/**
+ * How long a new agent counts as `starting`: it owes its cost less its use, outside the amount all
+ * agents share (capacity/README.md). The kit's `AGENT_SETTLE_SECONDS` is the same time.
+ */
+export const AGENT_SETTLE_MS = 10 * 60 * 1000;
+
 /** Readings failed for `UNREADABLE_FIXED_MS`: decide by count alone (fixed ceilings). */
 export const unreadFixed = (state: EnforceState, nowMs: number): boolean =>
   state.unreadSinceMs !== null && nowMs - state.unreadSinceMs >= UNREADABLE_FIXED_MS;
@@ -903,10 +909,14 @@ export interface EnforceInput {
   readonly facts: CapacityFacts | null;
   readonly tier: EnforceTier;
   /**
-   * Agents that show a run: their kind and memory demand now (`null`: unread). Their age does not
-   * count.
+   * Agents that show a run: their kind and memory demand now (`null`: unread). `starting`:
+   * it runs for less than `AGENT_SETTLE_MS`, read or not.
    */
-  readonly running: ReadonlyArray<{ readonly kind: string; readonly demandMb: number | null }>;
+  readonly running: ReadonlyArray<{
+    readonly kind: string;
+    readonly demandMb: number | null;
+    readonly starting?: boolean;
+  }>;
   /**
    * Kinds of the agents allowed but not running yet (starts, held slots, wake-ups, waiters ahead):
    * each owes its full cost from the second it was allowed (the owed term).
@@ -931,9 +941,9 @@ export interface EnforceInput {
 }
 
 /**
- * The rule's answer for one more agent of kind `ask`. An unread running agent already uses a light
- * start (counted once) and owes the rest of a writer's. With no readings the floor still starts, and
- * after `UNREADABLE_FIXED_MS` the fixed ceiling counts alone (an admit with reason `unreadable`).
+ * The rule's answer for one more agent of kind `ask`. A `starting` agent owes its cost less
+ * its use outside what all agents share (unread: all of it); an older unread one counts as using a
+ * light start. After `UNREADABLE_FIXED_MS` unreadable, fixed ceilings count alone.
  */
 export function enforceDecision(rule: CapacityRule, input: EnforceInput): CapacityDecision {
   const learned = enforceCosts(
@@ -947,10 +957,13 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   const pieces: Array<CapacityPiece> = [
     ...input.running.map((piece): CapacityPiece => {
       const kind = runningKind(rule, piece.kind, piece.demandMb, learned);
-      // Unread: in use at a light start (what it owes: the rule).
-      return { kind, demandMb: piece.demandMb ?? inUseMb };
+      return {
+        kind,
+        demandMb: piece.demandMb ?? (piece.starting === true ? null : inUseMb),
+        starting: piece.starting === true,
+      };
     }),
-    ...input.starting.map((kind) => ({ kind, demandMb: null })),
+    ...input.starting.map((kind) => ({ kind, demandMb: null, starting: true })),
   ];
   const facts = input.facts;
   const ceilings = enforceCeilings(rule, facts?.cpuCores, input.state.fallback.on, input.tier);

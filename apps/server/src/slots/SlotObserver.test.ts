@@ -18,10 +18,11 @@ import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import type { CapacityFileRead, CapacityHost } from "@t3tools/shared/capacityReadings";
 import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import type { AgentPeaks } from "@t3tools/shared/slotObserve";
+import { AGENT_SETTLE_MS, type AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -78,6 +79,10 @@ interface World {
   windowsFreeMb?: number;
   /** The next this many scope lookups crash (a defect, not a failure). */
   scopeDies?: number;
+  /** When each unit's scope folder was made (wall clock); absent: not known. */
+  madeAtMs?: Record<string, number>;
+  /** Threads with a scope but no run shown yet. */
+  early?: Array<{ readonly id: string; readonly unit: string }>;
   /** What the gate told the agent scopes (`markKind`), in order. */
   marks?: Array<readonly [string, string | undefined]>;
 }
@@ -120,6 +125,10 @@ const hostOf = (world: World): CapacityHost => ({
     const text = world.files.get(path);
     return Promise.resolve(text === undefined ? { error: "missing" } : { text });
   },
+  folderAtMs: (path) => {
+    const unit = path.split("/").at(-1)!;
+    return Promise.resolve(world.madeAtMs?.[unit] ?? (unit === OLD_UNIT ? -86_400_000 : null));
+  },
   run: () => Promise.resolve(null),
   totalMemBytes: () => 16 * 1024 * MB,
   freeMemBytes: () => (world.windowsFreeMb ?? 8 * 1024) * MB,
@@ -148,7 +157,9 @@ const scopesOf = (world: World): AgentScopeShape => ({
                 return Effect.die(new Error("a crash in a reading"));
               })
             : Effect.sync(() => {
-                const unit = world.threads.find((thread) => thread.id === threadId)?.unit;
+                const unit = [...world.threads, ...(world.early ?? [])].find(
+                  (thread) => thread.id === threadId,
+                )?.unit;
                 return unit === undefined ? undefined : { unit, slice: SLICE };
               }),
       }),
@@ -299,7 +310,12 @@ const observe = (patch: Record<string, unknown> = {}) => ({
 });
 
 /** Two running agents without scopes of their own: past the rule's floor of two. */
-const TWO_RUNNING = [{ id: "a" }, { id: "b" }];
+/** A unit whose memory cannot be read and whose folder is hours old: an agent long past its start. */
+const OLD_UNIT = "old.scope";
+const TWO_RUNNING = [
+  { id: "a", unit: OLD_UNIT },
+  { id: "b", unit: OLD_UNIT },
+];
 
 /** The calm wait after a (re)start: the level is "elevated" until this much calm has passed. */
 const CALM_WAIT = Duration.seconds(61);
@@ -684,9 +700,9 @@ describe("SlotGate observe mode", () => {
         assert.strictEqual(status.last?.pieces, 1);
         owed.push(status.last?.owedMb);
       }
-      // Measured at 300 MB it owes the rest of the writer's 768; gone, it still counts, as
-      // `enforce` counts an unread agent: in use at a light start, owing the rest of a writer's.
-      assert.deepStrictEqual(owed, [468, 768 - 384]);
+      // Measured at 300 MB it owes the rest of the writer's 768; gone (unsettled), it still counts
+      // and owes its full writer cost so an unreadable start is never pooled away.
+      assert.deepStrictEqual(owed, [468, 768]);
     }),
   );
 
@@ -1619,7 +1635,7 @@ describe("SlotGate enforce mode", () => {
   it.effect("two starts in one second: the second counts the first", () =>
     Effect.gen(function* () {
       // Margin 2458 MB; two running agents with no reading owe a writer's growth each (2 x 384):
-      // 574 MB left, one agent. Beside it the first start owes its usual use (352): 222.
+      // 574 MB left, one agent. Beside it the first start owes its whole cost (384): 190.
       const world = enforceWorld(3_800);
       world.threads = TWO_RUNNING;
       const [first, second, shown] = yield* run(
@@ -1635,10 +1651,10 @@ describe("SlotGate enforce mode", () => {
       assert.strictEqual(first.type, "allow");
       assert.strictEqual(second.type, "refuse");
       if (second.type === "refuse") {
-        assert.include(second.message, "only 222 MB of memory is free for new work");
+        assert.include(second.message, "only 190 MB of memory is free for new work");
         assert.deepInclude(second.refusal, { type: "full" });
       }
-      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", owedMb: 1120 });
+      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", owedMb: 1152 });
     }),
   );
 
@@ -1667,11 +1683,11 @@ describe("SlotGate enforce mode", () => {
             return [yield* ask(WRITER_KIND), yield* status] as const;
           }),
         );
-        // Light at 200 MB: each lacks 152 to its usual use, two growths of 32 kept.
+        // Light at 200 MB, just started: each owes the rest of its cost (184).
         assert.strictEqual(before[0].type, "allow");
-        assert.deepInclude(before[1]?.last, { pieces: 4, owedMb: 4 * 152 + 2 * 32 });
+        assert.deepInclude(before[1]?.last, { pieces: 4, owedMb: 4 * 184 });
         // A new gate (a server restart, the four still running) knows no kinds: four writers, each
-        // 184 MB short of a writer's usual use, two growths of 384 kept. Memory decides, no count.
+        // new to it, so 568 MB short of a writer's cost. Memory decides, no count.
         const after = yield* run(
           world,
           {},
@@ -1684,7 +1700,7 @@ describe("SlotGate enforce mode", () => {
         assert.deepInclude(after[1]?.last, {
           reason: "fits",
           pieces: 4,
-          owedMb: 4 * 184 + 2 * 384,
+          owedMb: 4 * 568,
         });
         assert.strictEqual(after[1]?.fallback, true);
       }),
@@ -2222,11 +2238,12 @@ describe("SlotGate enforce mode", () => {
 
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
     Effect.gen(function* () {
-      // Four agents started as light, with no scopes to read (growth unseen): four writers at a
-      // light start, two of their growths (384 each) kept. As light agents they would owe nothing.
+      // Four agents started as light, with no scopes to read (growth unseen): while fresh each
+      // owes its full unread writer cost (4 x 768); once settled
+      // (after AGENT_SETTLE_MS), four writers at a light start with two growths (768).
       const world = enforceWorld(12_000);
       world.threads = [];
-      const [light, shown] = yield* run(
+      const [light, freshShown, settledShown] = yield* run(
         world,
         {},
         Effect.gen(function* () {
@@ -2238,11 +2255,17 @@ describe("SlotGate enforce mode", () => {
             yield* gate.started(allowed.type === "allow" ? allowed.token : null, ThreadId.make(id));
             world.threads.push({ id });
           }
-          return [yield* ask(LIGHT_KIND), yield* status] as const;
+          const light = yield* ask(LIGHT_KIND);
+          const freshShown = yield* status;
+          yield* release(light);
+          yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
+          yield* ask(LIGHT_KIND);
+          return [light, freshShown, yield* status] as const;
         }),
       );
       assert.strictEqual(light.type, "allow");
-      assert.deepInclude(shown?.last, { pieces: 4, owedMb: 2 * 384 });
+      assert.deepInclude(freshShown?.last, { pieces: 4, owedMb: 4 * 768 });
+      assert.deepInclude(settledShown?.last, { pieces: 4, owedMb: 2 * 384 });
     }),
   );
 
@@ -2327,6 +2350,7 @@ describe("SlotGate enforce mode", () => {
           yield* SlotGate.SlotGate.pipe(
             Effect.flatMap((gate) => gate.release(roomy.type === "allow" ? roomy.token : null)),
           );
+          yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS)); // the two are past their start
           world.windowsFreeMb = 3_800; // as "two starts in one second", on Windows
           const first = yield* ask(LIGHT_KIND);
           const second = yield* ask(LIGHT_KIND);
@@ -2517,14 +2541,14 @@ describe("SlotGate enforce mode", () => {
 
   it.effect("a held slot owes as a writer: a start that fits only without it is refused", () =>
     Effect.gen(function* () {
-      // Margin 2458 MB; two running agents with no reading owe 768 MB, 600 MB more is free: a
-      // light start (384) fits, not beside a held slot (a writer's usual use, 384).
+      // Margin 2458 MB; two running agents with no reading owe 768 MB, 968 MB more is free: a
+      // light start (384) fits, not beside a held slot (a writer's cost, 768).
       const results: Array<string> = [];
       for (const holds of [
         [],
         [{ key: "w_held", threadId: ThreadId.make("waiter"), untilMs: 600_000 }],
       ]) {
-        const world = enforceWorld(2458 + 768 + 600);
+        const world = enforceWorld(2458 + 768 + 968);
         world.threads = TWO_RUNNING;
         const answer = yield* run(
           world,
@@ -2544,7 +2568,7 @@ describe("SlotGate enforce mode", () => {
         );
       }
       assert.strictEqual(results[0], "allow (0)");
-      assert.include(results[1], "only 216 MB of memory is free for new work");
+      assert.include(results[1], "only 200 MB of memory is free for new work");
     }),
   );
 
@@ -2810,12 +2834,13 @@ describe("SlotGate enforce mode", () => {
     );
 
     it.effect(
-      "pending starts go to the kit by kind, each once, and one that shows its run leaves them as it is counted running",
+      "pending starts go to the kit by kind and leave as soon as their scope is there, run shown or not",
       () =>
         Effect.gen(function* () {
           const world = enforceWorld(12_000);
           world.threads = TWO_RUNNING;
           const kit = kitSaying({ type: "free" });
+          const c1Unit = "t3code-claude-light-00000001.scope";
           const pieces = yield* run(
             world,
             {},
@@ -2828,25 +2853,33 @@ describe("SlotGate enforce mode", () => {
               const named = (yield* status)?.last?.pieces;
               yield* ask(); // two light starts that show no run yet
               const both = (yield* status)?.last?.pieces;
-              world.threads = [...TWO_RUNNING, { id: "c1" }];
+              // c1's scope reads live, its run does not show yet: the kit's fresh reading has it.
+              world.early = [{ id: "c1", unit: c1Unit }];
+              scopeFiles(world, c1Unit, 200);
               yield* ask();
-              return [named, both, (yield* status)?.last?.pieces] as const;
+              const early = (yield* status)?.last?.pieces;
+              world.threads = [...TWO_RUNNING, { id: "c1", unit: c1Unit }];
+              yield* ask();
+              return [named, both, early, (yield* status)?.last?.pieces] as const;
             }),
             null,
             kit.layer,
           );
           const writer = { kind: WRITER_KIND, count: 1, mb: WRITER_MB };
           assert.deepStrictEqual(
-            kit.asked.slice(-3).map((asked) => asked.pending),
+            kit.asked.slice(-4).map((asked) => asked.pending),
             [
               [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }],
               [{ kind: LIGHT_KIND, count: 2, mb: LIGHT_MB }],
-              // c1 runs now: it left the pending ones; the other light start and the writer stay.
               [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }, writer],
+              [
+                { kind: LIGHT_KIND, count: 1, mb: LIGHT_MB },
+                { kind: WRITER_KIND, count: 2, mb: WRITER_MB },
+              ],
             ],
           );
-          // The gate's own count: c1 once, pending before and running after (2 + 1, 2 + 2, 3 + 2).
-          assert.deepStrictEqual(pieces, [3, 4, 5]);
+          // The gate's own count: c1 once, pending before and running after (2 + 1, 2 + 2, 2 + 3, 3 + 3).
+          assert.deepStrictEqual(pieces, [3, 4, 5, 6]);
         }),
     );
 
@@ -3048,7 +3081,7 @@ describe("SlotGate enforce mode", () => {
         assert.strictEqual(first.type, "allow");
         assert.strictEqual(second.type, "refuse");
         if (second.type === "refuse")
-          assert.include(second.message, "only 222 MB of memory is free");
+          assert.include(second.message, "only 190 MB of memory is free");
         assert.strictEqual(kit.asked.length, 1);
       }),
     );
@@ -3059,9 +3092,11 @@ describe("SlotGate enforce mode", () => {
         Effect.gen(function* () {
           const kit = kitSaying(BUSY);
           kit.costs.of = (read) => ({ [WRITER_KIND]: 2048 + read });
+          // `observe`: only `kitReading` asks here, no sample.
+          const byHand = { agentSlots: { enabled: true, mode: "observe" } } as const;
           const [first, read, fresh, stale, again] = yield* run(
             enforceWorld(12_000),
-            {},
+            byHand,
             Effect.gen(function* () {
               const gate = yield* SlotGate.SlotGate;
               const first = yield* gate.kitReading; // none read yet: the read starts behind it
@@ -3119,7 +3154,7 @@ describe("SlotGate enforce mode", () => {
           failing.costs.tier = (read) => turns[read - 1]!.tier;
           const said = yield* run(
             enforceWorld(12_000),
-            {},
+            byHand,
             Effect.gen(function* () {
               const gate = yield* SlotGate.SlotGate;
               const said: Array<KitFacts.KitReading> = [];
@@ -3155,6 +3190,18 @@ describe("SlotGate enforce mode", () => {
             { costs: {}, tier: "none" },
           ]);
           assert.strictEqual(failing.costsAsked.length, turns.length);
+
+          // `enforce`: the sample keeps it read, so the first ask after a quiet time has the costs.
+          const quiet = kitSaying(BUSY);
+          quiet.costs.of = () => ({ [WRITER_KIND]: 2048 });
+          yield* run(
+            enforceWorld(12_000),
+            {},
+            Effect.andThen(TestClock.adjust(Duration.minutes(10)), settle),
+            null,
+            quiet.layer,
+          );
+          assert.isAtLeast(quiet.costsAsked.length, 2);
         }),
     );
 
@@ -3289,6 +3336,1013 @@ describe("SlotGate enforce mode", () => {
               );
             }),
           );
+        }),
+    );
+
+    describe("burst: every admitted agent has room for all it will grow to", () => {
+      const AVAILABLE_MB = 24_576;
+      const MARGIN_MB = 3277;
+      const GROWN_MB = 1400;
+      const agentsBox = BOX.slice(0, BOX.lastIndexOf("/"));
+      const peaks = Layer.succeed(AgentPeaksFile.AgentPeaksFile, {
+        load: () =>
+          Effect.succeed({ [WRITER_KIND]: [1, 2].map(() => ({ mb: GROWN_MB, atMs: 0 })) }),
+        save: () => Effect.succeed(true),
+      });
+      /** `count` starts within 3 s, then 12 more at each later wave; how many got in. */
+      const burst = (count: number, own: boolean, kit: ReturnType<typeof kitSaying> | null) =>
+        Effect.gen(function* () {
+          const world = enforceWorld(AVAILABLE_MB);
+          world.threads = [];
+          world.madeAtMs = {};
+          const starts: Array<number> = [];
+          // Wave 0's allowed starts stay pending (`input.starting` non-empty) until wave 0 ends.
+          const pendingThreads: Array<{ id: string; unit?: string }> = [];
+          // Each agent: 150 MB from its first reading, 1400 MB five minutes later.
+          const measure = (atMs: number) => {
+            let usedMb = 0;
+            for (const [index, thread] of world.threads.entries()) {
+              const startedAtMs = starts[index]!;
+              const demandMb = atMs - startedAtMs >= 300_000 ? GROWN_MB : 150;
+              usedMb += demandMb;
+              if (thread.unit !== undefined) scopeFiles(world, thread.unit, demandMb);
+            }
+            world.files.set(
+              "/proc/meminfo",
+              `MemTotal: ${32_768 * 1024} kB\nMemFree: 1024000 kB\nMemAvailable: ${(AVAILABLE_MB - usedMb) * 1024} kB\nSwapCached: 0 kB\nSwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n`,
+            );
+            world.files.set(`${agentsBox}/memory.max`, `${32_767 * MB}\n`);
+            world.files.set(`${agentsBox}/memory.current`, `${usedMb * MB}\n`);
+            world.files.set(`${agentsBox}/memory.stat`, `anon ${usedMb * MB}\ninactive_file 0\n`);
+          };
+          measure(0);
+          yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              yield* TestClock.adjust(Duration.minutes(10));
+              yield* settle;
+              assert.isFalse((yield* status)?.fallback);
+              let lastMs = 0;
+              for (const waveMs of [0, 6100, 14_000, 60_000, 180_000, 400_000, 604_000]) {
+                if (waveMs > 0 && pendingThreads.length > 0) {
+                  world.threads.push(...pendingThreads.splice(0));
+                }
+                const asks = waveMs === 0 ? count : 12;
+                for (let index = 0; index < asks; index++) {
+                  const atMs = waveMs + Math.floor((index * 3000) / asks);
+                  yield* TestClock.adjust(Duration.millis(atMs - lastMs));
+                  lastMs = atMs;
+                  measure(atMs);
+                  const answer = yield* ask(WRITER_KIND);
+                  const last = (yield* status)?.last;
+                  assert.strictEqual(last?.marginMb, MARGIN_MB);
+                  assert.isNumber(last?.owedMb);
+                  if (answer.type === "allow") {
+                    const id = `burst-${starts.length}`;
+                    yield* gate.started(answer.token, ThreadId.make(id));
+                    const unit = `t3code-claude-writer-${String(starts.length).padStart(8, "0")}.scope`;
+                    if (own) world.madeAtMs![unit] = yield* Clock.currentTimeMillis;
+                    const entry = own ? { id, unit } : { id };
+                    if (waveMs === 0) pendingThreads.push(entry);
+                    else world.threads.push(entry);
+                    starts.push(atMs);
+                  }
+                  assert.isAtLeast(
+                    AVAILABLE_MB - starts.length * GROWN_MB,
+                    MARGIN_MB,
+                    `${starts.length} admitted at ${atMs} ms`,
+                  );
+                }
+              }
+            }),
+            peaks,
+            kit?.layer ?? null,
+          );
+          return starts.length;
+        });
+      it.effect.each([
+        { name: "own scopes, a kit", own: true, withKit: true },
+        { name: "own scopes, no kit", own: true, withKit: false },
+        { name: "shared scopes, a kit", own: false, withKit: true },
+        { name: "shared scopes, no kit", own: false, withKit: false },
+      ])("$name", ({ own, withKit }) =>
+        Effect.gen(function* () {
+          for (const count of [12, 48]) {
+            const kit = kitSaying({ type: "free" });
+            kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
+            kit.costs.growth = () => [
+              { agents: 6, mb: 2100 },
+              { agents: 11, mb: 3400 },
+            ];
+            const admitted = yield* burst(count, own, withKit ? kit : null);
+            assert.isAtLeast(admitted, 10);
+          }
+        }),
+      );
+
+      it.effect("scope folder age protects a burst when runStarts already looks settled", () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(AVAILABLE_MB);
+          world.threads = [];
+          world.madeAtMs = {};
+          const kit = kitSaying({ type: "free" });
+          kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
+          kit.costs.growth = () => [
+            { agents: 6, mb: 2100 },
+            { agents: 11, mb: 3400 },
+          ];
+          // 10 existing own-scope threads seen during the 10-minute warm-up (`runStarts` looks
+          // settled), whose scopes are recreated 1 minute before the burst (150 MB -> 1,400 MB).
+          const pre = 10;
+          for (let i = 0; i < pre; i++) {
+            const unit = `t3code-claude-writer-000010${String(i).padStart(2, "0")}.scope`;
+            world.threads.push({ id: `pre-${i}`, unit });
+            scopeFiles(world, unit, 150);
+          }
+          const setMem = (usedMb: number) => {
+            world.files.set(
+              "/proc/meminfo",
+              `MemTotal: ${32_768 * 1024} kB\nMemFree: 1024000 kB\nMemAvailable: ${(AVAILABLE_MB - usedMb) * 1024} kB\nSwapCached: 0 kB\nSwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n`,
+            );
+            world.files.set(`${agentsBox}/memory.max`, `${32_767 * MB}\n`);
+            world.files.set(`${agentsBox}/memory.current`, `${usedMb * MB}\n`);
+            world.files.set(`${agentsBox}/memory.stat`, `anon ${usedMb * MB}\ninactive_file 0\n`);
+          };
+          setMem(pre * 150);
+          let total = pre;
+          yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              yield* TestClock.adjust(Duration.minutes(10));
+              yield* settle;
+              assert.isFalse((yield* status)?.fallback);
+              // Recreated scope folders: 1 minute old (must owe full startup debt via folderAtMs).
+              const youngAtMs = (yield* Clock.currentTimeMillis) - 60_000;
+              for (const thread of world.threads) {
+                world.madeAtMs![thread.unit!] = youngAtMs;
+              }
+              for (let i = 0; i < 12; i++) {
+                setMem(total * 150);
+                const answer = yield* ask(WRITER_KIND);
+                if (answer.type === "allow") {
+                  const id = `extra-${i}`;
+                  yield* gate.started(answer.token, ThreadId.make(id));
+                  const unit = `t3code-claude-writer-000020${String(i).padStart(2, "0")}.scope`;
+                  world.madeAtMs![unit] = yield* Clock.currentTimeMillis;
+                  world.threads.push({ id, unit });
+                  scopeFiles(world, unit, 150);
+                  total += 1;
+                }
+                assert.isAtLeast(
+                  AVAILABLE_MB - total * GROWN_MB,
+                  MARGIN_MB,
+                  `${total} agents with young scope folders`,
+                );
+              }
+            }),
+            peaks,
+            kit.layer,
+          );
+          assert.isAtMost(total, 13);
+        }),
+      );
+    });
+
+    it.effect("an agent's age is its scope's, so a restarted server knows it at once", () =>
+      Effect.gen(function* () {
+        const owed = (madeAtMs: number) =>
+          Effect.gen(function* () {
+            const world = enforceWorld(12_000);
+            const units = [1, 2].map((n) => `t3code-claude-writer-0000000${n}.scope`);
+            world.threads = units.map((unit, index) => ({ id: `t${index}`, unit }));
+            for (const unit of units) scopeFiles(world, unit, 150);
+            world.madeAtMs = Object.fromEntries(units.map((unit) => [unit, madeAtMs]));
+            const kit = kitSaying({ type: "free" });
+            kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
+            kit.costs.growth = () => [{ agents: 2, mb: 500 }];
+            return yield* run(
+              world,
+              {},
+              Effect.gen(function* () {
+                yield* warmUp;
+                yield* release(yield* ask());
+                const fresh = (yield* status)?.last?.owedMb;
+                yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
+                yield* release(yield* ask());
+                return [fresh, (yield* status)?.last?.owedMb];
+              }),
+              null,
+              kit.layer,
+            );
+          });
+        assert.deepStrictEqual(yield* owed(0), [2 * (1664 - 150), 500]);
+        assert.deepStrictEqual(yield* owed(-AGENT_SETTLE_MS), [500, 500]);
+      }),
+    );
+
+    it.effect("a refused writer keeps its turn before and after a local refusal on retry", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = [...TWO_RUNNING];
+        const kit = kitSaying(BUSY, { type: "free" });
+        const answers = yield* run(
+          world,
+          { agentSlots: { enabled: true, maxPerMachine: 3 } },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            yield* warmUp;
+            const older = gate.acquire({
+              callerThreadId: null,
+              targetInstanceId: MAIN,
+              intoThreadId: ThreadId.make("older"),
+              kind: WRITER_KIND,
+              place: { key: "wake:older" },
+            });
+            const first = yield* older;
+            const young = yield* ask(WRITER_KIND);
+            yield* release(young);
+            world.threads.push({ id: "third" });
+            const retry = yield* older;
+            world.threads.pop();
+            const again = yield* ask(WRITER_KIND);
+            yield* release(again);
+            yield* TestClock.adjust(SlotGate.KIT_BUSY_HOLD);
+            return [first, young, retry, again, yield* older].map((answer) => answer.type);
+          }),
+          null,
+          kit.layer,
+        );
+        assert.deepStrictEqual(answers, ["refuse", "refuse", "refuse", "refuse", "allow"]);
+      }),
+    );
+
+    it.effect("grant: the one writer that fits goes to the awake wait behind an idle one", () =>
+      Effect.gen(function* () {
+        const idle = { key: "idle", threadId: ThreadId.make("idle"), sinceMs: 1 };
+        const awake = { key: "awake", threadId: ThreadId.make("awake"), sinceMs: 2, awake: true };
+        for (const waits of [
+          [idle, awake],
+          [awake, idle],
+        ]) {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          // Room for one writer, whatever it is asked with.
+          let asked = 0;
+          const kit = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: ({ pending }) =>
+                Effect.sync(() => {
+                  asked += 1;
+                  return (pending ?? []).length === 0 ? { type: "free", fits: 1 } : BUSY;
+                }),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
+          const grants = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              return yield* gate.grant(waits);
+            }),
+            null,
+            kit,
+          );
+          assert.deepStrictEqual(
+            grants.map((grant) => grant.type),
+            waits.map((wait) => (wait === awake ? "granted" : "full")),
+          );
+          assert.strictEqual(asked, 1);
+        }
+      }),
+    );
+
+    it.effect("fixed mode forgets the starts whose runs ended", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = [];
+        yield* run(
+          world,
+          { agentSlots: { enabled: true, mode: "fixed", maxPerMachine: 500 } },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            for (let index = 0; index < 120; index++) {
+              const answer = yield* ask(LIGHT_KIND);
+              const token = answer.type === "allow" ? answer.token : null;
+              yield* gate.started(token, ThreadId.make(`ended-${index}`));
+              yield* gate.release(token);
+            }
+            yield* TestClock.adjust(Duration.minutes(5));
+            yield* settle;
+          }),
+        );
+        const forgotten = (world.marks ?? []).filter(([, kind]) => kind === undefined);
+        assert.strictEqual(forgotten.length, 120);
+      }),
+    );
+
+    it.effect(
+      "line: an idle slot wait that needs two writers does not block a younger writer when only one writer fits",
+      () =>
+        Effect.gen(function* () {
+          // 16 GB host without pieceCaps -> margin 2458 MB.
+          // 1 settled running writer owes 384 MB -> at 3900 MB available: freeMb = 1058 MB.
+          // Fits 1 writer (768 MB), NOT 2 writers (1536 MB).
+          const world = enforceWorld(3_900);
+          world.threads = [{ id: "busy-1" }];
+          const waiter = ThreadId.make("thread:line-idle-waiter");
+          const younger = ThreadId.make("thread:line-younger-writer");
+          const outcomes = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              // Idle slot wait joins the line and is refused (needs 2 writers).
+              const [grantRes] = yield* gate.grant([{ key: "w-idle", threadId: waiter }]);
+              // Younger writer needs only 1 writer: must NOT be blocked by w-idle!
+              const youngRes = yield* gate.acquire({
+                callerThreadId: younger,
+                targetInstanceId: MAIN,
+                kind: WRITER_KIND,
+              });
+              return { grantType: grantRes?.type, youngType: youngRes.type };
+            }),
+          );
+          assert.deepStrictEqual(outcomes, { grantType: "full", youngType: "allow" });
+        }),
+    );
+
+    it.effect(
+      "line: a waiter the kit refused does not hold a place that blocks a light agent",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kitAsked: Array<KitFacts.KitAsk> = [];
+          const kitLayer = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: (input) =>
+                Effect.sync(() => {
+                  kitAsked.push(input);
+                  // Kit refuses writers (e.g. a heavy build is running), allows light agents.
+                  return input.kind === LIGHT_KIND && (input.pending ?? []).length === 0
+                    ? { type: "free" }
+                    : BUSY;
+                }),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
+          const waiter = ThreadId.make("thread:kit-refused-writer");
+          const lightCaller = ThreadId.make("thread:light-caller");
+          const outcomes = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              // Writer with a place in line is refused by the kit.
+              const wakeRefused = yield* gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                intoThreadId: waiter,
+                kind: WRITER_KIND,
+                place: { key: "wake:writer" },
+              });
+              // Light agent asks next: must NOT be blocked by the kit-refused writer, nor pass it in --pending.
+              const lightAllowed = yield* gate.acquire({
+                callerThreadId: lightCaller,
+                targetInstanceId: MAIN,
+                kind: LIGHT_KIND,
+              });
+              return { wakeType: wakeRefused.type, lightType: lightAllowed.type };
+            }),
+            null,
+            kitLayer,
+          );
+          assert.deepStrictEqual(outcomes, { wakeType: "refuse", lightType: "allow" });
+          const lightAsk = kitAsked.find((entry) => entry.kind === LIGHT_KIND);
+          assert.deepStrictEqual(lightAsk?.pending, []);
+        }),
+    );
+
+    it.effect(
+      "grantLocked asks the kit before granting in enforce mode, keeping it to one question per sweep where possible",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const busyKit = kitSaying(BUSY);
+          const w1 = ThreadId.make("thread:grant-kit-1");
+          const w2 = ThreadId.make("thread:grant-kit-2");
+          const w3 = ThreadId.make("thread:grant-kit-3");
+          // When kit refuses, none of the three waiters are granted, and only 1 kit question runs.
+          const refused = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              return yield* gate.grant([
+                { key: "g1", threadId: w1 },
+                { key: "g2", threadId: w2 },
+                { key: "g3", threadId: w3 },
+              ]);
+            }),
+            null,
+            busyKit.layer,
+          );
+          assert.deepStrictEqual(
+            refused.map((g) => g.type),
+            ["full", "full", "full"],
+          );
+          for (const g of refused) {
+            if (g.type === "full") {
+              assert.deepInclude(g.decision, { rule: "capacity", capacity: "kit" });
+            }
+          }
+          assert.strictEqual(busyKit.asked.length, 1);
+
+          // When kit allows a single waiter, only 1 kit question runs.
+          const singleFreeKit = kitSaying({ type: "free", fits: 2 });
+          const singleGranted = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              return yield* gate.grant([{ key: "g1", threadId: w1 }]);
+            }),
+            null,
+            singleFreeKit.layer,
+          );
+          assert.deepStrictEqual(
+            singleGranted.map((g) => g.type),
+            ["granted"],
+          );
+          assert.strictEqual(singleFreeKit.asked.length, 1);
+          // 1 idle waiter = 2 writers, which `fits` allows.
+          assert.deepStrictEqual(singleFreeKit.asked[0], {
+            kind: WRITER_KIND,
+            mb: WRITER_MB,
+            pending: [],
+          });
+
+          // Partial grant: three writers fit, one idle waiter (2 writers) and not a second.
+          const partialAsked: Array<KitFacts.KitAsk> = [];
+          const partialKit = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: (input) =>
+                Effect.sync(() => {
+                  partialAsked.push(input);
+                  const pendingCount = (input.pending ?? []).reduce((s, e) => s + e.count, 0);
+                  return pendingCount <= 1 ? { type: "free", fits: 3 } : BUSY;
+                }),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
+          const partial = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              return yield* gate.grant([
+                { key: "g1", threadId: w1 },
+                { key: "g2", threadId: w2 },
+              ]);
+            }),
+            null,
+            partialKit,
+          );
+          assert.deepStrictEqual(
+            partial.map((g) => g.type),
+            ["granted", "full"],
+          );
+          assert.strictEqual(partialAsked.length, 1);
+
+          // Kit-refused slotWait in line must also not block a light agent.
+          const lightAfterKitRefusedWait = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              const [grantRefused] = yield* gate.grant([{ key: "g-ref", threadId: w1 }]);
+              const lightAllowed = yield* gate.acquire({
+                callerThreadId: ThreadId.make("thread:light-after-wait"),
+                targetInstanceId: MAIN,
+                kind: LIGHT_KIND,
+              });
+              return { grantType: grantRefused?.type, lightType: lightAllowed.type };
+            }),
+            null,
+            Layer.succeed(
+              KitFacts.KitFacts,
+              KitFacts.KitFacts.of({
+                ask: (input) =>
+                  Effect.succeed(
+                    input.kind === LIGHT_KIND && (input.pending ?? []).length === 0
+                      ? { type: "free" }
+                      : BUSY,
+                  ),
+                reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+              }),
+            ),
+          );
+          assert.deepStrictEqual(lightAfterKitRefusedWait, {
+            grantType: "full",
+            lightType: "allow",
+          });
+        }),
+    );
+
+    it.effect(
+      "observe mode decides strictly by today's typed limits (never blocked by capacity rule, kit, or idle-waiter doubling)",
+      () =>
+        Effect.gen(function* () {
+          // Very tight memory + busy kit, but maxPerMachine: 16 with 14 running -> observe must allow & grant.
+          const world = enforceWorld(1_000);
+          world.threads = Array.from({ length: 14 }, (_, i) => ({ id: `observe-${i}` }));
+          const busyKit = kitSaying(BUSY);
+          const waiter = ThreadId.make("thread:observe-waiter");
+          const result = yield* run(
+            world,
+            {
+              agentSlots: { enabled: true, mode: "observe", maxPerMachine: 16, reserveSeconds: 60 },
+              waitFor: { enabled: true },
+            },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const first = yield* gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                kind: WRITER_KIND,
+              });
+              const [granted] = yield* gate.grant([{ key: "obs-1", threadId: waiter }]);
+              const third = yield* gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                kind: WRITER_KIND,
+              });
+              return { first: first.type, granted: granted?.type, third: third.type };
+            }),
+            null,
+            busyKit.layer,
+          );
+          assert.deepStrictEqual(result, { first: "allow", granted: "granted", third: "refuse" });
+        }),
+    );
+
+    it.effect(
+      "lifecycle and restart: a shared scope is pending and owes in full until AGENT_SETTLE_MS, one that ran before the restart is never pending",
+      () =>
+        Effect.gen(function* () {
+          const TOTAL_MB = 32_768;
+          const AVAIL_MB = 24_576;
+          const WRITER_LEARNED = 1664;
+          const GROWTH = [
+            { agents: 1, mb: 500 },
+            { agents: 2, mb: 500 },
+          ];
+          const world = enforceWorld(AVAIL_MB);
+          world.files.set(
+            "/proc/meminfo",
+            `MemTotal:       ${TOTAL_MB * 1024} kB\nMemFree:         ${AVAIL_MB * 1024} kB\nMemAvailable:   ${AVAIL_MB * 1024} kB\nSwapCached:            0 kB\nSwapTotal:       4194304 kB\nSwapFree:        4194304 kB\n`,
+          );
+          // Pre-existing shared-scope agent already running when T3 starts (restart state).
+          world.threads = [{ id: "pre-existing" }];
+          const kit = kitSaying({ type: "free" });
+          kit.costs.of = () => ({ [WRITER_KIND]: WRITER_LEARNED });
+          kit.costs.growth = () => GROWTH;
+          const out = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              // Seen since the start, so settled by now.
+              yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
+              yield* gate.kitReading;
+              yield* settle;
+              // Start 1 shared-scope agent through the gate; pre-existing must NOT be in --pending.
+              const first = yield* ask(WRITER_KIND);
+              const pendingOnFirst = kit.asked[kit.asked.length - 1]?.pending ?? [];
+              assert.strictEqual(first.type, "allow");
+              if (first.type !== "allow") return assert.fail("expected allow");
+              yield* gate.started(first.token, ThreadId.make("gate-shared"));
+              world.threads.push({ id: "gate-shared" });
+              // 1 s later: gate-shared is in --pending (count 1), pre-existing is not.
+              yield* TestClock.adjust(Duration.seconds(1));
+              const second = yield* ask(WRITER_KIND);
+              const pendingAt1s = kit.asked[kit.asked.length - 1]?.pending ?? [];
+              assert.strictEqual(second.type, "allow");
+              if (second.type !== "allow") return assert.fail("expected allow");
+              yield* gate.release(second.token, { unused: true });
+              const owedBeforeSettle = (yield* status)?.last?.owedMb ?? null;
+              yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
+              const fourth = yield* ask(WRITER_KIND);
+              assert.strictEqual(fourth.type, "allow");
+              if (fourth.type !== "allow") return assert.fail("expected allow");
+              yield* gate.release(fourth.token, { unused: true });
+              const owedAfterSettle = (yield* status)?.last?.owedMb ?? null;
+              return {
+                pendingOnFirst,
+                pendingAt1s,
+                pendingAfterSettle: kit.asked.at(-1)?.pending,
+                owedBeforeSettle,
+                owedAfterSettle,
+              };
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(out.pendingOnFirst, []);
+          assert.deepStrictEqual(out.pendingAt1s, [
+            { kind: WRITER_KIND, count: 1, mb: WRITER_LEARNED },
+          ]);
+          assert.deepStrictEqual(out.pendingAfterSettle, []);
+          // pre-existing is settled (500 MB pool), gate-shared owes full 1664 MB outside pool.
+          assert.strictEqual(out.owedBeforeSettle, WRITER_LEARNED + 500);
+          // After AGENT_SETTLE_MS both are settled inside the 500 MB pool.
+          assert.strictEqual(out.owedAfterSettle, 500);
+        }),
+    );
+
+    it.effect(
+      "line: a smaller ask passing a kit-refused waiter does not reset or revive its hold timer",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = [];
+          let kitBusyForWriters = true;
+          const kit = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: (input) =>
+                Effect.succeed(
+                  kitBusyForWriters && input.kind === WRITER_KIND
+                    ? BUSY
+                    : { type: "free", fits: 10 },
+                ),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
+          const out = yield* run(
+            world,
+            { agentSlots: { enabled: true, mode: "enforce", maxPerMachine: 1 } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              // Infrequent writer (e.g. pull request watch) refused by the kit.
+              const pr = yield* gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                intoThreadId: ThreadId.make("pr-watch"),
+                kind: WRITER_KIND,
+                place: {
+                  key: "pr:1",
+                  staleAfter: Duration.seconds(180),
+                  holdFor: Duration.seconds(15),
+                },
+              });
+              kitBusyForWriters = false;
+              // Equal writer starts the 15 s offer timer.
+              yield* TestClock.adjust(Duration.seconds(1));
+              const w2At1s = yield* ask(WRITER_KIND);
+              // Light agent passes at +9 s: must NOT reset the waiter's offeredAtMs.
+              yield* TestClock.adjust(Duration.seconds(9));
+              const l1 = yield* ask(LIGHT_KIND);
+              yield* release(l1);
+              // Still within the 15 s offer (+10 s): equal writer waits.
+              yield* TestClock.adjust(Duration.seconds(1));
+              const w2At11s = yield* ask(WRITER_KIND);
+              // Past the 15 s offer (+16 s since t=1 s): equal writer must pass now.
+              yield* TestClock.adjust(Duration.seconds(6));
+              const w2At17s = yield* ask(WRITER_KIND);
+              yield* release(w2At17s);
+              // Another light agent passes after expiry: must NOT revive the expired hold.
+              yield* TestClock.adjust(Duration.seconds(1));
+              const l2 = yield* ask(LIGHT_KIND);
+              yield* release(l2);
+              yield* TestClock.adjust(Duration.seconds(1));
+              const w3At19s = yield* ask(WRITER_KIND);
+              yield* release(w3At19s);
+              return {
+                pr: pr.type,
+                w2At1s: w2At1s.type,
+                l1: l1.type,
+                w2At11s: w2At11s.type,
+                w2At17s: w2At17s.type,
+                l2: l2.type,
+                w3At19s: w3At19s.type,
+              };
+            }),
+            null,
+            kit,
+          );
+          assert.deepStrictEqual(out, {
+            pr: "refuse",
+            w2At1s: "refuse",
+            l1: "allow",
+            w2At11s: "refuse",
+            w2At17s: "allow",
+            l2: "allow",
+            w3At19s: "allow",
+          });
+        }),
+    );
+
+    it.effect(
+      "grant: a refused idle re-ask keeps its live hold counted once (never letting a younger wait over-grant, and never double-counted)",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = [];
+          let kitFits = 4;
+          const kit = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: ({ pending }) =>
+                Effect.sync(() => {
+                  const waiting = (pending ?? []).reduce((s, e) => s + e.count, 0);
+                  return waiting + 1 <= kitFits ? { type: "free", fits: kitFits } : BUSY;
+                }),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
+          const out = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              const threadA = ThreadId.make("reask-a");
+              const threadB = ThreadId.make("reask-b");
+              // A acquires and keeps a live hold.
+              const [initial] = yield* gate.grant([
+                { key: "oldA", threadId: threadA, awake: true },
+              ]);
+              assert.strictEqual(initial?.type, "granted");
+              yield* gate.keep(["oldA"]);
+
+              // Kit only fits 1 writer total (occupied by oldA): idle re-ask for A is refused,
+              // keeps oldA, and younger awake wait B must NOT be granted on that room.
+              kitFits = 1;
+              const tight = yield* gate.grant([
+                { key: "newA", threadId: threadA, sinceMs: 1 },
+                { key: "waitB", threadId: threadB, sinceMs: 2, awake: true },
+              ]);
+              const oldAStillHeld = (yield* gate.heldUntil("oldA")) !== null;
+              yield* gate.leave(["newA", "waitB"]);
+
+              // Kit fits 2 writers total: awake re-ask for A + awake wait B must both be granted
+              // (oldA is counted once, never twice).
+              kitFits = 2;
+              const fitsTwo = yield* gate.grant([
+                { key: "moveA", threadId: threadA, sinceMs: 1, awake: true },
+                { key: "waitB2", threadId: threadB, sinceMs: 2, awake: true },
+              ]);
+              return {
+                tight: tight.map((g) => g.type),
+                oldAStillHeld,
+                fitsTwo: fitsTwo.map((g) => g.type),
+              };
+            }),
+            null,
+            kit,
+          );
+          assert.deepStrictEqual(out, {
+            tight: ["full", "full"],
+            oldAStillHeld: true,
+            fitsTwo: ["granted", "granted"],
+          });
+        }),
+    );
+
+    it.effect(
+      "isStarting: a reused old scope and a forward wall-clock jump stay starting for AGENT_SETTLE_MS on gate-started runs",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          const reusedUnit = "t3code-claude-writer-000000aa.scope";
+          const freshUnit = "t3code-claude-writer-000000bb.scope";
+          const preUnit = "t3code-claude-writer-000000cc.scope";
+          scopeFiles(world, reusedUnit, 150);
+          scopeFiles(world, freshUnit, 150);
+          scopeFiles(world, preUnit, 150);
+          world.threads = [{ id: "pre", unit: preUnit }];
+          world.madeAtMs = {
+            [reusedUnit]: -2 * AGENT_SETTLE_MS,
+            [preUnit]: -2 * AGENT_SETTLE_MS,
+          };
+          const kit = kitSaying({ type: "free" });
+          kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
+          kit.costs.growth = () => [{ agents: 3, mb: 500 }];
+          const out = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              // Pre-existing run not started by this gate stays settled via its old scope age.
+              yield* release(yield* ask());
+              const preOwed = (yield* status)?.last?.owedMb;
+
+              // New turn on an already-old own scope (reused idle session): must count as starting.
+              const reusedAsk = yield* gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                intoThreadId: ThreadId.make("reused"),
+                kind: WRITER_KIND,
+              });
+              assert.strictEqual(reusedAsk.type, "allow");
+              world.threads.push({ id: "reused", unit: reusedUnit });
+              yield* TestClock.adjust(Duration.seconds(1));
+              yield* release(yield* ask());
+              const reusedAtStart = (yield* status)?.last?.owedMb;
+
+              // Gate-started fresh scope, then forward wall-clock jump (+15 min while monotonic
+              // age is 10 s): must still count as starting via monotonic runStarts.
+              const freshAsk = yield* ask(WRITER_KIND);
+              assert.strictEqual(freshAsk.type, "allow");
+              if (freshAsk.type === "allow") {
+                yield* gate.started(freshAsk.token, ThreadId.make("fresh"));
+              }
+              world.madeAtMs![freshUnit] = yield* Clock.currentTimeMillis;
+              world.threads.push({ id: "fresh", unit: freshUnit });
+              yield* TestClock.adjust(Duration.seconds(10));
+              // Simulate a +15 min forward wall-clock jump relative to the scope directory's mtime.
+              world.madeAtMs![freshUnit] = (yield* Clock.currentTimeMillis) - 15 * 60_000;
+              yield* release(yield* ask());
+              const afterForwardJump = (yield* status)?.last?.owedMb;
+
+              // After AGENT_SETTLE_MS monotonic time, both gate-started runs settle into the pool.
+              yield* TestClock.adjust(Duration.millis(AGENT_SETTLE_MS));
+              yield* release(yield* ask());
+              const afterSettle = (yield* status)?.last?.owedMb;
+              return { preOwed, reusedAtStart, afterForwardJump, afterSettle };
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(out, {
+            preOwed: 500,
+            reusedAtStart: 500 + (1664 - 150),
+            afterForwardJump: 500 + 2 * (1664 - 150),
+            afterSettle: 500,
+          });
+        }),
+    );
+
+    it.effect(
+      "acquire reuses a kit busy answer for at most 1 s for asks at least as large, never in grant, and clears on free, unavailable, or settings switch",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = [];
+          let kitCalls = 0;
+          let kitReply: (input: KitFacts.KitAsk) => KitFacts.KitAnswer = () => BUSY;
+          const kit = Layer.succeed(
+            KitFacts.KitFacts,
+            KitFacts.KitFacts.of({
+              ask: (input) =>
+                Effect.sync(() => {
+                  kitCalls += 1;
+                  return kitReply(input);
+                }),
+              reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+            }),
+          );
+          const out = yield* run(
+            world,
+            { waitFor: { enabled: true } },
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const settings = yield* ServerSettings.ServerSettingsService;
+              yield* warmUp;
+              kitCalls = 0;
+
+              // 1. Burst of 48 concurrent writer acquires while kit is busy -> 1 kit call, 48 refuses.
+              const burstFibers = yield* Effect.forEach(
+                Array.from({ length: 48 }, (_, i) => i),
+                () =>
+                  Effect.forkChild(
+                    gate.acquire({
+                      callerThreadId: null,
+                      targetInstanceId: MAIN,
+                      kind: WRITER_KIND,
+                    }),
+                  ),
+              );
+              const burstRes = yield* Effect.forEach(burstFibers, Fiber.join);
+              const burstRefuses = burstRes.filter((r) => r.type === "refuse").length;
+              const burstCalls = kitCalls;
+
+              // 2. Strictly smaller ask (light) bypasses busy cache; free answer allows AND clears cache.
+              yield* TestClock.adjust(Duration.millis(100));
+              kitReply = (input) => (input.kind === LIGHT_KIND ? { type: "free", fits: 4 } : BUSY);
+              const lightAns = yield* ask(LIGHT_KIND);
+              yield* release(lightAns);
+              const callsAfterLight = kitCalls;
+              // Because free cleared busy cache, writer immediately asks kit again.
+              const writerAfterFree = yield* ask(WRITER_KIND);
+              const callsAfterWriter = kitCalls;
+
+              // 3. Busy cache holds for < 1 s and expires at 1 s.
+              yield* TestClock.adjust(Duration.millis(500));
+              yield* ask(WRITER_KIND);
+              const callsAt500ms = kitCalls;
+              yield* TestClock.adjust(Duration.millis(500));
+              yield* ask(WRITER_KIND);
+              const callsAt1000ms = kitCalls;
+
+              // 4. grant() NEVER reuses busy cache; a free grant clears it for the next acquire.
+              kitReply = () => ({ type: "free", fits: 4 });
+              yield* TestClock.adjust(Duration.millis(100));
+              const [grantAns] = yield* gate.grant([
+                { key: "g1", threadId: ThreadId.make("g1"), awake: true },
+              ]);
+              yield* gate.drop(["g1"]);
+              const callsAfterGrant = kitCalls;
+              const writerAfterGrantFree = yield* ask(WRITER_KIND);
+              yield* release(writerAfterGrantFree);
+              const callsAfterGrantAcquire = kitCalls;
+
+              // 5. unavailable clears busy cache.
+              kitReply = () => BUSY;
+              yield* ask(WRITER_KIND);
+              kitReply = () => ({ type: "unavailable", reason: "timeout" });
+              yield* ask(LIGHT_KIND); // smaller ask hits kit -> unavailable -> clears busy cache & sets backoff
+              yield* TestClock.adjust(Duration.seconds(31)); // past KIT_RETRY_AFTER
+              kitReply = () => ({ type: "free", fits: 4 });
+              const writerAfterUnavail = yield* ask(WRITER_KIND);
+              yield* release(writerAfterUnavail);
+
+              // 6. Settings switch out of enforce clears busy cache.
+              kitReply = () => BUSY;
+              yield* ask(WRITER_KIND);
+              const callsBeforeSwitch = kitCalls;
+              yield* settings.updateSettings({
+                agentSlots: { enabled: true, mode: "observe", maxPerMachine: 16 },
+              });
+              yield* release(yield* ask(WRITER_KIND));
+              yield* settings.updateSettings({
+                agentSlots: { enabled: true, mode: "enforce", maxPerMachine: 0 },
+              });
+              kitReply = () => ({ type: "free", fits: 4 });
+              const writerAfterSwitch = yield* ask(WRITER_KIND);
+              yield* release(writerAfterSwitch);
+              const callsAfterSwitch = kitCalls;
+
+              return {
+                burstRefuses,
+                burstCalls,
+                lightAns: lightAns.type,
+                callsAfterLight,
+                writerAfterFree: writerAfterFree.type,
+                callsAfterWriter,
+                callsAt500ms,
+                callsAt1000ms,
+                grantAns: grantAns?.type,
+                callsAfterGrant,
+                writerAfterGrantFree: writerAfterGrantFree.type,
+                callsAfterGrantAcquire,
+                writerAfterUnavail: writerAfterUnavail.type,
+                writerAfterSwitch: writerAfterSwitch.type,
+                switchAskedKit: callsAfterSwitch - callsBeforeSwitch,
+              };
+            }),
+            null,
+            kit,
+          );
+          assert.deepStrictEqual(out, {
+            burstRefuses: 48,
+            burstCalls: 1,
+            lightAns: "allow",
+            callsAfterLight: 2,
+            writerAfterFree: "refuse",
+            callsAfterWriter: 3,
+            callsAt500ms: 3,
+            callsAt1000ms: 4,
+            grantAns: "granted",
+            callsAfterGrant: 5,
+            writerAfterGrantFree: "allow",
+            callsAfterGrantAcquire: 6,
+            writerAfterUnavail: "allow",
+            writerAfterSwitch: "allow",
+            switchAskedKit: 1,
+          });
         }),
     );
   });
