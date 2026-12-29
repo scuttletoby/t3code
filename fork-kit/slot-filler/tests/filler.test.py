@@ -3637,7 +3637,8 @@ class BrokenQueueFiles(Base):
         self.assertIsNotNone(sf.inflight_match(f.inflight_dir, 'foo.r1'))
         self.assertEqual(f.retry_run_id_for('foo.r2', q_r2), 'foo.r2.r2')
         brief = self.write('briefs/foo-r2.md', 'Do work.\n')
-        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief})
+        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief,
+                             'ownerChoices': {'type': 'none', 'reason': 'Retry.'}})
         self.assertEqual(sf.add(self.cfg, raw_r2, check=True, world=self.w, out=io.StringIO(), err=io.StringIO()), 0)
         # Explicit retryOf marker still matches its root id.
         self.write('state/inflight/bar.r2.json', json.dumps({
@@ -3743,7 +3744,29 @@ class AddItem(Base):
             rc, out, err = self.add(it)
             self.assertEqual(rc, 0, err)
             self.assertIn('upgrade', out)
-            self.assertEqual(self.add(dict(it, ownerChoices={'type': 'none', 'reason': 'Routine maintenance.'}))[0], 0)
+            reason = ('Routine maintenance of existing work.' if iid.startswith('care-')
+                      else 'Review or repair existing work.')
+            self.assertEqual(self.add(dict(it, ownerChoices={'type': 'none', 'reason': reason}))[0], 0)
+
+    def test_owner_choices_upgraded_kit_retries_file_written_before_upgrade(self):
+        iid = 'na-demo-20261219-pr1-a'
+        path = self.item(iid, kind='lens', title='Nightly audit lens demo pr1')
+        old = sf.read_json(path)
+        new = dict(old, ownerChoices={'type': 'none', 'reason': 'Review or repair existing work.'})
+        self.assertEqual(self.add(new)[0], 0)
+        self.assertEqual(sf.read_json(path), old)
+        self.run_filler()
+        self.assertEqual(self.add(new)[0], 0)
+        self.assertEqual(self.queue_names(), ['started'])
+
+    def test_owner_choices_empty_markdown_answer_or_reasked_question_still_waits(self):
+        def answer(body):
+            return dict(event='commented', body=body, author_association='MEMBER')
+        self.assertIsNone(sf.owner_answer([answer('**Owner decision:**  ')]))
+        newer = dict(event='labeled', actor={'type': 'User'}, label={'name': 'status:needs-owner-decision'})
+        self.assertIsNone(sf.owner_answer([answer('Owner decision: first'), newer]))
+        text = 'Owner decision 2026-12-19: second'
+        self.assertEqual(sf.owner_answer([newer, answer(text)]), text)
 
     def owner_project(self):
         self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
@@ -3914,7 +3937,8 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), [])
 
     def test_a_template_item_is_checked_against_its_template_at_add(self):
-        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'}}
+        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'},
+              'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
         self.cfg['briefTemplates'] = os.path.join(self.tmp, 'tpl')
         rc, _, err = self.add(it)
         self.assertEqual(rc, 3)
@@ -11048,7 +11072,8 @@ class FocusAndAreas(Base):
         brief = self.write('briefs/n.md', 'Do it.\n')
         for area, rc, says in (('ci', 0, ''), ('cii', 3, '"area" cii is not in the config\'s "areas" (ci, app)')):
             err = io.StringIO()
-            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5}
+            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5,
+                  'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
             self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=io.StringIO(), err=err), rc)
             self.assertIn(says, err.getvalue())
 
