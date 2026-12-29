@@ -298,9 +298,9 @@ class Switch(SwitchBase):
         old = self.server()
         result = self.switch()
         self.assertEqual(result['verified'], fx.TARGET)
-        self.assertEqual(self.names(), ['pre-copy', 'keep-runtime', 'guard', 'pre-hooks', 'stopping', 'cold-copy',
-                                        'read-back', 'manifest', 'old-preflight', 'install-target', 'before', 'update',
-                                        'verify', 'post-hooks'])
+        self.assertEqual(self.names(), ['pre-copy', 'keep-runtime', 'guard', 'pause-marker', 'pre-hooks', 'stopping',
+                                        'cold-copy', 'read-back', 'manifest', 'old-preflight', 'install-target',
+                                        'before', 'update', 'verify', 'post-hooks'])
         self.assertEqual(self.done('verify')[0]['result'], 'verified')
         self.assertEqual(self.last_run()['end']['result'], 'ok')
         self.assertEqual(self.server()['version'], fx.TARGET)
@@ -797,7 +797,7 @@ class Refusals(SwitchBase):
         self.rehearsed()
         real = check.server_changed
 
-        for where, hooks in (('_prechecks', []), ('_switch_on', ['pre', 'post'])):
+        for where, hooks in (('_prechecks', []), ('_last_check', ['pre', 'post'])):
             with self.subTest(where):  # check's own look passes; the switch's own look (there) sees the change
                 n = len(self.calls())
 
@@ -2747,7 +2747,7 @@ class Barrier(fx.PreStopFailures, SwitchBase):
         self.assertIsNone(self.barrier.barrier)
 
     def test_a_lift_that_fails_is_told_and_the_guard_lifts_later(self):
-        with mock.patch.object(barrier, 'release', lambda *a: {'state': 'failed', 'why': 'no answer'}), \
+        with mock.patch.object(barrier, 'release', return_value={'state': 'failed', 'why': 'no answer'}), \
                 self.assertRaisesRegex(RuntimeError, 'could not be lifted: no answer'):
             self.switch()
         self.assertEqual(self.server()['version'], fx.TARGET)

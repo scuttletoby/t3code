@@ -451,6 +451,189 @@ class PreStopFailures:
         self.assertEqual(self.barrier.barrier is not None, retry)
         self.assertIsNotNone(journal.unfinished(self.m.state))
 
+    def guards_twice(self):
+        from golive import coldcopy, switch
+
+        run = self.last_run()
+        for _ in range(2):
+            if run['command'] == 'copy':
+                coldcopy.guard(config.load(), self.adapter, run['id'])
+            else:
+                switch.guard(config.load(), self.adapter, run['id'], False, say=self.said.append)
+
+    def fail_step(self, names, phase, message):
+        from golive import journal
+
+        append = journal.Run._append
+
+        def fail(run, event, **fields):
+            if fields.get('step') in names and fields.get('phase') == phase:
+                raise OSError(message)
+            append(run, event, **fields)
+
+        return mock.patch.object(journal.Run, '_append', fail)
+
+    def test_interrupt_after_marker_replace_never_resumes_jobs(self):
+        from golive import pause
+
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.update()
+        self.assertEqual(pause.read(self.m.state)['runId'], self.last_run()['id'])
+        self.guards_twice()
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertEqual([c for c in self.calls() if c != 'run_detached'], ['raise', 'lift'])
+
+    def test_marker_only_survives_failure_to_start_post_cleanup(self):
+        from golive import pause
+
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=OSError('mark sync')),
+            self.fail_step({'post-hooks'}, 'started', 'post journal'),
+            self.assertRaisesRegex(OSError, 'mark sync'),
+        ):
+            self.update()
+        self.check_failure('mark sync.*post journal', ['raise', 'lift'])
+        self.guards_twice()
+        self.assertNotIn('post', self.calls())
+
+    def test_interrupted_cleanup_keeps_a_replacement_marker(self):
+        from golive import pause
+
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=OSError('mark sync')),
+            mock.patch.object(pause, 'hooks_lock', side_effect=[pause.hooks_lock(self.m.state), KeyboardInterrupt]),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.update()
+        with pause.hooks_lock(self.m.state):
+            pause.unmark(self.m.state)
+            pause.mark(self.m.state, 't3-golive copy', 'replacement', runId='another')
+        self.guards_twice()
+        self.assertNotIn('post', self.calls())
+        self.assertEqual(pause.read(self.m.state)['runId'], 'another')
+
+    def test_dead_guard_leaves_a_previous_pause_alone(self):
+        from golive import journal, pause
+
+        with pause.hooks_lock(self.m.state):
+            pause.mark(self.m.state, 't3-golive copy', 'previous')
+        previous = pause.read(self.m.state)
+        self.adapter.guard_alive = False
+        with self.assertRaisesRegex(journal.Refused, 'guard .*not running'):
+            self.update()
+        self.guards_twice()
+        self.assertEqual(pause.read(self.m.state), previous)
+        self.assertEqual([c for c in self.calls() if c != 'run_detached'], ['raise', 'pre', 'lift'])
+
+    def test_no_pre_hooks_means_no_jobs_to_resume_on_refusal(self):
+        from golive import journal
+
+        self.configure(preHooks=[])
+        self.adapter.guard_alive = False
+        with self.assertRaisesRegex(journal.Refused, 'guard .*not running'):
+            self.update()
+        self.guards_twice()
+        self.assertEqual([c for c in self.calls() if c != 'run_detached'], ['raise', 'lift'])
+
+    def test_watch_error_and_failed_lift_keep_both_errors_and_resume_jobs(self):
+        from golive import barrier, pause
+
+        with (
+            mock.patch.object(strays, 'Watch', side_effect=OSError('watch setup')),
+            mock.patch.object(barrier, 'release', side_effect=OSError('no lift')),
+            self.assertRaisesRegex(OSError, 'watch setup'),
+        ):
+            self.update()
+        self.check_failure('watch setup.*no lift', ['raise', 'pre', 'post'], retry=True)
+        self.guards_twice()
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertEqual(self.calls().count('lift'), 1)
+        self.assertEqual(self.calls().count('post'), 1)
+
+    def test_stop_step_entry_failure_closes_watch_and_undoes_both_pauses(self):
+        with (
+            mock.patch.object(strays, 'Watch') as watch,
+            self.fail_step({'stop-service', 'stopping'}, 'started', 'stop journal'),
+            self.assertRaisesRegex(OSError, 'stop journal'),
+        ):
+            self.update()
+        watch.return_value.close.assert_called_once_with()
+        self.check_failure('stop journal', ['raise', 'pre', 'post', 'lift'])
+
+    def check_lift_journal_failure(self, phase):
+        from golive import barrier
+
+        self.adapter.guard_alive = False
+        with (
+            self.fail_step({'barrier-lift'}, phase, 'lift journal'),
+            mock.patch.object(barrier, 'release', wraps=barrier.release) as lift,
+            self.assertRaisesRegex(RuntimeError, 'guard .*not running.*lift journal'),
+        ):
+            self.update()
+        lift.assert_called_once()
+        run = self.last_run()
+        self.assertEqual(lift.call_args.args[-1], run['id'])
+        self.assertTrue(barrier.needs_lift(run))
+        self.assertIsNone(self.barrier.barrier)
+        self.guards_twice()
+        self.assertEqual([c for c in self.calls() if c != 'run_detached'], ['raise', 'pre', 'post', 'lift'])
+
+    def test_unreadable_journal_after_post_cannot_strand_the_barrier(self):
+        from golive import journal
+
+        self.adapter.guard_alive = False
+        append, read = journal.Run._append, journal.read
+        fail_next = False
+
+        def after_post(run, event, **fields):
+            nonlocal fail_next
+            append(run, event, **fields)
+            if (fields.get('step'), fields.get('phase')) == ('post-hooks', 'done'):
+                fail_next = True
+
+        def reread(state):
+            nonlocal fail_next
+            if fail_next:
+                fail_next = False
+                raise OSError('journal read')
+            return read(state)
+
+        with (
+            mock.patch.object(journal.Run, '_append', after_post),
+            mock.patch.object(journal, 'read', reread),
+            self.assertRaisesRegex(RuntimeError, 'guard .*not running.*journal read'),
+        ):
+            self.update()
+        self.assertIsNone(self.barrier.barrier)
+        self.guards_twice()
+        self.assertEqual(self.calls().count('lift'), 1)
+
+    def test_failed_lift_record_does_not_authorize_another_barrier(self):
+        from golive import coldcopy
+
+        def changed(_home):
+            self.barrier.barrier['by'] += ' another owner'
+            raise OSError('last check')
+
+        with (
+            mock.patch.object(coldcopy, 'open_gap', side_effect=changed),
+            self.fail_step({'barrier-lift'}, 'started', 'lift journal'),
+            self.assertRaisesRegex(OSError, 'last check'),
+        ):
+            self.update()
+        self.check_failure('last check.*lift journal', ['raise', 'pre', 'post'], retry=True)
+        self.guards_twice()
+        self.assertNotIn('lift', self.calls())
+
+    def test_lift_start_failure_still_releases_with_a_dead_guard(self):
+        self.check_lift_journal_failure('started')
+
+    def test_lift_done_failure_never_releases_twice(self):
+        self.check_lift_journal_failure('done')
+
     def test_marker_sync_before_the_first_hook(self):
         from golive import pause
 

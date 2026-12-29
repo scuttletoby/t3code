@@ -311,6 +311,7 @@ class Run:
         self.id = f'{_now()}-{os.getpid()}-{os.urandom(4).hex()}'
         self._path = _paths(state_dir)[1]
         self._holds_lock = False
+        self.started = {}  # this worker's durable step starts, even if a later journal read fails
         self._step = None
         self._broken = None  # the step an exception left without "done"
         # True: an interrupt or kill that is not an Exception (KeyboardInterrupt, SystemExit) leaves no end line, as a
@@ -362,6 +363,7 @@ class Run:
         if self._step is not None:
             raise RuntimeError(f'step "{name}" inside step "{self._step}": steps do not nest')
         self._append('step', step=name, phase='started', data=facts or None)
+        self.started[name] = facts
         self._step, done = name, {}
         try:
             yield done

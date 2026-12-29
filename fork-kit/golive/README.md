@@ -1328,8 +1328,12 @@ The state question. _Paused twice:_ the hooks run again (each must be safe to ru
 the same owner's newer run and time replace the older. _Killed half-way:_ the watch starts under the lock before the
 marker is written and looks only after it, so no owned marker is ever without a watch; killed between the post hooks
 and the marker's end, it runs the hooks again. _A run killed inside a held pause:_ its guard keeps the pause, and
-`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ the next run takes it over
-and its post hooks end it. _An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
+`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ once a copy or switch
+attempts to stop T3, its normal post hooks can take over and end an earlier run's pause. Before that point, a
+refusal or error leaves earlier and manual pauses alone. The worker and its guard check the marker's command and
+run ID under the hooks lock. If the run only wrote its marker and never entered its first pre hook, cleanup
+removes just that marker. Older journals without this distinction keep their original recovery rules.
+_An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
 reboot:_ the marker stays, but systemd starts the paused units that are enabled again, so the jobs run although the
 marker says paused. An owned pause is then ended by its watch, which starts at boot (its owner's run is gone). One
 without an owner stays as it is: run `pause` again to stop the jobs again, or `resume`. _The pause ends while nobody

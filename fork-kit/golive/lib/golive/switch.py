@@ -766,8 +766,8 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         # From before the stop until the verify (and any way back) ends: a server a desktop app's SSH launch starts
         # on the home is stopped (strays.py), never left to take the home.
         watch = strays.Watch(cfg.home, adapter.own_unit())
-        p['stopping'] = True  # from here the copy folder is kept, whatever happens (dropped_if_unused)
         with run.step('stopping', **rec, marker=handoff.marker_path(cfg.home)) as facts:
+            p['stopping'] = True  # from the stop attempt on, keep the copy and put T3 back on failure
             adapter.stop()
             coldcopy._wait_stopped(adapter, server['pid'])
             # by the holder: a switch killed before its guard puts T3 back leaves the home owned (#530)
@@ -834,6 +834,8 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
                 raise RuntimeError(f'verify failed: {"; ".join(found["problems"])}')
             facts.update(found, sha256=p['sha'], result=FINAL['verify'], **handoff.served(cfg.home))
     except Exception as e:
+        if not p.get('stopping'):
+            raise coldcopy.stop_refusal(run, cfg, adapter, e, say, watch)
         error, noted = e, len(stops.got)
     finally:
         if lock is not None:
@@ -949,7 +951,7 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     finally:
                         handoff.close(cfg.home)
                     did.append(f'started {osadapter.UNIT}')
-                did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+                did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id, command='switch'))) else []
                 did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
                                             lambda p: coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT))
             mine = runs[-1] if runs and runs[-1]['id'] == run_id else None
@@ -958,7 +960,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
             if runs is not None and (mine is None or mine['end'] is not None or mine['settled']):
                 did.append(f'nothing to do: run {run_id} ended, was settled or is not the last run')
                 if any(r['id'] == run_id and _left_up(r) for r in runs):
-                    did.append(barrier.told(barrier.release(cfg, adapter, run_id)) or 'no update barrier was up')
+                    got = barrier.release(cfg, adapter, run_id, command='switch')
+                    did.append(barrier.told(got) or 'no update barrier was up')
             elif mine is not None and _needs_consent(cfg, mine, lose_work_since):
                 did.append(_needs_consent(cfg, mine, lose_work_since))
             elif mine is not None:
@@ -989,7 +992,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 if w1_holds(steps):
                     did.append(f'no post hook ran: {W1_HOLDS}')
                 elif barrier.needs_lift(mine):
-                    did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+                    got = barrier.release(cfg, adapter, run_id, command='switch')
+                    did += [line] if (line := barrier.told(got)) else []
                 if not w1_holds(steps) and not _resumed(mine):
                     did.append(
                         coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home, coldcopy.pending_cleanup(mine))
@@ -1030,7 +1034,7 @@ def _installed_by(cfg, steps):
 
 def _resumed(run):
     steps = {(s['step'], s['phase']) for s in run['steps']}
-    return ('pre-hooks', 'started') not in steps or ('post-hooks', 'done') in steps
+    return not pause.hooks_pending(steps)
 
 
 def _said_to(out):

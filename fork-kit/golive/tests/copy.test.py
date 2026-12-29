@@ -202,8 +202,8 @@ class Copy(CopyBase):
         # The journal: every step done, the manifest after the read-back, T3 verified, the run ended ok.
         run = self.last_run()
         self.assertEqual([s for s, p in self.steps(run) if p == 'done'],
-                         ['pre-copy', 'guard', 'pre-hooks', 'stop-service', 'cold-copy', 'read-back', 'manifest',
-                          'start-service', 'verify', 'post-hooks'])
+                         ['pre-copy', 'guard', 'pause-marker', 'pre-hooks', 'stop-service', 'cold-copy', 'read-back',
+                          'manifest', 'start-service', 'verify', 'post-hooks'])
         self.assertEqual(run['end']['result'], 'ok')
         self.assert_t3_runs_again(old_pid)
         self.assertEqual(check.run_check(config.load(), self.adapter)[0], 0)

@@ -257,10 +257,21 @@ def changed(run, cfg, server, with_barrier, quiet_now):
 
 def refusal(run, cfg, adapter, why, say, post_error=None):
     """The error that ends a run before the stop, its barrier lifted (one that stays up is not a clean refusal)."""
-    try:
-        held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
-    except Exception as e:
-        held = f'the update barrier could not be lifted: {type(e).__name__}: {e}'
+    held = None
+    if 'barrier' in run.started:
+        try:
+            held = let_go(run, cfg, adapter, say)
+        except Exception as e:
+            held = f'update barrier cleanup failed: {type(e).__name__}: {e}'
+            if 'barrier-lift' not in run.started:
+                # The durable raise already authorizes undoing this run's pause. A broken journal must not
+                # prevent that attempt, or cause a second one after a lost "done" record.
+                try:
+                    got = release(cfg, adapter, run.id, command=run.command)
+                    if got['state'] == 'failed':
+                        held += f'; {told(got)}'
+                except Exception as lift:
+                    held += f'; lift failed: {type(lift).__name__}: {lift}'
     if isinstance(why, Exception) and not isinstance(why, journal.Refused):
         if post_error:
             why.add_note(f'then a post hook failed: {post_error}')
@@ -284,10 +295,6 @@ def ended(cfg, server, timed_out):
     return got['ended']
 
 
-def _mine(run):
-    return next(r for r in journal.read(run.state_dir)[0] if r['id'] == run.id)
-
-
 def needs_lift(run):
     """A journalled run began to raise the barrier and no lift by it was answered."""
     done = [s for s in run['steps'] if (s['step'], s['phase']) == ('barrier-lift', 'done')]
@@ -295,7 +302,7 @@ def needs_lift(run):
             and not any('failed' not in (s['data'] or {}) for s in done))
 
 
-def release(cfg, adapter, run_id=None):
+def release(cfg, adapter, run_id=None, *, command=None):
     """Lift the barrier run `run_id` raised (None: any this kit raised) on the T3 that runs. {'state': 'lifted' (with
     'runs', 'heldRuns' and 'seconds' it was up), 'none', or 'failed' with 'why'}. Safe to run again."""
     end = time.monotonic() + LIFT_WAIT
@@ -307,7 +314,10 @@ def release(cfg, adapter, run_id=None):
             server = live.live_server(cfg.home, svc['mainPid'])
             got = status(cfg.home, server)
             by = _raised_by(got)
-            if by is None or not (by.startswith(f'{_by(run_id)} ') if run_id else by.startswith(BY)):
+            if run_id is not None:
+                if by != _by(run_id, command):
+                    return {'state': 'none'}
+            elif by is None or not by.startswith(BY):
                 return {'state': 'none'}
             answer = _call(cfg.home, server, 'POST', '/lift')
             if answer.get('state') in ('lifted', 'none'):
@@ -345,7 +355,7 @@ def told(got):
 def let_go(run, cfg, adapter, say):
     """Lift this run's barrier, in a step. None when it is down, else why it is not."""
     with run.step('barrier-lift', throwaway=True) as facts:
-        got = release(cfg, adapter, run.id)
+        got = release(cfg, adapter, run.id, command=run.command)
         facts.update(got)
         if got['state'] == 'failed':
             facts['failed'] = got['why']

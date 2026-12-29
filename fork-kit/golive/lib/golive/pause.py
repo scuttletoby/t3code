@@ -168,6 +168,12 @@ def _guard_did(state_dir, run_id):
     return False
 
 
+def hooks_pending(steps):
+    """The marker can be present before the first hook. Older runs started with pre-hooks."""
+    began = ('pause-marker', 'started') in steps or ('pre-hooks', 'started') in steps
+    return began and ('post-hooks', 'done') not in steps
+
+
 def _in_a_run(state_dir, by_itself=False):
     """Why `resume` must wait: the last golive run paused the jobs for its stop and is not past its own post hooks
     (or its guard, which stand for them), or the journal cannot be read. None when it may resume. The same inside a
@@ -185,7 +191,7 @@ def _in_a_run(state_dir, by_itself=False):
     if ('post-hooks', 'done') in steps:
         return None
     if last['end'] is None:
-        if ('pre-hooks', 'started') in steps and not (last['command'] == 'copy' and _guard_did(state_dir, last['id'])):
+        if hooks_pending(steps) and not (last['command'] == 'copy' and _guard_did(state_dir, last['id'])):
             return (f'{journal.describe(last)}; it paused the jobs for its stop, and its own post hooks (or its guard) '
                     'come first')
     if by_itself and last['command'] in ('switch', 'back') and journal.needs_settling(last):
