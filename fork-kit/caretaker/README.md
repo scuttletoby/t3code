@@ -28,6 +28,10 @@ files and parent threads; nothing about a project or machine lives in this kit.
 "Nobody works on it" is read the way the slot filler reads it: a queue, held, parked or backlog item that names
 the PR (its `pr` field, id, title or brief), a started item whose T3 task is live, or a live T3 child whose title
 names it. Set `filler.backlogDir` if the backlog lives outside the default `backlog/` next to the queue.
+For templated work, set `filler.briefTemplates` to the same folder the slot filler uses. Queued and backlog
+items use the template and its variables. Started tasks use their saved brief. If the template cannot be resolved,
+pruning waits and the affected writers wait. Without `filler.defaultRepo`, a writer with no explicit repository
+counts wherever its PR number matches.
 If the work needed to rule out a duplicate cannot be read, the writer waits for the next pass. A conflict
 resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
 fallback.
@@ -263,6 +267,7 @@ How a delete happens:
    (here or in the parent or `prRepos`) and no Actions run that is not completed. When the slot filler is
    configured, the caretaker holds its lock through each branch or tag delete. A busy lock, an unresolved launch or
    a change in the queue, backlog, held, parked or started directories since the work read defers the delete.
+   The same check covers edits to active job files, briefs and templates, including files outside the queue.
    A local quota pause leaves the remaining refs planned for a later pass without counting a refusal.
    A delete GitHub refuses (or an
    archive miss) three times at one commit is held until the ref moves or its entry leaves `prune-held.json`. For a tag: no Release in the list read again (a `/` in the

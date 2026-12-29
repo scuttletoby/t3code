@@ -5,6 +5,7 @@ REST paths the pass reads; the archive and worktree tests use real git.
 
   python3 -I -B fork-kit/caretaker/tests/prune.test.py"""
 import hashlib, json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,7 +158,7 @@ class Work:
     def refresh(self):
         return self
 
-    def _brief(self, p):
+    def _brief(self, item, started=False):
         return ''
 
 
@@ -480,7 +481,7 @@ class Prune(unittest.TestCase):
         self.assertEqual(self.run_pass(work=blocked)['planned'], [])
         self.assertRegex(' '.join(blocked.names(REPO, 99)), '^unknown:')
 
-    def test_backlog_and_queue_changes_without_a_launch(self):
+    def queue_work(self):
         queue, backlog = (os.path.join(self.sd, d) for d in ('queue', 'custom'))
         held = os.path.join(queue, 'held')
         os.makedirs(held)
@@ -488,7 +489,7 @@ class Prune(unittest.TestCase):
         cfg = config(self.sd)
         cfg.update(mode='write', parents=['p'], server={'url': 'fake'}, filler={
             'command': ['fake'], 'queueDir': queue, 'stateDir': self.sd, 'backlogDir': '~/custom',
-            'defaultRepo': REPO})
+            'defaultRepo': REPO, 'briefTemplates': '~'})
         path = os.path.join(self.sd, 'config.json')
         with open(path, 'w') as f:
             json.dump(cfg, f)
@@ -498,6 +499,12 @@ class Prune(unittest.TestCase):
             server.return_value.children.return_value = {'children': []}
             self.assertEqual(cli.main(['--config', path, 'prune']), 0)
             cfg, _, work = run.call_args.args[:3]
+        return cfg, work
+
+    def test_backlog_and_queue_changes_without_a_launch(self):
+        cfg, work = self.queue_work()
+        queue, backlog = work.queue_dir, work.backlog_dir
+        held = os.path.join(queue, 'held')
         self.run_pass(cfg, work=work)
         real = self.hub.rest
         for folder in (backlog, held, queue):
@@ -531,6 +538,103 @@ class Prune(unittest.TestCase):
         self.assertIn('lonely', kept)
         self.assertIn('tag v2', kept)
         self.assertIn('heads/merged', self.hub.deletes)
+
+    def test_active_files_change_after_archive(self):
+        for target in ('job', 'brief', 'template', 'lost brief', 'started'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as self.sd:
+                self.check_active_change(target)
+
+    def check_active_change(self, target):
+        self.hub = Hub()
+        cfg, work = self.queue_work()
+        queue = Path(work.queue_dir)
+        brief = Path(self.sd, 'do.md')
+        brief.write_text('Other work')
+        item = {'id': 'job', 'title': 'Work', 'kind': 'writer', 'brief': str(brief)}
+        if target == 'template':
+            del item['brief']
+            item['template'] = 'do'
+        if target == 'started':
+            queue /= 'started'
+            queue.mkdir()
+            item['taskId'] = 'live'
+            work.t3.children.return_value = {'children': [{'taskId': 'live', 'title': 'Work', 'live': True}]}
+        job = queue / 'job.json'
+        job.write_text(json.dumps(item))
+        planned = self.run_pass(cfg, work=work.refresh())['planned']
+        self.assertTrue({'heads/lonely', 'tags/v2'} <= {p['ref'] for p in planned})
+        real = self.hub.rest
+
+        def change(method, path, body=None):
+            if path.endswith('/git/ref/heads/lonely'):
+                text = 'Use origin/lonely and v2 for PR #44'
+                if target in ('job', 'started'):
+                    job.write_text(json.dumps(dict(item, title=text)))
+                elif target == 'lost brief':
+                    brief.unlink()
+                else:
+                    brief.write_text(text)
+            return real(method, path, body)
+
+        self.hub.rest = change
+        self.run_pass(cfg, work=work.refresh())
+        self.assertNotIn('heads/lonely', self.hub.deletes)
+        self.assertNotIn('tags/v2', self.hub.deletes)
+        self.assertTrue(work.refresh().names(REPO, 44))
+
+    def test_writer_inputs_match_the_queue_and_started_brief(self):
+        cfg, work = self.queue_work()
+        queue = Path(work.queue_dir)
+        brief = Path(self.sd, 'saved.md')
+        brief.write_text('Use origin/lonely and v2 for PR #44')
+        template = Path(self.sd, 'do.md')
+        template.write_text('Use origin/lo{branch} and v{tag} for PR #{n}. Shell ${HOME}.')
+        for where, iid, fields in (
+            ('queue', '.job', {'brief': str(brief)}),
+            ('backlog', 'job', {'template': 'do', 'vars': {'branch': 'nely', 'n': 44, 'tag': 2}}),
+        ):
+            with self.subTest(where=where):
+                job = Path(work.folders[where], iid + '.json')
+                item = dict(fields, id=iid, title='Work', kind='writer')
+                job.write_text(json.dumps(item))
+                current = work.refresh()
+                kept = self.run_pass(cfg, work=current)['kept']
+                self.assertEqual(current.names(REPO, 44), [f'{where} item {iid}'])
+                self.assertIn('lonely', kept)
+                self.assertIn('tag v2', kept)
+                self.assertEqual(current.names(REPO, 45), [])
+            job.unlink()
+
+        template.unlink()
+        job.write_text(json.dumps(dict(item, repo='o/other')))
+        partial = work.refresh()
+        self.assertEqual(partial.names(REPO, 44), [])
+        self.assertRegex(' '.join(partial.names('o/other', 44)), '^unknown:')
+        self.assertEqual(self.run_pass(cfg, work=partial)['planned'], [])
+        job.unlink()
+        (queue / 'started').mkdir()
+        (queue / 'started/job.json').write_text(json.dumps(dict(item, taskId='live', brief=str(brief))))
+        work.t3.children.return_value = {'children': [{'taskId': 'live', 'title': 'Work', 'live': True}]}
+        started = work.refresh()
+        self.assertEqual(started.names(REPO, 44), ['live task job'])
+        self.assertIn('lonely', self.run_pass(cfg, work=started)['kept'])
+        self.assertEqual(started.gaps, [])
+        brief.unlink()
+        work.t3.children.return_value = {'children': []}
+        ended = work.refresh()
+        self.assertEqual(ended.names(REPO, 44), [])
+        self.assertIsNotNone(prune.agent_text(ended))
+
+    def test_writer_without_a_known_repo(self):
+        _, work = self.queue_work()
+        work.default_repo = None
+        brief = Path(self.sd, 'brief')
+        brief.write_text('Read PR #44')
+        job = Path(work.queue_dir, 'job.json')
+        job.write_text(json.dumps({'id': 'job', 'kind': 'writer', 'title': 'Work', 'brief': str(brief)}))
+        self.assertEqual(work.refresh().names(REPO, 44), ['queue item job'])
+        brief.unlink()
+        self.assertRegex(' '.join(work.refresh().names(REPO, 44)), '^unknown:')
 
     def test_start_during_archive_stops_branch_deletion(self):
         work = self.started_work((200, {'children': []}))

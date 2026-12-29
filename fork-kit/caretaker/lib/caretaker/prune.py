@@ -873,10 +873,9 @@ def agent_text(work):
         return None
     parts = list(work.live_titles)
     for _where, _p, it in work.items:
-        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
+        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it)]
     for it in work.started:
-        if not it.get('taskId') or it.get('taskId') in work.live:    # no task id: T3 cannot say it ended
-            parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
+        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it, started=True)]
     return None if work.gaps else '\n'.join(parts)
 
 
@@ -1482,7 +1481,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             fam = tag_family(rp, n)[1] if kind == 'tags' else None
             try:
                 res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now,
-                              work=fresh if kind == 'tags' else work, filler=cfg.get('filler'),
+                              work=fresh, plan_work=work if kind == 'heads' else None, filler=cfg.get('filler'),
                               with_release=bool(fam and fam['releases'] == 'delete'),
                               planned=((seen.get('releaseIds') or {}).get(n) or [],
                                        (seen.get('files') or {}).get(n) or []))
@@ -1540,7 +1539,7 @@ def _release_record(gh, repo, rid):
 
 
 def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None, with_release=False,
-            planned=([], []), work=None, filler=None):
+            planned=([], []), work=None, filler=None, plan_work=None):
     """Read again, then log, then delete: 'done' or why not. with_release: the tag's GitHub Releases go first
     (each one's text and file list go to the log line); planned: (Release ids, file sha256s) the plan judged,
     so a Release made or changed since then (its files never checked against the pins) stops it."""
@@ -1591,7 +1590,7 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
                     inflight = os.listdir(os.path.join(filler['stateDir'], 'inflight'))
                 except FileNotFoundError:
                     inflight = []
-                if work.stamps != work.work_stamps() or any(n.endswith('.json') for n in inflight):
+                if not work.unchanged(plan_work) or any(n.endswith('.json') for n in inflight):
                     return 'slot filler work changed or has a launch in flight since the plan'
             except OSError:
                 return 'slot filler busy or work unreadable'

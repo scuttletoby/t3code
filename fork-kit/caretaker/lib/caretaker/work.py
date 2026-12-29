@@ -9,6 +9,12 @@ import json, os, re
 QUEUE_DIRS = ('', 'held', 'held-pacing', 'held-neon', 'held-offline', 'held-after-writer', 'parked')
 EXTRA_PARENTS = 32
 BRIEF_MAX = 200_000
+# slot-filler's TEMPLATE_FIELD_RE leaves shell variables alone.
+TEMPLATE_FIELD = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
+
+
+def _stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _num_re(n):
@@ -24,9 +30,11 @@ def _same(a, b):
 
 
 class Work:
-    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None, backlog_dir=None):
+    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None, backlog_dir=None,
+                 brief_templates=None):
         self.queue_dir = queue_dir
         self.backlog_dir = backlog_dir
+        self.brief_templates = brief_templates
         self.folders = {}
         if queue_dir:
             self.folders = {sub or 'queue': os.path.join(queue_dir, sub) if sub else queue_dir for sub in QUEUE_DIRS}
@@ -35,10 +43,11 @@ class Work:
         self.default_repo = default_repo
         self.parents = list(parents)
         self.t3 = t3
-        self.items = []        # (where, item)
-        self.started = []
+        self.items = []        # (where, path, item)
+        self.started = []      # live or not known to have ended
         self.uncertain = set()
         self.stamps = None
+        self._files = {}
         self.live = None       # {taskId}: None = T3 could not be asked
         self.live_titles = []
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
@@ -48,7 +57,8 @@ class Work:
         self._brief_errors = {}
 
     def refresh(self):
-        return Work(self.queue_dir, self.default_repo, self.parents, self.t3, self.backlog_dir).load()
+        return Work(self.queue_dir, self.default_repo, self.parents, self.t3, self.backlog_dir,
+                    self.brief_templates).load()
 
     def _entries(self, folder):
         try:
@@ -61,12 +71,17 @@ class Work:
             self.gaps.append(f'{os.path.basename(folder)}: {e.strerror or e}')
             return
         for name in names:
-            if name.startswith('.') or not name.endswith('.json'):
+            if not name.endswith('.json'):
                 continue
             path = os.path.join(folder, name)
-            item = _read(path)
+            try:
+                with open(path, encoding='utf-8') as f:
+                    stamp = _stamp(os.fstat(f.fileno()))
+                    item = json.load(f)
+            except (OSError, ValueError):
+                item = None
             if isinstance(item, dict):
-                yield path, item
+                yield path, item, stamp
             else:
                 self.gaps.append(f'{name} not read')
 
@@ -80,18 +95,29 @@ class Work:
                 continue
             if not os.access(folder, os.R_OK | os.X_OK):
                 raise PermissionError(f'cannot read {folder}')
-            stamps[folder] = st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+            stamps[folder] = _stamp(st)
         return stamps
 
+    def unchanged(self, planned=None):
+        """Under the filler lock, check membership and the files behind the active work we actually read."""
+        # A branch also needs the pre-archive view, even if a new start has already ended.
+        if planned and (planned.stamps != self.stamps or planned._files != self._files):
+            return False
+        return self.stamps == self.work_stamps() and all(
+            _stamp(os.stat(path)) == stamp and os.access(path, os.R_OK) for path, stamp in self._files.items()
+        )
+
     def load(self):
+        starts = []
         if self.queue_dir:
             try:
                 self.stamps = self.work_stamps()
                 for where, folder in self.folders.items():
-                    for path, item in self._entries(folder):
+                    for path, item, stamp in self._entries(folder):
                         if where == 'started':
-                            self.started.append(item)
+                            starts.append((path, item, stamp))
                         else:
+                            self._files[path] = stamp
                             self.items.append((where, path, item))
                 if self.stamps != self.work_stamps():
                     self.gaps.append('slot filler work changed during the read')
@@ -106,7 +132,7 @@ class Work:
             # A single parent can have thousands of starts. Ask once, newest extra parents first.
             parents = list(dict.fromkeys(self.parents))
             latest = {}
-            for it in self.started:
+            for _path, it, _version in starts:
                 parent = it.get('parentThreadId')
                 if isinstance(parent, str) and parent and parent not in parents:
                     latest[parent] = max(latest.get(parent, ''), str(it.get('startedAt') or ''))
@@ -135,7 +161,7 @@ class Work:
                         if k.get('environmentId'):
                             envs.add(k['environmentId'])
             # No answer for one parent: hold its own items without stopping unrelated work.
-            for it in self.started:
+            for _path, it, _version in starts:
                 parent = it.get('parentThreadId')
                 if isinstance(parent, str) and parent in self.uncertain:
                     if it.get('taskId'):
@@ -146,14 +172,18 @@ class Work:
             self.live = None
             return self
         self.live, self.live_titles, self.live_envs = live, titles, envs
+        # Only live or uncertain tasks contribute briefs. Do not stat the entire history for every ref.
+        for path, item, stamp in starts:
+            if not item.get('taskId') or item['taskId'] in live:
+                self.started.append(item)
+                self._files[path] = stamp
         if not self.parents:
             self.gaps.append('no T3 parents configured')
         # A queue or parent gap affects every repo. Brief errors only affect writers in the item's repo.
         self._load_gap = self.gaps[0] if self.gaps else None
         return self
 
-    def _brief(self, path, errors=None):
-        errors = self.gaps if errors is None else errors
+    def _read_brief(self, path, errors):
         if not path:
             return ''
         if not isinstance(path, str):
@@ -162,6 +192,7 @@ class Work:
         if path not in self._briefs:
             try:
                 with open(path, encoding='utf-8') as f:
+                    self._files.setdefault(path, _stamp(os.fstat(f.fileno())))
                     text = f.read(BRIEF_MAX + 1)
                     if len(text) > BRIEF_MAX:
                         self._brief_errors[path] = f'brief {os.path.basename(path)} is over {BRIEF_MAX} characters'
@@ -173,8 +204,41 @@ class Work:
             errors.append(self._brief_errors[path])
         return self._briefs[path]
 
-    def _item_names(self, it, repo, n, errors):
-        if not _same(it.get('repo') or self.default_repo, repo):
+    def _brief(self, it, errors=None, started=False):
+        errors = self.gaps if errors is None else errors
+        templated = 'template' in it or 'vars' in it
+        if started or not templated:  # a started task keeps the brief it got at launch
+            path = it.get('brief')
+            if templated and not path:
+                errors.append('started task missing its rendered brief')
+            if not started and isinstance(path, str):
+                path = os.path.expanduser(os.path.expandvars(path))
+            return self._read_brief(path, errors)
+        name, given = it.get('template'), it.get('vars', {})
+        if not (
+            self.brief_templates
+            and os.path.isabs(self.brief_templates)
+            and isinstance(name, str)
+            and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name)
+            and isinstance(given, dict)
+            and all(type(v) in (str, int) for v in given.values())
+        ):
+            errors.append('cannot resolve brief template')
+            return ''
+        text = self._read_brief(os.path.join(self.brief_templates, name + '.md'), errors)
+        fields = TEMPLATE_FIELD.findall(text)
+        if not text.strip() or len(text) > 100_000 or set(fields) != given.keys():
+            errors.append(f'cannot render brief template {name}')
+            return ''
+        values = {k: str(v) for k, v in given.items()}
+        if sum(len(values[k]) for k in fields) > BRIEF_MAX:
+            errors.append(f'brief template {name} too large')
+            return ''
+        return TEMPLATE_FIELD.sub(lambda m: values[m[1]], text)
+
+    def _item_names(self, it, repo, n, errors, started=False):
+        owner = it.get('repo') or self.default_repo
+        if owner and not _same(owner, repo):
             return False
         ready = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
         if it.get('pr') == n or n in (it.get('prs') or []):
@@ -189,7 +253,7 @@ class Work:
         rx = _num_re(n)
         if rx.search(str(it.get('title') or '')):
             return True
-        return bool(rx.search(self._brief(it.get('brief'), errors) + str(it.get('prompt') or '')))
+        return bool(rx.search(self._brief(it, errors, started) + '\n' + str(it.get('prompt') or '')))
 
     def names(self, repo, n):
         """Why somebody works on repo#n, [] if nobody does, or ['unknown: ...'] on incomplete reads."""
@@ -202,9 +266,10 @@ class Work:
             if self._item_names(it, repo, n, errors):
                 why.append(f'{where} item {it.get("id")}')
         for it in self.started:
+            # An untracked start still protects refs, but only counts as a writer if its parent is uncertain.
             parent = it.get('parentThreadId')
             active = it.get('taskId') in self.live or (isinstance(parent, str) and parent in self.uncertain)
-            if active and it.get('kind') != 'lens' and self._item_names(it, repo, n, errors):
+            if active and it.get('kind') != 'lens' and self._item_names(it, repo, n, errors, started=True):
                 why.append(f'live task {it.get("id")}')
         rx = _num_re(n)
         for t in self.live_titles:
@@ -231,11 +296,3 @@ class Work:
                 continue
             out.append((p, it, it['pr']))
         return out
-
-
-def _read(p):
-    try:
-        with open(p) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
