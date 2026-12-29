@@ -2215,6 +2215,12 @@ class GitHubETags(unittest.TestCase):
             self.assertEqual(gh.call('actions/runs?status=queued'), {'workflow_runs': []})
             summary.flush(force=True)
             self.assertEqual((tally.counted, tally.free), (2, 3))
+            with unittest.mock.patch.object(ff, 'journal_response') as reported, unittest.mock.patch.object(
+                ff.urllib.request, 'urlopen'
+            ) as request:
+                request.return_value.__enter__.return_value.read.return_value = b''
+                ff.set_variable(gh, 'BEACON', '{}')
+                self.assertEqual(reported.call_args.args[2], 'heartbeat')
 
     def test_summary_304_groups_multiple_callers_and_flushes_on_stop(self):
         clock = [float(T0)]
@@ -2956,7 +2962,9 @@ class Dispatch(unittest.TestCase):
         """#929 item 12: while GitHub refuses the token (expired, revoked), every pass stops the same way. That is
         said once, with the token file, then only every DOWN_EVERY s with the count of passes; the first pass that
         goes through again says so once. A pass that goes through after passes that did too says nothing."""
-        said = self.passes([http_error(401)] * 5 + [None, None])
+        with unittest.mock.patch.object(ff, '_send_journal') as send:
+            said = self.passes([http_error(401)] * 5 + [None, None])
+            self.assertEqual([c.args[0]['k'] for c in send.call_args_list], ['dispatch-error'] * 5)
         self.assertEqual(len(said), 2, said)
         (stopped, at), (back, back_at) = said
         self.assertEqual(at, 0)

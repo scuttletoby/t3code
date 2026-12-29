@@ -5,6 +5,7 @@ Gardener measurement-ledger check, and rescued-data dry-run importer.
 """
 import concurrent.futures
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -30,6 +31,272 @@ from gardener import cli, ledger, ledger_collect  # noqa: E402
 
 def _epoch(iso_str):
     return int(dt.datetime.fromisoformat(iso_str.replace('Z', '+00:00')).timestamp())
+
+
+class CIHistoryTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.db = ledger.database(self.root / 'ledger')
+        self.addCleanup(self.db.close)
+        sys.path.insert(0, str(Path(KIT).parents[1] / 'fork-ci/actions/ci-demand'))
+        import history
+        self.module = history
+        self.history = history.History(ledger, self.db)
+        self.repo = 'acme/widgets'
+        self.history.begin(self.repo)
+        self.api = history.demand
+        self.enterContext(mock.patch.object(self.api, 'now', return_value=_epoch('2026-11-05T12:00:00Z')))
+        self.prefix = self.history.prefix
+        self.cache = str(self.root / 'cache')
+
+    def day(self, day, page=1):
+        date = f'2026-11-{day:02d}'
+        return f'{self.prefix}?created={date}T00:00:00Z..{date}T23:59:59Z&per_page=100&page={page}'
+
+    def run_row(self, rid, day, **more):
+        return dict({'id': rid, 'status': 'completed', 'run_attempt': 1, 'conclusion': 'skipped',
+                     'head_sha': 'a' * 40, 'created_at': f'2026-11-{day:02d}T00:00:00Z'}, **more)
+
+    def report(self, day=5):
+        card = self.module.scorecard
+        source = card.Source(self.cache)
+        source.history = self.history
+        end = card.day_start(dt.date(2026, 11, day))
+        runs, missing, _, _ = card.read_ci(source, {'repo': self.repo}, end)
+        self.history.publish(source.intervals, [(r, []) for r in runs.values()], [], source.bad)
+        return missing, runs
+
+    def test_two_missing_pages_are_one_repeated_gap_and_repair_survives_a_stop(self):
+        first = [self.run_row(i, 1) for i in range(369)]
+        second = [self.run_row(i + 400, 2) for i in range(752)]
+        cache = self.api.Api(self.cache, 100, 1)
+        routes = {}
+        for day, rows in [(1, first), (2, second)]:
+            for i in range(0, len(rows), 100):
+                key = self.day(day, i // 100 + 1)
+                body = dict(total_count=len(rows), workflow_runs=rows[i:i + 100])
+                routes[key] = body
+                if key not in (self.day(1), self.day(2, 8)):
+                    cache.save(key, body)
+        self.assertEqual(self.history.seed(self.cache), 0)
+        shutil.rmtree(self.cache)
+        self.assertEqual([self.report(d)[0] for d in (3, 4)], [152, 152])
+        self.assertEqual(self.db.execute("SELECT sum(missing) FROM ci_day").fetchone()[0], 152)
+        routes.update({self.day(d): dict(total_count=0, workflow_runs=[]) for d in (3, 4)})
+        calls = []
+
+        def fetch(api, key, kind):
+            calls.append(key)
+            if len(calls) == 4:
+                raise self.api.Budget('rate limited')
+            return routes[key]
+
+        args = ['--cache', self.cache, '--repo', self.repo, '--days', '2']
+        with mock.patch.object(self.api.Api, 'get', fetch), mock.patch('sys.stdout'), mock.patch('sys.stderr'):
+            self.assertEqual(self.api.main(args, self.history), 3)
+            self.assertEqual(self.report()[0], 52)
+            self.assertEqual(self.api.main(args, self.history), 0)
+            self.assertEqual(self.report()[0], 0)
+            self.assertEqual(self.api.main(args, self.history), 0)
+        self.assertEqual(calls, [self.day(3), self.day(4), self.day(1), self.day(2, 8), self.day(2, 8)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM ci_transition WHERE status='complete'").fetchone()[0], 4)
+        self.assertFalse(self.db.execute('SELECT * FROM gaps').fetchall())
+
+    def test_limit_during_a_mixed_age_retry_keeps_old_coverage_open_until_verified(self):
+        rows = [self.run_row(i, 4) for i in range(102)]
+        first, last = self.day(4), self.day(4, 2)
+        self.history.keep(first, dict(total_count=101, workflow_runs=rows[:100]), self.api.now())
+        self.history.keep(last, dict(total_count=101, workflow_runs=rows[100:101]), 1)
+        self.report()
+        calls = []
+
+        def get(api, key, kind):
+            calls.append(key)
+            if len(calls) == 2:
+                raise self.api.Budget('request cap')
+            return dict(total_count=102, workflow_runs=rows[:100] if key == first else rows[100:])
+
+        args = ['--repo', self.repo, '--cache', self.cache, '--days', '1']
+        with mock.patch.object(self.api.Api, 'get', get), mock.patch('sys.stdout'), mock.patch('sys.stderr'):
+            self.assertEqual(self.api.main(args, self.history), 3)
+            self.report()
+            self.assertEqual(self.db.execute("SELECT status FROM ci_day").fetchone(), ('open',))
+            self.assertEqual(self.api.main(args, self.history), 0)
+            self.report()
+            self.assertEqual(self.db.execute("SELECT status FROM ci_day").fetchone(), ('complete',))
+            self.assertEqual(calls, [last, first, last, first])
+
+    def test_batch_fallback_skips_bad_runs_even_after_restart_and_repairs_them(self):
+        rows = [self.run_row(i, 4, node_id=str(i), conclusion='success') for i in (1, 2, 3)]
+        calls = []
+        bad = True
+
+        def get(api, key, kind):
+            if kind == 'workflow_runs':
+                return dict(total_count=3, workflow_runs=rows)
+            rid = int(key.split('/')[-2])
+            calls.append(rid)
+            if bad and rid == 1:
+                return dict(total_count=1, jobs=[dict(id=1, status='queued')])
+            return dict(total_count=int(bad and rid == 2), jobs=[])
+
+        args = ['--repo', self.repo, '--cache', self.cache, '--days', '1', '--jobs', 'batch']
+        with mock.patch.object(self.api.Api, 'get', get), mock.patch.object(
+                self.api.Api, 'graphql', side_effect=lambda q, v: {'nodes': [None] * len(v['ids'])}), \
+                mock.patch('sys.stdout'), mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            for _ in range(2):
+                self.history = self.module.History(ledger, self.db)
+                self.assertEqual(self.api.main(args, self.history), 3)
+                runs = self.report()[1]
+                self.assertEqual([runs[str(i)]['no_jobs'] for i in (1, 2, 3)], [True, True, False])
+                self.assertIn('unsettled jobs for completed run 1', err.getvalue())
+                self.assertIn('inconsistent jobs page 1 for run 2', err.getvalue())
+            self.assertEqual(calls, [1, 2, 3, 1, 2])
+            bad = False
+            self.assertEqual(self.api.main(args, self.history), 0)
+            self.report()
+            self.assertEqual(self.db.execute("SELECT status FROM ci_day").fetchone(), ('complete',))
+
+    def test_current_jobs_precede_rotating_repairs_and_old_receipts_cannot_close_a_bad_day(self):
+        self.history.begin(self.repo, dt.date(2026, 11, 1), dt.date(2026, 11, 4))
+        for day in range(1, 4):
+            self.history.keep(self.day(day), dict(total_count=0, workflow_runs=[]), 1)
+        calls = []
+
+        def get(api, key, kind):
+            calls.append(key)
+            if kind == 'jobs':
+                return dict(total_count=0, jobs=[])
+            if key == self.day(5):
+                return dict(total_count=1, workflow_runs=[self.run_row(5, 5, conclusion='success')])
+            return dict(total_count=int(key in (self.day(1), self.day(2), self.day(3))), workflow_runs=[])
+
+        args = ['--repo', self.repo, '--cache', self.cache, '--days', '1']
+        self.api.now.return_value += 86400
+        with mock.patch.object(self.api.Api, 'get', get), mock.patch('sys.stdout'), mock.patch('sys.stderr'):
+            self.assertEqual(self.api.main(args, self.history), 3)
+            self.assertEqual(calls, [self.day(5), self.prefix + '/5/jobs?filter=all&per_page=100&page=1',
+                                     self.day(1), self.day(2), self.day(3)])
+            self.report(6)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ci_day WHERE status='open'").fetchone(), (4,))
+            self.history = self.module.History(ledger, self.db)
+            self.api.now.return_value += 86400
+            self.assertEqual(self.api.main(args, self.history), 3)
+            self.assertEqual(calls[5:], [self.day(6), self.day(4), self.day(1), self.day(2)])
+
+    def test_unfinished_neighbour_late_attempt_and_private_delivery(self):
+        rows = [self.run_row(1, 4), self.run_row(2, 4, status='queued', conclusion=None)]
+        job = dict(id=5, run_attempt=1, status='completed', conclusion='cancelled', labels=['pool'],
+                   created_at='2026-11-04T00:00:00Z', started_at=None, completed_at='2026-11-04T00:00:10Z',
+                   runner_name=None, steps=['PRIVATE OUTPUT'])
+        args = ['--repo', self.repo, '--cache', self.cache, '--days', '1']
+
+        def fetch(api, key, kind):
+            if kind == 'workflow_runs':
+                return dict(total_count=2, workflow_runs=rows)
+            if kind == 'run':
+                return rows[-1]
+            return dict(total_count=len(jobs), jobs=jobs)
+
+        jobs = []
+        with mock.patch.object(self.api.Api, 'get', fetch), mock.patch('sys.stdout'), mock.patch('sys.stderr'):
+            self.assertEqual(self.api.main(args, self.history), 3)
+            self.assertEqual(len(self.report()[1]), 2)
+            rows[-1].update(status='completed', conclusion='cancelled')
+            jobs.append(job)
+            self.assertEqual(self.api.main(args, self.history), 0)
+            self.assertFalse(self.report()[1]['2']['no_jobs'])
+            rows[-1].update(run_attempt=2, conclusion='success')
+            jobs.append(dict(job, id=6, run_attempt=2, runner_name='PRIVATE NAME', started_at='2026-11-04T00:00:03Z',
+                             conclusion='success'))
+            self.assertEqual(self.api.main([*args[:-2], '--run', '2'], self.history), 0)
+        run = self.report()[1]['2']
+        self.assertEqual((run['attempts'], len(run['jobs'])), (2, 2))
+        day = '2026-11-04'
+        self.history.publish({day: {'missing': 0, 'holes': 0}}, [(run, ['1']), (self.report()[1]['1'], [])],
+                             [{'change': '1', 'milestones': dict(merged='a', released='b', verified='c')}], 0)
+        self.assertEqual(self.db.execute('SELECT merged,verified FROM ci_delivery').fetchone(), ('a', 'c'))
+        stats = self.module.unpack(self.db.execute("SELECT stats FROM hour WHERE kind='day'").fetchone()[0])
+        self.assertEqual((stats['neverStarted'], stats['retries'], stats['waitedS'][1]), (1, 1, 3))
+        self.assertNotIn('PRIVATE', str(list(self.history.pages())))
+
+    def test_batch_detail_repair_uses_the_shared_budget_once_and_survives_cache_expiry(self):
+        config = self.root / 'config.json'
+        config.write_text(json.dumps({'ciDemand': {'repo': self.repo, 'scorecard': {'project': 'widgets'}}}))
+        row = self.run_row(42, 4, conclusion='success')
+        batch = dict(id=9, run_attempt=1, status='completed', conclusion='success',
+                     started_at='2026-11-04T00:01:00Z', completed_at='2026-11-04T00:02:00Z')
+        self.history.keep(self.day(4), dict(total_count=1, workflow_runs=[row]), self.api.now())
+        self.history.keep(self.api.batch_key(self.repo, 42), dict(total_count=1, jobs=[batch]), self.api.now())
+        self.report()
+        rest = dict(batch, runner_name='runner', labels=['pool'], created_at='2026-11-04T00:00:00Z')
+        args = ['--lib', os.path.join(KIT, 'lib'), '--ledger', str(self.root / 'ledger'), 'enrich',
+                '--config', str(config), '--cache', self.cache, '--share-file', str(self.root / 'share')]
+        response = ('HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Reset: 1793890000\r\n\r\n'
+                    + json.dumps(dict(total_count=1, jobs=[rest])))
+        with mock.patch.object(subprocess, 'run', return_value=mock.Mock(stdout=response)) as gh, mock.patch('sys.stdout'):
+            self.assertEqual(self.module.main(args), 0)
+            shutil.rmtree(self.cache)
+            self.assertEqual(self.module.main(args), 0)
+            self.assertEqual(gh.call_count, 1)
+            self.assertIn('/42/jobs?', gh.call_args.args[0][-1])
+        self.assertEqual(json.loads((self.root / 'share').read_text())['spent'], 1)
+        self.report()
+        stats = self.module.unpack(self.db.execute("SELECT stats FROM hour WHERE kind='day'").fetchone()[0])
+        self.assertEqual((stats['jobs'], stats['waitedS'][1], stats.get('unknownPool')), (1, 60, None))
+
+        # A bad first REST detail must not hide a later one, even with a one-request budget.
+        rows = [self.run_row(i, 4, conclusion='success') for i in (41, 42, 43)]
+        self.history.keep(self.day(4), dict(total_count=3, workflow_runs=rows), self.api.now())
+        for rid in (41, 43):
+            self.history.keep(self.api.batch_key(self.repo, rid), dict(total_count=1, jobs=[batch]), self.api.now())
+        calls = []
+
+        def get(api, key, kind):
+            if api.requests == api.max_requests:
+                raise self.api.Budget('request cap')
+            api.requests += 1
+            rid = int(key.split('/')[-2])
+            calls.append(rid)
+            return dict(total_count=1, jobs=[dict(rest, status='queued') if rid == 41 else rest])
+
+        with mock.patch.object(self.api.Api, 'get', get), mock.patch('sys.stdout'), \
+                mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            for _ in range(2):
+                self.assertEqual(self.module.main([*args, '--max-requests', '1']), 3)
+            self.assertEqual(calls, [41, 43])
+            self.assertEqual(self.module.main(args), 3)
+            self.assertEqual(calls, [41, 43, 41])
+            self.assertIn('unsettled jobs for completed run 41', err.getvalue())
+            self.assertTrue(self.report()[1]['41']['no_jobs'])
+
+    def test_shorter_refresh_keeps_the_facts_and_marks_the_interval_until_repaired(self):
+        good = dict(total_count=2, workflow_runs=[self.run_row(1, 4), self.run_row(2, 4)])
+        self.history.keep(self.day(4), good, 1)
+        self.report()
+        self.history.keep(self.day(4), dict(total_count=1, workflow_runs=good['workflow_runs'][:1]), 2)
+        missing, runs = self.report()
+        self.assertEqual((missing, len(runs)), (1, 2))
+        with self.db:
+            self.history.transition('2026-11-04', 'lost', 1, 0, 0)
+        self.report()
+        self.assertEqual(self.history.repairs(dt.date(2026, 11, 5)), [])
+        self.history.keep(self.day(4), good, 3)
+        self.assertEqual(self.report()[0], 0)
+        self.assertEqual([r[0] for r in self.db.execute('SELECT status FROM ci_transition ORDER BY rowid')],
+                         ['complete', 'open', 'lost', 'complete'])
+
+    def test_overlapping_fleet_exports(self):
+        rows = [dict(k='rest', route='heartbeat', status=204), dict(k='rest-304-summary', total=4),
+                dict(k='dispatch-error'), dict(k='rest', status=502)]
+        lines = [json.dumps(dict(__CURSOR=str(i), MESSAGE=json.dumps(dict(row, t=1700000000, u='fleet'))))
+                 for i, row in enumerate(rows)]
+        self.assertEqual(self.history.fleet([*lines, '{'], 'host'), 1)
+        self.assertEqual(self.history.fleet(lines, 'host'), 0)
+        stats = self.module.unpack(self.db.execute("SELECT stats FROM hour WHERE source='fleet'").fetchone()[0])
+        self.assertEqual((stats['heartbeats'], stats['dispatchErrors'], stats['counted'], stats['free']), (1, 1, 2, 4))
 
 
 class LedgerCoreTests(unittest.TestCase):
