@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- writer-side inode pins and short, synchronous SQLite transactions
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import type * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
@@ -13,17 +14,8 @@ type Kind = "provider" | "trace";
 type Pin = { id: string; stream: string; at: number; writing: boolean };
 const minute = 60_000;
 const day = (ms: number) => DateTime.formatIsoDateUtc(DateTime.makeUnsafe(ms));
-const schema = `
-CREATE TABLE IF NOT EXISTS pins(id TEXT PRIMARY KEY, stream TEXT, pos INTEGER DEFAULT 0, reason TEXT);
-CREATE TABLE IF NOT EXISTS receipts(
- seq INTEGER PRIMARY KEY, stream TEXT, generation INTEGER, kind TEXT, pin TEXT,
- lo INTEGER, hi INTEGER, reason TEXT, at INTEGER, mtime INTEGER, ack INTEGER DEFAULT 0, published TEXT,
- UNIQUE(stream,generation));
-CREATE INDEX IF NOT EXISTS waiting ON receipts(pin) WHERE ack=0;
-CREATE TABLE IF NOT EXISTS days(kind TEXT, day TEXT, first INTEGER, last INTEGER, writes INTEGER, PRIMARY KEY(kind,day));
-CREATE TABLE IF NOT EXISTS beats(kind TEXT PRIMARY KEY, at INTEGER, running INTEGER);
-CREATE TABLE IF NOT EXISTS gaps(kind TEXT, since INTEGER, until INTEGER, reason TEXT);
-PRAGMA user_version=1;`;
+const safeDirectory = (info: NodeFS.Stats) =>
+  info.isDirectory() && info.uid === process.getuid?.() && !(info.mode & 0o077);
 
 const outagePath = (root: string, kind: Kind) => NodePath.join(root, kind + ".outage");
 
@@ -47,6 +39,13 @@ export const openLogArchive = (file: string, kind: Kind) =>
       try: () => open(file, kind, clock),
       catch: (cause) => new LogArchiveOpenError({ cause }),
     }).pipe(
+      Effect.tap((archive) =>
+        archive && !archive.connect()
+          ? Effect.logWarning(
+              `The ${kind} log archive is unavailable. Using normal rotation and retention. Retrying in one minute.`,
+            )
+          : Effect.void,
+      ),
       Effect.catch(() =>
         Effect.logWarning(
           `The ${kind} log archive could not open. Using normal log rotation and retention until restart.`,
@@ -61,24 +60,11 @@ async function open(file: string, kind: Kind, clock: Clock.Clock) {
   // Only hosts with a local collector opt in. Refuse an unsafe marker.
   const info = NodeFS.lstatSync(root, { throwIfNoEntry: false });
   if (!info) return undefined;
-  if (!info.isDirectory() || info.uid !== process.getuid?.() || info.mode & 0o077) {
+  if (!safeDirectory(info)) {
     throw new Error("Unsafe log archive directory");
   }
-  let db: NodeSqlite.DatabaseSync | undefined;
-  try {
-    const { DatabaseSync } = await import("node:sqlite");
-    // Never wait on the server event loop for another writer or the collector.
-    db = new DatabaseSync(NodePath.join(root, "producer.sqlite"), { timeout: 0 });
-    const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version !== 0 && version !== 1) throw new Error("Unknown log receipt schema");
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-    if (!version) db.exec(schema);
-    return new LogArchive(root, dir, file, kind, db, clock);
-  } catch (error) {
-    markOutage(root, kind);
-    db?.close();
-    throw error;
-  }
+  const { DatabaseSync } = await import("node:sqlite");
+  return new LogArchive(root, file, kind, DatabaseSync, clock);
 }
 
 export class LogArchive {
@@ -125,7 +111,7 @@ export class LogArchive {
   readonly pulse = this.adopt.pipe(
     Effect.andThen(
       Effect.sleep(minute).pipe(
-        Effect.andThen(this.adopt),
+        Effect.andThen(() => (this.connect() ? this.adopt : Effect.void)),
         Effect.andThen(Effect.sync(() => this.tick())),
         Effect.forever,
       ),
@@ -137,20 +123,57 @@ export class LogArchive {
   private readonly dropped = new Map<string, number>();
   private readonly root: string;
   private readonly kind: Kind;
-  private readonly db: NodeSqlite.DatabaseSync;
+  private readonly file: string;
+  private readonly DatabaseSync: typeof NodeSqlite.DatabaseSync;
+  private connection: NodeSqlite.DatabaseSync | undefined;
 
   constructor(
     root: string,
-    dir: string,
     file: string,
     kind: Kind,
-    db: NodeSqlite.DatabaseSync,
+    DatabaseSync: typeof NodeSqlite.DatabaseSync,
     clock: Clock.Clock,
   ) {
     this.clock = clock;
     this.root = root;
-    this.db = db;
+    this.file = file;
+    this.DatabaseSync = DatabaseSync;
     this.kind = kind;
+  }
+
+  private get db() {
+    if (!this.connection) throw new Error("Log archive unavailable");
+    return this.connection;
+  }
+
+  connect() {
+    if (this.connection) return true;
+    try {
+      const info = NodeFS.lstatSync(this.root);
+      if (!safeDirectory(info)) return false;
+      const source = NodePath.join(this.root, "producer.sqlite");
+      const stat = NodeFS.lstatSync(source);
+      if (!stat.isFile() || stat.uid !== info.uid) throw new Error("Unsafe log archive");
+      // mode=rw also prevents creation if the file disappears after lstat.
+      this.connection = new this.DatabaseSync(NodeURL.pathToFileURL(source).href + "?mode=rw", {
+        timeout: 0,
+      });
+      if (this.db.prepare("PRAGMA user_version").get()?.user_version !== 1)
+        throw new Error("Log archive is not ready");
+      this.db.exec("PRAGMA synchronous=FULL");
+      this.resume();
+      return true;
+    } catch {
+      markOutage(this.root, this.kind);
+      this.disconnect();
+      this.restart.clear();
+      return false;
+    }
+  }
+
+  private resume() {
+    const { file, kind, root, db } = this;
+    const dir = NodePath.dirname(file);
     const prefix = NodePath.parse(file).name + ".";
     for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile()) continue;
@@ -205,6 +228,7 @@ export class LogArchive {
   }
 
   gap(reason: string) {
+    if (!this.connection) return;
     const now = this.clock.currentTimeMillisUnsafe();
     if (this.pending.has(reason) || now - (this.dropped.get(reason) ?? -minute) < minute) return;
     try {
@@ -266,6 +290,7 @@ export class LogArchive {
   }
 
   private target(file: string) {
+    if (!this.connection) return file;
     try {
       return this.start(file);
     } catch {
@@ -379,6 +404,7 @@ export class LogArchive {
   }
 
   rotate(file: string) {
+    if (!this.connection) return true;
     try {
       const pin = this.active.get(file) ?? this.pin(file);
       this.seal(pin, "rotate");
@@ -402,6 +428,7 @@ export class LogArchive {
   }
 
   evict(file: string) {
+    if (!this.connection) return;
     if (
       /\.rotating\.json(?:\.tmp)?$/u.test(file) ||
       !NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isFile()
@@ -413,6 +440,7 @@ export class LogArchive {
   }
 
   tick(now = this.clock.currentTimeMillisUnsafe()) {
+    if (!this.connection) return;
     try {
       for (const [file, pin] of this.active) {
         if (!pin.writing && (now - pin.at >= minute || day(pin.at) !== day(now))) {
@@ -431,6 +459,7 @@ export class LogArchive {
   }
 
   close() {
+    if (!this.connection) return;
     try {
       for (const pin of this.active.values()) {
         try {
@@ -443,8 +472,14 @@ export class LogArchive {
     } catch {
       this.gap("shutdown");
     }
+    this.disconnect();
+  }
+
+  private disconnect() {
+    const db = this.connection;
+    this.connection = undefined;
     try {
-      this.db.close();
+      db?.close();
     } catch {
       // Never let an optional archive interrupt the server's finalizers.
     }

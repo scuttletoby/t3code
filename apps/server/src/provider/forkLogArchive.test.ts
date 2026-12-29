@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- private real-inode fixture and producer receipt checks
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -12,51 +13,66 @@ import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 import { makeEventNdjsonLogStore } from "./EventNdjsonLogger.ts";
 
-const setup = Effect.gen(function* () {
+const fixture = Effect.gen(function* () {
   const files = yield* FileSystem.FileSystem;
   const dir = yield* files.makeTempDirectoryScoped();
   const queue = NodePath.join(dir, ".archive-v1");
   NodeFS.mkdirSync(queue, { mode: 0o700 });
   const db = () => new NodeSqlite.DatabaseSync(NodePath.join(queue, "producer.sqlite"));
-  return { dir, queue, db };
+  const provision = () =>
+    NodeChildProcess.execFileSync("python3", [
+      "-IB",
+      NodePath.resolve(import.meta.dirname, "../../../../fork-kit/log-archive/bin/archive.py"),
+      "provision",
+      "--logs",
+      dir,
+    ]);
+  return { dir, queue, db, provision };
 });
+
+const setup = fixture.pipe(Effect.tap(({ provision }) => Effect.sync(provision)));
 
 it.layer(NodeServices.layer)("archive handoff", (it) => {
   it.effect.each(["locked", "damaged", "newer", "unsafe", "empty", "missing"] as const)(
     "keeps the provider ring writable when the archive is %s",
     (state) =>
       Effect.gen(function* () {
-        const { dir, queue, db } = yield* setup;
+        const { dir, queue, db, provision } = yield* fixture;
         const logs = NodePath.join(dir, "provider");
         const path = NodePath.join(logs, "events.log");
         const source = NodePath.join(queue, "producer.sqlite");
         if (state === "damaged") NodeFS.writeFileSync(source, "broken");
         if (state === "empty") NodeFS.writeFileSync(source, "");
         if (state === "unsafe") NodeFS.chmodSync(queue, 0o755);
+        if (state === "locked") provision();
         using other = state === "locked" || state === "newer" ? db() : undefined;
         other?.exec(state === "locked" ? "BEGIN IMMEDIATE" : "PRAGMA user_version=9");
         const store = yield* makeEventNdjsonLogStore(path, { batchWindowMs: 0 });
         yield* store.logger("native").write({ id: "alive" }, ThreadId.make("test"));
-        yield* store.close();
-        expect(NodeFS.readFileSync(NodePath.join(logs, "events.test.log"), "utf8")).toContain(
-          "alive",
-        );
-        if (state === "empty" || state === "missing") {
-          using reader = db();
-          expect(reader.prepare("SELECT count(*) AS n FROM receipts").get()?.n).toBe(1);
-        } else if (state !== "unsafe") {
-          expect(NodeFS.existsSync(NodePath.join(queue, "provider.outage"))).toBe(true);
-        }
+        const log = NodePath.join(logs, "events.test.log");
+        expect(NodeFS.readFileSync(log, "utf8")).toContain("alive");
+        const marker = NodePath.join(queue, "provider.outage");
+        if (state !== "unsafe") expect(NodeFS.existsSync(marker)).toBe(true);
+        if (state === "missing") expect(NodeFS.existsSync(source)).toBe(false);
+        if (state === "empty") expect(NodeFS.statSync(source).size).toBe(0);
         if (state === "newer")
           expect(other?.prepare("PRAGMA user_version").get()?.user_version).toBe(9);
-        if (state === "locked") {
-          other?.exec("ROLLBACK");
-          const recovered = yield* makeEventNdjsonLogStore(path, { batchWindowMs: 0 });
-          yield* recovered.logger("native").write({ id: "again" }, ThreadId.make("test"));
-          yield* recovered.close();
-          expect(NodeFS.existsSync(NodePath.join(queue, "provider.outage"))).toBe(false);
-          expect(other?.prepare("SELECT hi FROM receipts ORDER BY seq DESC").get()?.hi).toBe(
-            NodeFS.statSync(NodePath.join(logs, "events.test.log")).size,
+        if (state === "locked") other?.exec("ROLLBACK");
+        const recover = state === "missing" || state === "empty" || state === "locked";
+        if (recover) {
+          provision();
+          yield* TestClock.adjust("1 minute");
+          expect(NodeFS.existsSync(marker)).toBe(false);
+          yield* store.logger("native").write({ id: "again" }, ThreadId.make("test"));
+        }
+        yield* store.close();
+        if (recover) {
+          using reader = db();
+          expect(
+            reader.prepare("SELECT reason FROM gaps WHERE reason='outage'").get(),
+          ).toBeDefined();
+          expect(reader.prepare("SELECT sum(hi-lo) AS bytes FROM receipts").get()?.bytes).toBe(
+            NodeFS.statSync(log).size,
           );
         }
       }),

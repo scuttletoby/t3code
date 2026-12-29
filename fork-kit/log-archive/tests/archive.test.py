@@ -25,17 +25,8 @@ class Archive(unittest.TestCase):
         self.root = self.home / '.local/share/t3-log-archive/v2'
         self.queue = self.home / '.archive-v1'
         self.queue.mkdir()
-        self.db = sqlite3.connect(self.queue / 'producer.sqlite')
+        self.db = archive.producer(self.queue)
         self.addCleanup(self.db.close)
-        self.db.executescript("""
-          PRAGMA user_version=1;
-          CREATE TABLE pins(id TEXT, pos INTEGER, reason TEXT);
-          CREATE TABLE receipts(seq INTEGER PRIMARY KEY, stream, generation, kind, pin,
-                                lo, hi, reason, at, mtime, ack DEFAULT 0, published);
-          CREATE TABLE gaps(kind,since,until,reason);
-          CREATE TABLE days(kind,day,first,last,writes);
-          CREATE TABLE beats(kind,at,running);
-        """)
         self.now = int(time.time()*1000)
         self.day = archive.date(self.now)
         for kind in archive.KINDS:
@@ -56,7 +47,7 @@ class Archive(unittest.TestCase):
         os.link(base, pin)
         at = self.now - age * archive.DAY
         with self.db:
-            self.db.execute("INSERT INTO pins VALUES(?,8,'idle')", (key,))
+            self.db.execute("INSERT INTO pins(id,pos,reason) VALUES(?,8,'idle')", (key,))
             self.db.execute("""INSERT INTO receipts(stream,generation,kind,pin,lo,hi,reason,at,mtime)
                 VALUES(?,1,?,?,0,8,'idle',?,?)""", (kind, kind, key, at, at))
         with base.open('ab') as f:
@@ -65,6 +56,31 @@ class Archive(unittest.TestCase):
 
     def collect(self):
         return archive.run(self.home, self.queue, self.root)
+
+    def test_collector_provisions_once_and_recovers_interrupted_setup(self):
+        source = self.queue / 'producer.sqlite'
+        self.db.close()
+        source.unlink()
+        interrupted = archive.PRODUCER_SCHEMA[:2] + ('INVALID',)
+        with patch.object(archive, 'PRODUCER_SCHEMA', interrupted), self.assertRaises(sqlite3.OperationalError):
+            self.collect()
+        self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(source.stat().st_uid, os.getuid())
+        db = sqlite3.connect(source)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 0)
+        self.assertFalse(db.execute('SELECT name FROM sqlite_master').fetchall())
+        self.assertFalse(self.collect()['ok'])  # No writer heartbeat yet.
+        self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
+        with db:
+            db.execute("INSERT INTO pins(id,pos) VALUES('keep',42)")
+        archive.producer(self.queue).close()
+        self.assertEqual(db.execute('SELECT pos FROM pins').fetchone()[0], 42)
+        db.execute('PRAGMA user_version=9')
+        with self.assertRaises(ValueError):
+            self.collect()
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 9)
 
     def test_failed_open_overrides_a_recent_running_heartbeat(self):
         self.assertTrue(self.collect()['ok'])

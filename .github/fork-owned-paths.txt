@@ -28,6 +28,8 @@ fork-kit/
 # The review kit's shared settings vectors: the server's reviewKitConfig.test.ts replays them, so a pull request
 # changing the kit's vectors runs that test too.
 !fork-kit/review/review-kit.vectors.json
+# The server archive tests open a database provisioned by the actual collector.
+!fork-kit/log-archive/bin/archive.py
 
 # The fork's scripts and settings under .github; the `workflows` job tests them.
 .github/scripts/fork-*
