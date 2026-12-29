@@ -32,7 +32,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import { TestClock } from "effect/testing";
 
-import { testLayer as finishedLinks, waitForUnlink } from "../fork/finishedPullRequests.testkit.ts";
+import { testLayer as finishedLinks, verifyMerged } from "../fork/finishedPullRequests.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
@@ -686,22 +686,7 @@ describe("PullRequestSyncReactor", () => {
           (yield* Ref.get(fixture.syncCommands)).map((command) => command.snapshot.state),
           ["merged"],
         );
-        // The harness drives the reactor stream separately from the real projection store.
-        const threadId = ThreadId.make("agent");
-        const projections = yield* ProjectionStore.ProjectionStoreV2;
-        const link = (yield* projections.getThread(threadId)).pullRequests![0]!;
-        const afterSequence = yield* (yield* EventSink.EventSinkV2).latestSequence({ threadId });
-        yield* Queue.offer(fixture.domainEvents, {
-          type: "thread.pull-request-link-updated",
-          threadId,
-          payload: link,
-          id: EventId.make("merged-link"),
-          occurredAt: yield* DateTime.now,
-        });
-        yield* waitForUnlink(threadId, afterSequence);
-        const hidden = (yield* projections.getThread(threadId)).pullRequests![0]!;
-        assert.equal(hidden.source, "stack-dismissed");
-        assert.equal(hidden.finishedLink?.snapshot.state, "merged");
+        yield* verifyMerged(fixture.domainEvents, ThreadId.make("agent"));
       }).pipe(Effect.provide(fixture.layer));
     }),
   );

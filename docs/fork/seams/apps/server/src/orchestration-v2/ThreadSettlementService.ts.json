@@ -1,12 +1,14 @@
 {
   "why": "#3168: Include automatically hidden links when deciding settlement and branch ownership.",
   "added": [
-    "import { settlementLinks, visibleSettlementLinks } from \"../fork/finishedPullRequests.ts\";",
+    "import {",
+    "settlementLinks,",
+    "settlementThread,",
+    "visibleSettlementLinks,",
+    "} from \"../fork/finishedPullRequests.ts\";",
     "links = settlementLinks(links);",
     "// Hidden ownership also counts for retention and branch lookups in other threads.",
     "const visibleThreadPullRequests = visibleSettlementLinks;",
-    "if (thread.pullRequests?.some((link) => link.finishedLink)) {",
-    "thread = { ...thread, pullRequests: settlementLinks(thread.pullRequests) };",
-    "}"
+    "thread = settlementThread(thread);"
   ]
 }

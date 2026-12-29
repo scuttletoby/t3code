@@ -4,12 +4,15 @@ import {
   CommandId,
   EventId,
   MessageId,
-  type ModelSelection,
+  type OrchestrationV2DomainEvent,
+  type ThreadPullRequestLink,
   type ThreadId,
   type ThreadPullRequestKey,
   type ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Queue from "effect/Queue";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as Stream from "effect/Stream";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
@@ -33,10 +36,7 @@ const makeCleanup = Finished.make.pipe(
   ),
 );
 
-export const waitForUnlink = Effect.fnUntraced(function* (
-  threadId: ThreadId,
-  afterSequence: number,
-) {
+const waitForUnlink = Effect.fnUntraced(function* (threadId: ThreadId, afterSequence: number) {
   const sink = yield* EventSink.EventSinkV2;
   yield* sink.stream({ threadId, afterSequence }).pipe(
     Stream.filter(
@@ -49,14 +49,48 @@ export const waitForUnlink = Effect.fnUntraced(function* (
   );
 });
 
-export const verifyFinalWake = Effect.fnUntraced(function* (
-  {
-    threadId,
-    key,
-    watch,
-  }: { threadId: ThreadId; key: ThreadPullRequestKey; watch: ThreadPullRequestWatch },
-  modelSelection: ModelSelection,
+export function hiddenReview(review: ThreadPullRequestLink): ThreadPullRequestLink {
+  return {
+    ...review,
+    source: "stack-dismissed",
+    reviewTarget: undefined,
+    snapshot: null,
+    finishedLink: { ...review, snapshot: review.snapshot! },
+  };
+}
+
+export const verifyMerged = Effect.fnUntraced(function* (
+  events: Queue.Queue<OrchestrationV2DomainEvent>,
+  threadId: ThreadId,
 ) {
+  // The harness drives the reactor stream separately from the real projection store.
+
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const link = (yield* projections.getThread(threadId)).pullRequests![0]!;
+  const afterSequence = yield* (yield* EventSink.EventSinkV2).latestSequence({ threadId });
+  yield* Queue.offer(events, {
+    type: "thread.pull-request-link-updated",
+    threadId,
+    payload: link,
+    id: EventId.make("merged-link"),
+    occurredAt: yield* DateTime.now,
+  });
+  yield* waitForUnlink(threadId, afterSequence);
+  const hidden = (yield* projections.getThread(threadId)).pullRequests![0]!;
+  assert.equal(hidden.source, "stack-dismissed");
+  assert.equal(hidden.finishedLink?.snapshot.state, "merged");
+});
+
+export const verifyWake = Effect.fnUntraced(function* <E, R>(
+  create: (
+    name: string,
+  ) => Effect.Effect<
+    { threadId: ThreadId; key: ThreadPullRequestKey; watch: ThreadPullRequestWatch },
+    E,
+    R
+  >,
+) {
+  const { threadId, key, watch } = yield* create("final");
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sink = yield* EventSink.EventSinkV2;
   const cleanup = yield* makeCleanup;
@@ -74,7 +108,7 @@ export const verifyFinalWake = Effect.fnUntraced(function* (
     messageId: MessageId.make("work"),
     text: "work",
     attachments: [],
-    modelSelection,
+    modelSelection: (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
     dispatchMode: { type: "queue_after_active" },
   });
   const work = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;

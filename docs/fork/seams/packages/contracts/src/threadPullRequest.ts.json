@@ -1,15 +1,7 @@
 {
   "why": "#3168: An optional copy of the original link details lets settlement recognize hidden finished PRs.",
   "added": [
-    "/** Fork: a hidden finished link still counts for automatic settlement. */",
-    "finishedLink: Schema.optional(",
-    "Schema.Struct({",
-    "source: ThreadPullRequestLinkSource,",
-    "snapshot: ThreadPullRequestSnapshot,",
-    "stack: Schema.NullOr(ThreadPullRequestStack),",
-    "linkedAt: IsoDateTime,",
-    "reviewTarget: Schema.optional(Schema.Boolean),",
-    "}),",
-    "),"
+    "import { historyFields } from \"./forkFinishedLink.ts\";",
+    "...historyFields(ThreadPullRequestLinkSource, ThreadPullRequestSnapshot, ThreadPullRequestStack),"
   ]
 }

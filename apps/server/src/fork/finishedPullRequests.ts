@@ -14,7 +14,10 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
-import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import {
+  ProjectionStoreV2,
+  type ProjectionSettlementCandidate,
+} from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -39,6 +42,11 @@ export function settlementLinks(links: readonly ThreadPullRequestLink[]) {
       : link,
   );
 }
+
+export const settlementThread = (thread: ProjectionSettlementCandidate) =>
+  thread.pullRequests?.some((link) => link.finishedLink)
+    ? { ...thread, pullRequests: settlementLinks(thread.pullRequests) }
+    : thread;
 
 export const visibleSettlementLinks = (links: readonly ThreadPullRequestLink[]) =>
   visibleThreadPullRequests(settlementLinks(links));

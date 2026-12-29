@@ -32,7 +32,11 @@ import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
-import { settlementLinks, visibleSettlementLinks } from "../fork/finishedPullRequests.ts";
+import {
+  settlementLinks,
+  settlementThread,
+  visibleSettlementLinks,
+} from "../fork/finishedPullRequests.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -496,9 +500,7 @@ export const make = Effect.gen(function* () {
     const lookupCandidates = (yield* Effect.forEach(
       candidates,
       (thread) => {
-        if (thread.pullRequests?.some((link) => link.finishedLink)) {
-          thread = { ...thread, pullRequests: settlementLinks(thread.pullRequests) };
-        }
+        thread = settlementThread(thread);
         if (settlesWithoutTimer(thread)) return settleThread(thread, null);
         const projectSettings = resolveProjectSettings(settings, thread.projectId).settings;
         // Skip no-op decisions; actual settlement still reads fresh settings before dispatch.
