@@ -83,7 +83,7 @@ the outer heavy cleans up (HEAVY_KEEP=1 still gets a scope of its own).
 
 The command's environment is exactly heavy's, plus HEAVY_SCOPE (the scope's unit name) and HEAVY_MARKS (which
 folders heavy reads the notes of `heavy docker-label` from, as device:inode), and, for a command started in a folder
-on tmpfs when the caller set no pnpm store, pnpm_config_store_dir: pnpm's usual store on disk (pin_pnpm_store).
+on tmpfs or btrfs, pnpm's usual disk store and (on btrfs) clone-or-copy unless overridden (pin_pnpm_store).
 Kept scopes are named heavy-keep-<name>-<random>.scope, all others heavy-<name>-<random>.scope (never heavy-keep-...).
 
 Settings: /etc/heavy/config.json ({"slice": "heavy.slice", "grace_seconds": 30}), or the file HEAVY_CONFIG names;
@@ -309,6 +309,8 @@ def caller_environ():
 MOUNTINFO = '/proc/self/mountinfo'
 MEMORY_FS = (b'tmpfs', b'ramfs')
 STORE_KEYS = (b'pnpm_config_store_dir', b'PNPM_CONFIG_STORE_DIR', b'npm_config_store_dir', b'NPM_CONFIG_STORE_DIR')
+IMPORT_KEYS = (b'pnpm_config_package_import_method', b'PNPM_CONFIG_PACKAGE_IMPORT_METHOD',
+               b'npm_config_package_import_method', b'NPM_CONFIG_PACKAGE_IMPORT_METHOD')
 
 
 def fs_type(path, mountinfo=MOUNTINFO):
@@ -333,19 +335,17 @@ def fs_type(path, mountinfo=MOUNTINFO):
 
 
 def pin_pnpm_store(env, cwd=None, mountinfo=MOUNTINFO):
-    """pnpm keeps its store at the root of the filesystem a project is on when that is not the one of its usual
-    store: an install in a worktree on tmpfs (/dev/shm/x) fills /dev/shm/.pnpm-store, gigabytes of memory that
-    removing the worktree leaves behind and that end up in swap. For a command started in a folder on tmpfs heavy
-    points pnpm (11 and later: pnpm_config_store_dir) at its usual store on disk, unless the caller chose a store;
-    pnpm then copies into the worktree's node_modules, which go with the worktree. Older pnpm read
-    npm_config_store_dir, which heavy leaves alone (npm warns about it)."""
+    """pnpm probes hard links to choose a store. This can fill tmpfs, or put a full store in node_modules
+    in every btrfs subvolume (hard links cannot cross them). Pin the usual user store outside the checkout.
+    pnpm 11+ reads pnpm_config_*; leave older npm_config_* overrides alone (npm warns about them)."""
     if any(k in env for k in STORE_KEYS):
         return
     try:
         here = os.path.realpath(cwd or os.getcwd()).encode()
     except OSError:
         return
-    if fs_type(here, mountinfo) not in MEMORY_FS:
+    kind = fs_type(here, mountinfo)
+    if kind != b'btrfs' and kind not in MEMORY_FS:
         return
     home = env.get(b'HOME') or os.path.expanduser('~').encode()
     if env.get(b'PNPM_HOME'):
@@ -354,6 +354,9 @@ def pin_pnpm_store(env, cwd=None, mountinfo=MOUNTINFO):
         store = os.path.join(env.get(b'XDG_DATA_HOME') or os.path.join(home, b'.local', b'share'), b'pnpm', b'store')
     if store.startswith(b'/') and fs_type(os.path.realpath(store), mountinfo) not in MEMORY_FS + (None,):
         env[b'pnpm_config_store_dir'] = store
+        if kind == b'btrfs' and not any(k in env for k in IMPORT_KEYS):
+            # Reflinks work across subvolumes. A separate disk or a refused clone still permits a copy.
+            env[b'pnpm_config_package_import_method'] = b'clone-or-copy'
 
 
 def cgroup_pids(cg):
