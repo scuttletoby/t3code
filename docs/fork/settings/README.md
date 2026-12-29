@@ -47,6 +47,5 @@ The work panel's switch, `client.workPanelEnabled` (an orchestrator's side panel
 activity": each machine's agent slots and free memory, the gardener's last run and the slot
 filler's queue), was removed in [#2167](https://github.com/scuttletoby/t3code/issues/2167) with the
 panel and its `fork.workPanel` call. A client settings file that still has it loads as before; the
-key is dropped on read. Memory per machine and in total moved to the sidebar's Memory section
-([`client.sidebarMemoryEnabled`](client.sidebarMemoryEnabled.md)); the side panel shows the Lineage
-list again, with the sub-orchestrators and the gardener pinned on top.
+key is dropped on read. The former sidebar memory preference is also ignored. To see the memory
+used by agents, open **Show in thread details** and turn on **Agent memory**.

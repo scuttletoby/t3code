@@ -434,13 +434,6 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     desktopOnly: true,
   },
   {
-    id: "sidebar-memory",
-    title: "Sidebar memory",
-    to: FORK_PAGE,
-    searchTerms: ["sidebar memory ram machines total sidebarMemoryEnabled right click"],
-    environmentOnly: true,
-  },
-  {
     id: "armed-sweep",
     title: "Armed pull request sweep",
     to: FORK_PAGE,
