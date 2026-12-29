@@ -1,0 +1,183 @@
+"""Private temporary archives, including the two commit boundaries."""
+import gzip
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
+import archive
+
+
+class Archive(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mask = os.umask(0o077)
+        self.addCleanup(os.umask, mask)
+        self.home = Path(tmp.name)
+        self.root = self.home / '.local/share/t3-log-archive/v2'
+        self.queue = self.home / '.archive-v1'
+        self.queue.mkdir()
+        self.db = sqlite3.connect(self.queue / 'producer.sqlite')
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+          PRAGMA user_version=1;
+          CREATE TABLE pins(id TEXT, pos INTEGER, reason TEXT);
+          CREATE TABLE receipts(seq INTEGER PRIMARY KEY, stream, generation, kind, pin,
+                                lo, hi, reason, at, mtime, ack DEFAULT 0, published);
+          CREATE TABLE gaps(kind,since,until,reason);
+          CREATE TABLE days(kind,day,first,last,writes);
+          CREATE TABLE beats(kind,at,running);
+        """)
+        self.now = int(time.time()*1000)
+        self.day = archive.date(self.now)
+        for kind in archive.KINDS:
+            self.db.execute('INSERT INTO beats VALUES(?,?,1)', (kind, self.now))
+            self.db.execute('INSERT INTO days VALUES(?,?,?,?,?)', (kind, self.day,
+                            self.now - self.now % archive.DAY, self.now, int(kind == 'trace')))
+        self.db.commit()
+        space = patch.object(archive, 'RESERVE', 0)
+        space.start()
+        self.addCleanup(space.stop)
+
+    def add(self, kind='provider', age=0):
+        base = self.home / kind
+        base.write_bytes(b'original')
+        st = base.stat()
+        key = f'{st.st_dev}-{st.st_ino}-1'
+        pin = self.queue / (key + '.pin')
+        os.link(base, pin)
+        at = self.now - age * archive.DAY
+        with self.db:
+            self.db.execute("INSERT INTO pins VALUES(?,8,'idle')", (key,))
+            self.db.execute("""INSERT INTO receipts(stream,generation,kind,pin,lo,hi,reason,at,mtime)
+                VALUES(?,1,?,?,0,8,'idle',?,?)""", (kind, kind, key, at, at))
+        with base.open('ab') as f:
+            f.write(b'new')
+        return pin
+
+    def collect(self):
+        return archive.run(self.home, self.queue, self.root)
+
+    def test_failed_open_overrides_a_recent_running_heartbeat(self):
+        self.assertTrue(self.collect()['ok'])
+        outage = self.queue / 'provider.outage'
+        outage.touch()
+        check = subprocess.run([sys.executable, '-IB', archive.__file__, 'health',
+                                '--logs', str(self.home)], env={'HOME': str(self.home)},
+                               capture_output=True, check=False)
+        self.assertEqual(check.returncode, 1)
+        cached = json.loads(check.stdout)
+        self.assertFalse(cached['ok'])
+        self.assertEqual(cached['streams']['provider'], 'outage')
+        result = self.collect()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['streams']['provider'], 'outage')
+        self.assertIn(self.day, result['incomplete'])
+        outage.unlink()
+        self.assertTrue(self.collect()['ok'])
+
+    def test_idle_outage_old_index_and_empty_days(self):
+        health = self.collect()
+        self.assertTrue(health['ok'])
+        self.assertEqual(health['streams'], {'trace': 'no-rotations', 'provider': 'no-workload'})
+        self.assertEqual(len(health['incomplete']), 29)
+        index = self.home / '.local/state/t3-log-archive/archived.sha256'
+        index.parent.mkdir(parents=True)
+        index.write_text('a'*64)
+        with self.db:
+            self.db.execute('DELETE FROM beats')
+        health = self.collect()
+        self.assertFalse(health['ok'])
+        self.assertEqual(health['legacyMissing'], 1)
+        self.assertEqual(health['streams']['trace'], 'outage')
+        self.assertIn(self.day, health['incomplete'])
+
+    def test_crash_after_link_and_after_index(self):
+        self.add()
+        out = self.root / 'provider/1.gz'
+        with patch.object(archive, 'publish', side_effect=self.interrupt(archive.publish)):
+            with self.assertRaises(InterruptedErrorForTest):
+                self.collect()
+        self.assertEqual(gzip.decompress(out.read_bytes()), b'original')
+        inode = out.stat().st_ino
+        with self.db:
+            self.db.execute("""CREATE TRIGGER stop BEFORE UPDATE ON receipts
+                               BEGIN SELECT RAISE(FAIL,'crash'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.collect()
+        with self.db:
+            self.db.execute('DROP TRIGGER stop')
+        self.assertEqual(self.collect()['receipts'], 1)
+        self.assertEqual(out.stat().st_ino, inode)
+        self.assertEqual(self.collect()['bytes'], 8)
+        self.assertEqual(out.stat().st_mode & 0o077, 0)
+        (self.root / 'inventory.sqlite').unlink()
+        self.assertEqual(self.collect()['bytes'], 8)
+        out.unlink()
+        self.assertTrue(self.collect()['ok'])
+        self.assertEqual(gzip.decompress(out.read_bytes()), b'original')
+
+    @staticmethod
+    def interrupt(fn):
+        def stop(*args):
+            fn(*args)
+            raise InterruptedErrorForTest
+        return stop
+
+    def test_backpressure_and_lost_acknowledged_object(self):
+        pin = self.add()
+        with patch.object(archive, 'RESERVE', 2**62):
+            self.assertTrue(self.collect()['pressure'])
+            self.assertEqual(self.db.execute('SELECT ack FROM receipts').fetchone()[0], 0)
+        self.assertTrue(pin.exists())
+        self.assertTrue(self.collect()['ok'])
+        pin.unlink()
+        (self.root / 'provider/1.gz').unlink()
+        health = self.collect()
+        self.assertFalse(health['ok'])
+        self.assertEqual(health['bytes'], 8)
+        self.assertIn(self.day, health['incomplete'])
+
+    def test_interrupted_retirement_releases_only_acknowledged_pins(self):
+        pin = self.add()
+        (self.home / 'provider').unlink()
+        with pin.open('r+b') as handle:
+            handle.truncate(8)
+        with self.db:
+            self.db.execute("UPDATE pins SET reason='evict'")
+            self.db.execute("CREATE TRIGGER stop BEFORE DELETE ON pins BEGIN SELECT RAISE(FAIL,'crash'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.collect()
+        self.assertFalse(pin.exists())
+        with self.db:
+            self.db.execute('DROP TRIGGER stop')
+        self.assertTrue(self.collect()['ok'])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM pins').fetchone()[0], 0)
+        self.assertEqual(gzip.decompress((self.root / 'provider/1.gz').read_bytes()), b'original')
+
+    def test_only_new_trace_objects_expire(self):
+        self.add('provider', 40)
+        self.add('trace', 40)
+        self.collect()
+        old = self.root / 'trace/legacy.zst'
+        old.touch()
+        self.assertEqual(self.collect()['receipts'], 2)
+        self.assertTrue((self.root / 'provider/1.gz').is_file())
+        self.assertFalse((self.root / 'trace/2.gz').exists())
+        self.assertTrue(old.exists())
+
+
+class InterruptedErrorForTest(Exception):
+    pass
+
+
+if __name__ == '__main__':
+    unittest.main()
