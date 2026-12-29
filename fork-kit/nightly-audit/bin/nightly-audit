@@ -552,10 +552,8 @@ class Audit:
         """Resolve host overrides once, before replacing the old night or dispatching anything."""
         keys = ('firstSeatJobKind', 'secondSeatJobKind', 'writerJobKind')
         cfg.update({k: p[k] for k in keys if k in p})
-        configured = any(k in cfg for k in keys)
-        cfg.setdefault('secondSeatJobKind', 'audit-second')
-        if not configured:
-            return
+        if not any(k in cfg for k in keys):
+            return {}
         result = subprocess.run(self.filler + ['tier-families'], capture_output=True, text=True, timeout=60)
         if result.returncode:
             raise Problem(f'slot-filler tier-families failed: {result.stderr.strip()[:300]}')
@@ -563,23 +561,24 @@ class Audit:
             tiers = json.loads(result.stdout)
         except ValueError:
             raise Problem('slot-filler tier-families returned invalid JSON') from None
+        if 'firstSeatJobKind' in cfg:
+            cfg.setdefault('secondSeatJobKind', 'audit-second')
         for key in keys:
             if key in cfg and (not isinstance(cfg[key], str) or cfg[key] not in tiers):
                 raise Problem(f'{key}: unknown jobKind "{cfg[key]}" (check slot-filler modelTiers)')
-        if 'firstSeatJobKind' not in cfg:
-            return
-        first, second = tiers[cfg['firstSeatJobKind']], tiers[cfg['secondSeatJobKind']]
+        if 'secondSeatJobKind' not in cfg:
+            return {}
+        first = tiers[cfg['firstSeatJobKind']] if 'firstSeatJobKind' in cfg else ['claude']
+        second = tiers[cfg['secondSeatJobKind']]
         if not first or not second:
-            return  # add reports the seat with no configured account
+            return {}  # add reports the seat with no configured account
         if None in first + second:
             raise Problem('critical reviewers need known model families in slot-filler modelTiers')
         # Reserve a different family even when the two tiers overlap and either seat starts first.
         for family in first:
             if any(other != family for other in second):
-                cfg['reviewFamily'] = family
-                cfg['excludeFirst'] = [f for f in first if f != family and f in second]
-                return
-        cfg['singleFamily'] = first[0]
+                return {'reviewFamily': family, 'excludeFirst': [f for f in first if f != family and f in second]}
+        return {'singleFamily': first[0]}
 
     @staticmethod
     def select_tier(item, kind):
@@ -591,8 +590,7 @@ class Audit:
     def start(self, p, st, night):
         head = self.head(p, p.get('branch', 'main'))
         cfg = self.project_config(p, head)
-        if cfg is not None:
-            self.model_settings(p, cfg)
+        pair = self.model_settings(p, cfg) if cfg is not None else {}
         if st['current'] is not None:
             self.supersede(p, st, st['current'], night)
         st['lastNight'] = night
@@ -637,8 +635,8 @@ class Audit:
                               'area': area_of(c['files'], cfg['areas'], cfg['areaDepth'])})
         groups, cur['deferred'] = make_groups(units, cfg)
         for group in groups:
-            if group['critical'] and cfg.get('singleFamily'):
-                group['singleFamily'] = cfg['singleFamily']
+            if group['critical']:
+                group.update(pair)
         cur['units'] = dict(kept['units'], **{u['key']: u for u in units})
         cur['groups'] = kept['groups'] + groups
         cur['suitesNeeded'], cur['lensesNeeded'] = need_suites, need_lenses
@@ -962,16 +960,18 @@ class Audit:
                 item = {'id': iid, 'title': f'Nightly audit lens {p["name"]} {g["key"]}'[:120], 'kind': 'lens',
                         'brief': path, 'priority': lens.get('priority', 3), 'role': 'review'}
                 cfg = cur['config']
-                item.update(model=LENS_MODEL, effort=LENS_EFFORT)
+                if seat == 0:
+                    item.update(model=LENS_MODEL, effort=LENS_EFFORT)
+                else:
+                    item['jobKind'] = 'audit-second'
                 item.update(p.get('item', {}))
-                kind = cfg.get('firstSeatJobKind') if seat == 0 else cfg['secondSeatJobKind']
+                kind = cfg.get('secondSeatJobKind' if seat else 'firstSeatJobKind')
                 if kind:
                     self.select_tier(item, kind)
-                if g['critical'] and cfg.get('reviewFamily'):
-                    if seat:
-                        item['otherReviewerFamily'] = cfg['reviewFamily']
-                    elif cfg['excludeFirst']:
-                        item['excludeFamilies'] = cfg['excludeFirst']
+                if seat and g.get('reviewFamily'):
+                    item['otherReviewerFamily'] = g['reviewFamily']
+                if not seat and g.get('excludeFirst'):
+                    item['excludeFamilies'] = g['excludeFirst']
                 try:
                     self.add_item(p, item)
                 except Refused as e:
@@ -1105,9 +1105,7 @@ class Audit:
                 *(['cause: <the root-cause answers, by PR>'] if cause else []), 'blocker: none', 'major: none',
                 'minor: none',
                 'decision: none', '```', '',
-                'The reviewer field is the launch setting: copy it as given' + (', with your model id in place of '
-                '`<your model id>`' if seat or cfg.get('firstSeatJobKind') else '') + '. Your effort was set at launch and you cannot see it, so '
-                'never name an effort of your own (a guess reads as a launch that broke the model policy).',
+                'Use the model id supplied at launch for the reviewer field. Never guess your effort.',
                 'Each finding replaces `none`: `<file:line> <what is wrong> -> <the fix>`, findings on one line split '
                 'by "; ". `decision:` is only for what needs the owner\'s choice (direction, cost, accepting a risk); '
                 'everything else goes on blocker/major/minor and is fixed automatically.',
@@ -1116,7 +1114,7 @@ class Audit:
 
     @staticmethod
     def reviewer(cfg, seat):
-        kind = cfg['secondSeatJobKind'] if seat else cfg.get('firstSeatJobKind')
+        kind = cfg.get('secondSeatJobKind', 'audit-second') if seat else cfg.get('firstSeatJobKind')
         if kind:
             return f'<your model id>, effort set by the {kind} job kind (launch setting)'
         return f'{LENS_MODEL} {LENS_EFFORT} (launch setting)'

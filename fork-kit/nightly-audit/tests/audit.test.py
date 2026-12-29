@@ -27,7 +27,7 @@ FILLER = r'''
 import json, os, sys
 if sys.argv[1:] == ['tier-families']:
     print(json.dumps({'audit-first': ['openai'], 'audit-second': ['google'], 'both': ['openai', 'google'],
-                      'audit-write': ['openai']}))
+                      'audit-write': ['openai'], 'mixed': ['claude', 'google']}))
     sys.exit(0)
 if sys.argv[1:3] != ['--json', 'add']:     # the real slot filler takes its options before the command
     sys.exit(2)
@@ -323,6 +323,14 @@ class Night(unittest.TestCase):
         self.assertEqual(self.job(a), queued)
         self.assertEqual(self.job(self.queued()[1])[0]['model'], 'claude-opus-5-5')
 
+    def test_second_only_tier_excludes_the_default_first_reviewer(self):
+        self.host_kinds(secondSeatJobKind='mixed')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = (self.job(i)[0] for i in self.queued())
+        self.assertEqual(a['model'], 'claude-opus-5-5')
+        self.assertEqual(b.get('otherReviewerFamily'), 'claude')
+
     def test_critical_pair_reserves_the_only_second_family(self):
         self.gh.config.update(firstSeatJobKind='both', secondSeatJobKind='audit-first')
         self.commit('db/x', 'Schema (#1)')
@@ -350,6 +358,10 @@ class Night(unittest.TestCase):
         self.report(a)
         self.tick('2026-12-19T06:10:00Z')
         self.assertIn(f'Unread: `{b}`', self.gh.issues[0]['body'])
+        self.report(b)
+        self.tick('2026-12-19T06:20:00Z')
+        self.assertNotIn('Unread:', self.gh.issues[0]['body'])
+        self.assertEqual(self.state()['markers']['lastAudited'], self.gh.head)
 
     def test_unknown_kind_stops_before_any_work_or_marker(self):
         self.commit('app/x', 'App (#1)')
