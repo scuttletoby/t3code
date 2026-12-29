@@ -100,6 +100,11 @@ class Watchdog(unittest.TestCase):
                     self.wait('w_iiiiiiiiii', ended=None)])     # an older T3's undated record
         code, log = self.run_once()
         self.assertEqual((code, self.client.sent), (0, []), log)
+        with open(self.paths.ledger(THREAD), 'a') as f:
+            f.write('- [x] old work\n' * 20000)
+        self.assertIsNone(guard.archive.compact(self.paths.ledger(THREAD)))
+        code, log = self.run_once()
+        self.assertEqual((code, self.client.sent), (0, []), log)
 
     def test_a_wait_of_the_thread_no_ledger_line_names_wakes_it_too(self):
         self.waits([self.wait('w_aaaaaaaaaa', 'dropped', thread=OTHER)])

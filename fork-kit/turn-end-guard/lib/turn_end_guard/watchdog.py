@@ -37,7 +37,7 @@ the next run sends it. Every other error fails the run, and main() prints its re
 """
 import datetime, fcntl, hashlib, json, os, sys, time, traceback
 
-from . import guard
+from . import archive, guard
 
 STATE_VERSION = 1
 WAIT_TIMEOUT = 30           # seconds for the wait list command (no hook budget here)
@@ -212,6 +212,8 @@ def due(thread, project, paths, waits, now):
             continue
         ended = guard.ended_at(w)
         if ended is None or ended < horizon:
+            continue
+        if w['id'] not in named and archive.mentions(paths.ledger(thread), w['id']):
             continue
         out.append((end_key(thread, w, ended), w, named.get(w['id'])))
     return out
