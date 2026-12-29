@@ -8,7 +8,7 @@ rows the test writes. RedCheck breaks each refusal in a copy of the code and sho
 
   python3 -I -B fork-kit/cleaner/tests/clones.test.py
 """
-import json, os, sqlite3, sys, time, unittest
+import json, os, shutil, sqlite3, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -243,6 +243,35 @@ class Clones(Case):
                 self.idle(clone)
                 self.assertKept(self.plan(self.clones_cfg(regenerable=['build'])), clone, 'ignored files', 'build')
 
+    def test_ignored_cache_contents_are_checked_before_removal(self):
+        for pattern in ('.pytest_cache/', '.pytest_cache/pkg/*'):
+            for name in ('.netrc', 'unreadable'):
+                with self.subTest(pattern=pattern, name=name):
+                    listing = 'whole' if pattern.endswith('/') else 'files'
+                    self.work = self.mkdir(name, listing)
+                    clone = self.loose(listing + '-' + name)
+                    cfg = self.clones_cfg()
+                    self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                    self.file(os.path.join(clone, '.pytest_cache', 'pkg', 'output.pyc'))
+                    self.idle(clone)
+                    item = self.assertDeletes(self.plan(cfg), clone)
+                    path = self.file(os.path.join(clone, '.pytest_cache', 'pkg', name), 'fixture')
+                    if name == 'unreadable':
+                        os.chmod(path, 0)
+                    entry = '.pytest_cache/' if pattern.endswith('/') else '.pytest_cache/pkg/' + name
+                    self.assertIn(
+                        '!! ' + entry, self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines()
+                    )
+                    self.idle(clone)
+                    plan = self.plan(cfg)
+                    self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+                    self.assertEqual(item.done, 'refused')
+                    self.assertKept(plan, clone, 'ignored files', '.pytest_cache')
+                    self.assertEqual(self.c.engine.read_journal(cfg), [])
+                    os.chmod(path, 0o600)
+                    with open(path, 'rb') as saved:
+                        self.assertEqual(saved.read(), b'fixture')
+
     def test_what_is_no_clone_is_kept_and_named(self):
         clone = self.loose()
         tree = self.worktree(clone, 'tree', into=self.work)
@@ -461,6 +490,73 @@ class Clones(Case):
                 plan = self.plan(cfg)
                 self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
                 self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+                self.assertEqual(item.done, 'refused')
+                self.assertEqual(item.refusal.code, 'objects borrowed')
+                self.assertKept(plan, source, 'objects borrowed', 'backup')
+
+    def test_checkout_paths_needed_after_planning(self):
+        for case in ('clones', 'worktrees', 'workFolders', 'gitfile', 'commondir', 'alternate', 'link', 'link-parent'):
+            with self.subTest(case=case):
+                self.work = self.mkdir(case)
+                source = self.loose(case, hours=192)
+                self.file(os.path.join(source, '.git', 'info', 'exclude'), 'build/\n')
+                build = self.mkdir(source, 'build')
+                external = self.clone('external-' + case, into=self.dir)
+                common = os.path.join(external, '.git')
+                backup = os.path.join(self.work, 'backup')
+                cfg = self.clones_cfg(regenerable=['build'])
+                if case == 'worktrees':
+                    self.trees = self.work
+                    self.pr(source)
+                    cfg = self.repo_cfg(regenerable=['build'])
+                elif case == 'workFolders':
+                    root = {'root': self.work, 'approved': [case], 'keep': ['backup'], 'regenerable': ['build']}
+                    cfg = self.cfg(workFolders=[root])
+
+                # Ordinary relative paths to an unrelated store must leave the clone eligible.
+                if case == 'alternate':
+                    self.git(self.work, 'clone', '-q', '--shared', external, backup)
+                    objects = os.path.join(backup, '.git', 'objects')
+                    pointer = os.path.join(objects, 'info', 'alternates')
+                    target = os.path.join(common, 'objects')
+                    self.file(pointer, os.path.relpath(target, objects) + '\n')
+                elif case in ('link', 'link-parent'):
+                    os.symlink(external, backup)
+                else:
+                    self.worktree(external, 'backup', into=self.work)
+                    admin = os.path.join(common, 'worktrees', 'backup')
+                    pointer, target = os.path.join(backup, '.git'), admin
+                    if case == 'commondir':
+                        pointer, target = os.path.join(admin, 'commondir'), common
+                    elif case != 'gitfile':
+                        moved = shutil.copytree(admin, os.path.join(build, 'metadata'))
+                        self.file(os.path.join(moved, 'commondir'), common + '\n')
+                self.age(source, 8)
+                item = self.assertDeletes(self.plan(cfg), source)
+                head = self.head(backup)
+                index = self.git(backup, 'ls-files', '--stage')
+                self.assertTrue(index)
+                if case in ('link', 'link-parent'):
+                    link = os.path.join(build, 'link')
+                    if case == 'link':
+                        os.symlink(external, link)
+                    else:
+                        link = os.path.join(source, os.path.relpath(external, source))
+                    os.unlink(backup)
+                    os.symlink(link, backup)
+                elif case in ('gitfile', 'commondir', 'alternate'):
+                    via = os.path.join(source, os.path.relpath(target, source))
+                    self.file(pointer, ('gitdir: ' if case == 'gitfile' else '') + via + '\n')
+                else:
+                    self.file(pointer, 'gitdir: ' + moved + '\n')
+                self.age(source, 8)
+                self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+                plan = self.plan(cfg)
+                self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+                self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+                self.assertEqual(self.head(backup), head)
+                self.assertEqual(self.git(backup, 'ls-files', '--stage'), index)
+                self.assertEqual(self.c.engine.read_journal(cfg), [])
                 self.assertEqual(item.done, 'refused')
                 self.assertEqual(item.refusal.code, 'objects borrowed')
                 self.assertKept(plan, source, 'objects borrowed', 'backup')
@@ -821,8 +917,8 @@ MUTATIONS = {
                                       'test_what_is_no_clone_is_kept_and_named'),
     'clones: commits GitHub does not have': ('rules', "alone = unconfirmed(path, has, github)", "alone = ''",
                                              Clones, 'test_whatever_is_only_here_keeps_it'),
-    'clones: the guard has the last word': ('rules', "look = guard.examine(cfg, facts, path, 'clone')\n    if look.refusal is not None:\n        return look.refusal, '', look",
-                                            "look = guard.examine(cfg, facts, path, 'clone')", Clones, 'test_a_process_inside_keeps_it'),
+    'clones: the guard has the last word': ('rules', "look = guard.examine(cfg, facts, path, 'clone', ignored_dirs=ignored_dirs)\n    if look.refusal is not None:\n        return look.refusal, '', look",
+                                            "look = guard.examine(cfg, facts, path, 'clone', ignored_dirs=ignored_dirs)", Clones, 'test_a_process_inside_keeps_it'),
     'clones: .git goes last': ('rules', "remove_tree(item.path, item.look, last='.git')", 'remove_tree(item.path, item.look)',
                                Clones, 'test_a_change_after_the_last_check_stops_the_delete_half_way_and_git_stays'),
     'clones: roots do not clash': ('config', "if clash is not None:\n                raise machine_file.MachineFileError(f'{at}.root: {croot",

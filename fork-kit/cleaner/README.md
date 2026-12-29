@@ -83,9 +83,9 @@ in after the last check is refused with `FAILED ... is not what the last check s
 For full clones, approved work folders and agent sessions, the cleaner also checks each entry's inode change
 time against the start of the final scan (`changed after the last check`, half deleted). Removing one hard link
 changes that time on the remaining names. The cleaner accepts that change only when the link count fell as
-expected and the modification time stayed the same. The checks and removal are separate operations. Avoid
-concurrent edits or new borrowers during cleanup. Git removes linked worktrees with `git worktree remove`
-and leaves their common object store in place.
+expected and the modification time stayed the same. These checks and removal are separate operations.
+Concurrent edits to the remaining links can go undetected. Avoid edits and new borrowers during cleanup.
+Git removes linked worktrees with `git worktree remove` and leaves their common object store in place.
 In every rule's delete (temp, clones, agent-scratch, idle, the folder pack-backups removes),
 a folder of this user's that its owner may not read, enter or write (`dr-x------`, as a test or a module cache
 leaves, or `dr--------`) gets u+rwx, through a descriptor of the folder just checked and never through a name, so
@@ -446,7 +446,7 @@ HEAD, or a remote branch its upstream names that is gone from GitHub; a finished
 | `not a clone`                   | a symbolic link, a worktree, a folder without a `.git` folder, a file                                                                                                                                                         |
 | `used under N h ago`            | a git file (`HEAD`, `index`, `FETCH_HEAD`, `objects/`, ...) changed within `finishedHours`: a clone, fetch or commit may be running; or the clone was used within `usedHours` (`finishedHours` when finished)                 |
 | `agent workspace`               | a live T3 thread or project names it, or a folder in it, as its workspace (read from T3's databases; both sides matched as stored and with links resolved)                                                                    |
-| `objects borrowed`              | another configured checkout needs its object store, including through `git clone --reference` or `--shared`                                                                                                                   |
+| `objects borrowed`              | another configured checkout needs a path here to reach its Git directories or object stores                                                                                                                                   |
 | `no remote`                     | no `origin`, or an origin that is no GitHub repository (the URL is not printed)                                                                                                                                               |
 | `worktrees hang off it`         | git lists a worktree of it whose folder is there, or a locked one                                                                                                                                                             |
 | `no commit`                     | HEAD has no commit                                                                                                                                                                                                            |
@@ -466,8 +466,10 @@ even after `usedHours`.
 
 Before any rule removes a full clone, planning and the final scan check direct entries of all configured
 worktree, clone and work-folder roots, including kept entries and bare repositories. They also check clones
-named separately in `worktrees.repos[].clones`. The cleaner follows gitfiles, common directories and chains of
-`objects/info/alternates`. Unreadable or ambiguous dependencies keep the clone. A missing root is allowed.
+named separately in `worktrees.repos[].clones`. The cleaner keeps the private and common Git directories and
+follows chains of `objects/info/alternates`. Paths needed along the way count too, including directories
+before `..` and intermediate links to a checkout. Linked Git metadata and unreadable or ambiguous
+dependencies keep the clone. A missing root is allowed.
 Borrowers outside this inventory can go unseen. Working files go first and `.git` last.
 
 ### `docker`
@@ -1183,7 +1185,8 @@ fails for a key that is not placed there). Three keys take a refusal away. `push
 only for a branch whose HEAD GitHub's default branch holds right now; every other refusal still holds. `layered` (a cold or dedupe folder may be
 on a filesystem that is not local: an overlay, FUSE or a share) is a yes or no, false by default. `regenerable` takes plain folder names
 only: no `/` and no wildcard, so `["*"]` is refused and can never take the `ignored files` refusal away. A name
-frees an ignored folder of that name and its contents, never a file of that name. The folder itself and its
+frees an ignored folder of that name and its contents, never a file of that name. The same checks apply to built-in caches, whether
+Git lists a directory or its contents. Unreadable entries keep the checkout. The folder itself and its
 parents still get the full credential name check. Inside it, package folders and generated files such as
 reports and compiler output can have names containing `token`, `secret`, `credential`, `password` or `passwd`.
 Those words still keep the checkout for extensionless files and common data files (`.conf`, `.ini`, `.json`,

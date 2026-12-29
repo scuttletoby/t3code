@@ -11,11 +11,11 @@ import branch_work  # fork-kit/common, on the path beside machine_file
 from checkout_files import GENERATED_HOOKS, made_again
 
 from . import checkpoints, compress, dedupe, guard, idle, pack
-from .config import REGENERABLE, matches, must_keep_match
+from .config import matches, must_keep_match
 from .facts import (DELETED, GITHUB_URL, OID, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches,
                     local_tags, lonely, merged_seconds, origin_url, orphaned_worktree, reflog, remote_refs, remote_urls,
                     remove_branch, remove_volume, remove_worktree, symbolic_refs, unconfirmed, worktree_list)
-from .guard import CREDENTIAL_NAMES, Refusal
+from .guard import Refusal
 
 DAY = 86400
 # Names in the temp folder no pattern can take: hidden entries (sockets of the desktop), what the system or a
@@ -1183,49 +1183,16 @@ def some(names):
     return ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
 
 
-DATA_SUFFIXES = ('', '.conf', '.ini', '.json', '.properties', '.toml', '.txt', '.yaml', '.yml')
-
-
-def _protected_output(name, mode, configured):
-    # Package names and build artifacts describe what they handle. Keep the broader word check for
-    # possible local data (including extensionless files) and links even inside configured output.
-    if configured and (stat.S_ISDIR(mode) or
-                       (stat.S_ISREG(mode) and os.path.splitext(name)[1].lower() not in DATA_SUFFIXES)):
-        return guard.matches(name, guard.CREDENTIAL_FILES)
-    return guard.matches(name, CREDENTIAL_NAMES)
-
-
-def _output_tree(parent, name, configured):
-    """Check a directory Git reported as one entry, without descending through links."""
-    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
-    try:
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                mode = entry.stat(follow_symlinks=False).st_mode
-                if _protected_output(entry.name, mode, configured):
-                    return False
-                if stat.S_ISDIR(mode):
-                    if not _output_tree(fd, entry.name, configured):
-                        return False
-                elif not stat.S_ISLNK(mode) and not (stat.S_ISREG(mode) and mode & stat.S_IRUSR):
-                    return False
-        return True
-    finally:
-        os.close(fd)
-
-
-def regenerable(repo, path, name):
+def regenerable(repo, path, name, ignored_dirs):
     """Use the same path rules whether Git lists a directory or its contents."""
     parts = name.rstrip('/').split('/')
     folders = parts if name.endswith('/') else parts[:-1]
-    output = configured = False
+    output = False
     for part in folders:
-        if _protected_output(part, stat.S_IFDIR, configured):
+        if guard.protected_output(part, stat.S_IFDIR, output):
             return False
         if part in repo.regenerable:
             output = True
-            if part not in REGENERABLE:
-                configured = True
     full = os.path.join(path, *parts)
     try:
         parent = _open_parent(full)
@@ -1233,19 +1200,19 @@ def regenerable(repo, path, name):
             mode = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False).st_mode
             if name.endswith('/') != stat.S_ISDIR(mode):
                 return False
-            if not stat.S_ISDIR(mode) and _protected_output(parts[-1], mode, configured):
-                return False
-            if stat.S_ISLNK(mode):
-                return True
-            generated = made_again(name, GENERATED_HOOKS)
-            if not generated and not output:
-                return False
-            # A cache inside configured output must get the same walk as when Git lists the whole build.
-            if stat.S_ISDIR(mode):
-                if not configured and not generated and parts[-1] in REGENERABLE:
+            if not stat.S_ISDIR(mode):
+                if not guard.allowed_output_entry(parts[-1], mode, output):
+                    return False
+                if stat.S_ISLNK(mode):
                     return True
-                return _output_tree(parent, parts[-1], configured)
-            return stat.S_ISREG(mode) and bool(mode & stat.S_IRUSR)
+            if not output and not made_again(name, GENERATED_HOOKS):
+                return False
+            if stat.S_ISDIR(mode):
+                if ignored_dirs is None:
+                    return False
+                # Git collapsed the directory. Check its contents in the guard's existing walk.
+                ignored_dirs[full] = output
+            return True
         finally:
             os.close(parent)
     except (OSError, RecursionError) as ex:
@@ -1448,11 +1415,12 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         if refusal is not None:
             return refusal
 
-    refusal, git_dir = only_here(facts, repo, path, kind, repo.github)
+    ignored_dirs = {}
+    refusal, git_dir = only_here(facts, repo, path, kind, repo.github, ignored_dirs=ignored_dirs)
     if refusal is not None:
         return refusal
 
-    look = guard.examine(cfg, facts, path, kind)
+    look = guard.examine(cfg, facts, path, kind, ignored_dirs=ignored_dirs)
     out['look'] = look
     if look.refusal is not None:
         return look.refusal
@@ -1501,11 +1469,12 @@ def _filtered_change(path, files):
     return None
 
 
-def only_here(facts, repo, path, kind, github, *, checked_others=False):
+def only_here(facts, repo, path, kind, github, *, ignored_dirs=None, checked_others=False):
     """(refusal, git_dir): why the folder holds something that is only here (a change, an ignored file that is no
     build output, a hidden change, an unfinished git operation, refs of its own, a submodule's history; for a clone
     also a stash, a local origin, a commit or tag GitHub does not have); refusal None when it holds nothing of that.
-    `repo.regenerable` names its build output. Raises Unreadable when git cannot answer."""
+    `repo.regenerable` names its build output. Pass `ignored_dirs` on to guard.examine unless checked_others.
+    Raises Unreadable when git cannot answer."""
     changed, ignored = [], []
     # work-folders already checked every non-index file with ls-files, including untracked build output.
     options = ['--untracked-files=no'] if checked_others else ['--untracked-files=normal', '--ignored=matching']
@@ -1519,7 +1488,7 @@ def only_here(facts, repo, path, kind, github, *, checked_others=False):
         (ignored if field[:2] == '!!' else changed).append(field[3:])
     if changed:
         return Refusal('uncommitted or untracked', some(changed)), None
-    precious = [name for name in ignored if not regenerable(repo, path, name)]
+    precious = [name for name in ignored if not regenerable(repo, path, name, ignored_dirs)]
     if precious:
         return Refusal('ignored files', some(precious)), None
     # `git status` does not show a change in a file marked skip-worktree (S) or assume-unchanged (lower case).
@@ -1946,7 +1915,7 @@ def delete_branch(item):
 # --- clones: loose clones in a folder such as ~/work ----------------------------------------------------------------
 # A clone of any GitHub repository directly in a `clones` root goes when nothing in it is only here (the checks the
 # worktrees rule makes of a clone: only_here), no live T3 thread or project names it as its workspace, no other clone
-# of a root borrows its objects (objects/info/alternates), and either its branch is finished (a pull request of it
+# of a root depends on its paths, and either its branch is finished (a pull request of it
 # merged or closed with HEAD in it, or the remote branch it tracks is gone)
 # and nothing changed in it for finishedHours, or nothing changed in it for usedHours. guard.examine still has the
 # last word (a process in it, a KEEP file, a mount, another owner, another git folder inside).
@@ -1988,7 +1957,42 @@ def workspace_refusal(facts, path):
     return None
 
 
-def _configured_folder(path):
+def _dependency_path(path, needed, *, links=False):
+    """Record the end of each leg of an absolute path, before .. or a link can hide it.
+    Follow links in configured paths, but keep declining linked Git metadata."""
+    # Also require the original spelling to work, including search permission on directories before ..
+    os.stat(path)
+    here = '/'
+    pending = path.split('/')[::-1]
+    followed = 0
+    while pending:
+        part = pending.pop()
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            needed.add(here)
+            here = os.path.dirname(here)
+            continue
+        child = os.path.join(here, part)
+        mode = os.lstat(child).st_mode
+        if stat.S_ISLNK(mode):
+            if not links or followed >= 40:
+                raise Unreadable(f'{path}: git directory reached through a link')
+            followed += 1
+            needed.add(child)
+            target = os.readlink(child)
+            if os.path.isabs(target):
+                here = '/'
+            pending.extend(reversed(target.split('/')))
+        else:
+            if (pending or not links) and not stat.S_ISDIR(mode):
+                raise Unreadable(f'{child}: not a folder')
+            here = child
+    needed.add(here)
+    return here
+
+
+def _configured_folder(path, needed):
     """Missing roots are optional. A dangling link anywhere on the way is not a missing root."""
     here = path
     while guard._lstat_or_none(here) is None:
@@ -1996,21 +2000,13 @@ def _configured_folder(path):
         if parent == here:
             raise Unreadable(f'{path}: cannot resolve parent')
         here = parent
-    real = os.path.realpath(here, strict=True)
+    real = _dependency_path(here, needed, links=True)
     if not stat.S_ISDIR(os.stat(real).st_mode):
         raise Unreadable(f'{here}: not a folder')
     return real if here == path else None
 
 
-def _dependency_path(path):
-    """A link in a dependency could itself be inside the clone about to go."""
-    real = os.path.realpath(path, strict=True)
-    if real != os.path.normpath(path):
-        raise Unreadable(f'{path}: git directory reached through a link')
-    return real
-
-
-def _git_pointer(path, prefix=b''):
+def _git_pointer(path, needed, prefix=b''):
     """Read the single path in a gitfile or commondir, relative to the file's own directory."""
     if not stat.S_ISREG(os.lstat(path).st_mode):
         raise Unreadable(f'{path}: not a regular file')
@@ -2018,30 +2014,31 @@ def _git_pointer(path, prefix=b''):
     name = line[len(prefix) :]
     if not line.startswith(prefix) or not name or any(c in name for c in (b'\0', b'\n', b'\r')):
         raise Unreadable(f'{path}: invalid git directory')
-    return _dependency_path(os.path.join(os.path.dirname(path), os.fsdecode(name)))
+    return _dependency_path(os.path.join(os.path.dirname(path), os.fsdecode(name)), needed)
 
 
-def _common_objects(admin):
+def _common_objects(admin, needed):
+    needed.add(admin)
     common = os.path.join(admin, 'commondir')
     if guard._lstat_or_none(common) is not None:
-        admin = _git_pointer(common)
+        admin = _git_pointer(common, needed)
     return os.path.join(admin, 'objects')
 
 
-def _object_stores(path):
+def _object_stores(path, needed):
     """Ordinary, separate and linked checkouts, and bare repositories. No Git process per sibling."""
     dot = os.path.join(path, '.git')
     marker = guard._lstat_or_none(dot)
     if marker is not None:
-        admin = dot if stat.S_ISDIR(marker.st_mode) else _git_pointer(dot, b'gitdir: ')
-        yield _common_objects(admin)
+        admin = dot if stat.S_ISDIR(marker.st_mode) else _git_pointer(dot, needed, b'gitdir: ')
+        yield _common_objects(admin, needed)
     # A bare repository may itself use commondir. Missing objects behind a Git marker is an error.
     bare = guard._lstat_or_none(os.path.join(path, 'objects'))
     if (bare is not None and stat.S_ISDIR(bare.st_mode)) or (
         guard._lstat_or_none(os.path.join(path, 'HEAD')) is not None
         and any(guard._lstat_or_none(os.path.join(path, name)) is not None for name in ('refs', 'commondir', 'objects'))
     ):
-        yield _common_objects(path)
+        yield _common_objects(path, needed)
 
 
 def _alternates(objects):
@@ -2071,54 +2068,56 @@ def _alternates(objects):
 
 
 def borrowed_from(cfg):
-    """Map real object stores to the configured siblings that need them, including indirect alternates."""
-    paths = set()
+    """Map configured entries to required paths. Keep the original name even for a sibling symlink."""
+    paths, out = {}, {}
     for repo in cfg.repos:
         for clone in repo.clones:
-            configured = _configured_folder(clone)
-            if configured:
-                paths.add(configured)
+            needed = set()
+            real = _configured_folder(clone, needed)
+            if real:
+                paths[clone] = real
+                out[clone] = needed
     for entry in [*cfg.repos, *cfg.clone_roots, *cfg.work_roots]:
-        root = _configured_folder(entry.root)
+        needed = set()
+        root = _configured_folder(entry.root, needed)
         if root:
-            paths.update(os.path.join(root, name) for name in os.listdir(root))
-    out = {}
-    for path in sorted(paths):
+            out.setdefault(entry.root, set()).update(needed)
+            for name in os.listdir(root):
+                path = os.path.join(root, name)
+                paths.setdefault(path, path)
+    for user, path in paths.items():
+        needed = out.setdefault(user, set())
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
-            path = os.path.realpath(path, strict=True)
+            path = _dependency_path(path, needed, links=True)
             st = os.stat(path)
         if not stat.S_ISDIR(st.st_mode):
             continue
-        pending = list(_object_stores(path))
+        seen = set()
+        pending = list(_object_stores(path, needed))
         while pending:
-            objects = _dependency_path(pending.pop())
-            users = out.setdefault(objects, set())
-            if path in users:
-                continue
-            users.add(path)
-            pending.extend(_alternates(objects))
+            objects = _dependency_path(pending.pop(), needed)
+            if objects not in seen:
+                seen.add(objects)
+                pending.extend(_alternates(objects))
     return out
 
 
 def borrow_refusal(cfg, path):
-    """Deleting a full clone must not remove another checkout's object store."""
+    """Keep paths needed to reach another checkout, its private and common Git directories or its objects."""
     try:
         mine = os.path.realpath(path, strict=True)
         borrowed = borrowed_from(cfg)
     except (OSError, Unreadable) as ex:
         return Refusal('could not read', f'the alternates of the clones ({ex})')
     users = sorted(
-        {
-            user
-            for objects, paths in borrowed.items()
-            if objects == mine or objects.startswith(mine + '/')
-            for user in paths
-            if user != mine
-        }
+        user
+        for user, needed in borrowed.items()
+        if user != mine and any(dep == mine or dep.startswith(mine + '/') for dep in needed)
     )
+    names = some([os.path.basename(user) for user in users])
     if users:
-        return Refusal('objects borrowed', f'{len(users)} clone(s) borrow its objects: {some([os.path.basename(u) for u in users])}')
+        return Refusal('objects borrowed', f'{len(users)} checkout(s) need paths here: {names}')
     return None
 
 
@@ -2193,13 +2192,14 @@ def clone_answer(cfg, facts, croot, path):
         prs = facts.prs(github)
         heads = [row['headRefOid'] for word in ('merged', 'closed') for row in prs[word]]
         here = facts.present(path, heads, required=[head])
-        refusal, git_dir = only_here(facts, croot, path, 'clone', github)
+        ignored_dirs = {}
+        refusal, git_dir = only_here(facts, croot, path, 'clone', github, ignored_dirs=ignored_dirs)
         if refusal is not None:
             return refusal, '', None
         finished = clone_finished(path, branch, head, prs, github, here)
     except Unreadable as ex:
         return Refusal('could not read', f'git: {ex}'), '', None
-    look = guard.examine(cfg, facts, path, 'clone')
+    look = guard.examine(cfg, facts, path, 'clone', ignored_dirs=ignored_dirs)
     if look.refusal is not None:
         return look.refusal, '', look
     try:

@@ -100,6 +100,26 @@ def matches(name, globs):
     return any(fnmatch.fnmatchcase(name, glob) for glob in globs)
 
 
+DATA_SUFFIXES = ('', '.conf', '.ini', '.json', '.properties', '.toml', '.txt', '.yaml', '.yml')
+
+
+def protected_output(name, mode, output):
+    # Package names and build artifacts describe what they handle. Keep the broader word check for
+    # possible local data (including extensionless files) and links even inside build output.
+    if output and (
+        stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and os.path.splitext(name)[1].lower() not in DATA_SUFFIXES)
+    ):
+        return matches(name, CREDENTIAL_FILES)
+    return matches(name, CREDENTIAL_NAMES)
+
+
+def allowed_output_entry(name, mode, output):
+    """The same check for individual ignored entries and the contents of a whole ignored directory."""
+    if protected_output(name, mode, output):
+        return False
+    return stat.S_ISDIR(mode) or stat.S_ISLNK(mode) or (stat.S_ISREG(mode) and bool(mode & stat.S_IRUSR))
+
+
 def kept_name(cfg, name):
     return matches(name, cfg.must_keep_names)
 
@@ -493,7 +513,7 @@ def _in_use(facts, path, inodes):
     return None
 
 
-def _check(cfg, facts, path, kind, look, orphans, folders):
+def _check(cfg, facts, path, kind, look, orphans, folders, ignored_dirs):
     root = os.path.dirname(path)
     if not (root in cfg.roots() or cfg.session_parent(root)) or os.path.normpath(path) != path:
         return Refusal('not in a configured root', 'only what is directly in a configured folder may go')
@@ -547,9 +567,12 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
 
     # A credential-looking directory needs proof for every entry under it, including ignored files.
     gits, counted, credentials = [], set(), {}
-    stack = [(path, kind == 'path', True, None, False)]
+    # None outside a collapsed ignored folder, True for build output, False for generated hooks.
+    stack = [(path, kind == 'path', True, None, False, None)]
     while stack:
-        here, names, plain, checkout, sensitive = stack.pop()
+        here, names, plain, checkout, sensitive, output = stack.pop()
+        if ignored_dirs:
+            output = ignored_dirs.get(here, output)
         try:
             with os.scandir(here) as it:
                 entries = list(it)
@@ -577,6 +600,8 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 return Refusal('must keep', shown)
             if plain and entry.name == KEEP_FILE and not stat.S_ISDIR(est.st_mode):
                 return Refusal('KEEP file', f'{_keep_reason(entry.path)} ({shown})' if here != path else _keep_reason(entry.path))
+            if output is not None and not allowed_output_entry(entry.name, est.st_mode, output):
+                return Refusal('ignored files', shown)
             protected = sensitive or (names and matches(entry.name, CREDENTIAL_NAMES))
             if protected:
                 if not checkout or not (stat.S_ISDIR(est.st_mode) or stat.S_ISREG(est.st_mode)):
@@ -603,7 +628,7 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
             is_git = plain and entry.name == '.git'
             if stat.S_ISDIR(est.st_mode):
                 quiet = is_git or entry.name in REGENERABLE
-                stack.append((entry.path, names and not quiet, plain and not is_git, checkout, protected))
+                stack.append((entry.path, names and not quiet, plain and not is_git, checkout, protected, output))
 
     for where, paths in credentials.items():
         try:
@@ -646,13 +671,13 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
     return _in_use(facts, path, inodes)
 
 
-def examine(cfg, facts, path, kind='path', orphans=False, folders=False):
+def examine(cfg, facts, path, kind='path', orphans=False, folders=False, *, ignored_dirs=None):
     """Look at one path a rule wants to delete. `kind` is 'path' (a file or folder of no known kind: every git
     folder in it must be clean and pushed), 'worktree' or 'clone' (the worktrees rule has asked git itself).
     `orphans` (the tmp rule): a worktree in it whose git folder is provably gone holds no commit and is passed over
     (see `orphan_doubt`). `folders` (a tmp test prefix, #1604): anything but a folder is refused."""
     look = Look()
-    look.refusal = _check(cfg, facts, path, kind, look, orphans, folders)
+    look.refusal = _check(cfg, facts, path, kind, look, orphans, folders, ignored_dirs)
     return look
 
 
