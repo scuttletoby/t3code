@@ -43,7 +43,8 @@ EDGE = r'\s"\'=:;,&|()<>`'
 
 class Proc:
     """One process of the cleaner's own user. `paths`: what it works in or has open (its working folder, its root,
-    every open descriptor). `words`: the words of its command line and its environment. `start`: when it started
+    every open descriptor). `words`: the words of its command line and its environment. `argv`: a hidden process's
+    arguments with boundaries intact, empty when unavailable or incomplete. `start`: when it started
     (seconds since the epoch; None when not known). `hidden`: a part of it could not be read although it is the
     user's own (a process that is not dumpable, such as gpg-agent: its open files and environment are root's to
     read). `name`: its short name (/proc/<pid>/comm). `parent`: the pid of its parent (from /proc/<pid>/stat, which
@@ -56,6 +57,7 @@ class Proc:
     def __init__(self, pid, name='', paths=(), words=(), start=None, hidden=False, parent=None, forked_by_root=False,
                  cgroup=None, system_service=None):
         self.pid, self.name, self.paths, self.words = pid, name, set(paths), set(words)
+        self.argv = ()
         self.start, self.hidden, self.parent, self.forked_by_root = start, hidden, parent, forked_by_root
         self.cgroup, self.system_service = cgroup, system_service
 
@@ -364,9 +366,11 @@ class _Reading:
                 continue
             paths.add(target)           # an open file
             one.paths.add(target)
+        argv = ()
         try:
             with open(os.path.join(base, 'cmdline'), 'rb') as f:
-                args = [a.decode('utf-8', 'surrogateescape') for a in f.read().split(b'\0') if a]
+                argv = f.read().decode('utf-8', 'surrogateescape').split('\0')
+            args = [a for a in argv if a]
             paths.update(_command_paths(args, cwd))
             self.texts.append(' '.join(args))
             one.words.update(WORD.findall(' '.join(args)))
@@ -381,6 +385,8 @@ class _Reading:
         except OSError as ex:
             one.hidden = one.hidden or (mine and ex.errno in (errno.EACCES, errno.EPERM))
         if mine:
+            if one.hidden and argv and argv[-1] == '':  # /proc terminates each argument with a NUL
+                one.argv = tuple(argv[:-1])
             try:
                 with open(os.path.join(base, 'comm'), errors='replace') as f:
                     one.name = f.read().strip()

@@ -656,11 +656,16 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    ancestor. Their name excuses only what cannot be read: what can be read of such a process (its command line,
    such as a `--homedir` in a session; a socket in `/proc/net/unix`) still counts under 1 and 2.
    OpenSSH's session process (`sshd` or `sshd-session` from OpenSSH 9.8) and Tailscale SSH's
-   `tailscaled be-child ssh` also need no readable ancestor when a root daemon hands them to the user.
+   shell launcher also need no readable ancestor when a root daemon hands them to the user.
    The cleaner checks the hidden process's short name against `ROOT_HELPERS` in `rules.py`. All four user ids
    and all four group ids (`Uid:` and `Gid:` in `/proc/<pid>/status`) must match the user's, and the process must
    hold no permitted capabilities (`CapPrm:` all zero). Its parent must run as root (all four user ids zero),
    have the same short name and have started no later than the helper (so the parent's pid was not reused).
+   For `tailscaled`, the cleaner also requires a readable command line starting with `tailscaled be-child ssh`
+   and no `-sftp` or `--sftp` flag, including forms with `=value`. It checks individual arguments, so text such
+   as `--cmd=echo --sftp` is a shell command. The helper can serve SFTP itself after dropping privileges.
+   Both that mode and `be-child sftp` keep every session ("could not read"), as does a missing or empty command
+   line on the hidden helper.
    Dropping privileges can leave the daemon's helper non-dumpable, hiding its open files and environment from
    the user it serves. What can be read of the helper still counts under 1 and 2. The cleaner judges each
    descendant separately, including the shell, commands it starts and any `internal-sftp` worker.

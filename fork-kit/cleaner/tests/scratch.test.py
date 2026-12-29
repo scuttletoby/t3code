@@ -403,7 +403,8 @@ class Refusals(Case):
         sshd = {'comm': 'sshd', 'cmdline': ['sshd: me'], 'hidden': True, 'uid': os.getuid(),
                 'start': self.now - 2 * DAY, 'parent': 150}
         tailscaled = {**priv, 'comm': 'tailscaled', 'cmdline': ['tailscaled'], 'start': sshd['start']}
-        helper = {**sshd, 'comm': 'tailscaled', 'cmdline': ['tailscaled', 'be-child', 'ssh']}
+        ssh = ['/usr/sbin/tailscaled', 'be-child', 'ssh']
+        helper = {**sshd, 'comm': 'tailscaled', 'cmdline': [*ssh, '--shell']}
         cases = (
             # a Codex started by another session's tool: that session's, not this one's
             ('other session', {300: {**shell, 'environ': {'CLAUDE_CODE_SESSION_ID': OTHER}}, 200: {**codex, 'parent': 300}}, None),
@@ -428,6 +429,15 @@ class Refusals(Case):
             ('OpenSSH 9.8 and later', {150: {**priv, 'comm': 'sshd-session'}, 200: {**sshd, 'comm': 'sshd-session'}},
              None),
             ('Tailscale SSH', {150: tailscaled, 200: helper}, None),
+            ('SFTP text in a shell command',
+             {150: tailscaled, 200: {**helper, 'cmdline': [*ssh, '--cmd=echo --sftp', '--env-fd=3']}}, None),
+            *((f'Tailscale SSH with {flag}',
+              {150: tailscaled, 200: {**helper, 'cmdline': [*ssh, flag, '--cmd=tailscaled be-child sftp']}},
+              'could not read') for flag in ('--sftp', '-sftp', '--sftp=true', '-sftp=1')),
+            ('Tailscale SFTP server',
+             {150: tailscaled, 200: {**helper, 'cmdline': ['tailscaled', 'be-child', 'sftp']}}, 'could not read'),
+            ('empty helper command', {150: tailscaled, 200: {**helper, 'cmdline': []}}, 'could not read'),
+            ('unreadable helper command', {150: tailscaled, 200: {**helper, 'cmdline': None}}, 'could not read'),
             ('Tailscale SSH shell in this session',
              {150: tailscaled, 200: helper, 300: {**shell, 'parent': 200, 'start': self.now, 'cwd': path}}, 'in use'),
             ('user-run tailscaled', {150: manager, 200: {**helper, 'cmdline': ['tailscaled', '--tun=userspace-networking']}},
@@ -1179,8 +1189,7 @@ MUTATIONS = {
                                              'if False:', Refusals, SERVICE),
     'system service: a template unit': ('facts', "([name.split('@', 1)[0] + '@.service'] if '@' in name else [])", '[]',
                                         Refusals, SERVICE),
-    'root helper': ('rules', 'and not (p.forked_by_root and p.name in ROOT_HELPERS) and', 'and', Refusals,
-        ANCESTOR),
+    'root helper': ('rules', 'and not _root_helper(p) and', 'and', Refusals, ANCESTOR),
     'root helper, only known daemons': ('rules', 'p.forked_by_root and p.name in ROOT_HELPERS', 'p.forked_by_root',
         Refusals, ANCESTOR),
     'root helper, by its parent\'s name': ('facts', 'return (name == one.name and started', 'return (started',

@@ -648,10 +648,9 @@ HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keybo
 # facts.SERVICE_TUNNELS) is that service's tunnel, like a root daemon's helper: it hides itself and runs no agent.
 # Only that case: a hidden process of the user in any other system service (cron, atd, vsftpd, smbd, an agent runner
 # with User=) may be an agent's and is judged as above.
-# Root daemons whose helper handed to the user (Proc.forked_by_root) runs only the daemon's own code and opens no
-# agent's files: OpenSSH's session process (`sshd-session` from OpenSSH 9.8) and Tailscale SSH's
-# `tailscaled be-child ssh`. The shell and its children are judged separately. Another root service's session child
-# (vsftpd, smbd, a root script's worker) acts on the user's files and stays unknown ("could not read").
+# OpenSSH's session process and Tailscale's shell launcher can hide their files after dropping privileges.
+# Tailscale can also serve SFTP inside the same helper, so _root_helper checks its arguments. The shell and
+# its children are judged separately. Other root services' workers (vsftpd, smbd) stay unknown ("could not read").
 ROOT_HELPERS = ('sshd', 'sshd-session', 'tailscaled')
 # The user's service manager (systemd --user): where an ancestor walk stops, as at pid 1. A hidden process started
 # by it, or by pid 1, has no agent above it to be judged by.
@@ -705,11 +704,22 @@ def session_alive(cfg, facts, path, look):
     return refusal
 
 
+def _root_helper(p):
+    """Only a session launcher handed to the user by a known root daemon."""
+    if not (p.forked_by_root and p.name in ROOT_HELPERS):
+        return False
+    if p.name != 'tailscaled':
+        return True
+    # Go accepts one or two dashes and an optional =value. The text inside --cmd= is a single argument.
+    return (p.argv[1:3] == ('be-child', 'ssh') and os.path.basename(p.argv[0]) == 'tailscaled'
+            and not any(arg.partition('=')[0] in ('-sftp', '--sftp') for arg in p.argv[3:]))
+
+
 def _hidden_unread(processes):
     """The user's hidden processes nothing can be said of: not a helper that hides on purpose (HIDDEN_OK), not a root
     daemon's helper (ROOT_HELPERS), not a system service's own tunnel (Proc.system_service), and without a readable ancestor."""
     return [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK
-            and not (p.forked_by_root and p.name in ROOT_HELPERS) and p.system_service is None
+            and not _root_helper(p) and p.system_service is None
             and _judged_by(p, processes.own) is None]
 
 
