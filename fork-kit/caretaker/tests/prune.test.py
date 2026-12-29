@@ -184,11 +184,9 @@ def fake_archive(arch_dir, repo, seed, refs, url=None):
 class Prune(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.sd = self.tmp.name
         self.hub = Hub()
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def cfg(self, **k):
         c = config(self.sd, **k)
@@ -828,7 +826,10 @@ class Prune(unittest.TestCase):
         # pins on this machine: a rollback pin.json names v2's commit; an installed kit keeps versions/<commit>
         # of the annotated v0; a release family that deletes its Releases takes v1 and its Release
         self.hub.tags['v0'] = (sha('t0'), 'tag')
-        conf, lib = os.path.join(self.sd, 'conf'), os.path.join(self.sd, 'libexec')
+        # The entire matched path counts as pin text. A temp directory or its parent could end in v1.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.sd)
+        conf, lib = 'conf', 'libexec'
         os.makedirs(os.path.join(conf, 'kit'))
         os.makedirs(os.path.join(lib, 'kit', 'versions', sha('commit of ' + sha('t0'))))
         # Even the last name counts. Only files read whole spend the 500-file budget.
