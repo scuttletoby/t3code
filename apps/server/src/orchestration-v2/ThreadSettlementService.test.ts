@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { hiddenReview } from "../fork/finishedPullRequests.testkit.ts";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
@@ -191,6 +192,9 @@ describe("resolveAutoSettlementAt", () => {
         thread: { ...worktree, pullRequests: [review] },
       }),
     ).toEqual(thread.latestRunCompletedAt);
+    const hidden = { ...worktree, pullRequests: [hiddenReview(review)] };
+    const settled = ThreadSettlementService.resolveAutoSettlementAt({ ...input, thread: hidden });
+    expect(settled).toEqual(thread.latestRunCompletedAt);
     const open = { ...persistedLink("open", at(-60_000)), number: 43 };
     expect(
       ThreadSettlementService.resolveAutoSettlementAt({

@@ -63,6 +63,7 @@ describe("fork setting defaults", () => {
       "server.headlessUsageRefreshInterval",
       "server.antigravityUsageLimits",
       "server.assistant",
+      "server.autoUnlinkFinishedPullRequests",
       "server.limitResumeChildMaxAge",
       "client.desktopUpdatesOncePerDay",
       "client.ownerQuestionsPage",

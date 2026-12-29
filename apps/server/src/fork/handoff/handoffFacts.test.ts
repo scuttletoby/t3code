@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   MessageId,
   type OrchestrationV2ThreadProjection,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderThreadId,
   RunAttemptId,
   RunId,
@@ -10,6 +11,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import * as Effect from "effect/Effect";
 
 import {
@@ -44,7 +46,12 @@ import {
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import type { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { threadScheduledTasks } from "../orchestratorState.ts";
-import { HANDOFF_RULES, handoffMessageText, handoffNewerRules } from "./handoffMessage.ts";
+import {
+  HANDOFF_NOTES_IN_THREAD,
+  HANDOFF_RULES,
+  handoffMessageText,
+  handoffNewerRules,
+} from "./handoffMessage.ts";
 import { newerMessages } from "./handoffNewer.ts";
 import * as OwnHandoffRead from "./ownHandoffRead.ts";
 
@@ -535,6 +542,49 @@ describe("handoffMessageText", () => {
           ? modelSelection
           : { ...modelSelection, options: [{ id: "reasoningEffort", value: effort }] },
     });
+
+  it("fits large lists around whole notes and points back to notes too large to send", () => {
+    const notes = "important ".repeat(9_000) + "last instruction";
+    const input: Input = {
+      records: {
+        ...base,
+        subagents: Array.from({ length: 2500 }, (_, id) =>
+          child({ id: String(id) }),
+        ) as unknown as Records["subagents"],
+        thread: {
+          ...base.thread,
+          pullRequests: [
+            ...Array.from({ length: 1100 }, (_, number) => ({
+              number,
+              url: "finished",
+              snapshot: { state: number % 2 ? "merged" : "closed" },
+            })),
+            { number: 1101, url: "active", snapshot: { state: "open" } },
+            { number: 1102, url: "unknown", snapshot: null },
+          ],
+        } as unknown as Records["thread"],
+      },
+      sourceRunId: runId,
+      number: 1,
+      nowIso: "2026-11-15T12:00:00.000Z",
+      modelSelection,
+      agent: { ok: true, text: notes },
+      fenceToken: () => "unique-token",
+    };
+    const message = handoffMessageText(input);
+    expect(expandAssistantCitationsForProvider(message).length).toBeLessThan(
+      PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+    );
+    expect(message).toContain(notes);
+    expect(message).toContain("1100 merged/closed PRs");
+    expect(message).toContain("#1101 active");
+    expect(message).not.toContain("#1102 unknown");
+    expect(message).toMatch(/\+\d+ more.*task_list/);
+    expect(handoffMessageText(input)).toBe(message);
+    const huge = handoffMessageText({ ...input, agent: { ok: true, text: notes.repeat(2) } });
+    expect(huge).toContain(HANDOFF_NOTES_IN_THREAD);
+    expect(huge.length).toBeLessThan(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+  });
 
   it("lists open T3 children, waits, watched PRs and the effort; says no source wrote one", () => {
     const message = text(

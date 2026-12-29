@@ -35,6 +35,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
+import { resetRestoredLink } from "../fork/resetRestoredLink.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
@@ -1224,6 +1225,8 @@ const layerBase: Layer.Layer<
             }
           }
 
+          if (input.commandType === "thread.pull-request.link")
+            input = yield* resetRestoredLink(input, projectionStore);
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
             runId === undefined

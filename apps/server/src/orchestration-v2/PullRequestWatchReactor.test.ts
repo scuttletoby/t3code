@@ -26,6 +26,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { verifyWake } from "../fork/finishedPullRequests.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
@@ -1429,6 +1430,8 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }
     return { threadId, key, watch, snapshotSyncedAt };
   });
+
+  it.effect("delivers the final wake before unlinking", () => verifyWake(createWatchedThread));
 
   it.effect("holds a wake queued before a push until the watch reads the new head", () =>
     Effect.gen(function* () {

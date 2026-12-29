@@ -1,0 +1,10 @@
+{
+  "why": "#3168: Include automatically hidden links when deciding settlement and branch ownership.",
+  "added": [
+    "import * as Finished from \"../fork/finishedPullRequests.ts\";",
+    "links = Finished.settlementLinks(links);",
+    "// Hidden ownership also counts for retention and branch lookups in other threads.",
+    "const visibleThreadPullRequests = Finished.visibleSettlementLinks;",
+    "thread = Finished.settlementThread(thread);"
+  ]
+}

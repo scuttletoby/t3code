@@ -1,0 +1,9 @@
+{
+  "why": "#3168: Exercise automatic unlinking, settlement and final watch delivery against the existing reactor fixtures.",
+  "added": [
+    "import { hiddenReview } from \"../fork/finishedPullRequests.testkit.ts\";",
+    "const hidden = { ...worktree, pullRequests: [hiddenReview(review)] };",
+    "const settled = ThreadSettlementService.resolveAutoSettlementAt({ ...input, thread: hidden });",
+    "expect(settled).toEqual(thread.latestRunCompletedAt);"
+  ]
+}

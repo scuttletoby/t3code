@@ -1,0 +1,8 @@
+{
+  "why": "#3168: Pass link changes and queued wake starts to the finished PR worker.",
+  "added": [
+    "import { FinishedPullRequests } from \"../fork/finishedPullRequests.ts\";",
+    "const finished = yield* FinishedPullRequests;",
+    "finished?.observe(event);"
+  ]
+}

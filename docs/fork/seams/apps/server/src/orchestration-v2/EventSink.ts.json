@@ -1,0 +1,8 @@
+{
+  "why": "#3168: Clear the previous settlement snapshot only when restoring a dismissed pull request link.",
+  "added": [
+    "import { resetRestoredLink } from \"../fork/resetRestoredLink.ts\";",
+    "if (input.commandType === \"thread.pull-request.link\")",
+    "input = yield* resetRestoredLink(input, projectionStore);"
+  ]
+}

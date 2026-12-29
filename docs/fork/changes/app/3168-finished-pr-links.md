@@ -1,0 +1,5 @@
+- Change: Remove finished PRs after their final watch notification arrives. Keep handoff messages within the input limit and release queued work on a size refusal.
+- Why: Large link lists could prevent handoff and block queued messages repeatedly.
+- Setting: `server.autoUnlinkFinishedPullRequests`
+- Default: on
+- PR: [#3184](https://github.com/scuttletoby/t3code/pull/3184)
