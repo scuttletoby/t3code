@@ -33,6 +33,9 @@ import contextlib, grp, hashlib, json, os, pwd, re, shutil, stat, subprocess, sy
 from . import common as c, gitcred, mint
 from .common import Refused
 
+ROOT_HELP = ('On hosts without full sudo, the root timer (fork-align-kits.timer) installs '
+             'configured kit upgrades. Agents must not run installers with sudo.')
+
 STEPS = ('users', 'folders', 'tool', 'selftest', 'switch', 'sudoers', 'wrapper', 'cleanup', 'record')
 VISUDO = '/usr/sbin/visudo'
 USERADD, USERDEL, GROUPDEL = '/usr/sbin/useradd', '/usr/sbin/userdel', '/usr/sbin/groupdel'
@@ -401,7 +404,7 @@ def recorded(path):
 def rollback(sha, ops=None):
     """Only a previously installed tree. The old installer would ask GitHub for a token again."""
     if os.geteuid() != c.ROOT_UID or not c.SHA_RE.fullmatch(sha):
-        raise Refused('rollback requires root and a full release commit')
+        raise Refused('rollback requires root and a full release commit. ' + ROOT_HELP)
     text, links = recorded(ROLLBACK)
     folder = f'{c.VERSIONS}/{sha}'
     manifest = c.trusted_chain(c.p(folder) + '/MANIFEST.sha256', 'rollback manifest')
@@ -519,8 +522,6 @@ def self_check_main():
 # ---------- install / uninstall
 
 def check_inputs(ops, source, sha, agent, gh_path):
-    if os.geteuid() != c.ROOT_UID:
-        raise Refused('run this as root')
     if not c.SHA_RE.match(sha or ''):
         raise Refused('--sha must be the 40-character release commit')
     if not os.path.isdir(source or ''):
@@ -540,6 +541,8 @@ def check_inputs(ops, source, sha, agent, gh_path):
 def install(source, sha, agent, gh_path=None, ops=None, stop_after=None, git_credential=None):
     """gh_path None: keep the installed config's gh path (an upgrade), else /usr/bin/gh. git_credential None: keep
     the installed config's value, else off."""
+    if os.geteuid() != c.ROOT_UID:
+        raise Refused('run this as root. ' + ROOT_HELP)
     ops = ops or Ops()
     old = {}
     with contextlib.suppress(Refused):
@@ -697,7 +700,7 @@ def git_setting(ops, user, on):
 def uninstall(ops=None):
     ops = ops or Ops()
     if os.geteuid() != c.ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     cfg = {}
     with contextlib.suppress(Refused):
         cfg = c.load_config() if os.path.lexists(c.p(c.CONFIG)) else {}
@@ -723,9 +726,9 @@ def uninstall(ops=None):
 
 def main(argv):
     import argparse
-    ap = argparse.ArgumentParser(prog='gh-apps-install', allow_abbrev=False)
+    ap = argparse.ArgumentParser(prog='gh-apps-install', allow_abbrev=False, epilog=ROOT_HELP)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    i = sub.add_parser('install', allow_abbrev=False)
+    i = sub.add_parser('install', allow_abbrev=False, epilog=ROOT_HELP)
     i.add_argument('--source', required=True)
     i.add_argument('--sha', required=True)
     i.add_argument('--agent-user', required=True)
