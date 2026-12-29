@@ -460,7 +460,7 @@ class Case(unittest.TestCase):
             return [json.loads(line) for line in f]
 
     def fake_proc(self, processes, locks='', sockets=()):
-        """A fake /proc: {pid: {'cwd': path, 'exe': path, 'fd': [paths], 'cmdline': [args], 'maps': [paths],
+        """A fake /proc: {pid: {'cwd': path, 'exe': path, 'fd': [paths], 'cmdline': [args] (None: missing), 'maps': [paths],
         'environ': {name: value}, 'comm': short name, 'start': when it started (seconds since the epoch),
         'hidden': True (its open files cannot be read, as a process that is not dumpable), 'parent': its parent's
         pid (1 when not given), 'uid': its user id, or its four (real, effective, saved, file system) in
@@ -488,8 +488,11 @@ class Case(unittest.TestCase):
                     os.symlink(p.get(key, '/'), os.path.join(d, key))
             for i, target in enumerate(p.get('fd', [])):
                 os.symlink(target, os.path.join(d, 'fd', str(i)))
-            with open(os.path.join(d, 'cmdline'), 'wb') as f:
-                f.write(b'\0'.join(a.encode() for a in p.get('cmdline', ['sleep'])) + b'\0')
+            args = p.get('cmdline', ['sleep'])
+            if args is not None:
+                with open(os.path.join(d, 'cmdline'), 'wb') as f:
+                    for arg in args:
+                        f.write(arg.encode() + b'\0')
             if 'environ' in p:
                 with open(os.path.join(d, 'environ'), 'wb') as f:
                     f.write(b''.join(f'{k}={v}'.encode() + b'\0' for k, v in p['environ'].items()))
