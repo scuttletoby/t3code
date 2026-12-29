@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import type { ThreadId } from "@t3tools/contracts";
 import type * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ForkLogging from "@t3tools/shared/logging";
 import { makeAsyncRotatingFileSink, rotationSidecarBase } from "@t3tools/shared/logging";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Clock from "effect/Clock";
@@ -435,6 +436,8 @@ async function isProviderLogFile(
 }
 
 async function enforceRetention(input: {
+  readonly initial?: boolean;
+  readonly archive: Effect.Success<ReturnType<typeof ForkLogging.openLogArchive>>;
   readonly directory: string;
   readonly maxTotalBytes: number;
   readonly maxAgeMs: number;
@@ -442,6 +445,9 @@ async function enforceRetention(input: {
   readonly filePrefix: string;
   readonly now: number;
 }): Promise<RetentionResult> {
+  // With the archive, expired logs can require hundreds of durable handoffs.
+  // Run that first sweep on the writer after returning the store.
+  if (input.initial && input.archive) return { failures: [] };
   const failures: Array<FileOperationFailure> = [];
   interface RetentionEntry {
     readonly name: string;
@@ -504,6 +510,7 @@ async function enforceRetention(input: {
     while (file.members.length > 0) {
       const { path: filePath, size } = file.members[0]!;
       try {
+        input.archive?.evict(filePath);
         await NodeFS.promises.rm(filePath, { force: true });
       } catch (cause) {
         failures.push({ filePath, cause });
@@ -545,6 +552,7 @@ function resolveOptions(options: EventNdjsonLogStoreOptions): Effect.Effect<Reso
 }
 
 const drainPending = Effect.fnUntraced(function* (input: {
+  readonly archive: Effect.Success<ReturnType<typeof ForkLogging.openLogArchive>>;
   readonly directory: string;
   readonly options: ResolvedOptions;
   readonly state: WriterState;
@@ -618,6 +626,7 @@ const drainPending = Effect.fnUntraced(function* (input: {
   const retention = retentionDue
     ? yield* Effect.promise(() =>
         enforceRetention({
+          archive: input.archive,
           directory: input.directory,
           maxTotalBytes: input.options.maxTotalBytes,
           maxAgeMs: input.options.maxAgeMs,
@@ -669,8 +678,10 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   yield* fs
     .makeDirectory(directory, { recursive: true })
     .pipe(Effect.mapError((cause) => new EventNdjsonLogDirectoryError({ directory, cause })));
+  const archive = yield* ForkLogging.openLogArchive(filePath, "provider");
   const makeSink = (filePath: string) =>
     makeAsyncRotatingFileSink({
+      archive,
       filePath,
       maxBytes: resolved.maxBytes,
       maxFiles: resolved.maxFiles,
@@ -682,6 +693,8 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   const initializedAt = yield* Clock.currentTimeMillis;
   const initialRetention = yield* Effect.promise(() =>
     enforceRetention({
+      initial: true,
+      archive,
       directory,
       maxTotalBytes: resolved.maxTotalBytes,
       maxAgeMs: resolved.maxAgeMs,
@@ -704,12 +717,14 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     lastRetentionAt: initializedAt,
   };
   const timerScope = yield* Scope.make();
+  if (archive) yield* Effect.forkIn(archive.pulse, timerScope);
   let pending: PendingBatch | undefined;
   let closed = false;
 
   const flush = Effect.fnUntraced(function* (records: ReadonlyArray<PendingRecord>) {
     const startedAt = yield* Clock.currentTimeMillis;
     const result = yield* drainPending({
+      archive,
       directory,
       options: resolved,
       state: writerState,
@@ -719,6 +734,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
       makeSink,
     });
 
+    if (result.failures.length) archive?.gap("write");
     for (const failure of result.failures) {
       yield* logWarning("provider event log write or retention failed", {
         filePath: failure.filePath,
@@ -751,6 +767,11 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     }
   }, Effect.uninterruptible);
 
+  if (archive) {
+    writerState.lastRetentionAt = Number.NEGATIVE_INFINITY;
+    yield* Effect.forkIn(writer.withPermit(flush([])), timerScope);
+  } // Fork archive startup sweep
+
   // Detach only after acquiring the writer so at most one batch waits behind the active append.
   const flushPending = writer.withPermit(
     Effect.gen(function* () {
@@ -758,6 +779,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
       pending = undefined;
       yield* flush(batch?.records ?? []);
       if (batch && batch.dropped > 0) {
+        archive?.gap("buffer");
         yield* logWarning("provider event log buffer full", { droppedRecords: batch.dropped });
       }
     }),
@@ -841,5 +863,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     return view;
   };
 
+  const sealed = archive && (yield* archive.afterDrain(shutdown));
+  if (sealed) return { filePath, logger, close: () => sealed };
   return { filePath, logger, close: () => shutdown } satisfies EventNdjsonLogStore;
 });

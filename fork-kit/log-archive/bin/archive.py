@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Local receipt consumer. No paths or payloads on stdout or stderr."""
+import argparse
+import datetime as dt
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import time
+import zlib
+
+DAY = 86400000
+RESERVE = 8 * 2**30
+KINDS = ('provider', 'trace')
+FIELDS = 'seq,stream,generation,kind,pin,lo,hi,reason,at,mtime'
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS inventory(
+ seq INTEGER PRIMARY KEY, stream TEXT, generation INTEGER, kind TEXT, pin TEXT,
+ lo INTEGER, hi INTEGER, reason TEXT, at INTEGER, mtime INTEGER,
+ digest TEXT, compressed INTEGER, expired INTEGER DEFAULT 0, UNIQUE(stream,generation));
+CREATE TABLE IF NOT EXISTS history(day TEXT PRIMARY KEY, state TEXT);
+PRAGMA user_version=1;
+"""
+
+
+def date(ms):
+    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).date().isoformat()
+
+
+def private(folder):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_private(folder)
+
+
+def check_private(folder):
+    s = folder.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_mode & 0o077 or s.st_uid != os.getuid():
+        raise ValueError('unsafe directory')
+
+
+def sync(folder):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def regular(file):
+    s = file.lstat()
+    if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid():
+        raise ValueError('unsafe file')
+    return s
+
+
+def check(file):
+    h = hashlib.sha256()
+    with gzip.open(file, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pin_path(queue, row):
+    if not re.fullmatch(r'[0-9]+-[0-9]+-[0-9]+', row['pin']):
+        raise ValueError('invalid pin')
+    return queue / (row['pin'] + '.pin')
+
+
+def publish(queue, row, out, expected):
+    """Read exactly one sealed range through one fd. Never replace a final name."""
+    h = hashlib.sha256()
+    part = out.with_suffix('.part')
+    part.unlink(missing_ok=True)
+    try:
+        with os.fdopen(os.open(pin_path(queue, row), os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
+            s = os.fstat(src.fileno())
+            if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid()
+                    or not row['pin'].startswith(f'{s.st_dev}-{s.st_ino}-')
+                    or not 0 <= row['lo'] < row['hi'] <= s.st_size):
+                raise ValueError('invalid range')
+            src.seek(row['lo'])
+            left = row['hi'] - row['lo']
+            with part.open('xb') as f:
+                with gzip.GzipFile('', 'wb', compresslevel=3, fileobj=f, mtime=0) as z:
+                    while left:
+                        block = src.read(min(left, 1024 * 1024))
+                        if not block:
+                            raise EOFError
+                        h.update(block)
+                        z.write(block)
+                        left -= len(block)
+                f.flush()
+                os.fsync(f.fileno())
+        digest = h.hexdigest()
+        if (expected and digest != expected) or check(part) != digest:
+            raise ValueError('failed round trip')
+        try:
+            os.link(part, out)
+        except FileExistsError:
+            regular(out)
+            if check(out) != digest:
+                raise ValueError('conflicting object')
+        sync(out.parent)
+        return digest, regular(out).st_size
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def alive(db, queue, kind, now):
+    if (queue / (kind + '.outage')).exists():
+        return False
+    beat = db.execute('SELECT at,running FROM beats WHERE kind=?', (kind,)).fetchone()
+    return beat and beat[1] and 0 <= now - beat[0] <= 180000
+
+
+def health(queue, root):
+    # A failed open cannot update SQLite. Never let a cached idle report
+    # mask an outage between collector runs.
+    now = int(time.time() * 1000)
+    check_private(queue)
+    source = queue / 'producer.sqlite'
+    regular(source)
+    db = sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=1)
+    try:
+        if db.execute('PRAGMA user_version').fetchone()[0] != 1:
+            raise ValueError('unknown source schema')
+        down = [kind for kind in KINDS if not alive(db, queue, kind, now)]
+    finally:
+        db.close()
+    dst = sqlite3.connect((root / 'inventory.sqlite').as_uri() + '?mode=ro', uri=True)
+    try:
+        row = dst.execute('SELECT state FROM history ORDER BY day DESC LIMIT 1').fetchone()
+        result = json.loads(row[0])
+    finally:
+        dst.close()
+    if not 0 <= now - result['at'] < 600000:
+        result.update(ok=False, stale=True)
+    if down:
+        result.update(ok=False, outage=True)
+        result['streams'].update(dict.fromkeys(down, 'outage'))
+        result['incomplete'] = sorted(set(result['incomplete']) | {date(now)})
+    return result
+
+
+def report(db, queue, now):
+    today = date(now)
+    dates = {date(now - i * DAY) for i in range(30)}
+    gaps = set()
+    states = {}
+    for kind in KINDS:
+        days = {r['day']: r for r in db.execute(
+            'SELECT * FROM days WHERE kind=? AND day>=?', (kind, min(dates)))}
+        damaged = set()
+        for start, end in db.execute('SELECT since,until FROM gaps WHERE kind=? AND until>=?',
+                                     (kind, now - 30 * DAY)):
+            damaged.update(d for d in dates if date(start) <= d <= date(end))
+        for d in dates:
+            r = days.get(d)
+            if (not r or d in damaged or r['first'] % DAY > 180000 or
+                    (d != today and r['last'] % DAY < DAY - 180000)):
+                gaps.add(d)
+        if not alive(db, queue, kind, now) or today not in days:
+            states[kind] = 'outage'
+            gaps.add(today)
+        elif db.execute("SELECT 1 FROM receipts WHERE kind=? AND reason='rotate' AND at>=? LIMIT 1",
+                        (kind, now - now % DAY)).fetchone():
+            states[kind] = 'rotating'
+        elif days[today]['writes']:
+            states[kind] = 'no-rotations'
+        else:
+            states[kind] = 'no-workload'
+    for row in db.execute("""SELECT p.day FROM days p LEFT JOIN days t ON p.day=t.day AND t.kind='trace'
+                           WHERE p.kind='provider' AND p.writes>0 AND coalesce(t.writes,0)=0
+                           AND p.day>=?""", (min(dates),)):
+        gaps.add(row['day'])
+    return states, gaps
+
+
+def legacy(home):
+    # Old index keys contain only hashes. Count presence, never assert completeness.
+    root = home / '.local/share/t3-log-archive'
+    index = home / '.local/state/t3-log-archive/archived.sha256'
+    keys = set(index.read_text().split()) if index.exists() else set()
+    found = set()
+    for kind in KINDS:
+        for folder in (root / kind).glob('*'):
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            with os.scandir(folder) as files:
+                for f in files:
+                    if f.name.endswith('.zst') and f.is_file(follow_symlinks=False):
+                        found.add(f.name.split('.')[-2])
+    return {'legacyIndexed': len(keys), 'legacyMissing': sum(k[:12] not in found for k in keys)}
+
+
+def run(home, queue, root, audit=False):
+    private(root)
+    with (root / 'collector.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return collect(home, queue, root, audit)
+
+
+def collect(home, queue, root, audit):
+    now = int(time.time() * 1000)
+    if not queue.is_dir():
+        raise FileNotFoundError
+    private(queue)
+    source = queue / 'producer.sqlite'
+    regular(source)
+    db = sqlite3.connect(source.as_uri() + '?mode=rw', uri=True, timeout=1)
+    db.row_factory = sqlite3.Row
+    if db.execute('PRAGMA user_version').fetchone()[0] != 1:
+        raise ValueError('unknown source schema')
+    dst = sqlite3.connect(root / 'inventory.sqlite')
+    dst.row_factory = sqlite3.Row
+    version = dst.execute('PRAGMA user_version').fetchone()[0]
+    if version not in (0, 1):
+        raise ValueError('unknown inventory schema')
+    if not version:
+        dst.executescript(SCHEMA)
+    for kind in KINDS:
+        private(root / kind)
+    sync(root)
+    states, gaps = report(db, queue, now)
+    pressure = any(shutil.disk_usage(d).free < RESERVE for d in (root, queue))
+    errors = pending = copied = 0
+    # Reconcile the independent index with actual directory entries every run.
+    # Skip per-object stat and decompression for healthy old generations until audit.
+    db.execute('ATTACH DATABASE ? AS saved', (str(root / 'inventory.sqlite'),))
+    db.execute('CREATE TEMP TABLE work(seq INTEGER PRIMARY KEY)')
+    changes = ' OR '.join(f'r.{f} IS NOT i.{f}' for f in FIELDS.split(','))
+    if db.execute(f"""SELECT 1 FROM receipts r JOIN saved.inventory i ON i.seq=r.seq
+                       WHERE {changes} OR (r.ack AND r.published IS NOT i.digest) LIMIT 1""").fetchone():
+        raise ValueError('conflicting receipt')
+    count, highest = db.execute('SELECT count(*),coalesce(max(seq),0) FROM receipts').fetchone()
+    if count != highest or db.execute('SELECT 1 FROM saved.inventory WHERE seq>? LIMIT 1',
+                                      (highest,)).fetchone():
+        raise ValueError('receipt hole')
+    with db:
+        db.execute("""INSERT INTO work SELECT r.seq FROM receipts r LEFT JOIN saved.inventory i
+                      ON i.seq=r.seq WHERE NOT r.ack OR i.seq IS NULL OR
+                      (i.kind='trace' AND NOT i.expired AND i.at<?)""", (now - 30 * DAY,))
+        for kind in KINDS:
+            with os.scandir(root / kind) as files:
+                names = {f.name for f in files if f.is_file(follow_symlinks=False)}
+            rows = dst.execute('SELECT seq,expired FROM inventory WHERE kind=? AND hi>lo', (kind,))
+            db.executemany('INSERT OR IGNORE INTO work VALUES(?)',
+                           ((seq,) for seq, expired in rows
+                            if (audit and not expired) or (f'{seq}.gz' in names) == bool(expired)))
+    held = set()
+    # Read in pages. Never hold a producer transaction across compression.
+    last = 0
+    while True:
+        batch = db.execute("""SELECT r.* FROM work w JOIN receipts r ON w.seq=r.seq
+                            WHERE w.seq>? ORDER BY w.seq LIMIT 512""", (last,)).fetchall()
+        if not batch:
+            break
+        for row in batch:
+            seq = last = row['seq']
+            if row['kind'] not in KINDS:
+                raise ValueError('invalid kind')
+            facts = tuple(row[k] for k in FIELDS.split(','))
+            known = dst.execute('SELECT * FROM inventory WHERE seq=?', (seq,)).fetchone()
+            digest = known['digest'] if known else row['published']
+            out = root / row['kind'] / (str(seq) + '.gz')
+            try:
+                if not known and row['ack'] and row['hi'] > row['lo']:
+                    # Rebuild a lost inventory only from a producer-confirmed hash.
+                    if row['kind'] == 'trace' and row['at'] < now - 30 * DAY:
+                        size = 0
+                    else:
+                        size = regular(out).st_size
+                        if check(out) != digest:
+                            raise ValueError('digest mismatch')
+                    with dst:
+                        dst.execute('INSERT INTO inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)',
+                                    (*facts, digest, size))
+                    known = dst.execute('SELECT * FROM inventory WHERE seq=?', (seq,)).fetchone()
+                if known and row['kind'] == 'trace' and (known['expired'] or
+                                                         row['at'] < now - 30 * DAY):
+                    if not known['expired']:
+                        with dst:
+                            dst.execute('UPDATE inventory SET expired=1 WHERE seq=?', (seq,))
+                    out.unlink(missing_ok=True)
+                elif row['hi'] != row['lo']:
+                    if not known or not out.exists():
+                        if pressure or copied >= 256:
+                            held.add(row['pin'])
+                            pending += 1
+                            gaps.add(date(row['mtime']))
+                            continue
+                        if shutil.disk_usage(root).free < RESERVE + row['hi'] - row['lo']:
+                            pressure = True
+                            gaps.add(date(row['mtime']))
+                            held.add(row['pin'])
+                            pending += 1
+                            continue
+                        copied += 1
+                        digest, size = publish(queue, row, out, digest)
+                    else:
+                        s = regular(out)
+                        if s.st_size != known['compressed'] or (
+                                (audit or not row['ack']) and check(out) != known['digest']):
+                            raise ValueError('damaged object')
+                else:
+                    digest, size = None, 0
+                if not known:
+                    with dst:
+                        dst.execute('INSERT INTO inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)',
+                                    (*facts, digest, size))
+                if not row['ack']:
+                    with db:
+                        db.execute('UPDATE receipts SET ack=1,published=? WHERE seq=?', (digest, seq))
+            except (OSError, EOFError, ValueError, zlib.error):
+                errors += 1
+                held.add(row['pin'])
+                gaps.add(date(row['mtime']))
+    if db.execute('SELECT count(*) FROM (SELECT stream FROM receipts GROUP BY stream '
+                  'HAVING min(generation)<>1 OR count(*)<>max(generation))').fetchone()[0]:
+        errors += 1
+    # Wait until the writer has actually unlinked its last ring name. An open
+    # or unacknowledged range must survive a crash between any of these steps.
+    for row in db.execute("""SELECT id AS pin,pos,reason FROM pins
+            WHERE NOT EXISTS (SELECT 1 FROM receipts WHERE pin=pins.id AND ack=0)""").fetchall():
+        if row['pin'] in held:
+            continue
+        pin = pin_path(queue, row)
+        try:
+            s = regular(pin)
+        except FileNotFoundError:
+            # Replay a crash after a fully acknowledged retirement unlinked the pin.
+            if row['reason'] != 'evict':
+                errors += 1
+                continue
+        else:
+            if s.st_nlink > 1:
+                continue
+            if (row['reason'] != 'evict' or s.st_size != row['pos']
+                    or not row['pin'].startswith(f'{s.st_dev}-{s.st_ino}-')):
+                errors += 1
+                continue
+            pin.unlink()
+            sync(queue)
+        with db:
+            db.execute('DELETE FROM pins WHERE id=?', (row['pin'],))
+    count, total = dst.execute('SELECT count(*),coalesce(sum(hi-lo),0) FROM inventory').fetchone()
+    old = legacy(home)
+    recent = db.execute("SELECT 1 FROM gaps WHERE since>? AND reason!='outage' LIMIT 1",
+                        (now - 600000,)).fetchone()
+    ok = not (errors or pending or pressure or recent or old['legacyMissing']
+              or 'outage' in states.values())
+    result = dict(ok=ok, at=now, streams=states, incomplete=sorted(gaps), receipts=count,
+                  bytes=total, errors=errors, pending=pending, pressure=pressure, **old)
+    with dst:
+        dst.execute('INSERT OR REPLACE INTO history VALUES(?,?)', (date(now), json.dumps(result)))
+    dst.close()
+    db.close()
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['inventory', 'collect', 'audit', 'health'])
+    parser.add_argument('--logs', type=Path, default=Path.home() / '.t3/userdata/logs')
+    args = parser.parse_args()
+    os.umask(0o077)
+    home = Path.home()
+    queue = args.logs.absolute() / '.archive-v1'
+    root = home / '.local/share/t3-log-archive/v2'
+    try:
+        if args.action == 'inventory':
+            result = dict(enabled=queue.is_dir(), writer=(queue / 'producer.sqlite').is_file(),
+                          collector=(root / 'inventory.sqlite').is_file(),
+                          logs=args.logs.is_dir(), **legacy(home))
+        elif args.action == 'health':
+            result = health(queue, root)
+        else:
+            result = run(home, queue, root, args.action == 'audit')
+    except (OSError, ValueError, sqlite3.Error, TypeError, KeyError) as e:
+        result = dict(ok=False, outage=True, error=type(e).__name__)
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get('ok', True) else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

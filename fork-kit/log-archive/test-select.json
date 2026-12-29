@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/log-archive/tests/archive.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/log-archive/**",
+      "reads": ["fork-kit/log-archive/**"],
+      "why": "receipt collector, replay and retention fixtures"
+    }
+  ]
+}
