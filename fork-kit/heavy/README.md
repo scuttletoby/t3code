@@ -61,12 +61,27 @@ The command gets the same folder, environment, stdin, stdout, stderr and open fi
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
 environment is exactly the caller's (Python's own locale change is not passed on), plus `HEAVY_SCOPE`, the name of
 the scope (a test can label what it starts with it), and `HEAVY_MARKS`, which folders heavy reads the notes of
-`heavy docker-label` from (as device:inode). **pnpm's store off tmpfs:** for a command started in a folder on tmpfs
-(a worktree in `/dev/shm`), heavy also sets `pnpm_config_store_dir` to pnpm's usual store on disk
+`heavy docker-label` from (as device:inode).
+For commands started on tmpfs or btrfs, heavy sets `pnpm_config_store_dir` to pnpm's usual store on disk
 (`$PNPM_HOME/store`, else `$XDG_DATA_HOME/pnpm/store`, else `~/.local/share/pnpm/store`), unless the caller chose a
-store. Without it pnpm puts its store at the root of that filesystem (`/dev/shm/.pnpm-store`, gigabytes of memory
+store in the environment. Without it pnpm can put its store at the root of a tmpfs (`/dev/shm/.pnpm-store`, gigabytes of memory
 that removing the worktree leaves behind, later swapped out); with it pnpm copies into the worktree's
 `node_modules`, which go with the worktree. A stray store that is already there is the leftover sweep's (below).
+
+On btrfs, pnpm's hard link probe can put a separate store inside each checkout's `node_modules`. Heavy also sets
+`pnpm_config_package_import_method=clone-or-copy` there unless the caller chose a store or import method in the
+environment. Reflinks work across subvolumes on the same filesystem. A failed clone falls back to copying.
+Heavy only passes settings. The installer creates a missing store and can rebuild `node_modules` on a store change.
+
+For installs outside heavy (including automatic worktree setup and `fork-clone`), set the same defaults once per
+btrfs user with pnpm 11 or later. Check existing settings first. To keep a different shared store, export
+`pnpm_config_store_dir` with that absolute path in the environment that starts both kinds of installs.
+
+```sh
+pnpm config set --global store-dir "${PNPM_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/pnpm}/store"
+pnpm config set --global package-import-method clone-or-copy
+```
+
 Signal settings are the caller's too: SIGPIPE and SIGXFSZ are
 back to the default, so a writer into a closed pipe ends as before. Only `HEAVY_KEEP=1` makes a `heavy-keep-*`
 scope (a command named `keep` gets `heavy-keep_-<random>.scope`), so the leftover sweep can tell kept ones apart.
