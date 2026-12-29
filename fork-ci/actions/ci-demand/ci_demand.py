@@ -107,6 +107,8 @@ def parse_include(out):
 class Api:
     """GET-only `gh api` with a request cap, a rate-limit reserve, back-off and a page cache."""
 
+    history = None
+
     def __init__(self, cache, max_requests, reserve, gh='gh', max_share=MAX_SHARE, max_wait=MAX_WAIT, share_file=None):
         self.cache, self.max_requests, self.reserve, self.gh = cache, max_requests, reserve, gh
         self.max_share, self.max_wait, self.share_file = max_share, max_wait, share_file
@@ -142,6 +144,16 @@ class Api:
         return os.path.join(self.cache, hashlib.sha256(key.encode()).hexdigest()[:40] + '.json')
 
     def cached(self, key, kind, max_age=None, count=True):
+        body = self._cached(key, kind, max_age, count)
+        if self.history:
+            if body is None:
+                body = self.history.cached(key, kind, max_age, now())
+                self.hits += int(count and body is not None)
+            else:
+                self.history.keep(key, body, self.saved_at)
+        return body
+
+    def _cached(self, key, kind, max_age=None, count=True):
         try:
             with open(self._path(key), encoding='utf-8') as f:
                 doc = json.load(f)
@@ -149,6 +161,8 @@ class Api:
             return None
         if not (isinstance(doc, dict) and doc.get('v') == FORMAT and doc.get('key') == key
                 and page_ok(doc.get('body'), kind) and saved_ok(doc['body'], kind)):   # damaged: fetched again
+            return None
+        if not full_page(key, doc['body'], kind):
             return None
         saved = doc.get('saved')
         try:   # float(): json.load reads NaN, Infinity and any-size integers; a huge one raises OverflowError
@@ -160,11 +174,14 @@ class Api:
             return None   # a damaged date (NaN, infinite, huge, before 1970 or in the future): fetched again
         if max_age is not None and now() - saved > max_age:
             return None
+        self.saved_at = saved
         self.hits += count
         return doc['body']
 
     def save(self, key, body):
         """Atomic: a `.part-` file, then a rename. A failed write is reported once and only costs the cache."""
+        if self.history:
+            self.history.keep(key, body, now())
         part = os.path.join(self.cache, f'.part-{os.getpid()}-{hashlib.sha256(key.encode()).hexdigest()[:12]}')
         try:
             with open(part, 'w', encoding='utf-8') as f:
@@ -209,6 +226,8 @@ class Api:
                 sleep(max(self.resume_at - now(), 1))
                 self.resume_at = None
             self.requests += 1
+            if self.history:
+                self.history.charge("requests")
             r = subprocess.run([self.gh, *argv], input=stdin, capture_output=True, text=True,
                                encoding='utf-8', errors='replace')   # not the locale's code page (Windows)
             got = parse_include(r.stdout)
@@ -268,6 +287,8 @@ class Api:
         reset = int(h['x-ratelimit-reset']) if h.get('x-ratelimit-reset', '').isdigit() else None
         resource = h.get('x-ratelimit-resource', '')
         resource = resource if re.fullmatch(r'[a-z_]{1,40}', resource) else 'core'
+        if self.history:
+            self.history.charge(resource, cost)
         w = self.windows.setdefault(resource, [None, 0, 0])
         if reset != w[0]:
             w[:] = [reset, 0, 0]
@@ -375,7 +396,7 @@ def run_ok(r):
 
 
 def job_ok(j):
-    if not isinstance(j, dict):
+    if not isinstance(j, dict) or ("id" in j and not is_count(j["id"])):
         return False
     labels = j.get('labels') or []
     return isinstance(labels, list) and all(isinstance(x, str) for x in labels) \
@@ -398,6 +419,16 @@ def page_ok(body, kind):
 SAVED_FIELDS = {'workflow_runs': ('status', 'conclusion'),
                 'jobs': ('status', 'conclusion', 'runner_name', 'created_at', 'started_at', 'completed_at', 'labels'),
                 'checkruns': ('id', 'status', 'conclusion', 'started_at', 'completed_at')}
+
+
+def full_page(key, body, kind):
+    """Old caches could hold a nonempty but truncated interior page indefinitely."""
+    match = re.search(r'&page=(\d+)(?:#|$)', key)
+    if kind not in ('jobs', 'workflow_runs') or not match:
+        return True
+    left = body['total_count'] - (int(match.group(1)) - 1) * PAGE
+    return (kind == 'workflow_runs' and body['total_count'] > SEARCH_CAP
+            or len(body[kind]) == min(PAGE, left))
 
 
 def saved_ok(body, kind):
@@ -430,7 +461,7 @@ def saved_ok(body, kind):
 
 # What the counting and the jobs reads take from a run. A run in the API's list is about 13 KB of JSON; a busy week has
 # thousands, so nothing else of it is kept.
-RUN_FIELDS = ('id', 'node_id', 'status', 'run_attempt', 'conclusion', 'created_at', 'path', 'name')
+RUN_FIELDS = ('head_sha', 'run_started_at', 'updated_at', 'id', 'node_id', 'status', 'run_attempt', 'conclusion', 'created_at', 'path', 'name')
 
 
 def kept(run):
@@ -443,27 +474,41 @@ def list_runs(api, repo, start, end, out):
     two."""
     base = f'repos/{repo}/actions/runs?created={iso(start)}..{iso(end)}&per_page={PAGE}'
     settled = end < dt.datetime.fromtimestamp(now(), dt.timezone.utc) - dt.timedelta(hours=1)
-    page, seen = 1, 0
+    seen, page, total = set(), 1, None
     while True:
         ep = f'{base}&page={page}'
         body = api.cached(ep, 'workflow_runs', LIST_MAX_AGE) if settled else None
-        if body is None:
+        live = body is None
+        if live:
             body = api.get(ep, 'workflow_runs')
-            if settled and saved_ok(body, 'workflow_runs'):   # one rule for what is saved and what is read back
+        n, runs = body['total_count'], body['workflow_runs']
+        split = n > SEARCH_CAP
+        ids = {r['id'] for r in runs}
+        if (total is not None and total != n or len(ids) != len(runs) or ids & seen
+                or not split and len(runs) != min(PAGE, n - len(seen))):
+            raise Budget(f'inconsistent runs page {page} for {iso(start)}..{iso(end)}')
+        if settled and live:
+            if saved_ok(body, 'workflow_runs'):
                 api.save(ep, body)
-        total = body.get('total_count', 0)
-        if total > SEARCH_CAP and end - start > dt.timedelta(seconds=1):
-            mid = start + (end - start) / 2
-            mid = mid.replace(microsecond=0)
+            elif api.history:   # retain the list receipt even while a neighbour is still running
+                api.history.keep(ep, body, now())
+        if split:
+            if start == end:
+                raise Budget(f'run search cap at {iso(start)}')
+            mid = (start + (end - start) / 2).replace(microsecond=0)
+            api.check()
+            before = len(out)
             list_runs(api, repo, start, mid, out)
             list_runs(api, repo, mid + dt.timedelta(seconds=1), end, out)
+            if len(out) - before < n:
+                raise Budget(f'split lists short for {iso(start)}..{iso(end)}')
             return
-        runs = body.get('workflow_runs', [])
+        total = n
         for r in runs:
             out[r['id']] = kept(r)
-        seen += len(runs)
+        seen.update(ids)
         api.check()
-        if not runs or seen >= total:
+        if len(seen) == total:
             return
         page += 1
 
@@ -476,24 +521,37 @@ def one_run(api, repo, rid, out):
         raise ApiError(f'{ep}: the answer is run {body["id"]}')
     if saved_ok(body, 'run'):
         api.save(f'{ep}#attempt={body.get("run_attempt") or 1}', body)
+    elif api.history:
+        api.history.keep(f'{ep}#attempt={body.get("run_attempt") or 1}', body, now())
     out[body['id']] = kept(body)
     api.check()
 
 
 def run_jobs(api, repo, run):
     """Every job of every attempt of one run."""
-    jobs, page = [], 1
+    jobs, page, total, seen = [], 1, None, set()
     while True:
         ep = f'repos/{repo}/actions/runs/{run["id"]}/jobs?filter=all&per_page={PAGE}&page={page}'
         key = f'{ep}#attempt={run.get("run_attempt", 1)}'
         body = api.cached(key, 'jobs')
-        if body is None:
+        live = body is None
+        if live:
             body = api.get(ep, 'jobs')
-            if run.get('status') == 'completed' and saved_ok(body, 'jobs'):
+        rows, n = body['jobs'], body['total_count']
+        ids = [j['id'] for j in rows if 'id' in j]
+        if (total is not None and n != total or len(rows) != min(PAGE, n - len(jobs))
+                or len(set(ids)) != len(ids) or seen.intersection(ids)):
+            raise Budget(f'inconsistent jobs page {page} for run {run["id"]}')
+        total = n
+        seen.update(ids)
+        if live and run.get('status') == 'completed':
+            if saved_ok(body, 'jobs'):
                 api.save(key, body)
-        jobs += body.get('jobs', [])
+            elif api.history:
+                raise Budget(f'unsettled jobs for completed run {run["id"]}')
+        jobs.extend(rows)
         api.check()
-        if not body.get('jobs') or len(jobs) >= body.get('total_count', 0):
+        if len(jobs) == total:
             return jobs
         page += 1
 
@@ -522,7 +580,7 @@ def batch_jobs(api, repo, runs, out):
             raise ApiError('graphql: unexpected answer (not one node per run)')
         for r, node in zip(part, nodes):
             page = checkruns_page(node, r['id'])
-            if page is None:
+            if page is None or api.history and r.get('status') == 'completed' and not saved_ok(page, 'checkruns'):
                 rest.append(r)
                 continue
             out[r['id']] = tally(page['jobs'])
@@ -732,7 +790,7 @@ def repo_of(args):
     return repo
 
 
-def main(argv=None):
+def main(argv=None, history=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--repo')
     ap.add_argument('--config')
@@ -774,16 +832,23 @@ def main(argv=None):
     except (ValueError, OSError) as e:
         print(f'ci-demand: {shown(e)}', file=sys.stderr)
         return 2
+    api.history = history
+    if history:
+        history.begin(repo, since, until)
     runs, jobs, stopped, listed = {}, {}, None, False
     job_errors, consecutive_errors = [], 0
     try:
         for rid in dict.fromkeys(args.run):
             one_run(api, repo, rid, runs)
-        day = since   # None with --run
-        while day is not None and day <= until:   # one query per day: small windows (the 1000-run cap), cacheable pages
+        days = [since + dt.timedelta(days=i) for i in range((until - since).days + 1)] if since else []
+        if history and args.days:
+            days += history.repairs(since)
+        for day in days:
             start = dt.datetime.combine(day, dt.time(), dt.timezone.utc)
             list_runs(api, repo, start, start + dt.timedelta(seconds=86399), runs)
-            day += dt.timedelta(days=1)
+        if history:
+            for rid in history.stale(runs):
+                one_run(api, repo, rid, runs)
         listed = True
         need = runs_needing_jobs(runs)
         if args.jobs == 'batch':
@@ -815,12 +880,16 @@ def main(argv=None):
         print(f'ci-demand: {e}', file=sys.stderr)
         return 2
     reasons = [stopped] if stopped else []
+    if history and any(r.get('status') != 'completed' or not r.get('conclusion') for r in runs.values()):
+        reasons.append('unfinished runs retained for repair')
     if job_errors:
         n = len(job_errors)
         first_id, first_err = job_errors[0]
         reasons.append(f'{n} {"run" if n == 1 else "runs"} failed with a server error '
                        f'(first {first_id}: HTTP {first_err.status})')
     incomplete = '; '.join(reasons) or None
+    if history and since:   # repair receipts belong to the ledger, not this window's demand report
+        runs = {rid: r for rid, r in runs.items() if r['created_at'][:10] >= str(since)}
     out = report(summarize(runs, jobs))
     missing = sum(r['runs_without_jobs'] for k, r in out.items() if k != 'total')
     what = f'runs {", ".join(dict.fromkeys(args.run))}' if args.run else f'{since}..{until}'

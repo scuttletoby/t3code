@@ -340,3 +340,54 @@ General: the command, its counting rules and its cache. Project: only the reposi
 in the project's own config file), the `ciDemand.scorecard` facts, and where the caller keeps the cache, the exported
 rows and the snapshots (private, off the repository), and the `export` patterns. The examples here, as in
 [fleet-route](../fleet-route/README.md), call that file `.github/fleet.json`; the name is the project's choice.
+
+## Keep CI history in the measurement ledger
+
+Run the following from the checked, pinned action directory with the matching Gardener library.
+Pin `history.py` alongside the readers. The ordinary single-file commands still work without Gardener.
+Use one private ledger outside the checkout, the same cache and share file as the export, and the same
+single-writer lock. Replace the existing demand and scorecard calls with these two commands.
+
+```bash
+reader=(python3 -IB history.py --lib "$GARDENER/lib" --ledger "$LEDGER")
+# Once on migration. Repeat after restoring older cache files. No API reads.
+"${reader[@]}" seed --config "$CONFIG" --cache "$CACHE"
+# On each collection, after exporting the change timelines.
+"${reader[@]}" demand --config "$CONFIG" --cache "$CACHE" --days 3 --share-file "$SHARE" --json
+# Keep the existing export.py step here. Run the scorecard even after a budget stop.
+"${reader[@]}" scorecard --config "$CONFIG" --archive "$ARCHIVE" --cache "$CACHE" --state "$SNAPSHOTS"
+```
+
+A completed run can share a page with a run waiting for days. The ordinary cache refuses that page.
+The ledger keeps its membership and completed neighbours, leaves the day open and checks it again
+after it ages out of the normal window. A short HTTP 200 page, duplicate IDs, inconsistent totals or
+an unsplittable search cap stop the read as incomplete (exit 3). Each scorecard covers the whole
+history through that date. Count a missing interval once across snapshots. The affected UTC dates
+are in `ci.intervals`. Older snapshots without `final` reopen if they recorded missing pages.
+
+- `demand --days` also retries up to three older open days, oldest first, using the same API client,
+  request cap, reserve and shared rate limits. Only the requested days enter its printed totals.
+  Use `--since DAY --until DAY` to target a known interval. Forward late workflow events through
+  `demand --run ID` with the same config, cache and share. An unobserved rerun outside the refreshed
+  dates requires an event or an explicit reread.
+- `ci_page` holds compressed field projections by repository and API key. Run and job IDs, attempt,
+  SHA, workflow, timestamps, outcomes, labels and a runner-present flag survive cache removal.
+  Step contents, job output and runner names are discarded. The ledger commits before cache replacement.
+  The scorecard deduplicates jobs across attempts and prefers REST details over batch fields.
+- `ci_delivery` joins runs to merged, released and verified changes using the exported events.
+  `hour` stores day buckets at UTC midnight, including queue and execution histograms, retries, jobs
+  cancelled or never started, unknown pool and queue counts. `api` buckets count demand requests
+  and observed API costs by resource. A smaller bucket cannot replace a fuller one.
+- `ci_day` records list and job coverage. `ci_transition` keeps changes including repair. For a day
+  confirmed lost at the source use `lost --config "$CONFIG" --day YYYY-MM-DD` on the same reader.
+  This stops automatic retries and leaves the gap visible. An explicit successful repair closes it.
+  Empty, corrupted and older unsupported inputs do not certify zero activity.
+- Batch-only jobs lack pool and queue data. To fill them separately run
+  `"${reader[@]}" enrich --config "$CONFIG" --cache "$CACHE" --share-file "$SHARE" --max-requests 200`.
+  This uses REST job pages only, resumes from saved pages and never repeats the list or GraphQL pass.
+  Repeat after a budget stop and rebuild the scorecard. Coverage of IDs alone cannot prove these fields.
+- Feed the existing dispatcher journal with
+  `journalctl --user -t fork-github -o json | "${reader[@]}" fleet --host "$HOST"`.
+  Overlapping exports deduplicate by a hash of the journal cursor. Counts include dispatcher and
+  schedule-kick API responses, free 304s, successful heartbeat writes and stopped dispatcher passes.
+  Older journals lack the heartbeat route and stopped-pass marker. Silence cannot prove zero errors.
