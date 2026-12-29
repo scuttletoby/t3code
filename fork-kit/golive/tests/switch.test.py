@@ -757,27 +757,64 @@ class Refusals(SwitchBase):
         install = switch._tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
 
         def device(path):
-            return data if path == cfg.backup_dir else path
+            return data if shared and path == cfg.backup_dir else path
 
-        room = {data: 0, versions: install}
-        with mock.patch.object(coldcopy, '_device', device), \
-                mock.patch.object(coldcopy, '_free_bytes', lambda p: room.get(device(p), 2 * size)), \
-                mock.patch.object(coldcopy, 'floor_bytes', return_value=(0, 'floor')), \
-                mock.patch.object(coldcopy, '_plan_total', return_value=size), \
-                mock.patch.object(live, 'database_bytes', return_value=size):
-            for migrations in (False, True):
-                need = 3 * coldcopy.reflink_overhead(size) + (size if migrations else 0)
-                for plan, args in ((switch._disk, (cfg, size, 0, install)),
-                                   (switch._rollout_space_check, (cfg, fx.LIVE, False))):
-                    with self.subTest(plan=plan.__name__, migrations=migrations):
-                        room[data], room[versions] = need, install
-                        plan(*args, has_migrations=migrations, reflink=True)
-                        for disk in (data, versions):
-                            with self.subTest(disk=disk):
+        floor = 10 * coldcopy.MB
+        shm = 4096
+        self.m.write('home/userdata/statev2.sqlite-shm', b's' * shm)
+        room = {}
+        with (
+            mock.patch.object(coldcopy, '_device', device),
+            mock.patch.object(coldcopy, '_free_bytes', lambda p: room.get(device(p), 2 * size)),
+            mock.patch.object(coldcopy, 'floor_bytes', return_value=(floor, 'floor')),
+            mock.patch.object(coldcopy, '_plan_total', return_value=size),
+            mock.patch.object(live, 'database_bytes', return_value=size),
+        ):
+            grown = {'databaseBytes': size, 'bytesWritten': size, 'bytesGrown': size}
+            for reflink, shared in ((True, True), (False, False), (False, True)):
+                for migrations, record, writes in (
+                    (False, None, 0),
+                    (True, None, size),
+                    (True, grown, 3 * size // 2 if reflink else 2 * size),
+                ):
+                    copy = coldcopy.reflink_overhead(size) if reflink else size
+                    back = 2 * copy + (0 if reflink else shm)
+                    need = back + writes
+                    for plan, args in (
+                        (switch._disk, (cfg, size, 0, install)),
+                        (switch._rollout_space_check, (cfg, fx.LIVE, False)),
+                    ):
+                        room = {data: floor + need, versions: floor + install}
+                        backup = device(cfg.backup_dir)
+                        room[backup] = room.get(backup, floor) + copy
+                        with self.subTest(plan=plan.__name__, writes=writes, reflink=reflink, shared=shared):
+                            plan(*args, has_migrations=migrations, reflink=reflink, rehearsal=record)
+                            for disk in room:
                                 room[disk] -= 1
-                                with self.assertRaises(journal.Refused):
-                                    plan(*args, has_migrations=migrations, reflink=True)
-                            room[disk] += 1
+                                with self.subTest(disk=disk), self.assertRaises(journal.Refused):
+                                    plan(*args, has_migrations=migrations, reflink=reflink, rehearsal=record)
+                                room[disk] += 1
+
+    def test_plain_rollout_takes_the_larger_of_rehearsal_and_switch(self):
+        cfg, size = config.load(), coldcopy.MB
+        with (
+            mock.patch.object(coldcopy, '_device', return_value=1),
+            mock.patch.object(coldcopy, '_plan_total', return_value=size),
+            mock.patch.object(live, 'database_bytes', return_value=size),
+            mock.patch.object(keptruntime, 'plan_keep', return_value=0),
+            mock.patch.object(switch, '_tree_bytes', return_value=123),
+            mock.patch.object(coldcopy, 'floor_bytes', return_value=(0, 'floor')),
+        ):
+            for existing in (None, 'existing'):
+                # Scratch is gone by W1. Only a new rehearsal source stays through both peaks.
+                peak = (4 if existing is None else 3) * size + 123
+                with mock.patch.object(coldcopy, '_free_bytes', return_value=peak):
+                    switch._rollout_space_check(cfg, fx.LIVE, True, existing, reflink=False)
+                with (
+                    mock.patch.object(coldcopy, '_free_bytes', return_value=peak - 1),
+                    self.assertRaises(journal.Refused),
+                ):
+                    switch._rollout_space_check(cfg, fx.LIVE, True, existing, reflink=False)
 
     def test_migrations_reserve_what_their_rehearsal_wrote_or_the_full_database(self):
         # Catch-up 6872 with its real sizes: 16 migrations that write 0.12 GB on a 20.3 GB copy, 23.6 GB by now, on a

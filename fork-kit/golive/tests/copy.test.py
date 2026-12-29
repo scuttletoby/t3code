@@ -1203,18 +1203,39 @@ class Restore(CopyBase):
         self.assertEqual(journal.read(self.m.state)[0][-1]['end']['result'], 'ok')
 
     @mock.patch.object(coldcopy, 'supports_reflink', lambda *_: False)
-    def test_a_stopped_restore_s_temp_files_are_removed_and_count_as_free(self):
-        # r1 correctness nit 5: they stayed forever and were not counted in the free-space check.
+    def test_a_stopped_restore_s_temps_only_count_for_the_space_they_release(self):
         leftover = ('.statev2.sqlite.golive-restore-20260101T000000Z',
                     '.statev2.sqlite-wal.golive-restore-20260101T000000Z-aside')
-        for n in leftover:
-            self.m.write(f'home/userdata/{n}', b't' * (3 * coldcopy.MB))
         files, want = coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE)
         need = (sum(files[n]['bytes'] for n in want)
                 + sum(os.path.getsize(os.path.join(self.userdata, n)) for n in coldcopy._replaced(self.userdata,
                                                                                                coldcopy.DEFAULT_RESTORE)))
-        with mock.patch.object(coldcopy, '_free_bytes', return_value=need - 5 * coldcopy.MB):
-            facts = self.restore()
+        old = live.DATABASE + coldcopy.ASIDE + '20250101T000000Z'
+        self.m.write(f'home/userdata/{old}', b'old database')
+        self.m.write(f'home/userdata/{coldcopy.RESTORE_MARK}', json.dumps({'oldHome': [old]}))
+        before = self.all_hashes()
+        floor = 10 * coldcopy.MB
+        # A previous clone may have shared all its blocks. A plain temp really does free space.
+        for released in (0, 1):
+            for n in leftover:
+                self.m.write(f'home/userdata/{n}', b't' * 1024)
+
+            def free(path, released=released):
+                return floor + need - 1 + (0 if os.path.exists(os.path.join(path, leftover[0])) else released)
+
+            with (
+                mock.patch.object(coldcopy, '_free_bytes', free),
+                mock.patch.object(coldcopy, '_try_clonefile', return_value=False),
+                mock.patch.object(coldcopy, '_try_reflink_fd', return_value=False),
+            ):
+                if not released:
+                    with self.assertRaises(OSError):
+                        self.restore(floor_bytes=floor)
+                    self.assertFalse(coldcopy._leftover_temps(self.userdata))
+                    self.assertEqual(self.all_hashes(), before)
+                else:
+                    facts = self.restore(floor_bytes=floor)
+        self.assertEqual(facts['movedAside'], [old])
         self.assertEqual(facts['removedTemps'], sorted(leftover))
         self.assertFalse([n for n in os.listdir(self.userdata) if coldcopy.RESTORE_TEMP in n])
         # Life goes on after the restore (a home that is exactly the copy's would keep nothing: alreadyRestored).
@@ -1461,6 +1482,19 @@ class Restore(CopyBase):
         with self.assertRaises(coldcopy.Incomplete):
             self.restore()
         self.assertEqual(self.all_hashes(), set(self.newer.values()), 'the home was changed')
+
+    def test_correct_digests_do_not_excuse_inconsistent_copy_sizes(self):
+        manifest = coldcopy.read_manifest(self.dest)
+        db = next(e for e in manifest['files'] if e['path'] == live.DATABASE)
+        for length in (0, -1, float(db['bytes']), None):
+            with self.subTest(length=length):
+                db['bytes'] = length  # the digest and the file still agree
+                with open(os.path.join(self.dest, coldcopy.MANIFEST), 'w') as f:
+                    json.dump(manifest, f)
+                with self.assertRaises(coldcopy.Incomplete):
+                    coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE)
+                with self.assertRaises(coldcopy.Incomplete):
+                    coldcopy.verify_copy(self.dest)
 
     def test_a_copy_that_does_not_match_its_manifest_is_never_used(self):
         with open(os.path.join(self.dest, 'userdata/statev2.sqlite'), 'r+b') as f:

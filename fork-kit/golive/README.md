@@ -389,7 +389,7 @@ this target **and** the live build and ended less than `rehearsalMaxAgeHours` ag
 ended after the clock's now refuses); the target would run exactly the migrations the rehearsal ran; the home has
 no kit leftovers; the old runtime can be kept (`keptruntime.plan_keep`); every disk keeps `freeFloorMb` free after
 what lands on it (the copy on `backupDir`, the kept runtime on `stateDir`, the installed target in the home,
-summed when they share a disk; with reflinks also the way back and the migration writes, see
+the way back and migration writes on `userdata`, summed when they share a disk, see
 [Disk space with reflinks](#disk-space-with-reflinks)); and (without `--owner-says-go`) the machine is quiet. `switch.passed_rehearsal`
 reads the record `rehearse` writes: a `rehearse` run that ended "ok" whose step `result` is done with
 `{fromVersion, targetVersion, targetSha256, migrations, migrateSeconds, readySeconds}`; the rehearsal's time is
@@ -1049,8 +1049,10 @@ always on top of the machine's reserve (`disk`, `freeFloorMb`, `freeFloorPct`, `
 
 The rehearsal and the switch never hold their space at the same time: a disk needs the larger of the two. If the
 rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal
-names the figure and whether it is measured, the starting reserve or the full size. Disks without reflinks keep the
-older sums.
+names the figure and whether it is measured, the starting reserve or the full size. Without reflinks, W1 needs
+space on `userdata` for both the replacement files and the changed files it keeps, including any SQLite `-shm`.
+The migration allowance covers at least twice the growth seen in rehearsal because both the live and kept files grow.
+After removing temporary files from an interrupted restore, W1 checks how much space is actually free before copying.
 
 ## `t3-golive back [--way w1|w2|w3] [--lose-work-since <time>] [--here]`
 

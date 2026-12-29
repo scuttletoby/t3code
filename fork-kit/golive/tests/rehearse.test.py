@@ -376,8 +376,8 @@ class Base(unittest.TestCase):
         dest = self.m.path(f'backups/{name}')
         os.makedirs(os.path.join(dest, 'userdata'))
         src = self.m.path('home/userdata')
-        entries = coldcopy.plan(src)[0]
-        for e in entries + [dict(x) for x in (extra or [])]:
+        entries = coldcopy.plan(src)[0] + [dict(x) for x in (extra or [])]
+        for e in entries:
             target = os.path.join(dest, 'userdata', e['path'])
             if e['kind'] == 'dir':
                 os.makedirs(target, exist_ok=True)
@@ -386,11 +386,13 @@ class Base(unittest.TestCase):
                     data = f.read()
                 with open(target, 'wb') as f:
                     f.write(data)
+                e['bytes'] = len(data)
                 e['sha256'] = hashlib.sha256(data).hexdigest()
-        files = entries + [dict(x, sha256=sha(os.path.join(dest, 'userdata', x['path']))) for x in (extra or [])]
         with open(os.path.join(dest, coldcopy.MANIFEST), 'w') as f:
-            json.dump({'manifestVersion': 1, 'complete': True, 'home': self.m.home, 'liveVersion': version,
-                       'files': files}, f)
+            json.dump(
+                {'manifestVersion': 1, 'complete': True, 'home': self.m.home, 'liveVersion': version, 'files': entries},
+                f,
+            )
         return dest
 
     def mode(self, version, **flags):
@@ -1326,8 +1328,10 @@ class Guards(Base):
     def test_runtime_record_lock_and_secrets_are_never_cloned(self):
         # A hand-made copy holding a runtime record: it would point the CLI at the LIVE server.
         self.m.write('home/userdata/server-runtime.json', '{"version": 1, "pid": 1, "port": 3773}')
-        self.make_copy(name=f't3-copy-20990103T000000Z-{fx.LIVE}', extra=[
-            {'path': 'server-runtime.json', 'kind': 'file', 'bytes': 39, 'mode': 0o644}])
+        self.make_copy(
+            name=f't3-copy-20990103T000000Z-{fx.LIVE}',
+            extra=[{'path': 'server-runtime.json', 'kind': 'file', 'mode': 0o644}],
+        )
         self.rehearse()
         names = os.listdir(os.path.join(self.root(), 'home', 'userdata'))
         self.assertFalse({'secrets', 'server-runtime.json'} & set(names))
@@ -1343,9 +1347,13 @@ class Guards(Base):
                 mock.patch.object(coldcopy, 'plan',
                                   lambda ud, skip=frozenset(), live=False, sigs=None, _orig=coldcopy.plan:
                                   _orig(ud, skip, live, sigs, only=None)):
-            copy = self.make_copy(name=f't3-copy-20990103T000000Z-{fx.LIVE}', extra=[
-                {'path': 'server-runtime.json', 'kind': 'file', 'bytes': 39, 'mode': 0o644},
-                {'path': coldcopy.OWNER_LOCK, 'kind': 'file', 'bytes': 0, 'mode': 0o644}])
+            copy = self.make_copy(
+                name=f't3-copy-20990103T000000Z-{fx.LIVE}',
+                extra=[
+                    {'path': 'server-runtime.json', 'kind': 'file', 'mode': 0o644},
+                    {'path': coldcopy.OWNER_LOCK, 'kind': 'file', 'mode': 0o644},
+                ],
+            )
             all_paths = {e['path'] for e in read_json(os.path.join(copy, coldcopy.MANIFEST))['files']}
             with mock.patch.object(coldcopy, 'ROLLBACK_FILES', coldcopy.ROLLBACK_FILES | all_paths):
                 with self.assertRaises(rehearse.Failed) as e:
@@ -1472,19 +1480,42 @@ class Links(Base):
             self.assertEqual(any(x.startswith(p + ' ') for x in left_out), not stays, p)
 
     def test_old_full_home_copy_clones_only_rollback_files_and_sizes_space_without_providers(self):
-        # An older full-home copy containing huge providers/ and attachments/ entries in its manifest must still clone
+        # An older full-home copy containing providers/ and attachments/ entries in its manifest must still clone
         # only the database + settings.json and size space without counting providers/attachments.
         dest = self.make_copy(name=f't3-copy-20990106T000000Z-{fx.LIVE}')
         p1 = self.m.write(os.path.join(dest, 'userdata/providers/antigravity/huge.bin'), b'p' * 1024)
         p2 = self.m.write(os.path.join(dest, 'userdata/attachments/a.png'), b'a' * 512)
         mpath = os.path.join(dest, coldcopy.MANIFEST)
         m = read_json(mpath)
-        m['files'].append({'path': 'providers/antigravity/huge.bin', 'kind': 'file',
-                           'bytes': 500 * 1024 * 1024 * 1024, 'mode': 0o600, 'sha256': sha(p1)})
-        m['files'].append({'path': 'attachments/a.png', 'kind': 'file',
-                           'bytes': 100 * 1024 * 1024 * 1024, 'mode': 0o600, 'sha256': sha(p2)})
+        clone_bytes = sum(e['bytes'] for e in m['files'] if e['kind'] == 'file')
+        db_bytes = sum(e['bytes'] for e in m['files'] if e.get('path') in coldcopy._family(live.DATABASE))
+        m['files'].append(
+            {
+                'path': 'providers/antigravity/huge.bin',
+                'kind': 'file',
+                'bytes': os.path.getsize(p1),
+                'mode': 0o600,
+                'sha256': sha(p1),
+            }
+        )
+        m['files'].append(
+            {
+                'path': 'attachments/a.png',
+                'kind': 'file',
+                'bytes': os.path.getsize(p2),
+                'mode': 0o600,
+                'sha256': sha(p2),
+            }
+        )
         with open(mpath, 'w') as f:
             json.dump(m, f)
+        # Exactly enough for the rollback files, without either extra file.
+        with (
+            mock.patch.object(coldcopy, 'supports_reflink', return_value=False),
+            mock.patch.object(coldcopy, '_free_bytes', return_value=coldcopy.MB + clone_bytes + 2 * db_bytes),
+            contextlib.ExitStack() as held,
+        ):
+            rehearse._prechecks(config.load(), dest, None, held)
         self.rehearse(copy_dir=dest)
         cloned = sorted(os.listdir(os.path.join(self.root(), 'home', 'userdata')))
         self.assertNotIn('providers', cloned)
@@ -1492,7 +1523,6 @@ class Links(Base):
         self.assertIn('statev2.sqlite', cloned)
         self.assertIn('settings.json', cloned)
         # Rehearsal space check respects reflink vs plain copy and floor/reserve.
-        db_bytes = sum(e['bytes'] for e in m['files'] if e.get('path') in coldcopy._family(live.DATABASE))
         with mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
                 mock.patch.object(coldcopy, '_free_bytes', return_value=db_bytes):  # below db + floor (1 MB)
             self.refused('needs', copy_dir=dest)

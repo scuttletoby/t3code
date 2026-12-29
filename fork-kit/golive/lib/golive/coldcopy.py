@@ -89,14 +89,14 @@ def _fsync_dir(path):
 
 def _hash(path, deadline=None, drop_cache=False):
     """SHA256 of a file, read from disk (with drop_cache, the page cache is dropped first where the OS allows)."""
-    h = hashlib.sha256()
+    return _size_and_hash(path, deadline, drop_cache)[1]
+
+
+def _size_and_hash(path, deadline=None, drop_cache=False):
     with open(path, 'rb') as f:
         if drop_cache and hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-        for chunk in iter(lambda: f.read(CHUNK), b''):
-            _in_time(deadline)
-            h.update(chunk)
-    return h.hexdigest()
+        return _hash_stream(f, deadline)
 
 
 def _hash_blocks(path):
@@ -804,18 +804,24 @@ def read_manifest(copy_dir, home=None, live_version=None):
     return m
 
 
+def _verified_size(copy_dir, entry):
+    """Count the same bytes we hash. The restore budget relies on both matching the manifest."""
+    path = os.path.join(copy_dir, 'userdata', str(entry.get('path')))
+    try:
+        size, digest = _size_and_hash(path, drop_cache=True)
+    except OSError as err:
+        raise Incomplete(f'{path} cannot be read ({err}): the copy is not used') from None
+    if type(entry.get('bytes')) is not int or entry['bytes'] != size or entry.get('sha256') != digest:
+        raise Incomplete(f'{path} does not match its manifest: the copy is not used')
+    return size
+
+
 def verify_copy(copy_dir):
     """Read a finished copy back against its manifest; its manifest, or Incomplete naming the first difference."""
     m = read_manifest(copy_dir)
     for e in m['files']:
         if isinstance(e, dict) and e.get('kind') == 'file':
-            path = os.path.join(copy_dir, 'userdata', str(e.get('path')))
-            try:
-                got = _hash(path, drop_cache=True)
-            except OSError as err:
-                raise Incomplete(f'{path} cannot be read ({err}): the copy is not used') from None
-            if got != e.get('sha256'):
-                raise Incomplete(f'{path} does not match its manifest: the copy is not used')
+            _verified_size(copy_dir, e)
     return m
 
 
@@ -1299,16 +1305,16 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     that differs from the manifest), ValueError (a name that is not a top-level userdata file), RuntimeError (the
     record of a restore stopped half-way cannot be read or was put back only in part, see stopped_restore) or
     OSError (not enough free disk: the copy's files plus a kept copy of each home file restore() will keep (see
-    _to_keep), or only their reflink overhead where both can be reflinks, plus the floor; the temp files of a restore stopped half-way count as free, since restore() removes
-    them first; the refusal names the files earlier restores kept that may be removed, and apart from them the
-    kept files the record of a restore stopped half-way names, which must stay). A caller runs it as a
+    _to_keep), or only their reflink overhead where both can be reflinks, plus the floor. Credit for leftover
+    temps is provisional until restore() removes them and checks again. The refusal names earlier kept files
+    that may be removed separately from those a stopped restore's record names, which must stay). A caller runs it as a
     pre-check before its restore step, so a refusal changes nothing and needs no settling; restore() runs it
     again under the ownership lock (so the disk check and the record check hold for the restore itself)."""
     return _plan_restore(copy_dir, home, from_home, version, names, floor_bytes)[:2]
 
 
 def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
-    """Also return the full budget to check on a failed clone, including both sets of files and the floor."""
+    """Also return the full plain-copy budget and the space required after temp cleanup."""
     m = read_manifest(copy_dir, from_home, version)
     files = {e.get('path'): e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'}
     userdata = os.path.join(home, 'userdata')
@@ -1320,19 +1326,14 @@ def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
         if name == live.DATABASE and name not in files:
             raise Incomplete(f'{copy_dir} holds no {name}')
         want += [n for n in _family(name) if n in files]
-    for n in want:
-        got = _hash(os.path.join(copy_dir, 'userdata', n), drop_cache=True)
-        if got != files[n].get('sha256'):
-            raise Incomplete(f'{copy_dir}/userdata/{n} does not match its manifest: the copy is not used')
+    put = sum(_verified_size(copy_dir, files[n]) for n in want)
     keep = _to_keep(userdata, names, prior, files, want)[0]
     kept = sum(os.lstat(os.path.join(userdata, n)).st_size for n in keep)
     leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
-    put = sum(files[n]['bytes'] for n in want)
-    fallback_need = None
+    plain = need = put + kept + floor_bytes
     if _restores_by_reflink(copy_dir, userdata):
-        fallback_need = put + kept + floor_bytes
-        put, kept, leftover = reflink_overhead(put), reflink_overhead(kept), 0
-    need = put + kept + floor_bytes
+        need = reflink_overhead(put) + reflink_overhead(kept) + floor_bytes
+        leftover = 0
     if _free_bytes(userdata) + leftover < need:
         named = [os.path.join(userdata, n) for n in _record_names(prior)]
         note = _room_note((), [(p, b) for p, b in kept_files(home) if p not in named])
@@ -1341,7 +1342,7 @@ def _plan_restore(copy_dir, home, from_home, version, names, floor_bytes):
                      f'reruns kept): they must stay until it is done: {", ".join(named)}')
         raise OSError(f'not enough free disk in {userdata} for the restore ({need // MB} MB needed: the copy, a '
                       f'kept copy of each file it replaces that holds something not kept yet, the floor){note}')
-    return files, want, fallback_need
+    return files, want, plain, need
 
 
 def _companions(name):
@@ -1474,14 +1475,13 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     held = handoff.held(home)  # W1 holds it since its stop (handoff.py): the home is never free in between
     lock, done = held or hold_owner_lock(userdata, 0), False
     try:  # the checks (disk included) under the lock, so nothing changes between them and the restore
-        files, want, remaining = _plan_restore(copy_dir, home, from_home, version, names, floor_bytes)
+        files, want, remaining, need = _plan_restore(copy_dir, home, from_home, version, names, floor_bytes)
 
         def copy(src, dst, mode):
             # A probe cannot guarantee each clone. On failure check current free space against everything left.
             nonlocal remaining
             size, digest = _copy_file(src, dst, None, mode, remaining)
-            if remaining is not None:
-                remaining -= size
+            remaining -= size
             return size, digest
 
         prior, stale = _read_record(home, copy_dir)
@@ -1491,6 +1491,9 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
         cleaned = _leftover_temps(userdata)
         for n in cleaned:
             os.unlink(os.path.join(userdata, n))
+        # A previous attempt may have cloned shared blocks even if today's probe failed.
+        if cleaned and _free_bytes(userdata) < need:
+            raise OSError(f'not enough free disk in {userdata} for the restore after removing temporary files')
         for n in want:
             tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}'))
             _, digest = copy(os.path.join(copy_dir, 'userdata', n), tmp, files[n]['mode'])

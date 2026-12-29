@@ -311,6 +311,19 @@ def _tree_bytes(path):
     return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
 
 
+def _switch_writes(rehearsal, db_bytes, reflink):
+    writes = space.measured(rehearsal, db_bytes)
+    if not reflink and rehearsal:
+        # Migration scratch is gone by W1, but any growth remains in both the home and its kept copy.
+        growth, then = rehearsal.get('bytesGrown'), rehearsal.get('databaseBytes')
+        if type(growth) is int and growth > 0:
+            if type(then) is int and 0 < then < db_bytes:
+                growth = math.ceil(growth * db_bytes / then)
+            if 2 * growth > writes[0]:
+                return 2 * growth, f'migration growth {growth // MB} MB in both live and kept data'
+    return writes
+
+
 def _switch_costs(cfg, copy_bytes, keep_bytes, install_bytes, reflink, writes):
     """Charge each write to its destination. The home, userdata and runtime can all be on different disks."""
     copy = coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
@@ -318,11 +331,19 @@ def _switch_costs(cfg, copy_bytes, keep_bytes, install_bytes, reflink, writes):
     items = [(cfg.backup_dir, copy, f'{label} {copy // MB} MB'),
              (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
              (os.path.join(cfg.home, 'runtime', 'versions'), install_bytes, f'target runtime {install_bytes // MB} MB')]
+    data = os.path.join(cfg.home, 'userdata')
     if reflink:
-        data, back = os.path.join(cfg.home, 'userdata'), space.way_back(copy_bytes)
-        items.append((data, back, f'way back {back // MB} MB'))
-        if writes:
-            items.append((data, *writes))
+        back = space.way_back(copy_bytes)
+    else:
+        # W1 stages both the replacement and the changed home. Only the kept set includes SQLite's -shm.
+        back = 2 * copy_bytes
+        try:
+            back += os.lstat(os.path.join(data, live.DATABASE + '-shm')).st_size
+        except FileNotFoundError:
+            pass
+    items.append((data, back, f'way back {back // MB} MB'))
+    if writes:
+        items.append((data, *writes))
     return items
 
 
@@ -353,8 +374,8 @@ def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, re
     if reflink is None:
         reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
     writes = None
-    if reflink and has_migrations:
-        writes = space.measured(rehearsal, live.database_bytes(cfg.home) or copy_bytes)
+    if has_migrations:
+        writes = _switch_writes(rehearsal, live.database_bytes(cfg.home) or copy_bytes, reflink)
     _check_space(cfg, [_switch_costs(cfg, copy_bytes, keep_bytes, install_bytes, reflink, writes)])
 
 
@@ -1379,7 +1400,7 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
                          rehearsal=None):
     """Upfront free-space check for the whole rollout BEFORE any pre-copy or T3 stop. Accounts for copy, rehearsal
     (if needed), and switch (copy + runtimes + way back + live migration writes if any), respecting the effective
-    floor/disk reserve on each filesystem. With reflinks a disk needs the larger of the two, never their sum:
+    floor/disk reserve on each filesystem. A disk needs the larger of the two peaks, never their sum:
     run_rollout removes the rehearsal's folder before the switch's first step, and where that failed, or a killed run
     left one, the switch's own _disk counts the space really free then, before T3 stops. Migration writes: from
     `rehearsal` (the passed one's record), or the starting reserve while one is still to come; _disk asks for its
@@ -1395,21 +1416,21 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
     install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
     start = space.start(db_bytes)[:2] if reflink and need_rehearsal else None
     writes = None
-    if reflink and has_migrations:
-        writes = start or space.measured(rehearsal, db_bytes)
+    if has_migrations:
+        writes = start or _switch_writes(rehearsal, db_bytes, reflink)
     items = _switch_costs(cfg, copy_bytes, keep_bytes, install_bytes, reflink, writes)
     peaks = [items]
     if need_rehearsal:
         # A new rehearsal copy stays through the switch. An existing one already counts against free space.
         copy_cost = coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
-        if existing_copy is None:
-            items.append((cfg.backup_dir, copy_cost, f'rehearsal copy {copy_cost // MB} MB'))
+        source = copy_cost if existing_copy is None else 0
+        if source:
+            items.append((cfg.backup_dir, source, f'rehearsal copy {source // MB} MB'))
         if reflink:
-            scratch = copy_cost + start[0] + (copy_cost if existing_copy is None else 0)
-            peaks.append([(cfg.backup_dir, scratch, f'rehearsal: {start[1]}')])
+            extra, why = start
         else:
-            # The plain-copy peak already counts a copy, so add only migration and restore.
-            items.append((cfg.backup_dir, 2 * db_bytes, f'migration/restore {2 * db_bytes // MB} MB'))
+            extra, why = 2 * db_bytes, f'migration/restore {2 * db_bytes // MB} MB'
+        peaks.append([(cfg.backup_dir, source + copy_cost + extra, f'rehearsal: {why}')])
     _check_space(cfg, peaks, ' for rollout')
 
 
