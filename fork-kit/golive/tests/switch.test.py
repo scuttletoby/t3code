@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
 from golive import back, barrier, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, pause, rehearse, \
-    stage, strays, switch, webfiles  # noqa: E402
+    space, stage, strays, switch, webfiles  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -749,6 +749,36 @@ class Refusals(SwitchBase):
         # With reflink and no migrations, copy shares blocks so only overhead + runtimes + floor counts.
         switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
 
+    def test_switch_and_rollout_charge_w1_and_migrations_to_userdata(self):
+        cfg, size = config.load(), 8192 * coldcopy.MB
+        os.makedirs(cfg.backup_dir, exist_ok=True)
+        data = os.path.join(cfg.home, 'userdata')
+        versions = os.path.join(cfg.home, 'runtime', 'versions')
+        install = switch._tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
+
+        def device(path):
+            return data if path == cfg.backup_dir else path
+
+        room = {data: 0, versions: install}
+        with mock.patch.object(coldcopy, '_device', device), \
+                mock.patch.object(coldcopy, '_free_bytes', lambda p: room.get(device(p), 2 * size)), \
+                mock.patch.object(coldcopy, 'floor_bytes', return_value=(0, 'floor')), \
+                mock.patch.object(coldcopy, '_plan_total', return_value=size), \
+                mock.patch.object(live, 'database_bytes', return_value=size):
+            for migrations in (False, True):
+                need = 3 * coldcopy.reflink_overhead(size) + (size if migrations else 0)
+                for plan, args in ((switch._disk, (cfg, size, 0, install)),
+                                   (switch._rollout_space_check, (cfg, fx.LIVE, False))):
+                    with self.subTest(plan=plan.__name__, migrations=migrations):
+                        room[data], room[versions] = need, install
+                        plan(*args, has_migrations=migrations, reflink=True)
+                        for disk in (data, versions):
+                            with self.subTest(disk=disk):
+                                room[disk] -= 1
+                                with self.assertRaises(journal.Refused):
+                                    plan(*args, has_migrations=migrations, reflink=True)
+                            room[disk] += 1
+
     def test_migrations_reserve_what_their_rehearsal_wrote_or_the_full_database(self):
         # Catch-up 6872 with its real sizes: 16 migrations that write 0.12 GB on a 20.3 GB copy, 23.6 GB by now, on a
         # disk of which 12% stay free. The kit asked for the whole database twice and refused it.
@@ -766,7 +796,13 @@ class Refusals(SwitchBase):
                 mock.patch.object(live, 'database_bytes', return_value=size), \
                 mock.patch.object(coldcopy, '_plan_total', return_value=size):
             # Before the rehearsal: the starting reserve, once, for the rehearsal and the switch after it.
-            switch._rollout_space_check(config.load(), fx.LIVE, True, has_migrations=True)
+            with mock.patch.object(space, 'written', return_value=0):
+                switch._rollout_space_check(config.load(), fx.LIVE, True, has_migrations=True)
+            with mock.patch.object(space, 'written', return_value=None):
+                with self.subTest('check'):
+                    self.assertEqual(space.for_check(config.load(), fx.LIVE, 'new', size)[0], size)
+                with self.subTest('rollout'), self.assertRaisesRegex(journal.Refused, 'not measurable'):
+                    switch._rollout_space_check(config.load(), fx.LIVE, True, has_migrations=True)
             self.rehearsed()  # an older kit's record: no figure
             self.refused('full database size', 'no measured figure')
             self.rehearsed(bytesWritten=wrote, databaseBytes=size // 2)

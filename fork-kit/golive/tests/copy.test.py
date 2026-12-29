@@ -1240,6 +1240,33 @@ class Restore(CopyBase):
                 coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE,
                                       floor_bytes=11 * coldcopy.MB)
 
+    def test_failed_restore_clones_cannot_use_the_floor(self):
+        # A failed clone must leave room for everything still to copy, including the files to keep.
+        files, want = coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE)
+        floor = 10 * coldcopy.MB
+        put = sum(files[n]['bytes'] for n in want)
+
+        def clone_replacements(src, dst):
+            if src.startswith(self.dest + os.sep):
+                shutil.copyfile(src, dst)
+                return True
+            return False
+
+        with mock.patch.object(coldcopy, '_restores_by_reflink', return_value=True), \
+                mock.patch.object(coldcopy, '_try_reflink_fd', return_value=False):
+            for clone, room in ((clone_replacements, put // 2), (lambda src, dst: False, put)):
+                with self.subTest(room=room), mock.patch.object(coldcopy, '_try_clonefile', clone), \
+                        mock.patch.object(coldcopy, '_free_bytes', return_value=floor + room):
+                    with self.assertRaisesRegex(OSError, 'reflink'):
+                        self.restore(floor_bytes=floor)
+                    self.assertFalse(coldcopy._leftover_temps(self.userdata))
+                    self.assertEqual(self.all_hashes(), set(self.newer.values()))
+        with mock.patch.object(coldcopy, '_restores_by_reflink', return_value=False), \
+                mock.patch.object(coldcopy, '_try_clonefile', return_value=False), \
+                mock.patch.object(coldcopy, '_try_reflink_fd', return_value=False):
+            self.restore(floor_bytes=floor)
+        self.assertEqual(sha(os.path.join(self.userdata, live.DATABASE)), self.copied)
+
     def test_a_restore_reads_its_temp_files_back_from_disk(self):
         # r2 nit: the temps were hashed only as written, not read back from disk like the kept files.
         real = coldcopy._hash

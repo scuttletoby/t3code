@@ -434,11 +434,8 @@ def _prechecks(cfg, copy_dir, port, held):
     keep = None
     if reflink:  # it shares the clone's and the restore's blocks; only what the migration and the server write is new
         overhead = coldcopy.reflink_overhead(clone_bytes)
-        if space.written() is None:  # nothing to watch by
-            writes = db_bytes
-            why = f'migration writes {db_bytes // MB} MB (the full database size: not measurable here)'
-        else:
-            writes, why = space.start(db_bytes)
+        writes, why, watch = space.start(db_bytes)
+        if watch:
             keep = floor + writes // 2  # Watch stops above the floor: a look may come a little late
         need = writes + overhead + floor
         why_need = f'{why} + reflink overhead {overhead // MB} MB + {floor_why}'
@@ -452,7 +449,8 @@ def _prechecks(cfg, copy_dir, port, held):
     hold = held.enter_context(_choose_port(cfg, port))
     return {'copy': copy_dir, 'manifest': m, 'from': old_version, 'protocol': protocol, 'old': old, 'fork': fork,
             'targetSha256': target_sha, 'root': root, 'home': os.path.join(root, 'home'),
-            'port': hold.getsockname()[1], 'hold': hold, 'keep': keep, 'keepWhy': f'{floor_why} and a margin'}
+            'port': hold.getsockname()[1], 'hold': hold, 'floor': floor, 'keep': keep,
+            'keepWhy': f'{floor_why} and a margin'}
 
 
 def _guard_old(cfg, root):
@@ -1014,7 +1012,8 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                              f'{want}{"" if result["migrations"] else " (no migrations)"} (reason: {facts["reason"]})')
             result['oldBuildOnMigrated'] = facts['old']
         with run.step('restore') as facts:
-            facts.update(coldcopy.restore(run, p['copy'], p['home'], from_home=cfg.home, version=p['from']))
+            facts.update(coldcopy.restore(run, p['copy'], p['home'], from_home=cfg.home, version=p['from'],
+                                          floor_bytes=p['floor']))
             facts['old'], why = _preflight(p['old'], p['home'], p['protocol'], p['from'])
             if facts['old'] != 'ready':
                 raise Failed(f'R5: the old build\'s preflight on the restored clone says {facts["old"]}: {why}')

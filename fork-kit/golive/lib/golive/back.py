@@ -341,7 +341,8 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
                                   'nothing was changed')
         say(_since_copy(cfg, adapter, copy_dir, at))
     try:  # once, before the stop: the restore keeps to this floor, whatever another job's config does meanwhile
-        floor = coldcopy.floor_bytes(cfg, cfg.home, unreadable=lambda why: say(
+        data = os.path.join(cfg.home, 'userdata')
+        floor = coldcopy.floor_bytes(cfg, data, unreadable=lambda why: say(
             f"W1 leaves out a disk reserve it cannot read and keeps the kit's own floor: {why}"))[0]
         coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=floor)
     except (coldcopy.Incomplete, coldcopy.WrongCopy, journal.Refused, RuntimeError, OSError, ValueError) as e:

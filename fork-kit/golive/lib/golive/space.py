@@ -23,9 +23,11 @@ class Low(Exception):
 
 
 def start(db_bytes):
-    """(bytes, why) before any rehearsal of this target has measured it."""
+    """(bytes, why, can watch) before a rehearsal. Without a write counter the watch cannot stop it early."""
+    if written() is None:
+        return db_bytes, f'migration writes {db_bytes // MB} MB (the full database size: not measurable here)', False
     need = min(START, db_bytes)
-    return need, f'migration writes {need // MB} MB (starting reserve; the rehearsal measures the real figure)'
+    return need, f'migration writes {need // MB} MB (starting reserve; the rehearsal measures the real figure)', True
 
 
 def measured(record, db_bytes):
@@ -38,7 +40,7 @@ def measured(record, db_bytes):
     elif db_bytes > then * GROWN:
         why = f'the database grew from {then // MB} MB since the rehearsed copy'
     else:
-        need = max(start(db_bytes)[0], math.ceil(wrote * MARGIN * max(1, db_bytes / then)))
+        need = max(min(START, db_bytes), math.ceil(wrote * MARGIN * max(1, db_bytes / then)))
         return need, f'migration writes {need // MB} MB (measured: the rehearsal wrote {wrote // MB} MB)'
     return db_bytes, f'migration writes {db_bytes // MB} MB (the full database size: {why})'
 
@@ -49,7 +51,7 @@ def for_check(cfg, from_version, target_sha, db_bytes):
     try:
         record = switch.passed_rehearsal(cfg, from_version, target_sha)
     except (journal.Refused, journal.Damaged):
-        return start(db_bytes)
+        return start(db_bytes)[:2]
     return measured(record, db_bytes) if record['migrations'] else (0, 'no migrations')
 
 

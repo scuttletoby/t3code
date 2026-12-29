@@ -1036,14 +1036,16 @@ On a disk where copies are reflinks (btrfs, XFS), a copy shares its blocks with 
 what the migrations write. `check`, `rehearse`, `rollout` and `switch` count that by one rule (`lib/golive/space.py`),
 always on top of the machine's reserve (`disk`, `freeFloorMb`, `freeFloorPct`, `diskReserveConfigs`):
 
-- **Before a rehearsal** the figure is unknown: 1 GiB (the database's size where that is smaller) is kept.
+- **Before a rehearsal** the kit reserves 1 GiB or the database size, whichever is smaller. If the kernel cannot
+  report writes, even the first check reserves the full database size.
 - **During the rehearsal** the kit looks every 0.25 s at what its processes wrote (`/proc/<pid>/io`) and at the free
-  disk. It stops them while half of that 1 GiB is still left above the reserve, and removes the clone at once. Where the
-  kernel does not give the count, the database's full size is asked for before the start instead.
+  disk. It stops them while half the starting allowance is still left above the reserve and removes the clone at once.
 - **The switch** reserves 1.5 x what the passed rehearsal wrote (`bytesWritten`: database, WAL and temporary files,
   every rewrite counted), scaled up to today's database size, at least the starting reserve. A record without the
   figure (an older kit's), or a database more than 25% larger than the rehearsed one, reserves the database's full size.
-- **The way back** (W1) needs only the reflinks' overhead, and the switch keeps that free too.
+- **The way back** (W1) and live migration writes use the disk holding `userdata`. The switch allows for the
+  overhead of cloning both the replacements and the files W1 keeps. If a clone fails, W1 copies only if the
+  remaining files fit in full above the reserve.
 
 The rehearsal and the switch never hold their space at the same time: a disk needs the larger of the two. If the
 rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal

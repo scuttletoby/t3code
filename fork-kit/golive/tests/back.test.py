@@ -557,6 +557,15 @@ class W1(BackBase):
         self.assertTrue(any('threads: 40 at the copy, 43 now' in line for line in self.said), self.said)
         self.assertEqual(self.last_run()['end']['result'], 'ok')
 
+    def test_w1_checks_the_userdata_reserve_before_stopping(self):
+        calls = self.calls()
+
+        def floor(cfg, path, **kw):
+            return (1 << 60 if path == self.m.path('home/userdata') else 0), 'floor'
+        with mock.patch.object(coldcopy, 'floor_bytes', floor), self.assertRaisesRegex(journal.Refused, 'free disk'):
+            self.back('w1', lose_work_since=self.at)
+        self.assertEqual(self.calls(), calls)
+
     def test_a_reserve_config_of_another_job_that_cannot_be_read_falls_back_to_the_kit_s_own_floor(self):
         self.m.config(diskReserveConfigs=[self.m.path('etc/backup-reserve.json')])  # not there, or half-written
         self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
