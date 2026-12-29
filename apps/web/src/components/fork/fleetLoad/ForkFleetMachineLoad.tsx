@@ -49,7 +49,7 @@ const NO_FLEET: FleetSamples = { machines: [], snapshots: new Map() };
 const IDLE_ATOM = Atom.make(NO_FLEET).pipe(Atom.withLabel("fork-fleet-load:idle"));
 
 /** Each switched-on machine; a connected one subscribes to its live host sample. */
-const fleetSamplesAtom = Atom.make((get): FleetSamples => {
+export const fleetSamplesAtom = Atom.make((get): FleetSamples => {
   const machines: MachineLoadInput[] = [];
   const snapshots = new Map<string, HostResourcesSnapshot>();
   for (const [environmentId, presentation] of get(environmentPresentations.presentationsAtom)) {

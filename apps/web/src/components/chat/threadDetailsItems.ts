@@ -1,3 +1,4 @@
+import { AGENT_MEMORY_LABEL } from "../fork/fleetLoad/fleetLoad.logic";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import { arrayMove } from "@dnd-kit/sortable";
 import { msg } from "gt-react";
@@ -22,6 +23,7 @@ export const THREAD_DETAILS_ITEMS = [
     defaultVisible: true,
   },
   { id: "automations", label: msg("Automations"), defaultVisible: true },
+  { id: "agentMemory", label: AGENT_MEMORY_LABEL, defaultVisible: false },
   {
     id: "lineage",
     label: msg({ context: "thread details item: parent and child agents" })`Lineage`,
@@ -104,6 +106,7 @@ export const THREAD_DETAILS_BLOCKS = [
     label: msg({ context: "thread details item: running dev servers" })`Servers`,
   },
   { id: "automations", group: null, label: msg("Automations") },
+  { id: "agentMemory", group: null, label: AGENT_MEMORY_LABEL },
   { id: "relationships", group: null, label: msg("Lineage and side chats") },
   { id: "tasks", group: null, label: msg("Agent tasks") },
   { id: "usage", group: null, label: msg("Usage limits") },

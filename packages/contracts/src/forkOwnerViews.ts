@@ -8,7 +8,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
 import { EnvironmentAuthorizationError } from "./auth.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId } from "./baseSchemas.ts";
 import {
   GuardApprovalDecideAnswer,
   GuardApprovalDecideInput,
@@ -39,6 +39,7 @@ const NonEmptyId = Schema.String.check(Schema.isNonEmpty());
 
 /** Which view to read. A view an older server does not know fails to decode there: not read. */
 export const ForkOwnerReadInput = Schema.Union([
+  Schema.Struct({ view: Schema.Literal("agentMemory") }),
   /** A thread's cards: its tasks' prompts and the prompt index's (the prompt mirror). */
   Schema.Struct({ view: Schema.Literal("mirror"), threadId: ThreadId }),
   /** Every open prompt with the thread that shows it (the "Waiting on you" rows). */
@@ -57,6 +58,11 @@ export const ForkOwnerReadInput = Schema.Union([
 export type ForkOwnerReadInput = typeof ForkOwnerReadInput.Type;
 
 export const ForkOwnerReadAnswer = Schema.Union([
+  Schema.Struct({
+    view: Schema.Literal("agentMemory"),
+    takenBytes: NonNegativeInt,
+    floorBytes: NonNegativeInt,
+  }),
   Schema.Struct({ view: Schema.Literal("mirror"), mirror: PromptMirror }),
   Schema.Struct({ view: Schema.Literal("index"), index: PromptIndex }),
   Schema.Struct({ view: Schema.Literal("steps"), steps: NeedsYouSteps }),

@@ -224,6 +224,7 @@ import { PopoverCreateHandle } from "../ui/popover";
 import { toastManager } from "../ui/toast";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
+import { memoryFixture, testAgentMemory } from "../fork/fleetLoad/agentMemoryPanel.testkit";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 import { ThreadDetailsContext } from "./ThreadDetailsUsage";
 
@@ -579,3 +580,6 @@ it("gives screen readers the context row's details in its name, on an element wi
   await expect.element(row).toHaveAttribute("role");
   await expect.element(row).toHaveAccessibleName(/cached.*output.*compact/i);
 });
+
+vi.mock(import("../fork/fleetLoad/agentMemoryState"), () => memoryFixture());
+testAgentMemory(setup, Panel);
