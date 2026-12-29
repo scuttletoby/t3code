@@ -804,6 +804,8 @@ class Heavy(unittest.TestCase):
                                                           'HEAVY_SLICE', 'HEAVY_CONFIG', 'HEAVY_GRACE', 'HEAVY_DOCKER',
                                                           'HEAVY_TESTING', 'HEAVY_CHECK_HEAVY', *STATE_SETTINGS)}
         env['LANG'] = 'C'
+        # Make the complete expected environment independent of the test folder's filesystem.
+        env['pnpm_config_store_dir'] = os.path.join(self.dir, 'store')
         r = self.heavy('env', '-0', env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = dict(item.split('=', 1) for item in r.stdout.split('\0') if item)
@@ -2088,9 +2090,9 @@ class Parts(unittest.TestCase):
         st = os.stat(self.dir)
         self.assertEqual(env[b'HEAVY_MARKS'], f'{st.st_dev}:{st.st_ino}'.encode())
 
-    def test_a_command_in_a_tmpfs_folder_gets_pnpm_s_store_on_disk(self):
+    def test_tmpfs_and_btrfs_checkouts_share_the_users_pnpm_store(self):
         # 12-13: pnpm put its store at the tmpfs root (/dev/shm/.pnpm-store, 4.1 GB) for a worktree there and swap
-        # filled; a caller's own store and a command on disk are left as they are
+        # filled; a caller's own store and a command on ext4 are left as they are
         shm, home = os.path.join(self.dir, 'shm'), os.path.join(self.dir, 'home')
         mountinfo = os.path.join(self.dir, 'mountinfo')
         with open(mountinfo, 'w') as f:
@@ -2104,6 +2106,31 @@ class Parts(unittest.TestCase):
         self.assertNotIn(b'pnpm_config_store_dir', env)
         env = {b'HOME': home.encode(), b'npm_config_store_dir': b'/x'}
         self.mod.pin_pnpm_store(env, os.path.join(shm, 'wt'), mountinfo)
+        self.assertNotIn(b'pnpm_config_store_dir', env)
+        # Subvolumes need not be mounts. Fresh, previously installed and interrupted checkouts all get
+        # the same user store. Choosing it never opens or moves a checkout's old store or creates the new one.
+        work = os.path.join(self.dir, 'work')
+        with open(mountinfo, 'a') as f:
+            f.write(f'31 21 0:31 / {work} rw - btrfs /dev/sdb rw\n')
+        old = os.path.join(work, 'old', 'node_modules', '.pnpm-store')
+        os.makedirs(old)
+        os.mkdir(os.path.join(work, 'new'))
+        for checkout in ('old', 'new', 'old'):
+            env = {b'HOME': home.encode()}
+            self.mod.pin_pnpm_store(env, os.path.join(work, checkout), mountinfo)
+            self.assertEqual(env[b'pnpm_config_store_dir'], f'{home}/.local/share/pnpm/store'.encode())
+            self.assertEqual(env[b'pnpm_config_package_import_method'], b'clone-or-copy')
+        self.assertTrue(os.path.isdir(old))
+        self.assertFalse(os.path.exists(home))
+        env = {b'PNPM_HOME': home.encode(), b'PNPM_CONFIG_PACKAGE_IMPORT_METHOD': b'copy'}
+        self.mod.pin_pnpm_store(env, work, mountinfo)
+        self.assertEqual(env[b'pnpm_config_store_dir'], f'{home}/store'.encode())
+        self.assertNotIn(b'pnpm_config_package_import_method', env)
+        env = {b'PNPM_CONFIG_STORE_DIR': b'/custom'}
+        self.mod.pin_pnpm_store(env, work, mountinfo)
+        self.assertEqual(env, {b'PNPM_CONFIG_STORE_DIR': b'/custom'})
+        env = {b'PNPM_HOME': shm.encode()}
+        self.mod.pin_pnpm_store(env, work, mountinfo)
         self.assertNotIn(b'pnpm_config_store_dir', env)
 
 
