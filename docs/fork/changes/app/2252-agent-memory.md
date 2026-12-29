@@ -2,4 +2,4 @@
 - Why: See how much memory agents and their work hold across the fleet and how much room remains above each server's memory floor.
 - Setting: Show in thread details → Agent memory
 - Default: off
-- PR: [#2167](https://github.com/scuttletoby/t3code/pull/2167)
+- PR: [#2167](https://github.com/scuttletoby/t3code/pull/2167), [#3199](https://github.com/scuttletoby/t3code/pull/3199)
