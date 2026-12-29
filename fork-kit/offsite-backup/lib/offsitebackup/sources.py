@@ -178,7 +178,13 @@ def collect_file(directory, name, identity, path, archive):
 def collect(root, sub, scope, archive):
     kind, origin, owner, account = scope
     counts = archive.counts
-    if not stat.S_ISDIR((root / sub).lstat().st_mode):
+    try:
+        mode = (root / sub).lstat().st_mode
+    except FileNotFoundError:
+        if kind == "neon" and sub == "media_cas":
+            return 0
+        raise
+    if not stat.S_ISDIR(mode):
         raise ValueError("link")
     sessions = 0
     for directory, name, relative in files(root / sub, counts):
@@ -193,6 +199,9 @@ def collect(root, sub, scope, archive):
                 if match[2]:
                     # A second UUID names a separate rollout sharing the session ID.
                     category, key = "sidecar", f"{key}_{match[2]}"
+        elif kind == "claude" and re.fullmatch(r"[^/]+/memory/[^/]+\.md", path):
+            signature(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            continue
         elif kind == "claude" and SIDECAR.fullmatch(path) and not SECRET.search(name):
             category, key = "sidecar", path
         elif kind == "neon" and MEDIA.fullmatch(path):
@@ -338,22 +347,30 @@ def prompts(db, scope, accounts, archive):
         if msg.get("runId"):
             message_runs.add(msg["runId"])
         # Compare the newest update even when only part of a prune has run.
-        archive.row((*scope, "prompt", mid), msg)
+        identity = (*scope, "prompt", mid)
+        archive.row(identity, msg)
         updates = candidates.get((thread, mid), [])
         latest = events.get(mid, (0, None))
         for _, seq, digest in updates:
             if seq > latest[0]:
                 latest = (seq, digest)
         if (
-            latest[1] != fingerprint(msg)
-            or not isinstance(msg.get("text"), str)
+            not isinstance(msg.get("text"), str)
             or msg.get("id") != mid
             or msg.get("threadId") != thread
             or msg.get("role") != "user"
         ):
             counts["promptGaps"] += 1
-        else:
+        elif latest[1] == fingerprint(msg):
             archive.pruned.update(name for name, _, _ in updates)
+        elif (
+            latest[1] is None
+            and archive.accepted.get(identity, {}).get("digest")
+            == archive.observed[identity]["digest"]
+        ):
+            counts["acceptedPromptGaps"] += 1
+        else:
+            counts["promptGaps"] += 1
     counts["prompts"] += len(projected)
     counts["eventOnly"] += len(events.keys() - projected.keys())
     if not projected:
@@ -438,6 +455,7 @@ def scan(config, archive):
                 if len(archive.expected) == before:
                     counts["empty"] += 1
             else:
+                archive.provider_scopes.add(scope)
                 found = 0
                 for sub in {
                     "claude": [""],
