@@ -313,7 +313,7 @@ def _read_facts(rule, facts):
         owes = rec.get('owesMb')
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(demand), 'unread': not (is_num(demand) and 0 <= demand <= total_raw),
-                       'declaredMb': rec.get('declaredMb'),
+                       'starting': rec.get('starting') is True, 'declaredMb': rec.get('declaredMb'),
                        'unlearned': rec.get('unlearned') is True,
                        'owesMb': math.ceil(owes) if is_num(owes) and 0 <= owes <= total_raw else None})
     reservations = facts.get('reservations')
@@ -452,22 +452,24 @@ def owed_of(rule, live):
     rests (debt less usual) of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) agents are owed: agents hardly
     ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start.
     With agentGrowth (#2850: agent_growth_mb) all agents that were read owe the one amount measured for as many agents
-    as run, never more than their debts; one not read yet (just started) still owes its whole debt, so starts in a
-    row never share one room. A job with owesMb (#2850: what its reader measured it can still grow at its age) owes
+    as run, never more than their debts; one not read yet still owes its whole debt, so starts in a row never share
+    one room. An agent marked `starting` (#2523: younger than the caller's settle window) owes its whole debt too,
+    under both forms. A job with owesMb (#2850: what its reader measured it can still grow at its age) owes
     at most that, never more than its debt."""
     debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
     debts = [debt if p['group'] != 'job' or p.get('owesMb') is None else min(debt, p['owesMb'])
              for p, debt in zip(live, debts)]
     if rule.get('agentGrowth'):
         amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
-        pooled = sum(debt for p, debt in zip(live, debts) if p['group'] == 'agent' and not p['unread'])
+        pooled = sum(debt for p, debt in zip(live, debts)
+                     if p['group'] == 'agent' and not p['unread'] and not p['starting'])
         return sum(debts) - pooled + min(pooled, amount), debts
     room = rule['growthRoom']
     agents = sum(p['group'] == 'agent' for p in live)
     growths = max(room['keptGrowths'], _ceil_div(agents, room['agentsPerKeptGrowth']))
 
     def usual_of(p, debt):
-        if p['group'] == 'job':
+        if p['group'] == 'job' or p['starting']:
             return debt
         return min(debt, max(0, usual_mb(rule, p['kind']) - p['demandMb']))
     usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
@@ -494,7 +496,8 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb'], 'unread': p['unread'], 'owesMb': p['owesMb']})
+                     'starting': p['starting'], 'demandMb': p['demandMb'],
+                     'unread': p['unread'], 'owesMb': p['owesMb']})
     owed, debts = owed_of(rule, live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure, _ = _pressure_of(rule, r, margin, previous, now_ms)
