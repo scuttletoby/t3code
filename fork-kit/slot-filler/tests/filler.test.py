@@ -3637,7 +3637,8 @@ class BrokenQueueFiles(Base):
         self.assertIsNotNone(sf.inflight_match(f.inflight_dir, 'foo.r1'))
         self.assertEqual(f.retry_run_id_for('foo.r2', q_r2), 'foo.r2.r2')
         brief = self.write('briefs/foo-r2.md', 'Do work.\n')
-        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief})
+        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief,
+                             'ownerChoices': {'type': 'none', 'reason': 'Retry.'}})
         self.assertEqual(sf.add(self.cfg, raw_r2, check=True, world=self.w, out=io.StringIO(), err=io.StringIO()), 0)
         # Explicit retryOf marker still matches its root id.
         self.write('state/inflight/bar.r2.json', json.dumps({
@@ -3697,7 +3698,8 @@ class AddItem(Base):
 
     def spec(self, iid, kind='writer', **extra):
         brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
-        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief}
+        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief,
+              'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
         it.update(extra)
         return it
 
@@ -3710,6 +3712,400 @@ class AddItem(Base):
     def queue_names(self, d=None):
         d = d or self.q
         return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_owner_choices_required_with_actionable_guidance(self):
+        self.cfg['ownerChoicesGuidance'] = 'Ask about changes to membership.'
+        it = self.spec('new')
+        del it['ownerChoices']
+        for bad in (it, dict(it, ownerChoices={'type': 'none', 'reason': ' '}),
+                    dict(it, ownerChoices={'type': 'listed', 'entries': []}),
+                    dict(it, ownerChoices={'type': 'ask-first', 'question': 'When?', 'options': ['Now'], 'pick': 'Now'})):
+            rc, out, err = self.add(bad)
+            self.assertEqual(rc, 3)
+            for s in ('ownerChoices', 'none', 'listed', 'ask-first', 'money', 'membership', 'In doubt, ask'):
+                self.assertIn(s, err)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_owner_choices_old_files_run_and_status_counts_all_three_folders(self):
+        for iid, folder in [('q', self.q), ('b', os.path.join(self.tmp, 'backlog')),
+                            ('h', os.path.join(self.q, 'held'))]:
+            self.item(iid, folder=folder)
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('without ownerChoices: 3', out.getvalue())
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b', 'h', 'q'])
+
+    def test_owner_choices_old_kit_retry_across_upgrade(self):
+        for iid, title in [('na-demo-20261219-pr1-a', 'Nightly audit lens demo pr1'),
+                           ('care-demo-red-1-aaaaaaa', 'red #1: Fix typo')]:
+            it = self.spec(iid, title=title)
+            del it['ownerChoices']
+            rc, out, err = self.add(it)
+            self.assertEqual(rc, 0, err)
+            self.assertIn('upgrade', out)
+            reason = ('Routine maintenance of existing work.' if iid.startswith('care-')
+                      else 'Review or repair existing work.')
+            self.assertEqual(self.add(dict(it, ownerChoices={'type': 'none', 'reason': reason}))[0], 0)
+
+    def test_owner_choices_upgraded_kit_retries_file_written_before_upgrade(self):
+        iid = 'na-demo-20261219-pr1-a'
+        path = self.item(iid, kind='lens', title='Nightly audit lens demo pr1')
+        old = sf.read_json(path)
+        new = dict(old, ownerChoices={'type': 'none', 'reason': 'Review or repair existing work.'})
+        self.assertEqual(self.add(new)[0], 0)
+        self.assertEqual(sf.read_json(path), old)
+        self.run_filler()
+        self.assertEqual(self.add(new)[0], 0)
+        self.assertEqual(self.queue_names(), ['started'])
+
+    def test_owner_choices_empty_markdown_answer_or_reasked_question_still_waits(self):
+        def answer(body):
+            return dict(event='commented', body=body, author_association='MEMBER')
+        self.assertIsNone(sf.owner_answer([answer('**Owner decision:**  ')]))
+        newer = dict(event='labeled', actor={'type': 'User'}, label={'name': 'status:needs-owner-decision'})
+        self.assertIsNone(sf.owner_answer([answer('Owner decision: first'), newer]))
+        text = 'Owner decision 2026-12-19: second'
+        self.assertEqual(sf.owner_answer([newer, answer(text)]), text)
+
+    def test_owner_choices_guard_refuses_add_and_check_without_echoing_matched_text(self):
+        it = self.owner_project()
+        self.write('patterns', 'example-confidential\nre:secret[0-9]+\n')
+        for bad in (dict(it, id='example-confidential'),
+                    dict(it, ownerChoices={'type': 'ask-first', 'question': 'Use secret42?',
+                                           'options': ['Yes', 'No'], 'pick': 'No'})):
+            for check in (True, False):
+                rc, out, err = self.add(bad, check=check, as_json=check)
+                self.assertEqual(rc, 3)
+                self.assertIn('leak-guard', out + err)
+                self.assertNotIn('secret42', out + err)
+                self.assertNotIn('example-confidential', out + err)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_owner_choices_guard_private_exception_and_broken_file(self):
+        it = self.owner_project()
+        self.assertEqual(self.add(it, check=True)[0], 0)  # missing file
+        self.write('patterns', 'rows\n')
+        self.guard_settings['privateRepos'] = ['example/library']
+        self.assertEqual(self.add(it, check=True)[0], 3)
+        self.guard_settings['privateRepos'] = ['EXAMPLE/Lib']
+        self.assertEqual(self.add(it, check=True)[0], 0)
+        self.write('patterns', 're:[\n')
+        self.assertEqual(self.add(it, check=True)[0], 3)  # broken even for a private repo
+
+    def test_owner_choices_guard_holds_direct_question_and_tells_parent_once(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'secret42'], 'pick': 'A'}
+        self.write('patterns', 'secret42\n')
+        self.write('queue/job.json', json.dumps(it))
+        self.run_filler()
+        self.later()
+        self.assertEqual((self.issues, self.started_ids()), ([], []))
+        self.assertTrue(any('leak-guard' in line for line in self.log_lines()))
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'leak-guard' in text], ['thread-lib'])
+        self.assertNotIn('secret42', str(self.w.api.notified) + str(self.log_lines()))
+
+    def test_owner_choices_guard_rechecks_saved_comment_immediately_before_post(self):
+        it = self.owner_project()
+        self.assertEqual(self.add(it)[0], 0)
+        original = self.w.gh_fresh
+
+        def changed(args):
+            if '/comments?' in args[1]:
+                self.write('patterns', 'Rows\n')
+            return original(args)
+
+        self.w.gh_fresh = changed
+        self.run_filler()
+        self.later()
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'leak-guard' in text], ['thread-lib'])
+        self.w.gh_fresh = original
+        self.write('patterns', '')
+        self.later()
+        self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_mentions_are_inert_in_issues_and_comments(self):
+        it = self.owner_project()
+        it['ownerChoices']['entries'][0]['pick'] = '@somebody'
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertNotIn('@somebody', self.comments[0]['body'])
+        self.assertIn('@somebody', self.w.api.starts[0]['task']['task'])
+        other = dict(it, id='ask', ownerChoices={'type': 'ask-first', 'question': 'Ask @somebody?',
+                                                 'options': ['@somebody', 'Skip'], 'pick': 'Skip'})
+        self.assertEqual(self.add(other)[0], 0)
+        self.later()
+        self.assertEqual(len(self.issues), 2)
+        self.assertNotIn('@somebody', str(self.issues))
+
+    def test_owner_choices_close_answered_question_once_after_lost_close_reply(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.lose_close = True
+        self.later()
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertEqual(self.closes, [1])
+
+    def test_owner_choices_withdrawal_never_closes_an_unrelated_issue(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'job.json'))
+        self.issues[0]['body'] = 'Another issue'
+        self.later()
+        self.assertEqual(self.closes, [])
+
+    def test_owner_choices_close_withdrawn_question_after_lost_create_reply(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.lost_reply = True
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'job.json'))
+        self.later()
+        self.later()
+        self.assertEqual(self.closes, [1])
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(self.started_ids(), [])
+
+    def test_owner_choices_return_from_parking_reopens_only_filler_closed_unanswered_issue(self):
+        for case in ('unanswered', 'backlog', 'held', 'lost close', 'answered', 'answered while parked', 'closed by hand'):
+            with self.subTest(case=case):
+                self.setUp()
+                it = self.owner_project()
+                it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+                self.assertEqual(self.add(it)[0], 0)
+                self.run_filler()
+                issue = self.issues[0]
+                decision = dict(event='commented', body='Owner decision: B', author_association='OWNER')
+                if case == 'answered':
+                    self.cfg['machines']['local']['maxAgents'] = 0
+                    self.timeline.append(decision)
+                    self.later()
+                if case == 'closed by hand':
+                    issue['state'] = 'closed'
+                queued = os.path.join(self.q, 'job.json')
+                parked = self.write('held-later/job.json', '')
+                os.replace(queued, parked)
+                self.lose_close = case == 'lost close'
+                self.later()
+                self.assertEqual(issue['state'], 'closed')
+                issue['labels'] = []
+                if case == 'answered while parked':
+                    self.timeline.append(decision)
+                self.lose_reopen = True
+                self.cfg['machines']['local']['maxAgents'] = 3
+                if case == 'held':
+                    self.cfg['focus'] = ['ci']
+                    queued = self.write('queue/held/job.json', '')
+                elif case == 'backlog':
+                    queued = self.write('backlog/job.json', '')
+                os.replace(parked, queued)
+                self.later()
+                self.later()
+                self.assertEqual(len(self.issues), 1)
+                if case in ('unanswered', 'backlog', 'held', 'lost close'):
+                    self.assertEqual(self.reopens, [1])
+                    self.assertEqual(issue['state'], 'open')
+                    self.assertIn({'name': sf.OWNER_LABEL}, issue['labels'])
+                else:
+                    self.assertEqual(self.reopens, [])
+                    self.assertEqual(issue['state'], 'closed')
+                self.assertEqual(self.started_ids(), ['job'] if case.startswith('answered') else [])
+
+    def test_owner_choices_answer_survives_a_pass_without_a_slot(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.closes, [1])
+        self.owner_calls.clear()
+        self.offline = True
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('Owner decision: B', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(self.owner_calls, [])
+
+    def owner_project(self):
+        with patch.object(sys, 'path', [os.path.join(os.path.dirname(KIT), 'agent-guards', 'lib'), *sys.path]):
+            from agent_guards import config
+        self.guard_settings = {'patternsFile': os.path.join(self.tmp, 'patterns'), 'privateRepos': []}
+        guard = patch.object(config, '_section', return_value=({'leakGuard': self.guard_settings}, None))
+        guard.start()
+        self.addCleanup(guard.stop)
+        self.closes, self.lose_close = [], False
+        self.reopens, self.lose_reopen = [], False
+        self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.issues, self.comments, self.timeline = [], [], []
+        self.owner_calls = []
+        self.offline = self.lost_reply = False
+
+        def gh(args):
+            self.assertEqual(args[0], 'api')
+            endpoint = args[1].split('?')[0]
+            self.assertTrue(endpoint.startswith('repos/example/lib/issues'), args)
+            self.owner_calls.append(endpoint)
+            if self.offline:
+                raise RuntimeError('offline')
+            if endpoint.endswith('/timeline'):
+                return self.timeline
+            rows = self.comments if endpoint.endswith('/comments') else self.issues
+            if 'PATCH' in args:
+                n = int(endpoint.split('/')[-1])
+                if 'state=open' in args:
+                    self.reopens.append(n)
+                    self.issues[n-1]['state'] = 'open'
+                    if self.lose_reopen:
+                        self.lose_reopen = False
+                        raise RuntimeError('lost reply')
+                else:
+                    self.assertIn('state=closed', args)
+                    self.closes.append(n)
+                    self.issues[n-1]['state'] = 'closed'
+                    if self.lose_close:
+                        self.lose_close = False
+                        raise RuntimeError('lost reply')
+                return self.issues[n-1]
+            if endpoint.endswith('/labels'):
+                self.assertIn('labels[]=' + sf.OWNER_LABEL, args)
+                labels = self.issues[int(endpoint.split('/')[-2])-1]['labels']
+                labels.append({'name': sf.OWNER_LABEL})
+                return labels
+            if 'POST' not in args:
+                last = endpoint.split('/')[-1]
+                return self.issues[int(last)-1] if last.isdigit() else rows
+            fields = dict(x.split('=', 1) for x in args if '=' in x)
+            row = dict(fields, id=len(rows)+1, number=len(rows)+1, state='open', created_at=sf.iso(self.w.now()),
+                       repository_url='https://api.github.com/repos/example/lib')
+            rows.append(row)
+            if self.lost_reply and (rows is self.comments or 'labels[]' in fields):
+                self.lost_reply = False
+                raise RuntimeError('lost reply')
+            return row
+
+        self.w.gh_fresh = gh
+        return self.spec('job', machines=['local'], parentThreadId='thread-lib', repo='example/lib',
+                         ownerChoices={'type': 'listed', 'entries': [
+                             {'choice': 'Default view', 'options': ['Grid', 'Rows'], 'pick': 'Rows'}]})
+
+    def later(self):
+        now = self.w.now() + datetime.timedelta(minutes=6)
+        self.w.now = lambda: now
+        self.run_filler()
+
+    def test_owner_choices_list_survives_queue_only_restart_and_outage_after_start(self):
+        it = self.owner_project()
+        self.item('job', **{k: v for k, v in it.items() if k != 'id'})  # only the queue write survived
+        self.offline = True
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.offline = False
+        self.later()
+        self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_waiting_job_publishes_once_without_polling_each_tick(self):
+        it = self.owner_project()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertEqual(len(self.comments), 1)
+        self.owner_calls.clear()
+        self.run_filler()
+        self.assertEqual(self.owner_calls, [])
+
+    def test_owner_choices_asks_while_a_separate_pr_dependency_still_holds(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        it['readyWhen'] = {'type': 'pr-merged', 'pr': 7}
+        self.w.repos['example/lib'] = {7: green()}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertEqual(len(self.issues), 1)
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.closes, [1])
+        self.w.repos['example/lib'][7]['state'] = 'MERGED'
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+
+    def test_owner_choices_question_outage_keeps_job_and_backs_off(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.offline = True
+        self.run_filler()
+        self.owner_calls.clear()
+        self.run_filler()
+        self.assertEqual(self.owner_calls, [])
+        self.offline = False
+        self.later()
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(self.started_ids(), [])
+
+    def test_owner_choices_list_replay_after_lost_reply_and_change_delivery(self):
+        it = self.owner_project()
+        self.lost_reply = True
+        for _ in range(2):
+            self.assertEqual(self.add(it)[0], 0)
+        self.assertFalse(self.issues)  # no network under add
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('Rows', self.w.api.starts[0]['task']['task'])
+        self.later()
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(len(self.comments), 1)
+        for word in ('2026-11-21', 'Default view', 'Grid', 'Rows', 'job'):
+            self.assertIn(word, self.comments[0]['body'])
+        self.comments.extend([dict(id=i, body='Change job: use Grid', author_association=who,
+                                   created_at=sf.iso(self.w.now())) for i, who in [(2, 'NONE'), (3, 'OWNER')]])
+        self.w.api.notify_refuse = 'busy'
+        self.later()
+        self.w.api.notify_refuse = None
+        self.later()
+        self.later()
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'use Grid' in text], ['thread-lib'])
+
+    def test_owner_choices_reject_cross_project_publication(self):
+        it = self.owner_project()
+        del it['repo']
+        self.assertEqual(self.add(it)[0], 3)
+        self.assertEqual(self.add(dict(it, repo='example/app'))[0], 3)
+
+    def test_owner_choices_question_replay_closed_unanswered_and_trusted_decision(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        for _ in range(2):
+            self.assertEqual(self.add(it)[0], 0)
+        self.lost_reply = True
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.issues[0]['labels[]'], 'status:needs-owner-decision')
+        self.issues[0]['state'] = 'closed'
+        self.timeline.extend([dict(event='commented', body='Owner decision: A', author_association='NONE'),
+                              dict(event='commented', body='Owner decision: ', author_association='OWNER')])
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.issues), 1)
+        self.timeline.append(dict(event='commented', body='**Owner decision:** B instead', author_association='OWNER',
+                                  created_at=sf.iso(self.w.now())))
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('B instead', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(len(self.issues), 1)
 
     def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
         it = self.spec('w1', priority=3, machines=['local', 'north'], readyWhen={'type': 'none'}, delivery='bundle')
@@ -3783,7 +4179,8 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), [])
 
     def test_a_template_item_is_checked_against_its_template_at_add(self):
-        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'}}
+        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'},
+              'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
         self.cfg['briefTemplates'] = os.path.join(self.tmp, 'tpl')
         rc, _, err = self.add(it)
         self.assertEqual(rc, 3)
@@ -6922,6 +7319,7 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])     # l7 still waits for green
         rec = self.started('fix-red-7-a1b2c3d')
+        self.assertEqual(rec['ownerChoices']['type'], 'none')
         self.assertEqual((rec['kind'], rec['pr'], rec['priority']), ('writer', 7, 4))
         self.assertNotIn('machines', rec)          # placed by memory like any item: no machine list (#882 d)
         self.assertEqual(rec['readyWhen'], {'type': 'pr-red', 'pr': 7, 'head': HEAD})
@@ -7743,7 +8141,7 @@ MUTATIONS = {
         "is None) and same_started(done, it):", "is None) and False:",
         'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
     'add of the same item while its start is in flight is fine': (
-        "if not why and marker and same_item(path, raw):", "if False:",
+        "if not why and marker and same_item(path, raw, retry=True):", "if False:",
         'AddItem.test_a_retry_while_its_start_is_in_flight_is_the_same_item'),
     'add after a start compares what the item asked for': (
         "    if isinstance(asked, dict) and any(", "    if False and any(",
@@ -9617,6 +10015,7 @@ class Memory(Base):
         self.run_filler()
         with open(os.path.join(self.q, 'started', f'lens-7-code-{HEAD[:7]}.json')) as f:
             rec = json.load(f)
+        self.assertEqual(rec['ownerChoices']['type'], 'none')
         self.assertNotIn('machines', rec)
         self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
 
@@ -10965,7 +11364,8 @@ class FocusAndAreas(Base):
         brief = self.write('briefs/n.md', 'Do it.\n')
         for area, rc, says in (('ci', 0, ''), ('cii', 3, '"area" cii is not in the config\'s "areas" (ci, app)')):
             err = io.StringIO()
-            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5}
+            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5,
+                  'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
             self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=io.StringIO(), err=err), rc)
             self.assertIn(says, err.getvalue())
 

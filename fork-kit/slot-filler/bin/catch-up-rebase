@@ -1597,6 +1597,7 @@ class Tool:
             os.replace(brief + '.tmp', brief)
             w = self.cu.get('writer') or {}
             item = {'id': item_id, 'title': f'Rebase #{n} onto {self.branch}', 'kind': 'writer', 'pr': n,
+                    'ownerChoices': {'type': 'none', 'reason': 'Rebase without changing intent.'},
                     'head': head, 'brief': brief,
                     'priority': w.get('priority', self.cu['priority'])}
             if keep:
