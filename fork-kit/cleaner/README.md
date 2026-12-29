@@ -79,12 +79,14 @@ No answer carries over to the last check or the next run.
 time, never through a link: the entry must still be the folder (same device and inode) the last check judged,
 and every file and folder removed under it must be one the last check walked. A link or another folder swapped
 in after the last check is refused with `FAILED ... is not what the last check saw ... nothing removed` (exit
-1); something moved into it since stops the delete there (`not there at the last check`, half deleted). An
-agent session's folder is also stopped by anything whose inode time is after the check right before its delete
-(`changed after the last check`, half deleted): ext4 hands a freed inode number to the next new file at once, so
-the inode number alone does not show a file made during the delete. A file with several hard links is let
-through (deleting one name changes the others' inode time). A worktree is checked the same way just before
-`git worktree remove` runs. In every rule's delete (temp, clones, agent-scratch, idle, the folder pack-backups removes),
+1); something moved into it since stops the delete there (`not there at the last check`, half deleted).
+For full clones, approved work folders and agent sessions, the cleaner also checks each entry's inode change
+time against the start of the final scan (`changed after the last check`, half deleted). Removing one hard link
+changes that time on the remaining names. The cleaner accepts that change only when the link count fell as
+expected and the modification time stayed the same. The checks and removal are separate operations. Avoid
+concurrent edits or new borrowers during cleanup. Git removes linked worktrees with `git worktree remove`
+and leaves their common object store in place.
+In every rule's delete (temp, clones, agent-scratch, idle, the folder pack-backups removes),
 a folder of this user's that its owner may not read, enter or write (`dr-x------`, as a test or a module cache
 leaves, or `dr--------`) gets u+rwx, through a descriptor of the folder just checked and never through a name, so
 the names in it can be removed; without it the delete stopped half-way. A folder it cannot even open (`d---------`,
@@ -444,7 +446,7 @@ HEAD, or a remote branch its upstream names that is gone from GitHub; a finished
 | `not a clone`                   | a symbolic link, a worktree, a folder without a `.git` folder, a file                                                                                                                                                         |
 | `used under N h ago`            | a git file (`HEAD`, `index`, `FETCH_HEAD`, `objects/`, ...) changed within `finishedHours`: a clone, fetch or commit may be running; or the clone was used within `usedHours` (`finishedHours` when finished)                 |
 | `agent workspace`               | a live T3 thread or project names it, or a folder in it, as its workspace (read from T3's databases; both sides matched as stored and with links resolved)                                                                    |
-| `objects borrowed`              | another clone directly in a clones root borrows its objects (`objects/info/alternates`: `git clone --reference` or `--shared`)                                                                                                |
+| `objects borrowed`              | another configured checkout needs its object store, including through `git clone --reference` or `--shared`                                                                                                                   |
 | `no remote`                     | no `origin`, or an origin that is no GitHub repository (the URL is not printed)                                                                                                                                               |
 | `worktrees hang off it`         | git lists a worktree of it whose folder is there, or a locked one                                                                                                                                                             |
 | `no commit`                     | HEAD has no commit                                                                                                                                                                                                            |
@@ -459,9 +461,14 @@ thread's folder is `worktreePath` in `orchestration_v2_projection_threads.payloa
 `projection_threads.worktree_path` (an older one); a project's is `projection_projects.workspace_root`. Archived and
 deleted rows do not count. A database that cannot be read, has a row whose JSON cannot be read, or has neither
 thread table (an empty file, a layout this code does not know) keeps every clone (`could not read`). A clone two
-roots would both see is refused when the machine file is read. Only clones directly in a clones root are asked
-whether they borrow another's objects: a clone elsewhere that borrows from one in a root is not seen. The working files go first and `.git` last, each only as the last check saw it. A
-clone stays when GitHub cannot answer, even after `usedHours`.
+roots would both see is refused when the machine file is read. A clone stays when GitHub cannot answer,
+even after `usedHours`.
+
+Before any rule removes a full clone, planning and the final scan check direct entries of all configured
+worktree, clone and work-folder roots, including kept entries and bare repositories. They also check clones
+named separately in `worktrees.repos[].clones`. The cleaner follows gitfiles, common directories and chains of
+`objects/info/alternates`. Unreadable or ambiguous dependencies keep the clone. A missing root is allowed.
+Borrowers outside this inventory can go unseen. Working files go first and `.git` last.
 
 ### `docker`
 

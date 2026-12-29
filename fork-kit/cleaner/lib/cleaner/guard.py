@@ -59,8 +59,8 @@ class Look:
         self.keep_first = []        # agent-scratch: (relative path, size) of what is copied to the archive first
         self.keep_named = []        # agent-scratch: (relative path, size) of the outputs too large to copy: named only
         self.ident, self.seen = None, set()
-        self.linked = set()         # the inodes in `seen` of files with several hard links
-        self.checked = None         # agent-scratch: when the last liveness check began (rules.clock); see _clear
+        self.linked = {}  # hard links: expected remaining count and mtime after our own unlink, if any
+        self.checked = None  # start of the final checkout or session check (rules.clock); see _clear
         self.orphans = []           # tmp: (where, its gone git folder) of each orphaned worktree passed over in it
         self.gits = []              # 'path': each folder in it that holds a git folder or is a bare repository
 
@@ -592,7 +592,7 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 look.size += est.st_blocks * 512
             if twice:
                 counted.add((est.st_dev, est.st_ino))
-                look.linked.add(est.st_ino)
+                look.linked[est.st_ino] = None
             if is_device(est):
                 return Refusal('not a file or folder', f'{shown} is a device')
             if plain and entry.name == '.git':

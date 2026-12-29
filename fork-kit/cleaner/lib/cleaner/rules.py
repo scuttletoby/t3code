@@ -5,7 +5,7 @@ may go at all is the guard's answer (guard.py), and every rule asks it.
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
 delete. `delete` is the only code in the kit that removes anything.
 """
-import bisect, calendar, errno, fnmatch, hashlib, heapq, itertools, json, os, re, shutil, stat, sys, tempfile, time
+import bisect, calendar, errno, fnmatch, hashlib, heapq, json, os, re, shutil, stat, sys, tempfile, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 from checkout_files import GENERATED_HOOKS, made_again
@@ -952,10 +952,9 @@ def _open_parent(path):
 def _clear(top, names, look, shown):
     """Removes `names` from the open folder `top`, each folder with everything in it. Every entry must be one the
     last check saw (its inode, on its device): a folder moved in since, a new mount or a new file stops the delete
-    there, so nothing the check did not judge is removed. With `look.checked` (agent scratch: when the last
-    liveness check began), an entry whose inode changed since then also stops it: a new file can get the inode
-    number of one just deleted (ext4 gives it out again at once), and only its inode time shows it is new. A file
-    with several hard links is let through: deleting one of its names changes the inode time of the others.
+    there, so nothing the check did not judge is removed. With `look.checked`, an entry whose inode changed since
+    the check began also stops it: a new file can reuse a deleted inode number. Unlinking one hard link changes
+    ctime on the others. Accept that change only after our own unlink, with the expected link count and mtime.
     Only the folder it works in is open (and for a moment the next one), so no tree is too deep for the open file
     limit. The way back up is `..` of the emptied folder, which must be the folder it came down from: one moved
     elsewhere meanwhile stops the delete there."""
@@ -983,11 +982,14 @@ def _clear(top, names, look, shown):
             if st.st_dev != look.ident[0] or st.st_ino not in look.seen:  # seen
                 raise Unreadable(f'{where(name)}: not there at the last check (moved in, made or mounted since): the delete stopped')
             if (look.checked is not None and st.st_ctime >= look.checked and  # made since
-                    (stat.S_ISDIR(st.st_mode) or (st.st_nlink == 1 and st.st_ino not in look.linked))):
+                    (stat.S_ISDIR(st.st_mode) or (st.st_nlink == 1 and st.st_ino not in look.linked)
+                     or look.linked.get(st.st_ino) != (st.st_nlink, st.st_mtime_ns))):
                 raise Unreadable(f'{where(name)}: changed after the last check (a new file can reuse an inode '
                                  'number): the delete stopped')
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(name, dir_fd=here)
+                if st.st_ino in look.linked:
+                    look.linked[st.st_ino] = st.st_nlink - 1, st.st_mtime_ns
                 continue
             sub = open_folder(name, here, st)
             sst = os.fstat(sub)
@@ -1370,6 +1372,9 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         others = [e['worktree'] for e in entries[1:] if e.get('locked') is not None or os.path.lexists(e['worktree'])]
         if others:
             return Refusal('worktrees hang off it', f'{len(others)}: {some([os.path.basename(o) for o in others])}')
+        refusal = borrow_refusal(cfg, path)
+        if refusal:
+            return refusal
     if entry.get('locked') is not None:
         return Refusal('locked', entry['locked'] or 'no reason given')
     head = entry.get('HEAD', '')
@@ -1983,55 +1988,135 @@ def workspace_refusal(facts, path):
     return None
 
 
-def borrowed_from(cfg, strict=False):
-    """{the object folder another clone borrows, with its links resolved: [the borrowing clones]}, read from
-    objects/info/alternates (git clone --reference or --shared) of every clone directly in a clones root. Raises
-    Unreadable when an alternates file there cannot be read: which clone it borrows from is then not known."""
+def _configured_folder(path):
+    """Missing roots are optional. A dangling link anywhere on the way is not a missing root."""
+    here = path
+    while guard._lstat_or_none(here) is None:
+        parent = os.path.dirname(here)
+        if parent == here:
+            raise Unreadable(f'{path}: cannot resolve parent')
+        here = parent
+    real = os.path.realpath(here, strict=True)
+    if not stat.S_ISDIR(os.stat(real).st_mode):
+        raise Unreadable(f'{here}: not a folder')
+    return real if here == path else None
+
+
+def _dependency_path(path):
+    """A link in a dependency could itself be inside the clone about to go."""
+    real = os.path.realpath(path, strict=True)
+    if real != os.path.normpath(path):
+        raise Unreadable(f'{path}: git directory reached through a link')
+    return real
+
+
+def _git_pointer(path, prefix=b''):
+    """Read the single path in a gitfile or commondir, relative to the file's own directory."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise Unreadable(f'{path}: not a regular file')
+    line = _read_whole(path).rstrip(b'\r\n')
+    name = line[len(prefix) :]
+    if not line.startswith(prefix) or not name or any(c in name for c in (b'\0', b'\n', b'\r')):
+        raise Unreadable(f'{path}: invalid git directory')
+    return _dependency_path(os.path.join(os.path.dirname(path), os.fsdecode(name)))
+
+
+def _common_objects(admin):
+    common = os.path.join(admin, 'commondir')
+    if guard._lstat_or_none(common) is not None:
+        admin = _git_pointer(common)
+    return os.path.join(admin, 'objects')
+
+
+def _object_stores(path):
+    """Ordinary, separate and linked checkouts, and bare repositories. No Git process per sibling."""
+    dot = os.path.join(path, '.git')
+    marker = guard._lstat_or_none(dot)
+    if marker is not None:
+        admin = dot if stat.S_ISDIR(marker.st_mode) else _git_pointer(dot, b'gitdir: ')
+        yield _common_objects(admin)
+    # A bare repository may itself use commondir. Missing objects behind a Git marker is an error.
+    bare = guard._lstat_or_none(os.path.join(path, 'objects'))
+    if (bare is not None and stat.S_ISDIR(bare.st_mode)) or (
+        guard._lstat_or_none(os.path.join(path, 'HEAD')) is not None
+        and any(guard._lstat_or_none(os.path.join(path, name)) is not None for name in ('refs', 'commondir', 'objects'))
+    ):
+        yield _common_objects(path)
+
+
+def _alternates(objects):
+    info = os.path.join(objects, 'info')
+    st = guard._lstat_or_none(info)
+    if st is None:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise Unreadable(f'{info}: not a directory or reached through a link')
+    path = os.path.join(info, 'alternates')
+    st = guard._lstat_or_none(path)
+    if st is None:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise Unreadable(f'{path}: not a regular file')
+    # Git splits on LF. Spaces are filename bytes. Decline C escapes and ambiguous quoting.
+    for line in _read_whole(path).split(b'\n'):
+        if not line or line.startswith(b'#'):
+            continue
+        if line.startswith(b'"'):
+            if not line.endswith(b'"') or len(line) <= 2 or b'"' in line[1:-1] or b'\\' in line:
+                raise Unreadable(f'{path}: unsupported quoted alternate')
+            line = line[1:-1]
+        if b'\0' in line or b'\r' in line:
+            raise Unreadable(f'{path}: ambiguous alternate')
+        yield os.path.join(objects, os.fsdecode(line))
+
+
+def borrowed_from(cfg):
+    """Map real object stores to the configured siblings that need them, including indirect alternates."""
+    paths = set()
+    for repo in cfg.repos:
+        for clone in repo.clones:
+            configured = _configured_folder(clone)
+            if configured:
+                paths.add(configured)
+    for entry in [*cfg.repos, *cfg.clone_roots, *cfg.work_roots]:
+        root = _configured_folder(entry.root)
+        if root:
+            paths.update(os.path.join(root, name) for name in os.listdir(root))
     out = {}
-    for croot in [*cfg.clone_roots, *cfg.work_roots]:
-        try:
-            names = sorted(os.listdir(croot.root))
-        except OSError as ex:
-            if strict:
-                raise Unreadable(f'{croot.root}: {ex.strerror}') from None
-            continue                # the root itself is reported by plan_clones
-        for name, subdir in itertools.product(names, ('.git', '')):
-            path = os.path.join(croot.root, name)
-            objects = os.path.join(path, subdir, 'objects')
-            alternates = os.path.join(objects, 'info', 'alternates')
-            if os.path.islink(path):
+    for path in sorted(paths):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            path = os.path.realpath(path, strict=True)
+            st = os.stat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        pending = list(_object_stores(path))
+        while pending:
+            objects = _dependency_path(pending.pop())
+            users = out.setdefault(objects, set())
+            if path in users:
                 continue
-            try:
-                st = os.lstat(alternates)
-                if not stat.S_ISREG(st.st_mode) or os.path.realpath(alternates) != alternates:
-                    raise Unreadable(f'{alternates}: not a regular file or reached through a link')
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            except OSError as ex:
-                if strict:
-                    raise Unreadable(f'{alternates}: {ex.strerror}') from None
-                continue
-            try:
-                with open(alternates, encoding='utf-8', errors='surrogateescape') as f:
-                    lines = f.read().splitlines()
-            except OSError as ex:
-                raise Unreadable(f'{alternates}: {ex.strerror}') from None
-            for line in lines:
-                line = line.strip()
-                if line and not line.startswith('#'):
-                    out.setdefault(os.path.realpath(os.path.join(objects, line)), []).append(path)
+            users.add(path)
+            pending.extend(_alternates(objects))
     return out
 
 
-def borrow_refusal(cfg, path, strict=False):
-    """A Refusal when another clone of a root borrows this clone's objects (it would break if this one went)."""
+def borrow_refusal(cfg, path):
+    """Deleting a full clone must not remove another checkout's object store."""
     try:
-        borrowed = borrowed_from(cfg, strict)
-    except Unreadable as ex:
+        mine = os.path.realpath(path, strict=True)
+        borrowed = borrowed_from(cfg)
+    except (OSError, Unreadable) as ex:
         return Refusal('could not read', f'the alternates of the clones ({ex})')
-    mine = os.path.realpath(os.path.join(path, '.git', 'objects'))
-    users = sorted(user for objects, users in borrowed.items() if objects == mine or objects.startswith(mine + '/')
-                   for user in users if os.path.realpath(user) != os.path.realpath(path))
+    users = sorted(
+        {
+            user
+            for objects, paths in borrowed.items()
+            if objects == mine or objects.startswith(mine + '/')
+            for user in paths
+            if user != mine
+        }
+    )
     if users:
         return Refusal('objects borrowed', f'{len(users)} clone(s) borrow its objects: {some([os.path.basename(u) for u in users])}')
     return None
@@ -2080,7 +2165,7 @@ def clone_answer(cfg, facts, croot, path):
     if age < cfg.clone_finished_hours * 3600:
         return Refusal(f'used under {cfg.clone_finished_hours} h ago', f'{what} changed {int(max(age, 0) // 60)} min ago '
                        '(a clone, fetch or commit may be running)'), '', None
-    refusal = workspace_refusal(facts, path) or borrow_refusal(cfg, path)
+    refusal = workspace_refusal(facts, path)
     if refusal is not None:
         return refusal, '', None
     try:
@@ -2097,6 +2182,9 @@ def clone_answer(cfg, facts, croot, path):
         others = [e['worktree'] for e in entries[1:] if e.get('locked') is not None or os.path.lexists(e['worktree'])]
         if others:
             return Refusal('worktrees hang off it', f'{len(others)}: {some([os.path.basename(o) for o in others])}'), '', None
+        refusal = borrow_refusal(cfg, path)
+        if refusal:
+            return refusal, '', None
         head = entries[0].get('HEAD', '')
         branch = entries[0].get('branch', '')
         branch = branch[len('refs/heads/'):] if branch.startswith('refs/heads/') else ''
@@ -2201,9 +2289,14 @@ def recheck(cfg, facts, item):
     if item.rule == 'work-folders':
         from . import work_folders
         return work_folders.recheck(cfg, facts, item)
-    if item.rule == CLONES:
-        return recheck_clone(cfg, facts, item)
-    if item.kind in ('worktree', 'clone'):
+    if item.kind == 'clone':
+        started = clock()
+        check = recheck_clone if item.rule == CLONES else recheck_tree
+        refusal = check(cfg, facts, item)
+        if not refusal:
+            item.look.checked = started
+        return refusal
+    if item.kind == 'worktree':
         return recheck_tree(cfg, facts, item)
     if item.kind == 'branch':
         return recheck_branch(cfg, facts, item)

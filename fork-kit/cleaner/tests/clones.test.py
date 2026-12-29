@@ -73,6 +73,10 @@ class Clones(Case):
     def test_an_idle_clone_with_nothing_only_here_goes_once(self):
         clone = self.loose()
         self.installed_packages(clone)
+        package = os.path.join(clone, 'node_modules', 'js-tokens', 'index.js')
+        os.link(package, package + '.copy')
+        oid = self.head(clone)
+        os.link(os.path.join(clone, '.git', 'objects', oid[:2], oid[2:]), self.path('saved-object'))
         self.idle(clone)
         cfg = self.clones_cfg()
         item = self.assertDeletes(self.plan(cfg), clone, 'clones')
@@ -400,11 +404,15 @@ class Clones(Case):
         self.assertKept(plan, source, 'objects borrowed', 'borrower')
         self.assertDeletes(plan, borrower)
         unreadable = os.path.join(borrower, '.git', 'objects', 'info', 'alternates')
-        os.chmod(unreadable, 0)
-        self.addCleanup(lambda: os.path.exists(unreadable) and os.chmod(unreadable, 0o644))
-        if not os.access(unreadable, os.R_OK):
-            self.assertKept(self.planned(), source, 'could not read', 'alternates')
-        os.chmod(unreadable, 0o644)
+        for entry in (unreadable, os.path.dirname(unreadable)):
+            with self.subTest(entry=entry):
+                mode = os.stat(entry).st_mode
+                os.chmod(entry, 0)
+                try:
+                    if not os.access(entry, os.R_OK):
+                        self.assertKept(self.planned(), source, 'could not read', 'alternates')
+                finally:
+                    os.chmod(entry, mode)
         self.git(borrower, 'repack', '-a', '-d', '-q')
         os.unlink(unreadable)
         self.idle(borrower)
@@ -419,6 +427,83 @@ class Clones(Case):
         self.assertEqual(code, 0, lines)
         self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
         self.assertKept(self.planned(), source, 'objects borrowed', 'backup.git')
+
+    def test_a_borrower_added_after_planning_keeps_the_common_clone(self):
+        for case in ('quoted', 'separate', 'bare', 'chain', 'linked'):
+            with self.subTest(case=case):
+                self.work = self.mkdir(case)
+                source = self.loose(case, hours=192)
+                cfg = self.clones_cfg()
+                if case == 'bare':
+                    self.trees = self.work
+                    self.pr(source)
+                    cfg = self.repo_cfg()
+                elif case == 'separate':
+                    cfg = self.cfg(workFolders=[{'root': self.work, 'approved': [case], 'keep': ['backup']}])
+                item = self.assertDeletes(self.plan(cfg), source)
+                backup = os.path.join(self.work, 'backup')
+                if case == 'linked':
+                    external = self.path('external')
+                    self.git(self.work, 'clone', '-q', '--shared', source, external)
+                    self.worktree(external, 'backup', into=self.work)
+                else:
+                    options = {'bare': ['--bare'], 'separate': ['--separate-git-dir', self.path('metadata')]}
+                    self.git(self.work, 'clone', '-q', '--shared', *options.get(case, []), source, backup)
+                alt = os.path.join(backup, '.git', 'objects', 'info', 'alternates')
+                objects = os.path.join(source, '.git', 'objects')
+                if case == 'quoted':
+                    self.file(alt, f'"{objects}"\n')
+                if case == 'chain':
+                    middle = self.mkdir('outside', 'store ')
+                    self.file(os.path.join(middle, 'info', 'alternates'), os.path.relpath(objects, middle) + '\n')
+                    self.file(alt, middle + '\n')
+                self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+                plan = self.plan(cfg)
+                self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+                self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+                self.assertEqual(item.done, 'refused')
+                self.assertEqual(item.refusal.code, 'objects borrowed')
+                self.assertKept(plan, source, 'objects borrowed', 'backup')
+
+    def test_other_roots_are_checked_only_for_removing_the_whole_clone(self):
+        source = self.loose(hours=192)
+        cfg = self.repo_cfg(clones={'roots': [{'root': self.work}]})
+        item = self.assertDeletes(self.plan(cfg), source)
+        backup = self.path('outside')
+        self.git(self.work, 'clone', '-q', '--shared', source, backup)
+        os.symlink(backup, os.path.join(self.trees, 'sibling'))
+        self.assertKept(self.plan(cfg), source, 'objects borrowed')
+        self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+        self.assertEqual(item.refusal.code, 'objects borrowed')
+        tree = self.finished(clone=source)
+        self.age(source, 8)
+        self.age(tree, 8)
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.exists(tree))
+        self.assertEqual(self.git(backup, 'cat-file', '-t', 'HEAD'), 'commit')
+        self.age(source, 8)  # git worktree remove just updated the common clone
+        self.assertKept(self.plan(cfg), source, 'objects borrowed')
+
+    def test_absent_root_is_optional_but_broken_or_unreadable_metadata_keeps_the_clone(self):
+        source = self.loose()
+        root = self.path('optional')
+        cfg = self.cfg(clones={'roots': [{'root': self.work}, {'root': root}]})
+        self.assertDeletes(self.plan(cfg), source)
+        os.symlink(self.path('missing'), root)
+        self.assertKept(self.plan(cfg), source, 'could not read', 'alternates')
+        os.unlink(root)
+        self.mkdir('optional', 'kept')
+        if os.geteuid() != 0:
+            os.chmod(root, 0)
+            try:
+                self.assertKept(self.plan(cfg), source, 'could not read', 'alternates')
+            finally:
+                os.chmod(root, 0o700)
+        dot = self.file(os.path.join(root, 'kept', '.git'), 'gitdir: ../missing\n')
+        self.assertKept(self.plan(cfg), source, 'could not read', 'alternates')
+        os.unlink(dot)
+        self.assertDeletes(self.plan(cfg), source)
 
     def test_deleted_merged_branch_needs_live_commit_proof_again_before_delete(self):
         clone = self.loose()
@@ -485,6 +570,41 @@ class Clones(Case):
         self.assertTrue([line for line in lines if clone in line and 'half deleted' in line], lines)
         self.assertEqual(self.run_cleaner(cfg)[0], 1)           # runs again: still kept, still named
         self.assertTrue(os.path.isdir(os.path.join(clone, '.git')))
+
+    def test_filtered_overwrite_after_the_last_check_stays_with_its_journal(self):
+        for name in ('clones', 'hardlink', 'worktrees', 'work-folders'):
+            with self.subTest(name=name):
+                self.work = self.mkdir(name)
+                clone = self.loose(name, hours=192)
+                self.git(clone, 'config', 'filter.scrub.clean', "sed 's/^local:.*/local: default/'")
+                self.file(os.path.join(clone, '.gitattributes'), '*.txt filter=scrub\n')
+                self.commit(clone, 'report.txt', 'local: default\n')
+                self.push(clone)
+                report = os.path.join(clone, 'report.txt')
+                cfg = self.clones_cfg()
+                if name == 'worktrees':
+                    self.trees = self.work
+                    self.pr(clone)
+                    cfg = self.repo_cfg()
+                if name == 'hardlink':
+                    os.link(report, self.path('other-name'))
+                if name == 'work-folders':
+                    cfg = self.cfg(workFolders=[{'root': self.work, 'approved': [name]}])
+                self.age(clone, 8)
+                item = self.assertDeletes(self.plan(cfg), clone, 'clones' if name == 'hardlink' else name)
+
+                def overwrite(path):
+                    self.file(os.path.join(path, 'report.txt'), 'local: changed\n')
+                    self.assertEqual(self.git(path, '--no-optional-locks', 'status', '--porcelain'), '')
+
+                with self.swap_after_the_last_check(clone, overwrite):
+                    failed, lines = self.delete_all(cfg, self.facts(cfg), [item])
+                self.assertEqual(failed, 1, lines)
+                self.assertIn('report.txt: changed after the last check', '\n'.join(lines))
+                with open(report, 'rb') as f:
+                    self.assertEqual(f.read(), b'local: changed\n')
+                self.assertTrue(os.path.isdir(os.path.join(clone, '.git')))
+                self.assertEqual([e['path'] for e in self.c.engine.read_journal(cfg)], [clone])
 
     def test_a_root_that_clashes_with_another_rule_or_holds_the_home_is_refused(self):
         for roots in ([{'root': self.trees}], [{'root': self.home}], [{'root': self.work}, {'root': self.work}]):
@@ -645,6 +765,8 @@ class WorkFolders(Case):
         self.age(clean, 8)
         self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
         self.assertTrue(os.path.isfile(report))
+        self.assertEqual(item.refusal.code, 'working bytes differ from git')
+        self.assertIn('report.txt', item.refusal.detail)
         self.assertKept(self.plan(cfg), clean, 'working bytes differ from git', 'report.txt')
 
     def test_approval_and_output_names_are_literal_and_roots_are_exclusive(self):

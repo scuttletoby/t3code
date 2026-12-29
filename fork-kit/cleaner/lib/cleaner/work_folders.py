@@ -107,7 +107,7 @@ def clone_refusal(cfg, facts, root, row):
                 return Refusal('local git data', folder)
         except FileNotFoundError:
             pass
-    refusal = rules.borrow_refusal(cfg, path, strict=True)
+    refusal = rules.borrow_refusal(cfg, path)
     if refusal:
         return refusal
     # Ask for individual files even below ignored directories. The clone rule's implicit exceptions
