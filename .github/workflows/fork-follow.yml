@@ -60,9 +60,9 @@ run-name: ${{ inputs.series_sha && format('Landing {0} of {1}', inputs.series_sh
 # If a rule protects the series branch, the token's user must be allowed to bypass it.
 #
 # A conflict is resolved by hand, on a branch of its own; only this workflow moves the series branch.
-# Rebase a copy of the series onto the new upstream tag, resolve, test, push that branch, then start
-# this workflow once with it as the input series_ref and its head as series_sha (the plan's report
-# has the commands). A review approves that head first: a pull request adds the line "<head> <series
+# Rebase a copy of the series onto the new upstream tag, resolve, test and push that branch. Merging its
+# approval starts this workflow with the branch as series_ref and the approved head as series_sha.
+# A review approves that head first: a pull request adds the line "<head> <series
 # commit the branch is up to date with> <note>" to .github/fork-follow-approved.txt, and the plan
 # reads that file at this run's commit; a branch whose head is not series_sha, or not approved there,
 # stops the plan, nothing moved. A line with "branch=<branch>" as its note's first word also approves
@@ -82,6 +82,9 @@ run-name: ${{ inputs.series_sha && format('Landing {0} of {1}', inputs.series_sh
 # pull request can use it) when its report says so: fetch it first, so the push sends only the
 # series' own commits.
 on:
+  push:
+    branches: [main]
+    paths: [.github/fork-follow-approved.txt]
   schedule:
     - cron: "23 6 * * *"
   workflow_dispatch:
@@ -98,6 +101,8 @@ on:
 concurrency:
   group: fork-follow
   cancel-in-progress: false
+  # Keep both the approval pushes and their landings when another run is still publishing.
+  queue: max
 
 permissions:
   contents: read
@@ -120,6 +125,8 @@ jobs:
       contents: read
     outputs:
       started: ${{ steps.started.outputs.at }}
+      series_ref: ${{ steps.approval.outputs.series_ref }}
+      series_sha: ${{ steps.approval.outputs.series_sha }}
       # Set only once the guard passed. The jobs that get the token run only when it is this run
       # attempt: "Re-run failed jobs" or "Re-run job" keeps an earlier attempt's guard result
       # without running the guard again, and the settings may have changed since.
@@ -216,6 +223,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/reports"
           bash .github/scripts/fork-follow-guard.sh
 
+      - id: approval
+        name: Find the new approval on main
+        if: github.event_name == 'push' && !github.event.forced && !github.event.created && !github.event.deleted
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: bash .github/scripts/fork-follow-approval.sh
+
       - id: passed
         name: Note the attempt the guard passed in
         run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -229,12 +243,28 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # fork-release skips full tests on push. Dispatch like a manual landing so it runs them.
+  dispatch:
+    needs: [guard]
+    if: github.event_name == 'push' && needs.guard.outputs.series_sha != '' && needs.guard.outputs.series_ref != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start the approved landing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERIES_REF: ${{ needs.guard.outputs.series_ref }}
+          SERIES_SHA: ${{ needs.guard.outputs.series_sha }}
+        run: gh workflow run fork-follow.yml --repo "$GITHUB_REPOSITORY" --ref main -f series_ref="$SERIES_REF" -f series_sha="$SERIES_SHA"
+
   # Job-level if (implied success()): a skipped job never reaches the Environment, so GitHub
   # neither hands it the token nor auto-creates the Environment.
   plan:
     name: Plan
     needs: [guard]
-    if: needs.guard.outputs.attempt == github.run_attempt
+    if: github.event_name != 'push' && needs.guard.outputs.attempt == github.run_attempt
     environment: fork-push
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -785,7 +815,7 @@ jobs:
   report:
     name: Report
     needs: [guard, plan, release, landed, advance]
-    if: github.repository_id == '1455037189' && always()
+    if: github.repository_id == '1455037189' && github.event_name != 'push' && always()
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
