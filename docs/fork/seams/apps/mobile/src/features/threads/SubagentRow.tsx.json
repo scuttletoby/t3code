@@ -1,0 +1,14 @@
+{
+  "why": "#3193: Show the linked machine’s provider icon and account badge on remote tasks.",
+  "added": [
+    "import { useAtomValue } from \"@effect/atom-react\";",
+    "import * as ForkRemote from \"@t3tools/client-runtime/fork/remote-task\";",
+    "import { serverEnvironment } from \"../../state/server\";",
+    "const forkPeer = provider ? undefined : subagent.remoteChild?.environmentId;",
+    "const forkLinked = useAtomValue(serverEnvironment.remoteProviders(environmentId, forkPeer));",
+    "const forkAccount = ForkRemote.forSubagent(subagent, provider, forkLinked);",
+    "...(forkAccount && { account: forkAccount, driver: forkAccount.driver }),",
+    "const badge = ForkRemote.mobileBadge(props.provider.account, props.size, provider?.iconUrl);",
+    "if (badge) return <ProviderInstanceIcon provider={badge.driver} {...badge.props} />;"
+  ]
+}

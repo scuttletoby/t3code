@@ -4386,6 +4386,7 @@ const layerWsRpc = (
               maxFiles: config.traceMaxFiles,
             }),
           [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
+          "fork.remoteTaskProviders": peerThreadRelay.providers,
           "fork.fleetUsage": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)
           [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
           "fork.mcpProfileFacts": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)

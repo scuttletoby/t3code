@@ -431,6 +431,7 @@ const make = Effect.gen(function* () {
       const remoteChild: OrchestrationV2RemoteTaskChild = {
         environmentId: target.environmentId,
         threadId: launched.threadId,
+        ...(launched.provider && { provider: launched.provider }),
         label: link?.label ?? target.environmentId,
         title,
         ...(launched.runId === null ? {} : { runId: launched.runId }),
@@ -546,6 +547,7 @@ const make = Effect.gen(function* () {
             environmentId,
             threadId: sent.threadId,
             label: finished.remoteChild.label,
+            ...(finished.remoteChild.provider && { provider: finished.remoteChild.provider }),
             runId: sent.runId,
           },
           completionWake: "always",
