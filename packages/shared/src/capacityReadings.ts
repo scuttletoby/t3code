@@ -29,6 +29,8 @@ export interface CapacityHost {
    * list (`readBesideOoms` then tells no kill apart, the stricter answer).
    */
   readonly readDir?: (path: string) => Promise<ReadonlyArray<string> | null>;
+  /** When a folder was last changed (wall-clock ms), a cgroup's: when it was made; `null` unread. */
+  readonly folderAtMs?: (path: string) => Promise<number | null>;
   /** Standard output, or `null` when the command failed, timed out or does not exist. */
   readonly run: (file: string, args: ReadonlyArray<string>) => Promise<string | null>;
   readonly totalMemBytes: () => number;
@@ -641,6 +643,17 @@ export async function readPieceDemand(
   };
 }
 
+/** When a piece's scope was made (wall-clock ms), whatever became of T3 since; `null`: not known. */
+export async function readPieceStartedAt(
+  host: CapacityHost,
+  cgroup: CapacityCgroup,
+  scope: string,
+): Promise<number | null> {
+  const path = cgroupPath(scope);
+  if (cgroup !== "v2" || path === null || host.folderAtMs === undefined) return null;
+  return host.folderAtMs(`${CGROUP}${path}`);
+}
+
 /** The rule's input: one machine read plus what the caller knows (its pieces, caps, box). */
 export function capacityFactsOf(
   machine: MachineReadings,
@@ -681,6 +694,13 @@ export function nodeCapacityHost(platform: string): CapacityHost {
       try {
         const entries = await NodeFSP.readdir(path, { withFileTypes: true });
         return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      } catch {
+        return null;
+      }
+    },
+    folderAtMs: async (path) => {
+      try {
+        return (await NodeFSP.stat(path)).mtimeMs;
       } catch {
         return null;
       }

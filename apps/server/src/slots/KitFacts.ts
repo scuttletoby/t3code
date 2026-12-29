@@ -38,7 +38,8 @@ const KIT_FACTS_TIMEOUT = Duration.seconds(5);
 export type KitAnswer =
   /** No kit here: the gate's own rule alone decides, as before. */
   | { readonly type: "absent" }
-  | { readonly type: "free" }
+  /** `fits`: how many more of the asked kind the kit admits, the pending ones not taken off. */
+  | { readonly type: "free"; readonly fits?: number }
   /** `said`: the reason and the kit's own numbers, for the observe log. */
   | { readonly type: "busy"; readonly reason: string; readonly said?: SlotKitObservation }
   /** A kit that gave no answer (unsafe path, timeout, a broken answer): the gate's rule decides. */
@@ -193,8 +194,9 @@ const wholeAskMb = (mb: number) =>
   Math.min(CAPACITY_RULE.readingBounds.maxTotalMb, Math.max(0, Math.ceil(mb)));
 
 /**
- * `heavy facts --kind K --mb MB [--pending KIND=N,...]` from the kit at `heavyPath`, judged; never
- * fails. `form` (`KitForm`) picks `--pending` or one `--mb` sum; a kit that refuses `--pending` (an
+ * `heavy facts --kind K --mb MB [--pending KIND=N,...] --fresh` from the kit at `heavyPath`, judged;
+ * never fails. `--fresh`: the kit reads now, never from its 5 s cache, so an agent whose scope the
+ * gate has read is in the answer and is never also pending. `form` (`KitForm`) picks `--pending` or one `--mb` sum; a kit that refuses `--pending` (an
  * older one put back) is asked again at once by sum, so no pending start goes uncounted.
  */
 export const askKit = Effect.fn("KitFacts.askKit")(function* (
@@ -216,6 +218,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
     input.kind,
     "--mb",
     String(wholeAskMb(pending.reduce((sum, entry) => sum + entry.count * entry.mb, input.mb))),
+    "--fresh",
   ];
   const byKind =
     pending.length > 0 &&
@@ -235,6 +238,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
           String(wholeAskMb(input.mb)),
           "--pending",
           pending.map((entry) => `${entry.kind}=${entry.count}`).join(","),
+          "--fresh",
         ]
       : null;
   const run = (args: ReadonlyArray<string>) =>
@@ -288,8 +292,10 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
   const judged = judgeFree(code, stdout, nowMs);
   if (judged.verdict !== "unavailable") form.pending = acceptsPending(judged.facts);
   switch (judged.verdict) {
-    case "free":
-      return { type: "free" } satisfies KitAnswer;
+    case "free": {
+      const fits = count(objectAt(judged.facts, "fits")?.[input.kind]);
+      return { type: "free", ...(fits === null ? {} : { fits }) } satisfies KitAnswer;
+    }
     case "busy":
       return {
         type: "busy",
@@ -370,7 +376,7 @@ const growthPoints = (value: unknown): ReadonlyArray<AgentGrowthPoint> | null =>
   return points;
 };
 
-const factsOf = (stdout: string): KindFacts => {
+const factsOf = (stdout: string, kind: string): KindFacts => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -383,13 +389,20 @@ const factsOf = (stdout: string): KindFacts => {
       : {};
   const said = objectAt(answer, "agentGrowth");
   const growth = said?.mode === "real" ? growthPoints(said.byAgents) : null;
-  const memory = answer.memory;
-  const mb =
-    typeof memory === "object" && memory !== null && !Array.isArray(memory)
-      ? (memory as Record<string, unknown>).costMb
-      : undefined;
+  const memory = objectAt(answer, "memory");
+  const mb = memory?.costMb;
+  const costLearned = memory?.costLearned;
+  const startMb = Object.hasOwn(CAPACITY_RULE.kinds, kind)
+    ? CAPACITY_RULE.kinds[kind]?.startMb
+    : undefined;
+  // A cold start price from the kit must not replace a cost T3 has learned: trust `costLearned`
+  // when the kit reports it, and for older kits without it only accept a cost that moved off startMb.
+  const learned =
+    typeof costLearned === "boolean"
+      ? costLearned
+      : typeof mb === "number" && startMb !== undefined && mb !== startMb;
   return {
-    ...(typeof mb === "number" && Number.isInteger(mb) && mb > 0 ? { cost: mb } : {}),
+    ...(typeof mb === "number" && Number.isInteger(mb) && mb > 0 && learned ? { cost: mb } : {}),
     ...(typeof answer.tier === "string" && /^[a-z]{1,16}$/u.test(answer.tier)
       ? { tier: answer.tier }
       : {}),
@@ -401,8 +414,8 @@ const factsOf = (stdout: string): KindFacts => {
 /**
  * Fork: the kit's learned cost per start of each kind, from `heavy facts --kind K` (the
  * slot filler reads this machine's the same way), and the tier those answers name, so a filler on
- * another machine can place by them. A kind whose answer is missing, slow, cut or not a whole cost
- * is left out; never fails.
+ * another machine can place by them. A kind whose answer is missing, slow, cut, unlearned or not a
+ * whole cost is left out; never fails.
  */
 export const readKit = Effect.fn("KitFacts.readKit")(function* (
   heavyPath: string,
@@ -427,7 +440,9 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
       })
       .pipe(
         Effect.map((out): KindFacts =>
-          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8 ? {} : factsOf(out.stdout),
+          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8
+            ? {}
+            : factsOf(out.stdout, kind),
         ),
         Effect.orElseSucceed((): KindFacts => ({})),
         Effect.map((facts) => [kind, facts] as const),
