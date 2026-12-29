@@ -346,6 +346,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "proactive-delegation",
+    title: "Let agents delegate without asking",
+    to: FORK_PAGE,
+    searchTerms: ["hands-on subagents delegation review automatic"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "unlink-finished-pull-requests",
     title: "Remove finished PRs from threads",
     to: FORK_PAGE,

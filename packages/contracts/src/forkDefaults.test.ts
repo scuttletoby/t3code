@@ -57,12 +57,10 @@ describe("fork setting defaults", () => {
   it("keeps every fork switch off by default except those explicitly enabled", () => {
     expect(FORK_SETTING_DEFAULTS.filter((row) => !row.off).map(rowId)).toEqual([
       "server.usagePacingGate",
-      "server.waitFor",
       "server.handoff",
       "server.agentSlots",
       "server.headlessUsageRefreshInterval",
       "server.antigravityUsageLimits",
-      "server.assistant",
       "server.autoUnlinkFinishedPullRequests",
       "server.limitResumeChildMaxAge",
       "client.desktopUpdatesOncePerDay",

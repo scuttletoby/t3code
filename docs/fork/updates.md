@@ -362,10 +362,14 @@ in the database, including imported, archived and deleted records. Any of these 
 An empty folder or database alone counts as new. A first start can create the database and stop
 before it saves anything.
 
-On upgrade the server fills only missing choices with Full access, activity on, recommended reviews
+Installations with the earlier `settings.json.defaults-2955` marker keep their Supervised-era
+choices, even if they have no settings file. On older installations only, the server fills
+missing choices with Full access, activity on, recommended reviews
 and role handoffs with an agent writer. A saved handoff block without a writer keeps **No one**.
+Both groups keep their prior settings for delegation, the Assistant, agent waits and resuming
+threads after an update. A saved off switch stays off, even in a block with other settings.
 Policy defaults and locks still apply. The server writes the settings atomically, then records
-`settings.json.defaults-2955` beside them. A new install writes the marker before ordinary saves
+`settings.json.defaults-3231` beside them. A new install writes the marker before ordinary saves
 or thread creation. Keep that file with the data folder. A stop before the marker leaves the
 decision repeatable. Once it exists, changing a setting back to the new default sticks.
 
@@ -609,7 +613,7 @@ Still runs:
   names the real worktrees, so the script runs there;
 - storage cleanup, on the real paths too: the worktree cleanup rules that are on, checkpoint refs of
   deleted threads, and git metadata an earlier cleanup could not delete;
-- the assistant's keeper (`assistant.enabled`, on by default), which makes its project and thread in
+- the assistant's keeper (`assistant.enabled`, off on new installs), which makes its project and thread in
   the copy, and a role thread's handoff, whose `command` source runs in the project folder.
   The go-live kit's rehearsal switches settle scripts, the worktree cleanup rules, the keeper and
   handoff off in its clone first (`fork-kit/golive/README.md`, "Features off"). Do the same in a

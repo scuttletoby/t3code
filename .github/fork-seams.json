@@ -13,7 +13,7 @@
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
     "apps/server/src/orchestration-v2/EffectWorker.ts": 27,
-    "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
+    "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 239,
     "apps/server/src/processRunner.ts": 8,
     "apps/server/src/provider/ProviderRegistry.test.ts": 13,
     "apps/server/src/provider/ProviderRegistry.ts": 11,

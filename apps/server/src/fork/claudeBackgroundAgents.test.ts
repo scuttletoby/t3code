@@ -168,6 +168,7 @@ describe("withBackgroundAgentGuidance", () => {
     const noT3 = plan();
     const t3 = { mcpServers: T3_SERVERS };
     assert.strictEqual(withBackgroundAgentGuidance(noT3, ROOT, {}), noT3);
+    assert.strictEqual(withBackgroundAgentGuidance(noT3, ROOT, t3, true), noT3);
     assert.strictEqual(withBackgroundAgentGuidance(bare, ROOT, t3), bare);
     const all = plan();
     const child = withBackgroundAgentGuidance(all, { lineage: thread("subagent") }, t3);

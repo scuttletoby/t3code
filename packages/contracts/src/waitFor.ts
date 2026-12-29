@@ -29,7 +29,7 @@ const nonNegativeIntDefault = (value: number) =>
 
 /** Server-wide wait settings. `enabled: false` judges and delivers nothing; list and cancel work. */
 export const WaitForSettings = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Deadline when the caller gives none. */
   defaultTimeoutHours: positiveIntDefault(24),
   /** Largest deadline a caller may ask for. */

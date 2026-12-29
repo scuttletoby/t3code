@@ -53,6 +53,7 @@ import {
   UsagePacingAdvancedRows,
   UsagePacingPrimaryRows,
 } from "./UsagePacingSettings";
+import { ProactiveDelegationRow } from "./ProactiveDelegationRow";
 import { FinishedPullRequestsRow } from "./FinishedPullRequestsRow";
 import { UsageLimitsSettingsSection } from "./UsageLimitsSettings";
 
@@ -153,6 +154,7 @@ export function ForkSettingsPanel() {
     <SettingsPageContainer>
       <ForkStatusSection />
       <SettingsSection id="fork-agents-section" title="Agents & capacity">
+        <ProactiveDelegationRow />
         <UsagePacingPrimaryRows />
         <AgentSlotsPrimaryRow />
         <WaitForPrimaryRow />
