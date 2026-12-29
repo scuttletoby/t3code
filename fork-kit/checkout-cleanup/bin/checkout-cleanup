@@ -556,8 +556,33 @@ def linked_worktrees(git_dir, planned, restoring, dependencies):
         raise Keep(f'a worktree hangs off it ({folder})')
 
 
+def check_private_refs(admin):
+    """Only HEAD is covered by the history check. Other worktree refs and even orphaned logs go with
+    this registration. A change inside an existing namespace need not touch the admin directory itself."""
+    logs = os.path.join(admin, 'logs')
+    todo = [logs]
+    refs = os.path.join(admin, 'refs')
+    if optional(refs) is not None:
+        todo.append(refs)
+    while todo:
+        folder = todo.pop()
+        directory(folder)
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                if is_link(st):
+                    raise Unreadable(f'link in worktree refs or logs: {entry.path}')
+                if folder == logs and entry.name == 'HEAD' and stat.S_ISREG(st.st_mode):
+                    continue
+                if not stat.S_ISDIR(st.st_mode):
+                    raise Keep(f'a private worktree ref or log ({entry.path})')
+                todo.append(entry.path)
+
+
 def git_state(path, kind, git_dir):
     """What the last check before the delete compares: HEAD, for a clone every ref, and the reflogs."""
+    if kind == 'worktree':
+        check_private_refs(git_dir)
     head = git(path, 'rev-parse', '--verify', 'HEAD').strip()
     logs = hashlib.sha256(b''.join(reflogs(path, kind, git_dir))).hexdigest()
     return head, git(path, 'for-each-ref') if kind == 'clone' else '', logs
@@ -568,8 +593,8 @@ def reflogs(path, kind, git_dir):
     stash's (asked on its own). An empty one is an answer (git let go of what it named); a missing one is not."""
     def refuse(ex):
         raise ex
-    git_dir = git_dir if kind == 'worktree' else os.path.join(path, '.git')     # a clone's moves with it
-    if os.path.lexists(os.path.join(git_dir, 'reftable')):
+    git_dir = git_dir if kind == 'worktree' else os.path.join(path, '.git')  # a clone's moves with it
+    if optional(os.path.join(git_dir, 'reftable')) is not None:
         raise Keep('its reflogs are in a format this tool does not read (reftable)')
     top = os.path.join(git_dir, 'logs')
     names = [os.path.join(top, 'HEAD')]
@@ -1294,6 +1319,10 @@ class Run:
         if self.cfg.inaccessible:
             raise Unreadable(self.cfg.inaccessible[0])
         borrowed = Dependencies()
+        # A newly present root has never passed Settings' checks. Defer until a new run can include it.
+        for root in self.cfg.missing:
+            if borrowed.watch(root) is not None:
+                raise Unreadable(f'root appeared while checking Git dependencies: {root}')
         todo = [(root, depth) for root, depth, _ in self.cfg.roots]
         while todo:
             folder, depth = todo.pop()
@@ -1357,6 +1386,10 @@ class Run:
         pull = self.pulls.check(path, head, ended is not None)
         only_in_a_reflog(path, kind, git_dir, here, self.local)
         return pull
+
+    def replay_history(self, entry, cwd, git_dir):
+        ended = Threads(self.cfg.databases).ended(same(entry['path']), same(entry['root']))
+        self.history(cwd, entry['kind'], git_dir, entry['state'][0], ended)
 
     def judge(self, checkout, borrowed):
         """Raises Keep with the reason, or leaves in the checkout why it may go. Cheap answers come first."""
@@ -1479,8 +1512,7 @@ class Run:
                 self.intact(gone, git_dir)
                 if replay:
                     nothing_inside(gone)
-                    ended = Threads(self.cfg.databases).ended(same(path), same(entry['root']))
-                    self.history(gone, entry['kind'], git_dir, entry['state'][0], ended)
+                    self.replay_history(entry, gone, git_dir)
                 ignored = self.look_again(entry)
             except (Keep, OSError, ValueError):
                 if not checked:
@@ -1507,6 +1539,10 @@ class Run:
             remove_tree(gone)
         if not clone and entry.get('registration') is not None and optional(entry['gitDir']) is not None:
             if not present:
+                # The checkout is gone but its HEAD log remains. Shared branches and tags may have
+                # disappeared since the move without changing anything in the registration.
+                check_registration(entry)
+                self.replay_history(entry, entry['gitDir'], entry['gitDir'])
                 self.dependencies(path, entry['kind'], entry['gitDir'], gone=gone)
             check_registration(entry)
             remove_tree(entry['gitDir'])

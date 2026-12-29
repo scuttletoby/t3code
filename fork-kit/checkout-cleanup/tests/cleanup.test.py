@@ -1231,6 +1231,152 @@ class Stops(Case):
         else:
             self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
 
+    def test_a_missing_root_must_stay_absent_until_the_dependency_check_finishes(self):
+        for replay in (False, True):
+            for stage in ('before', 'during', 'unreadable', 'absent'):
+                with self.subTest(stage=stage, replay=replay):
+                    self.missing_root(stage, replay)
+
+    def missing_root(self, stage, replay):
+        name = f'{stage}-{replay}'
+        self.root = self.at('home', name)
+        os.mkdir(self.root)
+        missing = self.at(name, 'missing')
+        other = os.path.join(missing, 'excluded')
+        self.section.update(
+            roots=[{'path': self.root}, {'path': missing, 'match': ['never'], 'depth': 1}],
+            stateDir=self.at('state-' + name),
+        )
+        path = self.clone(name)
+        lender, record = self.interrupt(path, True) if replay else (path, None)
+        settings = self.settings()
+        lines = []
+        pick = tool.picker(paths=[path])
+        follow = tool.Dependencies.follow
+        scans = 0
+
+        def borrow():
+            self.git(self.top, 'clone', '-q', '--shared', lender, other)
+            self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+
+        def late(inventory, original):
+            nonlocal scans
+            scans += 1
+            follow(inventory, original)
+            # After discovery, before verification of the fresh inventory used to act.
+            if stage == 'during' and scans == (1 if replay else 2):
+                borrow()
+
+        if stage == 'before':
+            borrow()
+            if not replay:
+                dry = tool.Run(settings, False, lines.append, self.now)
+                self.assertEqual((dry.whole(pick), dry.deleted), (1, 0), lines)
+        if stage == 'unreadable':
+            os.symlink(self.at(name), self.at(name))  # lstat of the configured root now fails with ELOOP
+        with mock.patch.object(tool.Dependencies, 'follow', late):
+            code = tool.Run(settings, True, lines.append, self.now).whole(pick)
+        if stage == 'absent':
+            self.assertEqual((code, os.path.exists(lender)), (0, False), lines)
+        else:
+            self.assertEqual((code, os.path.isdir(lender)), (1, True), lines)
+            if stage != 'unreadable':
+                self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+            if replay:
+                self.assertTrue(os.path.isfile(record), lines)
+
+    def test_only_the_registration_remains_and_the_rescue_branch_or_pushed_tip_disappears(self):
+        path = self.worktree()
+        owner = self.at('home', 'main')
+        admin = tool.worktree_admin(path)
+        self.git(path, 'switch', '--detach')
+        self.commit(path, 'private')
+        private = self.git(path, 'rev-parse', 'HEAD')
+        self.git(path, 'branch', 'rescue')
+        self.git(path, 'reset', '--hard', 'HEAD~1')
+        half, record = self.interrupt(path, True)
+        shutil.rmtree(half)
+        self.git(owner, 'branch', '-D', 'rescue')
+        self.assertNotIn(private, self.git(owner, 'rev-list', '--all').split())
+        code, text = self.event(thread=['other'])
+        self.assertEqual((code, os.path.isfile(record), os.path.isdir(admin)), (1, True, True), text)
+        self.assertIn('only a reflog has', text)
+        self.assertIn(private, self.git(owner, 'rev-list', '--all', '--reflog').split())
+
+        self.git(owner, 'branch', 'rescue', private)
+        self.git(owner, 'push', 'origin', '--delete', 'work')
+        code, text = self.event(thread=['other'])
+        self.assertEqual((code, os.path.isfile(record), os.path.isdir(admin)), (1, True, True), text)
+        self.assertIn('unpushed commits', text)
+        self.git(owner, 'push', 'origin', 'work')
+        code, text = self.event(thread=['other'])
+        self.assertEqual((code, os.path.exists(record), os.path.exists(admin)), (0, False, False), text)
+        self.assertIn(private, self.git(owner, 'rev-list', '--all').split())
+
+    def test_private_worktree_refs_and_logs_survive_deletion_and_recovery(self):
+        for stage, space in (
+            ('judge', 'worktree'),
+            ('intact', 'bisect'),
+            ('admin', 'rewritten'),
+            ('log', 'worktree'),
+            ('late', 'worktree'),
+            ('link', 'worktree'),
+        ):
+            with self.subTest(stage):
+                self.private_ref(stage, space)
+
+    def private_ref(self, stage, space):
+        self.root = self.at('home', 'root-' + stage)
+        os.mkdir(self.root)
+        self.section['roots'] = [{'path': self.root}]
+        self.section['stateDir'] = self.at('state-' + stage)
+        path = self.worktree(stage, stage)
+        admin = tool.worktree_admin(path)
+        ref = f'refs/{space}/save'
+        for base in (admin, os.path.join(admin, 'logs')):
+            os.makedirs(os.path.join(base, 'refs', space), exist_ok=True)
+        private = self.git(path, 'commit-tree', 'main^{tree}', '-p', 'HEAD', '-m', 'private')
+
+        def save():
+            self.git(admin, 'update-ref', '--create-reflog', ref, private)
+
+        if stage in ('judge', 'link'):
+            if stage == 'judge':
+                save()
+            else:
+                os.symlink(self.at('missing'), os.path.join(admin, ref))
+            code, text = self.event(path=[path])
+            self.assertTrue(os.path.isdir(path), text)
+        else:
+            half, record = self.interrupt(path, True)
+            remove = tool.remove_tree
+
+            def late(folder):
+                remove(folder)
+                if folder == half and stage == 'late':
+                    save()
+
+            if stage != 'late':
+                save()
+            if stage == 'intact':
+                os.unlink(os.path.join(admin, 'logs', ref))
+            if stage == 'log':
+                os.unlink(os.path.join(admin, ref))
+            if stage in ('admin', 'log'):
+                shutil.rmtree(half)
+            with mock.patch.object(tool, 'remove_tree', late):
+                code, text = self.event(thread=['other'])
+            self.assertEqual((code, os.path.isfile(record)), (1, True), text)
+            if stage == 'intact':
+                self.assertTrue(os.path.isdir(half), text)
+        self.assertTrue(os.path.isdir(admin), text)
+        if stage == 'log':
+            with open(os.path.join(admin, 'logs', ref), encoding='utf-8') as f:
+                self.assertIn(private, f.read())
+        elif stage != 'link':
+            self.assertEqual(self.git(admin, 'rev-parse', ref), private)
+            self.git(admin, 'cat-file', '-e', private)
+
     def test_a_reused_worktree_registration_keeps_its_own_history(self):
         for checked in (False, True):
             with self.subTest(checked=checked):

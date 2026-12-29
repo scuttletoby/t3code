@@ -45,8 +45,9 @@ candidate. A clone or worktree stays if another checkout needs a Git directory o
 inside it. Unreadable or changing Git paths also prevent removal.
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
-must be pushed. **A partial clone** (`--filter`) lacks most commits a remote names; git, asked for a missing object,
-would start a fetch for each, so the check lists the repository's own objects once per run and compares with that list.
+must be pushed. It stays if its registration has private refs or logs besides the `HEAD` reflog, even if the
+corresponding ref is gone. **A partial clone** (`--filter`) lacks most commits a remote names. Git would fetch each
+missing object it was asked for, so the check lists the repository's own objects once per run and compares with that list.
 **No answer means keep**: a T3 database, a remote or a folder that cannot be read keeps what it was
 asked about. The one exception is a process: one of another user, or one that ends during the check, shows none of its
 files and counts as using nothing.
@@ -176,9 +177,10 @@ sparse or compacted.
   processes and borrowers), logs which ignored paths go, then marks the journal and removes the folder.
   Any event can resume the delete within the original root and current depth and name limits. Recovery
   checks the remaining checkout under today's rules, including its history, files and worktree registration.
-  It checks dependencies at both names. A checkout using the renamed folder prevents even a move back,
-  including a registered worktree outside the roots. Once removal may have begun, any remainder that
-  fails these checks stays with its journal for inspection (exit 1).
+  If only the registration remains, Git must still show that its `HEAD` is pushed and that no dropped
+  work depends on its reflog. Recovery checks dependencies at both names. A checkout using the renamed folder
+  prevents even a move back, including a registered worktree outside the roots. Once removal may have begun,
+  any remainder that fails these checks stays with its journal for inspection (exit 1).
 - **a program opens a file in it during a run:** processes are listed anew right before the rename and right after it, so
   the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
 - **a journal is from an older version:** an intact, unchecked move is put back for fresh judgment. A checked
@@ -186,7 +188,8 @@ sparse or compacted.
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
 - **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
   folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
-- **a root is missing or empty:** named and skipped; the other roots run.
+- **a root is missing or empty:** the other roots run. If a missing root appears during a run, deletion
+  waits for the next run to check it for borrowers.
 - **a checkout or a root is a btrfs subvolume** (a folder kept out of snapshots that way): it is renamed and
   deleted like a plain folder; the kernel lets its owner delete an emptied subvolume. A subvolume or mount further
   inside a checkout keeps it.
