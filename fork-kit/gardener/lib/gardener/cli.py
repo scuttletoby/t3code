@@ -35,7 +35,7 @@ import t3_api  # noqa: E402 - from common/, which config put on the path
 
 STATE_VERSION = 1
 MAX_REPORT_TRIES = 3         # writes of one day's report issue: the run's own and two on later ticks
-PULL_TIMEOUT = 300           # seconds for the root's `git pull` ("pull": true)
+PULL_TIMEOUT = 300           # seconds per git command ("pull": true)
 NOT_PULLED = 'gardener.root-not-pulled'
 WAKE_SECONDS = 60            # all wakes of one look; what is left is sent at the next
 ASK_SECONDS = 20             # wakes of a `repair ask` end this long after it began: the slot filler stops it at 60
@@ -424,16 +424,65 @@ def repair_ask(cfg, project, store, args, t, gh_factory):
     return 3 if got['verdict'] == 'held' else 0
 
 
+def _remote_refs(root, remote):
+    """The live default branch and tips that can prove the old HEAD is safe, including peeled annotated tags."""
+    refs = _git(root, 'ls-remote', 'ls-remote', '--symref', '--', remote, 'HEAD', 'refs/heads/*',
+                'refs/tags/fork-follow/pre-*')
+    default, advertised = b'', {}
+    for line in refs.splitlines():
+        value, _, name = line.partition(b'\t')
+        if name == b'HEAD' and value.startswith(b'ref: '):
+            default = value[5:]
+        elif name.startswith((b'refs/heads/', b'refs/tags/fork-follow/pre-')):
+            advertised[name] = value
+    return default, advertised
+
+
+def _follow(root):
+    """Fetch first, then use the remote's current default and advertised refs. Local tags and stale tracking
+    branches cannot vouch for a commit: the remote may have deleted its last copy since our previous run."""
+    branch = _git(root, 'pull', 'symbolic-ref', 'HEAD').strip()
+    tracking = _git(root, 'for-each-ref', 'for-each-ref', '--format=%(upstream:remotename)%00%(upstream:remoteref)',
+                    branch).strip()
+    remote, _, upstream = tracking.partition(b'\0')
+    if not remote or remote == b'.' or not upstream:
+        raise GitFailed('the root has no commit or no remote upstream')
+    old = _git(root, 'rev-parse', 'rev-parse', '--verify', 'HEAD').strip()
+    _git(root, 'fetch', 'fetch', '--atomic', '--quiet', '--', remote)
+    default, advertised = _remote_refs(root, remote)
+    if branch != default or upstream != default:
+        raise GitFailed('the root must be on and track the remote default branch')
+    target = _git(root, 'rev-parse', 'rev-parse', '--verify', '@{upstream}').strip()
+    if advertised.get(default) != target:
+        raise GitFailed('the fetched upstream differs from the remote default branch')
+    if old == target:
+        return
+    rewrite = _git(root, 'rev-list', 'rev-list', '-1', old, '--not', target)
+    if rewrite:
+        # A pre-rewrite tag can point past our old HEAD, outside the histories fetched by a normal fetch.
+        tags = [ref for ref in advertised if ref.startswith(b'refs/tags/') and not ref.endswith(b'^{}')]
+        if tags:
+            _git(root, 'fetch', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', remote, *tags)
+        tips = set(advertised.values())
+        if _git(root, 'rev-list', 'rev-list', '-1', old, '--not', *tips):
+            raise GitFailed('the root has commits not saved on the remote')
+    # Git can write the new tree before discovering a leftover branch lock. Leave the checkout retryable.
+    locks = _git(root, 'rev-parse', 'rev-parse', '--path-format=absolute', '--git-path', 'HEAD.lock',
+                 '--git-path', branch + b'.lock')
+    for lock_path in locks.splitlines():
+        if os.path.lexists(lock_path):
+            raise GitFailed(f'git lock file exists: {os.fsdecode(lock_path)}')
+    if (_git(root, 'symbolic-ref', 'symbolic-ref', 'HEAD').strip() != branch
+            or _git(root, 'rev-parse', 'rev-parse', 'HEAD').strip() != old or _dirty(root)):
+        raise GitFailed('the root changed during fetch')
+    if rewrite:
+        _git(root, 'reset', 'reset', '--keep', target)
+    else:
+        _git(root, 'merge', 'merge', '--ff-only', '--no-autostash', '--quiet', target)
+
+
 def pull(project):
-    """`git pull --ff-only` in the project root before its checks ("pull": true), so they read the repository as it
-    is now, not as it was when the root was cloned. None when it worked, else the one finding saying so; the checks
-    then run on the root as it is. A root that is not a folder, or has uncommitted changes to tracked files (`git
-    status`; untracked files do not count: a fast-forward never changes them, git refuses one that would), is not
-    pulled at all. Fast-forward only, never a merge, rebase or stash, whatever the user's git config says: a local
-    commit or a change git would have to merge over is never touched, the pull refuses and the finding names why. A
-    pull stopped half-way (a stop, a timeout) leaves what git leaves (at most an index.lock, which the next day's pull
-    names); a pull again the same day (--force) is a no-op when nothing changed. No prompt: a root that needs a login
-    fails, it never waits."""
+    """Bring a dedicated clone up to date before its checks. On failure report once and check it as it is."""
     root = config.expand(project['root'])
     if not os.path.isdir(root):
         return _not_pulled(f'the root {root} is not a folder')
@@ -441,8 +490,7 @@ def pull(project):
         dirty = _dirty(root)
         if dirty:
             return _not_pulled(dirty)
-        _git(root, 'pull', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false',
-             'pull', '--ff-only', '--no-rebase', '--no-autostash', '--quiet')
+        _follow(root)
     except GitFailed as e:
         return _not_pulled(str(e))
     return None
@@ -503,9 +551,8 @@ def _not_pulled(detail):
     git said (local report and log only)."""
     return {'id': NOT_PULLED, 'severity': 'warn', 'where': '', 'own': True, 'check': 'gardener', 'detail': detail,
             'text': 'the project root could not be pulled: the checks read it as it was',
-            'fix': 'commit or undo the uncommitted changes in the root, or run `git pull --ff-only` there by hand and '
-                   'fix why it fails (local commits, a branch without upstream, a lock file, an untracked file where a '
-                   'new commit adds one, a missing folder)'}
+            'fix': 'check the local report, preserve any local work and make sure the clean root tracks the remote '
+                   'default branch'}
 
 
 def counts_only(cfg, project, gh_factory):

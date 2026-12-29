@@ -27,7 +27,7 @@ Options (the repository is the project's own "repo"; the check reads the project
 GitHub: one GraphQL search a 50 issues, each with its last 100 comments and the event that closed it. Nothing is kept
 between runs: a run stopped half-way leaves nothing behind. A GitHub error fails the check.
 """
-import datetime, json, os, re, subprocess, sys
+import datetime, functools, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
@@ -96,6 +96,7 @@ def git(root, *args):
     return r.returncode, r.stdout.strip()
 
 
+@functools.lru_cache()
 def released_source(root, release):
     """(the main commit a release was made from, '' or why not). A release commit holds only the kit paths and does
     not descend from main, so a merge is in it only when it is in the source its `Fork-CI-Source:` line names."""
@@ -106,6 +107,30 @@ def released_source(root, release):
     if found and SHA.match(found[-1]):
         return found[-1], ''
     return '', 'which names no source commit (no Fork-CI-Source line)'
+
+
+@functools.lru_cache(maxsize=4)
+def source_subjects(root, source):
+    """Read the release history once for all the kits and fixes that share it."""
+    code, out = git(root, 'log', '--first-parent', '--format=%s', source)
+    return set(out.splitlines()) if code == 0 else None
+
+
+@functools.lru_cache()
+def includes_fix(root, source, oid, pr):
+    """Like merge-base --is-ancestor (0 yes, 1 no, anything else unknown), allowing a replayed pull request.
+    A fork and its upstream can have the same PR number. Require the original subject too, including GitHub's
+    final squash marker or merge prefix. Issue mentions and reverts do not identify a replay."""
+    code = git(root, 'merge-base', '--is-ancestor', oid, source)[0]
+    if code != 1 or not pr:
+        return code
+    code, subject = git(root, 'log', '-1', '--format=%s', oid)
+    if code != 0:
+        return None
+    if not (subject.endswith(f' (#{pr})') or subject.startswith(f'Merge pull request #{pr} from ')):
+        return 1
+    subjects = source_subjects(root, source)
+    return None if subjects is None else (0 if subject in subjects else 1)
 
 
 def running_releases(etc, prefix):
@@ -210,7 +235,7 @@ def main():
         lacking, unsure = [], []
         for name in etcs:
             source, why = released_source(root, releases[name])
-            code = git(root, 'merge-base', '--is-ancestor', oid, source)[0] if source else None
+            code = includes_fix(root, source, oid, closer.get('number')) if source else None
             runs = f'{name} runs release {releases[name][:12]}'
             if code == 1:
                 lacking.append(f'{runs} (from {source[:12]})')
