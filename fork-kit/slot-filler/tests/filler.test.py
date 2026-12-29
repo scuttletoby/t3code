@@ -3875,6 +3875,69 @@ class AddItem(Base):
         self.assertEqual(len(self.issues), 1)
         self.assertEqual(self.started_ids(), [])
 
+    def test_owner_choices_return_from_parking_reopens_only_filler_closed_unanswered_issue(self):
+        for case in ('unanswered', 'backlog', 'held', 'lost close', 'answered', 'answered while parked', 'closed by hand'):
+            with self.subTest(case=case):
+                self.setUp()
+                it = self.owner_project()
+                it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+                self.assertEqual(self.add(it)[0], 0)
+                self.run_filler()
+                issue = self.issues[0]
+                decision = dict(event='commented', body='Owner decision: B', author_association='OWNER')
+                if case == 'answered':
+                    self.cfg['machines']['local']['maxAgents'] = 0
+                    self.timeline.append(decision)
+                    self.later()
+                if case == 'closed by hand':
+                    issue['state'] = 'closed'
+                queued = os.path.join(self.q, 'job.json')
+                parked = self.write('held-later/job.json', '')
+                os.replace(queued, parked)
+                self.lose_close = case == 'lost close'
+                self.later()
+                self.assertEqual(issue['state'], 'closed')
+                issue['labels'] = []
+                if case == 'answered while parked':
+                    self.timeline.append(decision)
+                self.lose_reopen = True
+                self.cfg['machines']['local']['maxAgents'] = 3
+                if case == 'held':
+                    self.cfg['focus'] = ['ci']
+                    queued = self.write('queue/held/job.json', '')
+                elif case == 'backlog':
+                    queued = self.write('backlog/job.json', '')
+                os.replace(parked, queued)
+                self.later()
+                self.later()
+                self.assertEqual(len(self.issues), 1)
+                if case in ('unanswered', 'backlog', 'held', 'lost close'):
+                    self.assertEqual(self.reopens, [1])
+                    self.assertEqual(issue['state'], 'open')
+                    self.assertIn({'name': sf.OWNER_LABEL}, issue['labels'])
+                else:
+                    self.assertEqual(self.reopens, [])
+                    self.assertEqual(issue['state'], 'closed')
+                self.assertEqual(self.started_ids(), ['job'] if case.startswith('answered') else [])
+
+    def test_owner_choices_answer_survives_a_pass_without_a_slot(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.closes, [1])
+        self.owner_calls.clear()
+        self.offline = True
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('Owner decision: B', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(self.owner_calls, [])
+
     def owner_project(self):
         with patch.object(sys, 'path', [os.path.join(os.path.dirname(KIT), 'agent-guards', 'lib'), *sys.path]):
             from agent_guards import config
@@ -3883,6 +3946,7 @@ class AddItem(Base):
         guard.start()
         self.addCleanup(guard.stop)
         self.closes, self.lose_close = [], False
+        self.reopens, self.lose_reopen = [], False
         self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
         self.w.api.own = {'thread-lib': []}
         self.issues, self.comments, self.timeline = [], [], []
@@ -3900,14 +3964,26 @@ class AddItem(Base):
                 return self.timeline
             rows = self.comments if endpoint.endswith('/comments') else self.issues
             if 'PATCH' in args:
-                self.assertIn('state=closed', args)
                 n = int(endpoint.split('/')[-1])
-                self.closes.append(n)
-                self.issues[n-1]['state'] = 'closed'
-                if self.lose_close:
-                    self.lose_close = False
-                    raise RuntimeError('lost reply')
+                if 'state=open' in args:
+                    self.reopens.append(n)
+                    self.issues[n-1]['state'] = 'open'
+                    if self.lose_reopen:
+                        self.lose_reopen = False
+                        raise RuntimeError('lost reply')
+                else:
+                    self.assertIn('state=closed', args)
+                    self.closes.append(n)
+                    self.issues[n-1]['state'] = 'closed'
+                    if self.lose_close:
+                        self.lose_close = False
+                        raise RuntimeError('lost reply')
                 return self.issues[n-1]
+            if endpoint.endswith('/labels'):
+                self.assertIn('labels[]=' + sf.OWNER_LABEL, args)
+                labels = self.issues[int(endpoint.split('/')[-2])-1]['labels']
+                labels.append({'name': sf.OWNER_LABEL})
+                return labels
             if 'POST' not in args:
                 last = endpoint.split('/')[-1]
                 return self.issues[int(last)-1] if last.isdigit() else rows

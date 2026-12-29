@@ -339,9 +339,13 @@ Questions appear separately in T3's **Waiting on you** and as one GitHub issue p
 `status:needs-owner-decision` label. Reply with `Owner decision: your answer`. GitHub must identify the
 commenter as an owner, member or collaborator for either kind of reply. Closing a question without answering,
 a failed read and elapsed time all leave the job waiting. The filler adds an `owner-answered` condition to
-the job's other readiness checks and includes the actual answer in the task. The filler closes its question
-issue after an answer or when the job leaves the queue, backlog and held folders. It checks the issue's
-repository, marker and current state before closing, including on retries.
+the job's other readiness checks and includes the actual answer in the task. It remembers the answer
+between polls while the job waits for a slot. Putting the label back asks again at the next poll.
+
+The filler closes the issue after an answer or when the job leaves the queue, backlog and held folders.
+If the job returns, the filler reopens the same unanswered issue and restores its label only when it
+recorded closing the issue itself. A manual close stays closed. The filler checks the repository, marker
+and current state before closing or reopening an issue, including on retries.
 
 **Rollout and recovery.** Update the filler first, including `catch-up-rebase`, then nightly-audit and
 caretaker on each host that queues jobs. Older fillers reject unknown fields. During the gap, the new filler

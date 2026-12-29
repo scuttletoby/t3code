@@ -2823,6 +2823,20 @@ class Filler:
         return next((r for r in self.owner_rows(endpoint, '&state=all&since=' + state['since'])
                      if 'pull_request' not in r and state['marker'] in (r.get('body') or '')), None)
 
+    def verify_question(self, state, issue):
+        if (issue['repository_url'].lower() != f'https://api.github.com/repos/{state["repo"]}'.lower()
+                or 'pull_request' in issue or state['marker'] not in (issue.get('body') or '')):
+            raise ValueError('owner question moved or changed')
+
+    def reopen_question(self, state):
+        endpoint = f'repos/{state["repo"]}/issues/{state["number"]}'
+        issue = self.w.gh_fresh(['api', endpoint])
+        self.verify_question(state, issue)
+        if issue['state'] == 'closed':
+            self.w.gh_fresh(['api', endpoint, '-X', 'PATCH', '-f', 'state=open'])
+        if not any(label['name'].lower() == OWNER_LABEL for label in issue['labels']):
+            self.w.gh_fresh(['api', endpoint + '/labels', '-X', 'POST', '-f', 'labels[]=' + OWNER_LABEL])
+
     def close_questions(self):
         for key, state, path in self.raw_items(os.path.join(self.state, 'owner-choices', 'questions')):
             try:
@@ -2832,7 +2846,8 @@ class Filler:
                     continue
                 if self.young(state.get('closing') or state.get('attempt'), OWNER_POLL_S):
                     continue
-                write_json(path, dict(state, closing=iso(self.w.now())))
+                state['closing'] = iso(self.w.now())
+                write_json(path, state)
                 repo = state['repo']
                 # A cancelled job can have lost the reply to its create. Look for its marker, never create here.
                 if state.get('number'):
@@ -2842,15 +2857,20 @@ class Filler:
                     if issue is None:
                         os.remove(path)
                         continue
-                if (issue['repository_url'].lower() != f'https://api.github.com/repos/{repo}'.lower()
-                        or 'pull_request' in issue or state['marker'] not in (issue.get('body') or '')):
-                    raise ValueError('owner question moved or changed')
+                self.verify_question(state, issue)
                 state['number'] = issue['number']
+                state.pop('attempt', None)
                 if issue['state'] != 'closed':
+                    # Persist the intent before PATCH. A lost reply can leave the job back here before we archive.
+                    if not state.get('answered'):
+                        state['closedByFiller'] = True
+                    write_json(path, state)
                     self.w.gh_fresh(['api', f'repos/{repo}/issues/{issue["number"]}', '-X', 'PATCH', '-f', 'state=closed'])
                 dest = self.choice_path('closed', key)
-                write_json(dest, state)
-                os.remove(path)
+                state.pop('closing')
+                write_json(path, state)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                os.replace(path, dest)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as e:
                 self.note('close/' + key, f'owner question close will retry ({e})')
 
@@ -2894,13 +2914,28 @@ class Filler:
             job = it.get('backlog') or it.get('retryOf') or it['id']
             state = self.owner_issue(path, repo, *question_text(it), job=job)
             n = state['number']
-            if not self.young(state.get('checked'), OWNER_POLL_S):
-                write_json(path, dict(state, checked=iso(self.w.now())))
+            restore = state.get('closedByFiller')
+            if restore and path == closed:
+                path = self.choice_path('questions', key)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                os.replace(closed, path)
+            if self.young(state.get('checking'), OWNER_POLL_S):
+                return f'waiting to retry owner question on {repo}#{n}'
+            # Older records kept only a boolean. Always get the actual decision before starting.
+            answer = state.get('answer')
+            if restore or not self.young(state.get('checked'), OWNER_POLL_S) or (state.get('answered') and not answer):
+                state['checking'] = iso(self.w.now())
+                write_json(path, state)
                 answer = owner_answer(self.owner_rows(f'repos/{repo}/issues/{n}/timeline'))
-                if answer:
-                    write_json(path, dict(state, answered=True))
-                    it['ownerAnswer'] = answer
-                    return None
+                if restore and not answer:
+                    self.reopen_question(state)
+                state.pop('closedByFiller', None)
+                state.pop('closing', None)
+                state['checked'] = state.pop('checking')
+                write_json(path, dict(state, answered=bool(answer), answer=answer))
+            if answer:
+                it['ownerAnswer'] = answer
+                return None
             return f'waiting for an owner decision on {repo}#{n}'
         except OwnerPostRefused as e:
             return self.owner_refusal(key, self.parent_of(it), e)
@@ -2972,11 +3007,10 @@ class Filler:
         write_json(path, dict(state, checked=iso(self.w.now())))
 
     def publish_choices(self):
-        for key, it in list(self.unasked.items()):
-            if not os.path.exists(self.choice_path('closed', key)):
-                why = self.owner_wait(it)
-                if why:
-                    self.note('question/' + it['id'], why)
+        for it in list(self.unasked.values()):
+            why = self.owner_wait(it)
+            if why:
+                self.note('question/' + it['id'], why)
         self.close_questions()
         groups = {}
         for folder in ('lists', 'pending'):
@@ -3821,6 +3855,9 @@ class Filler:
                     self.note(f'held/{name}', f'held/{name} is not a JSON object: it stays held')
                     continue
                 if self.off_focus(it)[0] is not False:
+                    choices = it.get('ownerChoices')
+                    if isinstance(choices, dict) and choices.get('type') == 'ask-first':
+                        self.read_item(path)  # A parked question can return directly to held/.
                     continue
             try:
                 os.link(path, target)
