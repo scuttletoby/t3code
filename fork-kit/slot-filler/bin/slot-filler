@@ -6551,6 +6551,9 @@ class Filler:
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
         if prompt is None:
             prompt = self.new_prompt(it, name)
+            if (it['kind'] == 'lens' and daytime_review and daytime_review.NIGHT_ID.fullmatch(it['id'])
+                    and target.get('model')):
+                prompt += f'\nUse `reviewer: {target["model"]}` in the nightly report header (the launch model).\n'
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         if it.get('role'):
             task['role'] = it['role']
@@ -9494,7 +9497,7 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows', 'restore', 'make-room',
+                    choices=('run', 'status', 'tier-families', 'record-finding', 'add', 'probe-workflows', 'restore', 'make-room',
                              'give-back'))
     ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id; make-room '
                                             'and give-back: the host')
@@ -9555,6 +9558,18 @@ def main(argv=None):
     except ConfigError as e:
         receipt(sys.stdout, sys.stderr, a.json, 'refused', None, f'slot-filler: {e}', why=str(e))
         return 2
+    if a.command == 'tier-families':
+        f = Filler(cfg, World(cfg), preview=True)
+        if f.model_tiers_error:
+            print(f.model_tiers_error, file=sys.stderr)
+            return 2
+        # A full account is still a candidate. Only dispatch decides when it has room.
+        print(json.dumps({kind: list(dict.fromkeys(
+            entry['family'] for entry in tier['models']
+            if (not tier['soleReviewer'] or entry.get('soleReviewer', True))
+            and any(f.takes(m, 'lens') and f.provider_instances_on(m, entry['provider'], entry)
+                    for m in cfg['machines']))) for kind, tier in f.model_tiers.items()}))
+        return 0
     if a.command == 'make-room':
         return make_room(cfg, a.file, a.floor_mb)
     if a.command == 'give-back':

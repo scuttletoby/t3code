@@ -9819,6 +9819,45 @@ class ModelTiers(Base):
             f.write(payload + '\n')
         return path
 
+    def test_tier_families_lists_only_configured_candidates_without_starting_work(self):
+        self.cfg['modelTiers'] = {'audit': [
+            {'provider': 'codex', 'model': 'gpt-6.3-astra'},
+            {'provider': 'antigravity', 'model': 'gemini-4-neon'},
+            {'provider': 'codex', 'model': 'gpt-6.3-astra'},
+        ], 'bad': []}
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['tier-families', '--config', cfg]), 0)
+        tiers = json.loads(out.getvalue())
+        self.assertEqual(tiers['audit'], ['openai', 'google'])
+        self.assertNotIn('bad', tiers)
+        self.assertEqual(os.listdir(self.q), [])
+
+    def test_full_audit_tiers_wait_then_name_the_launch_model_in_the_lens_task(self):
+        self.cfg['modelTiers'] = {
+            'audit-first': [{'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}],
+            'audit-second': [{'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}],
+        }
+        for acct in ('codex_a', 'codex_b'):
+            self.meter(acct, 100)
+        for acct in ('antigravity_a', 'antigravity_b'):
+            self.meter(acct, 100, windows=self.ag_windows(100))
+        self.item('na-demo-20261219-pr1-a', kind='lens', jobKind='audit-first')
+        self.item('na-demo-20261219-pr1-b', kind='lens', jobKind='audit-second', account='antigravity')
+        self.item('fix', kind='writer', jobKind='audit-first')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.meter('codex_a', 10)
+        self.meter('antigravity_a', 10, windows=self.ag_windows(10))
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 3)
+        for start in self.w.api.starts:
+            task = start['task']
+            model = task['target']['model']
+            self.assertIn(model, ('gpt-6.3-astra', 'gemini-4-neon'))
+            if task['title'] != 'Task fix':
+                self.assertIn('reviewer: ' + model, task['task'])
+
     def test_routes_best_first_across_providers_and_multi_instance_accounts_with_pacing(self):
         self.cfg['modelTiers'] = {
             'writer': [
