@@ -419,7 +419,7 @@ describe("the T3 tool filter on /mcp", () => {
       Effect.gen(function* () {
         expect(yield* list("all")).not.toContain(CODEX_SAFE_POINT_TOOL);
         for (const profile of ["all", "none", "prs"]) {
-          const answer = yield* call(profile, CODEX_SAFE_POINT_TOOL);
+          const answer = yield* call(profile, CODEX_SAFE_POINT_TOOL, { loadId: `load-${profile}` });
           expect(answer.error).toBeUndefined();
           expect(answer.result?.isError).not.toBe(true);
         }
