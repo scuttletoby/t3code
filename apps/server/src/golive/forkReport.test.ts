@@ -1249,6 +1249,8 @@ describe("__fork-report settings", () => {
       "which built-in provider instances the machine has, like providerInstances; it starts nothing",
     orchestratorState:
       "read-only commands whose output state_now and the handoff show; it changes no work",
+    autoUnlinkFinishedPullRequests:
+      "hides finished PR links by default (#3168) without starting agent work",
     hiddenUsageWindows: "display-only filter on the Usage · Limits screen; changes no agent work",
     usagePlanLabels:
       "display-only plan label overrides on the Usage · Limits screen; changes no agent work",
