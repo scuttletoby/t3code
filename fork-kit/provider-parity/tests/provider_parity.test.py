@@ -41,7 +41,8 @@ class ProviderParity(unittest.TestCase):
                          ['fork-kit/fixed-now', 'fork-kit/new-hook', 'fork-kit/removed'])
         self.assertIn('new-hook/README.md:1', problems[1])
         self.assertEqual(pp.check(root, {'new-hook': 'Claude login only'}), [])
-        kit('word-only', {'README.md': 'reads ~/.claude/projects; pages with endCursor; see AGENTS.md\n'})
+        kit('word-only', {'README.md': 'reads ~/.claude/projects; pages with endCursor; see AGENTS.md\n',
+                          'store.py': 'SELECT seq FROM cursor WHERE host=?\n'})
         self.assertIn('fork-kit/word-only', pp.check(root, {'new-hook': 'x'})[0])
 
     def test_list_only_shrinks_against_the_base(self):

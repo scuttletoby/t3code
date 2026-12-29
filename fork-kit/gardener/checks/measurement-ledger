@@ -1,0 +1,149 @@
+#!/usr/bin/python3 -IB
+"""measurement-ledger: drain private measurement outboxes, sample host sysstat and cgroup/disk/DB/WAL snapshots into a
+private versioned SQLite ledger, and report coverage or freshness gaps.
+
+Options (all machine facts live in private machine config, never in this script):
+  ledgerDir             folder for ledger.sqlite (default ~/.local/state/measurement-history)
+  host                  host label for local snapshots and sysstat (default hostname)
+  hosts                 list of {"host": "...", "missing": false, "outboxes": [{"dir": "...", "sources": [...]}]}
+  sysstatDir            optional folder of sa* files (e.g. /var/log/sysstat)
+  sadf                  command or absolute path for sadf (default "sadf")
+  snapshot              optional dict: {"diskPaths": [...], "dbPaths": [...], "cgroupPath": "...",
+                        "procRoot": "/proc", "sysRoot": "/sys"}
+  minFreeMb             disk floor in MiB below which writes halt with an error finding (default 256; 0 disables)
+  warnFreeMb            disk warn threshold in MiB (default 1024; 0 disables)
+  staleHours            hours without a live heartbeat before warning (default 26)
+  maxFilesPerPass       max outbox segment files per source per pass (default 500)
+  sysstatMaxFiles       max sa* files per pass (default 7)
+  sysstatTimeoutSeconds per-file timeout for sadf (default 15)
+"""
+import os
+import sys
+
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_kit, 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+from gardener import ledger_collect  # noqa: E402
+
+OPTIONS = {
+    'ledgerDir', 'host', 'hosts', 'sysstatDir', 'sadf', 'snapshot',
+    'minFreeMb', 'warnFreeMb', 'staleHours', 'maxFilesPerPass',
+    'sysstatMaxFiles', 'sysstatTimeoutSeconds',
+}
+
+
+def fail(msg):
+    sys.exit(f'measurement-ledger: {msg}')
+
+
+def check_path(v, name):
+    if not (isinstance(v, str) and (os.path.isabs(v) or v == '~' or v.startswith('~/')) and '\0' not in v):
+        fail(f'{name} must be an absolute path, "~" or start with "~/"')
+    return v
+
+
+def check_int(v, lo, hi, name):
+    if type(v) is not int or not lo <= v <= hi:
+        fail(f'{name} must be an integer from {lo} to {hi}')
+    return v
+
+
+def check_hosts(hosts):
+    if not isinstance(hosts, list):
+        fail('hosts must be a list')
+    known_sources = set(ledger_collect.OUTBOX_SOURCES)
+    for i, item in enumerate(hosts):
+        if not isinstance(item, dict):
+            fail(f'hosts[{i}] must be an object')
+        bad = sorted(set(item) - {'host', 'outboxes', 'missing'})
+        if bad:
+            fail(f'hosts[{i}] has unknown key {bad[0]!r}')
+        if 'host' in item and (not isinstance(item['host'], str) or not item['host'].strip()):
+            fail(f'hosts[{i}].host must be a non-empty string')
+        if 'missing' in item and not isinstance(item['missing'], bool):
+            fail(f'hosts[{i}].missing must be a boolean')
+        outboxes = item.get('outboxes', [])
+        if not isinstance(outboxes, list):
+            fail(f'hosts[{i}].outboxes must be a list')
+        for j, ob in enumerate(outboxes):
+            if not isinstance(ob, dict):
+                fail(f'hosts[{i}].outboxes[{j}] must be an object')
+            ob_bad = sorted(set(ob) - {'dir', 'sources'})
+            if ob_bad:
+                fail(f'hosts[{i}].outboxes[{j}] has unknown key {ob_bad[0]!r}')
+            if 'dir' not in ob:
+                fail(f'hosts[{i}].outboxes[{j}].dir is required')
+            check_path(ob['dir'], f'hosts[{i}].outboxes[{j}].dir')
+            srcs = ob.get('sources')
+            if not isinstance(srcs, list) or not all(isinstance(s, str) and s in known_sources for s in srcs):
+                fail(f'hosts[{i}].outboxes[{j}].sources must be known source names')
+    return hosts
+
+
+def check_snapshot(snap):
+    if snap is None:
+        return None
+    if not isinstance(snap, dict):
+        fail('snapshot must be an object')
+    bad = sorted(set(snap) - {'diskPaths', 'dbPaths', 'cgroupPath', 'procRoot', 'sysRoot'})
+    if bad:
+        fail(f'snapshot has unknown key {bad[0]!r}')
+    for key in ('diskPaths', 'dbPaths'):
+        if key in snap:
+            if not isinstance(snap[key], list):
+                fail(f'snapshot.{key} must be a list')
+            for p in snap[key]:
+                check_path(p, f'snapshot.{key}[]')
+    for key in ('cgroupPath', 'procRoot', 'sysRoot'):
+        if key in snap and snap[key] is not None:
+            check_path(snap[key], f'snapshot.{key}')
+    return snap
+
+
+def main():
+    ctx = read_context()
+    opt = ctx.get('options') or {}
+    if not isinstance(opt, dict):
+        fail('options must be an object')
+    unknown = sorted(set(opt) - OPTIONS)
+    if unknown:
+        fail(f'unknown option {unknown[0]!r}')
+
+    ledger_dir = check_path(opt.get('ledgerDir', ledger_collect.DEFAULT_LEDGER_DIR), 'ledgerDir')
+    host = opt.get('host')
+    if host is not None and (not isinstance(host, str) or not host.strip()):
+        fail('host must be a non-empty string')
+    hosts_cfg = check_hosts(opt['hosts']) if 'hosts' in opt else []
+    sysstat_dir = check_path(opt['sysstatDir'], 'sysstatDir') if opt.get('sysstatDir') else None
+    sadf = opt.get('sadf', 'sadf')
+    if not isinstance(sadf, str) or not sadf.strip():
+        fail('sadf must be a command name or path')
+    snapshot_cfg = check_snapshot(opt.get('snapshot'))
+    min_free_mb = check_int(opt.get('minFreeMb', 256), 0, 1 << 20, 'minFreeMb')
+    warn_free_mb = check_int(opt.get('warnFreeMb', 1024), 0, 1 << 20, 'warnFreeMb')
+    stale_hours = check_int(opt.get('staleHours', 26), 1, 24 * 365, 'staleHours')
+    max_files = check_int(opt.get('maxFilesPerPass', 500), 1, 10000, 'maxFilesPerPass')
+    sysstat_max = check_int(opt.get('sysstatMaxFiles', 7), 1, 60, 'sysstatMaxFiles')
+    sysstat_timeout = check_int(opt.get('sysstatTimeoutSeconds', 15), 1, 120, 'sysstatTimeoutSeconds')
+
+    findings, _report = ledger_collect.run_pass(
+        ledger_dir=ledger_dir,
+        host=host,
+        hosts_cfg=hosts_cfg,
+        sysstat_dir=sysstat_dir,
+        sadf=sadf,
+        snapshot_cfg=snapshot_cfg,
+        dry_run=bool(ctx.get('dryRun')),
+        min_free_mb=min_free_mb,
+        warn_free_mb=warn_free_mb,
+        stale_hours=stale_hours,
+        max_files=max_files,
+        sysstat_max_files=sysstat_max,
+        sysstat_timeout_s=sysstat_timeout,
+    )
+    for f in findings:
+        emit(f['id'], f['severity'], f['text'], f.get('where', ''), f.get('fix', ''))
+
+
+if __name__ == '__main__':
+    main()
