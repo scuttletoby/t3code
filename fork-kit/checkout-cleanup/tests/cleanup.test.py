@@ -638,6 +638,29 @@ class TakenOff(Case):
                 self.write(os.path.join(path, 'dist', 'x'), 'x')
                 self.goes(path)
 
+    def test_a_tracked_sibling_makes_git_report_only_the_ignored_child(self):
+        path = self.clone()
+        self.github(path, [])
+        self.commit(path, 'pkg/dist/README')
+        self.git(path, 'push', '-q', 'origin', 'HEAD:main')
+        self.write(os.path.join(path, '.git', 'info', 'exclude'), 'dist/\n')
+        self.write(os.path.join(path, 'pkg/dist/build/mine'), 'mine')
+        self.assertEqual(self.git(path, 'status', '--porcelain', '--ignored=matching'), '!! pkg/dist/build/')
+        self.section['notRegenerableByRepository'] = {'o/r': ['dist']}
+        self.section['regenerableByRepository'] = {'o/r': ['pkg']}
+        self.stays(path, '1: pkg/dist/build/mine, ...')
+        self.section['regenerableByRepository']['o/r'] = ['pkg/dist/build/mine']
+        self.goes(path)
+
+    def test_a_listed_link_is_not_an_exemption(self):
+        path = self.clone()
+        self.github(path, [])
+        self.section['regenerableByRepository'] = {'o/r': ['out']}
+        os.symlink(self.at('seed'), os.path.join(path, 'out'))
+        self.write(os.path.join(path, '.git', 'info', 'exclude'), 'out\n')
+        self.section['notRegenerableByRepository'] = {'o/r': ['out']}
+        self.stays(path, '1: out, ...')
+
     def test_a_slip_in_the_setting_is_refused(self):
         for bad in ({'O/R': ['dist']}, {'r': ['dist']}, {'o/r': 'dist'}, {'o/r': []}, {'o/r': ['']}, {'o/r': ['dits']},
                     ['dist']):
@@ -726,6 +749,22 @@ class Keeps(Case):
         self.git(path, 'reset', '-q', '--hard', 'main')
         self.git(path, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', 'HEAD')
         self.stays(path, 'only a reflog has')
+
+    def test_an_earlier_drop_does_not_widen_a_later_drops_history(self):
+        for earlier in ('on\n', 'on\nextra\n'):
+            with self.subTest(earlier):
+                path = self.clone(f'drops-{len(earlier)}')
+                for day, (name, value) in enumerate((('side', 'a'), ('side', 'a'), ('mode', earlier),
+                                                     ('mode', 'off\n'), ('mode', 'on\n')), 1):
+                    date = f'2025-01-{day:02d}T12:00:00Z'
+                    with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date):
+                        self.write(os.path.join(path, name), value)
+                        self.git(path, 'add', name)
+                        self.git(path, 'commit', '-qm', name)
+                    if day in (1, 5):
+                        self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+                self.git(path, 'push', '-q', 'origin', f'HEAD:refs/heads/drop-{len(earlier)}')
+                self.stays(path, 'mode: mode)')
 
     def test_a_changed_an_untracked_and_a_precious_ignored_file(self):
         for name, why in (('a.txt', 'uncommitted'), ('new.txt', 'uncommitted or untracked'), ('.env', 'only here')):
@@ -878,9 +917,20 @@ class Keeps(Case):
         self.git(self.top, 'clone', '-q', '--reference', lender, self.url(), borrower)
         self.write(os.path.join(borrower, 'new.txt'), 'mine')
         self.kept(lender, 'borrows its objects')
+        with self.subTest('excluded borrower'):
+            self.section['roots'][0]['match'] = ['lender']
+            self.stays(lender, 'borrows its objects')
+            self.assertEqual(self.git(borrower, 'rev-parse', '--verify', 'HEAD^{commit}'),
+                             self.git(lender, 'rev-parse', 'HEAD'))
+        del self.section['roots'][0]['match']
         owner = self.clone('owner')
-        self.git(owner, 'worktree', 'add', '-q', '--detach', self.at('home', 'elsewhere'))
-        self.kept(owner, 'a worktree hangs off it')
+        tree = self.at('home', 'elsewhere')
+        self.git(owner, 'worktree', 'add', '-q', '--detach', tree)
+        self.stays(owner, 'a worktree hangs off it')
+        self.commit(tree, 'private')
+        self.git(tree, 'reset', '-q', '--hard', 'HEAD~1')
+        shutil.rmtree(tree)
+        self.stays(owner, 'a worktree hangs off it')
 
     def test_what_is_only_on_this_machine_or_cannot_be_asked(self):
         near = self.clone('near')
@@ -1089,6 +1139,23 @@ class Stops(Case):
             self.kept(path, 'a commit or ref in it changed during the check')
         self.assertEqual(os.listdir(self.root), ['one'])
         self.kept(path, 'only a reflog has')
+
+    def test_a_worktree_added_during_deletion_keeps_the_owner_even_on_recovery(self):
+        for stopped in ('before', 'after'):
+            with self.subTest(stopped):
+                path = self.clone(stopped)
+                half = os.path.join(self.root, tool.DELETING + stopped)
+                stop = mock.patch.object(tool.Run, 'finish_one') if stopped == 'before' else mock.patch.object(
+                    tool, 'remove_tree')
+                with stop as interrupted, self.assertRaises(KeyboardInterrupt):
+                    interrupted.side_effect = KeyboardInterrupt
+                    self.event(path=[path])
+                tree = self.at('home', stopped)
+                self.git(half, 'worktree', 'add', '-q', '--detach', tree)
+                shutil.rmtree(tree)
+                self.event(thread=['nothing'])
+                kept = path if stopped == 'before' else half
+                self.assertTrue(os.path.isfile(os.path.join(kept, '.git', 'worktrees', stopped, 'logs', 'HEAD')))
 
     def test_a_journal_of_an_older_version_is_looked_at_as_a_new_checkout(self):
         path = self.clone()
