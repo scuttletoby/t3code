@@ -191,6 +191,19 @@ describe("resolveAutoSettlementAt", () => {
         thread: { ...worktree, pullRequests: [review] },
       }),
     ).toEqual(thread.latestRunCompletedAt);
+    const hidden = {
+      ...review,
+      source: "stack-dismissed" as const,
+      reviewTarget: undefined,
+      snapshot: null,
+      finishedLink: { ...review, snapshot: review.snapshot! },
+    };
+    expect(
+      ThreadSettlementService.resolveAutoSettlementAt({
+        ...input,
+        thread: { ...worktree, pullRequests: [hidden] },
+      }),
+    ).toEqual(thread.latestRunCompletedAt);
     const open = { ...persistedLink("open", at(-60_000)), number: 43 };
     expect(
       ThreadSettlementService.resolveAutoSettlementAt({

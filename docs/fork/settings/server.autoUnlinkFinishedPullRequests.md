@@ -1,0 +1,12 @@
+# `server.autoUnlinkFinishedPullRequests`
+
+T3 removes links to merged and closed pull requests by default. Change **Remove finished PRs
+from threads** under **Settings → Fork → Interface** to keep future links as history. This
+setting applies to the whole server. Turning it off leaves previously removed links hidden.
+
+An open PR, a PR without a known state, and an active watch stay visible. A final watch
+notification can wait behind other work. T3 leaves its link visible until the notification
+starts its turn. The original link and its last known state still count for automatic
+settlement. Nothing changes on the Git host.
+
+Handoffs summarize finished links even when removal is off. See [#3168](https://github.com/scuttletoby/t3code/issues/3168).

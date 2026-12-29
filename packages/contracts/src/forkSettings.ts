@@ -247,6 +247,9 @@ export const ForkServerSettingsFields = {
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
+  autoUnlinkFinishedPullRequests: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
   /** A pull request a delegated child links is watched for its parent (issue 851); off. */
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Commands whose output state_now and the handoff add under their names (issue 851); none. A bad value reads as none. */
@@ -347,6 +350,7 @@ export const ForkServerSettingsPatchFields = {
   assistant: Schema.optionalKey(AssistantSettingsPatch),
   /** Strict: a save refuses a bad value or an unknown field. */
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
+  autoUnlinkFinishedPullRequests: Schema.optionalKey(Schema.Boolean),
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad source, a name listed twice or an unknown field. */
   orchestratorState: Schema.optionalKey(OrchestratorStateSettingsPatch),
@@ -441,6 +445,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   },
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
+  autoUnlinkFinishedPullRequests: "replace",
   childPullRequestWatch: "replace",
   // One list: a save replaces it whole, so the strict check sees the value that is saved.
   orchestratorState: "replace",

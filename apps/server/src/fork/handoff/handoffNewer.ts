@@ -1,4 +1,3 @@
-import { stateList } from "../orchestratorState.ts";
 /**
  * Fork: the messages that wait behind a handoff. The new session gets the next one in the handoff
  * message itself and acts on it in that turn. It stays queued and still arrives as its own turn, so
@@ -7,6 +6,7 @@ import { stateList } from "../orchestratorState.ts";
 import type { OrchestrationV2ConversationMessage, OrchestrationV2Run } from "@t3tools/contracts";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 
+import { stateList } from "../orchestratorState.ts";
 import { queuedRunsInDeliveryOrder } from "../../orchestration-v2/QueuedRunOrder.ts";
 
 /** A longer message, or one with attachments, waits for its own turn. */

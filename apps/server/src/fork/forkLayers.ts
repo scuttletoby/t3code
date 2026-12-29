@@ -74,6 +74,7 @@ import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as SteerIn from "./steerIn.ts";
 import * as TaskBudget from "./budgets/taskBudget.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
+import * as FinishedPullRequests from "./finishedPullRequests.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as CacheKeepWarm from "./cacheKeepWarm.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
@@ -82,6 +83,11 @@ import * as MachineDrain from "./machineDrain.ts";
 import * as MachineRoom from "./machineRoom.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
+
+/** Use the orchestrator's event sink and command lock for automatic PR unlinking. */
+export const finishedPullRequests = FinishedPullRequests.layer.pipe(
+  Layer.provide(RuntimeLayer.layerEventSink),
+);
 
 /** What the MCP tools read through: linked attachments, and a self-read without its own handoff. */
 export const linkedAttachmentForwarding = Layer.merge(

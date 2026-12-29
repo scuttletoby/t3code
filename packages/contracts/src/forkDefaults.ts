@@ -285,6 +285,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "autoUnlinkFinishedPullRequests",
+    default: true,
+    off: false,
+    reason:
+      "Keep finished pull requests out of active lists after any final watch notification reaches the thread.",
+    decidedIn: "#3168",
+  },
+  {
+    scope: "server",
     key: "childPullRequestWatch",
     default: false,
     off: true,

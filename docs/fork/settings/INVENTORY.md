@@ -24,6 +24,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.armedSweep`                         | fleet           | harmless | none (#2400)                        |
 | `server.assistant`                          | fleet           | harmless | none (#2400)                        |
 | `server.autoResumeLimitedThreads`           | fleet           | harmless | none (#2400)                        |
+| `server.autoUnlinkFinishedPullRequests`     | fleet           | harmless | none (#2400)                        |
 | `server.autoUpdateProviders`                | fleet           | risky    | none (#2400)                        |
 | `server.automaticGitFetchInterval`          | fleet           | harmless | none (#2400)                        |
 | `server.automaticUpdates`                   | fleet           | guard    | none (#2400)                        |
