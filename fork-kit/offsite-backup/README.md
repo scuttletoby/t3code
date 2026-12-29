@@ -252,8 +252,12 @@ arguments after them. Replace the examples with the owner's absolute paths.
 
 Keep the drain's regular wake-up (for example `RunAtLoad` and a five-minute
 `StartInterval`). A failed drain exits before capture. The first successful
-drain runs capture and check. Later drains skip both until `captureEverySeconds`
-(default one day, capped at `maxAgeSeconds`) from the last start. Allow time
+drain runs capture and check. Later drains run both when `captureEverySeconds`
+(default one day, capped at `maxAgeSeconds`) has elapsed since the last start,
+or sooner if any registered T3 database has a newer `event-log-prune-mark`.
+This captures the marked events before T3 can prune them a day later. A mark
+written during a run triggers another capture on the next successful drain.
+A missing or unreadable mark leaves the regular interval in effect. Allow time
 for another drain and both scans before `maxAgeSeconds`. A long sleep counts
 towards both limits. A clock rollback forces another run. A second simultaneous
 job exits with an error. The job never initializes or replaces a store.
