@@ -14,9 +14,26 @@ from .facts import (GITHUB_URL, Processes, Unreadable, elsewhere, git, git_code,
 
 LOCK_NAMES = ('*.lock', 'lock', '.lock', '*.lck')
 # Names that look like they hold a key, a token or a password. Compared without regard to upper and lower case.
-CREDENTIAL_NAMES = ('.env', '.env.*', '*.env', 'id_rsa*', 'id_dsa*', 'id_ecdsa*', 'id_ed25519*', '*.pem', '*.key',
-                    '*.p12', '*.pfx', '*.jks', '*.keystore', '*token*', '*secret*', '*credential*', '*password*',
-                    '*passwd*', '.netrc', '.pypirc', '.git-credentials', '*.kdbx')
+CREDENTIAL_FILES = (
+    '.env',
+    '.env.*',
+    '*.env',
+    'id_rsa*',
+    'id_dsa*',
+    'id_ecdsa*',
+    'id_ed25519*',
+    '*.pem',
+    '*.key',
+    '*.p12',
+    '*.pfx',
+    '*.jks',
+    '*.keystore',
+    '.netrc',
+    '.pypirc',
+    '.git-credentials',
+    '*.kdbx',
+)
+CREDENTIAL_NAMES = CREDENTIAL_FILES + ('*token*', '*secret*', '*credential*', '*password*', '*passwd*')
 KEEP_FILE = 'KEEP'
 EMPTY = Processes()
 

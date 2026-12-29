@@ -1181,17 +1181,24 @@ def some(names):
     return ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
 
 
-def _output_tree(parent, name):
+def _protected_output(name, mode, configured):
+    # Class and module names often describe the data they handle. Always protect specific file names.
+    if configured and stat.S_ISREG(mode) and name.endswith(('.class', '.js')):
+        return guard.matches(name, guard.CREDENTIAL_FILES)
+    return guard.matches(name, CREDENTIAL_NAMES)
+
+
+def _output_tree(parent, name, configured):
     """Check a directory Git reported as one entry, without descending through links."""
     fd = os.open(name, DIR_FLAGS, dir_fd=parent)
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
-                if guard.matches(entry.name, CREDENTIAL_NAMES):
-                    return False
                 mode = entry.stat(follow_symlinks=False).st_mode
+                if _protected_output(entry.name, mode, configured):
+                    return False
                 if stat.S_ISDIR(mode):
-                    if not _output_tree(fd, entry.name):
+                    if not _output_tree(fd, entry.name, configured):
                         return False
                 elif not stat.S_ISLNK(mode) and not (stat.S_ISREG(mode) and mode & stat.S_IRUSR):
                     return False
@@ -1203,24 +1210,26 @@ def _output_tree(parent, name):
 def regenerable(repo, path, name):
     """Use the same path rules whether Git lists a directory or its contents."""
     parts = name.rstrip('/').split('/')
-    if guard.matches(parts[-1], CREDENTIAL_NAMES):
-        return False
     if any(guard.matches(part, CREDENTIAL_NAMES) for part in parts[:-1]):
         return False
     folders = parts if name.endswith('/') else parts[:-1]
+    outputs = [part for part in folders if part in repo.regenerable]
+    configured = any(part not in REGENERABLE for part in outputs)
     full = os.path.join(path, *parts)
     try:
         parent = _open_parent(full)
         try:
             mode = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False).st_mode
+            if _protected_output(parts[-1], mode, configured):
+                return False
             if stat.S_ISLNK(mode):
                 return True
             generated = made_again(name, GENERATED_HOOKS)
-            if not generated and not any(part in repo.regenerable for part in folders):
+            if not generated and not outputs:
                 return False
             # As in the guard, installed packages and standard caches are opaque.
             if stat.S_ISDIR(mode):
-                return (not generated and parts[-1] in REGENERABLE) or _output_tree(parent, parts[-1])
+                return (not generated and parts[-1] in REGENERABLE) or _output_tree(parent, parts[-1], configured)
             return stat.S_ISREG(mode) and bool(mode & stat.S_IRUSR)
         finally:
             os.close(parent)

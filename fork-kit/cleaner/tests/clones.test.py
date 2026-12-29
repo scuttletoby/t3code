@@ -177,14 +177,33 @@ class Clones(Case):
         with self.assertRaises(machine_file.MachineFileError):
             self.clones_cfg(regenerable=['local/x'])
 
-        cfg = self.clones_cfg(regenerable=['local', 'output'])
-        self.file(os.path.join(clone, 'output', 'sample-data', 'item'))
-        for pattern, entry in [('output/', 'output/'), ('output/*/item', 'output/sample-data/item')]:
-            with self.subTest(entry=entry), mock.patch.object(self.c.rules, 'CREDENTIAL_NAMES', ('sample-data',)):
-                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
-                self.assertIn('!! ' + entry, self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines())
-                self.idle(clone)
-                self.assertKept(self.plan(cfg), clone, 'ignored files', 'output')
+        cfg = self.clones_cfg(regenerable=['local', 'build'])
+        outputs = ('pkg/SqlCredentials.class', 'pkg/token.js')
+        protected = (
+            'pkg/.env',
+            'pkg/.netrc',
+            'pkg/server.pem',
+            'pkg/id_rsa',
+            'pkg/.env.local.js',
+            'pkg/id_rsa.class',
+            'pkg/api-token.json',
+            'secrets.js/item',
+        )
+        for pattern in ('build/', 'build/*/*'):
+            self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+            for name in outputs + protected:
+                path = self.file(os.path.join(clone, 'build', name))
+                with self.subTest(pattern=pattern, name=name):
+                    entry = 'build/' if pattern == 'build/' else 'build/' + name
+                    status = self.git(clone, 'status', '--porcelain', '--ignored=matching')
+                    self.assertIn('!! ' + entry, status.splitlines())
+                    self.idle(clone)
+                    if name in outputs:
+                        self.assertDeletes(self.plan(cfg), clone)
+                    else:
+                        self.assertKept(self.plan(cfg), clone, 'ignored files', 'build')
+                os.unlink(path)
+                os.rmdir(os.path.dirname(path))
 
     def test_what_is_no_clone_is_kept_and_named(self):
         clone = self.loose()
