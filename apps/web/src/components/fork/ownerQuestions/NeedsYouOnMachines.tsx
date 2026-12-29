@@ -27,10 +27,7 @@ export function NeedsYouOnMachines({ view }: { readonly view: NeedsYouView }) {
             <p className="text-sm">
               {row.providerName} is signed out on {row.machineLabel}
             </p>
-            <p className="text-xs text-muted-foreground">
-              {row.step}
-              {row.detail ? ` ${row.detail}` : null}
-            </p>
+            <p className="text-xs text-muted-foreground">{row.step}</p>
           </div>
           <Button
             size="sm"
@@ -48,7 +45,7 @@ export function NeedsYouOnMachines({ view }: { readonly view: NeedsYouView }) {
       ))}
       {view.unread.length > 0 ? (
         <p className="px-3 py-1 text-xs text-muted-foreground">
-          Not connected now, so their sign-ins were not read: {view.unread.join(", ")}.
+          Couldn’t check sign-ins on disconnected machines: {view.unread.join(", ")}.
         </p>
       ) : null}
     </section>

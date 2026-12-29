@@ -14,7 +14,6 @@ import {
   listingGaps,
   OWNER_QUESTION_LIST_LIMIT,
   ownerQuestionCandidates,
-  ownerQuestionRuleText,
   type OwnerQuestionRead,
   ownerQuestionTargets,
   readInFull,
@@ -124,8 +123,8 @@ function uniqueErrors<E extends { readonly projectId: string; readonly message: 
 function cutText(cut: CutScope): string {
   const where = cut.host === "" ? cut.scope : `${cut.scope} (${cut.host})`;
   return cut.labelled
-    ? `${where}: only the ${OWNER_QUESTION_LIST_LIMIT} most recently updated open issues labelled ${RULE.label} were read; an older labelled question there is not listed.`
-    : `${where}: only the ${OWNER_QUESTION_LIST_LIMIT} most recently updated open issues were read; an older question there is listed only if it carries the label ${RULE.label}.`;
+    ? `${where}: only the ${OWNER_QUESTION_LIST_LIMIT} most recently updated open issues marked for your attention were checked. Older questions may be missing.`
+    : `${where}: only the ${OWNER_QUESTION_LIST_LIMIT} most recently updated open issues were checked for questions. Older issues appear only if marked for your attention.`;
 }
 
 export function WaitingOnYouPage() {
@@ -199,7 +198,6 @@ export function WaitingOnYouPage() {
   };
 
   const noneAnswered = answers.length === 0;
-  const ruleText = ownerQuestionRuleText(RULE);
   const body: ReactNode = !issuesSupported ? (
     <PullRequestsUnavailableState
       title="Issues unavailable"
@@ -209,63 +207,23 @@ export function WaitingOnYouPage() {
     <PullRequestListGhost />
   ) : noneAnswered && listError ? (
     <PullRequestsUnavailableState error={listError} onRetry={retry} refreshing={isPending} />
-  ) : view.waiting.length === 0 && view.checking === 0 ? (
-    complete ? (
-      <Empty>
-        <EmptyMedia variant="icon">
-          <CircleCheckIcon />
-        </EmptyMedia>
-        <EmptyHeader>
-          <EmptyTitle>
-            {waitingEmptyTitle(
-              onMachines.signedOut.length +
-                serverUpdates.rows.length +
-                pairing.count +
-                promptRows.length +
-                guardApprovals.rows.length,
-              machineSteps.view,
-            )}
-          </EmptyTitle>
-          <EmptyDescription>
-            When an agent needs a decision, a sign-in or a step from you, it shows here. On GitHub:{" "}
-            {ruleText}
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    ) : (
-      <Empty>
-        <EmptyHeader>
-          <EmptyTitle>No question found in what was read</EmptyTitle>
-          <EmptyDescription>
-            Not every repository was read in full (see above), so a question may still be waiting.{" "}
-            {ruleText}
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    )
   ) : (
-    <div className="flex flex-col gap-1">
-      {view.waiting.map((entry) => (
-        <div key={`${entry.environmentId}\u0000${entry.url}`} className="flex flex-col">
-          <IssueRow
-            entry={entry}
-            selected={false}
-            showScope
-            showTracker={false}
-            environmentLabel={
-              showEnvironment ? environmentLabels.get(entry.environmentId) : undefined
-            }
-            onSelect={open}
-          />
-          <OwnerQuestionAnswer entry={entry} rule={RULE} />
-        </div>
-      ))}
-      {view.checking > 0 ? (
-        <p className="px-3 py-2 text-xs text-muted-foreground">
-          Checking {view.checking} more for an answer…
-        </p>
-      ) : null}
-    </div>
+    <WaitingQuestions
+      view={view}
+      complete={complete}
+      emptyTitle={waitingEmptyTitle(
+        onMachines.signedOut.length +
+          onMachines.unread.length +
+          pairing.unreadHosts.length +
+          serverUpdates.rows.length +
+          pairing.count +
+          promptRows.length +
+          guardApprovals.rows.length,
+        machineSteps.view,
+      )}
+      environmentLabels={showEnvironment ? environmentLabels : undefined}
+      open={open}
+    />
   );
 
   return (
@@ -289,6 +247,7 @@ export function WaitingOnYouPage() {
                   machineSteps.view.rows.length,
                   issuesSupported,
                 )}
+                {view.waiting.length > 0 ? " Select a question to open the issue." : null}
               </p>
               <Button
                 size="icon"
@@ -338,5 +297,75 @@ export function WaitingOnYouPage() {
         </div>
       </div>
     </SidebarInset>
+  );
+}
+
+export function WaitingQuestions({
+  view,
+  complete,
+  emptyTitle,
+  environmentLabels,
+  open,
+}: {
+  view: ReturnType<typeof waitingOnYou>;
+  complete: boolean;
+  emptyTitle: string;
+  environmentLabels?: ReadonlyMap<string, string> | undefined;
+  open: (entry: IssueRowTarget) => void;
+}) {
+  if (view.waiting.length === 0 && view.checking === 0) {
+    return complete ? (
+      <Empty>
+        <EmptyMedia variant="icon">
+          <CircleCheckIcon />
+        </EmptyMedia>
+        <EmptyHeader>
+          <EmptyTitle>{emptyTitle}</EmptyTitle>
+          <EmptyDescription>
+            When an agent needs your help, you’ll see the question or next step here.
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    ) : (
+      <Empty>
+        <EmptyHeader>
+          <EmptyTitle>No questions found so far</EmptyTitle>
+          <EmptyDescription>
+            Some issues couldn’t be checked. There may still be questions for you.
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      {view.waiting.map((issue) => {
+        const entry = {
+          ...issue,
+          title:
+            issue.title.trim().replace(/^owner question(?![\p{L}\p{N}])\s*[:–—-]?\s*/iu, "") ||
+            "Open the issue to read the question",
+          labels: [],
+        };
+        return (
+          <div key={`${entry.environmentId}\u0000${entry.url}`} className="flex flex-col">
+            <IssueRow
+              entry={entry}
+              selected={false}
+              showScope
+              showTracker={false}
+              environmentLabel={environmentLabels?.get(entry.environmentId)}
+              onSelect={open}
+            />
+            <OwnerQuestionAnswer entry={entry} rule={RULE} />
+          </div>
+        );
+      })}
+      {view.checking > 0 ? (
+        <p className="px-3 py-2 text-xs text-muted-foreground">
+          Checking {view.checking} more for an answer…
+        </p>
+      ) : null}
+    </div>
   );
 }
