@@ -1298,6 +1298,16 @@ else keeps the machine's own answer: an unknown account, a missing, corrupt or f
 reader that does not answer, and an installed `t3_codex_usage.py` from before this rule. The filler stores nothing
 for this, so a run that repeats or stops half-way reads again. The usage guard still uses each machine's own answer.
 
+Linked Codex and Antigravity commands have five seconds to answer. A failed read holds the start and reports
+elapsed time and the cause. For nonzero exits, the filler recognizes common errors on the last stderr line and
+redacts other text. It also logs successful commands that take at least two seconds.
+
+The Codex reader writes `usage-stage <stage> <elapsed-ms>` to stderr before each step, starting at Python script
+entry. Keep stderr separate from the JSON on stdout. The filler reports the last stage reached and the slowest
+completed step. For example, `reader 80 ms to query` means the query started 80 ms into the script. It gives no
+duration for that unfinished query. On a completed read, time outside the script includes SSH, session setup
+and Python startup. Older readers and transports that discard stderr still work without this breakdown.
+
 A pending Codex start keeps its original target across filler restarts and mapping edits. While the
 instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
 any start that T3 has yet to record.

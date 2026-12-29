@@ -279,6 +279,7 @@ CHARGE_RE = re.compile(r'; the rule charges ([0-9]+) MB\)')      # capacity_chec
 def note_key(line):
     """Normalize ticking numbers (reading age, usage/pace/reserve percents) and the error of a failed run count (it may
     carry a request id or a time) so a held item stays quiet."""
+    line = re.sub(r' \(elapsed [0-9.]+ s[^)]*\)', '', line)
     return PCT_RE.sub('%', AGE_RE.sub('is old', NO_COUNT_RE.sub(NO_COUNT, line)))
 # An item's dependencies are data the filler checks, or the item never starts: `readyWhen` (one condition) and
 # `waitsFor` (a list, all must hold). A free-text `waitsFor`, or a dependency under a name the filler does not read
@@ -2192,7 +2193,7 @@ class Filler:
         self.run_cache = {}   # (repo, head, check name) -> the newest run, read once per run (newest_run)
         self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
-        self.shared_codex_usage = t3_codex_usage.SharedUsage()   # every machine's Codex readings of this pass
+        self.shared_codex_usage = t3_codex_usage.SharedUsage(self.log)
         self.reserve = False    # usage reserve mode, read once per pass (reserve_state)
         self.reserve_ok = {}    # item id -> (kind, reason): important in reserve mode, logged when it starts
         self.reserve_cfg = None   # the guard config's checked `reserve` object, read with self.reserve
@@ -6383,17 +6384,9 @@ class Filler:
                 if not (isinstance(remote_cmd, list) and remote_cmd
                         and all(isinstance(arg, str) and arg for arg in remote_cmd)):
                     return f'invalid Antigravity usage reader for environment {env}'
-                try:
-                    req = {'instanceId': instance, 'model': model or '', 'now': now.isoformat(),
-                           'usage': {k: u.get(k) for k in t3_codex_usage.METER_KEYS}}
-                    ans = subprocess.run(remote_cmd, input=json.dumps(req), capture_output=True, text=True,
-                                         timeout=5, check=True)
-                    hold = json.loads(ans.stdout)['hold']
-                    if hold is None or (isinstance(hold, str) and hold):
-                        return hold
-                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
-                    pass
-                return f'Antigravity usage reader for environment {env} did not return a reading for {instance}'
+                req = {'instanceId': instance, 'model': model or '', 'now': now.isoformat(),
+                       'usage': {k: u.get(k) for k in t3_codex_usage.METER_KEYS}}
+                return t3_codex_usage.remote_answer('Antigravity', remote_cmd, req, self.log)['hold']
             meter = ((u.get('remoteAccounts') or {}).get(env) or {}).get(instance)
             if not meter:
                 return f'{instance} on {name} has no meter mapping (usage remoteAccounts)'

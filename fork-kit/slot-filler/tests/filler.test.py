@@ -1429,6 +1429,35 @@ class Usage(Base):
         self.assertEqual(sf.t3_codex_usage.usage_problem({'remoteCodexUsage': {'north': self.codex_reader('north')}},
                                                          'north', 'codex', NOW), full)
 
+    def test_linked_reader_failures_hold_with_safe_diagnostics(self):
+        cmd = ['/usr/bin/ssh', 'private.example']
+        cfg = {'remoteCodexUsage': {'env-north': cmd}, 'remoteAntigravityUsage': {'env-north': cmd}}
+        private = b'private.example dev@example.com secret-value'
+        progress = b'usage-stage imports 0\nusage-stage instance 2001\nusage-stage query 2002\n'
+        for result, reason in (
+            (subprocess.TimeoutExpired(cmd, 5, output=b'{"hold":null}', stderr=progress + b'usage-stage cache 4'),
+             'timeout after 5.0 s (elapsed 5.100 s, reader 2002 ms to query, slowest imports 2001 ms)'),
+            (subprocess.CalledProcessError(255, cmd, stderr=b'Connection reset\n' + private + b': Connection refused'),
+             'ssh exit 255: Connection refused'),
+            (subprocess.CalledProcessError(1, cmd, stderr=private), 'ssh exit 1: stderr redacted'),
+            (subprocess.CompletedProcess(cmd, 0, private, private), 'bad JSON'),
+            (subprocess.CompletedProcess(cmd, 0, b'{"hold":false}', private), 'bad answer'),
+        ):
+            with self.subTest(reason=reason):
+                filler = sf.Filler(self.cfg, self.w)
+                with patch.object(subprocess, 'run', side_effect=[result, result]) as run, \
+                        patch.object(time, 'monotonic', side_effect=[0, 5.1, 0, 5.1]):
+                    hold, readings = sf.t3_codex_usage.usage_answer(cfg, 'env-north', 'codex', NOW)
+                    other = filler.antigravity_usage_problem(cfg, 'north', 'antigravity', 'model')
+                    self.assertEqual(filler.antigravity_usage_problem(cfg, 'north', 'antigravity', 'model'), other)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(readings, [])
+                for why in (hold, other):
+                    self.assertIn(reason, why)
+                    self.assertIn('elapsed 5.100 s', why)
+                    self.assertNotRegex(why, 'private|example|secret')
+                    self.assertEqual(sf.note_key(why), sf.note_key(why.replace('5.100', '5.200')))
+
     def test_a_machine_that_does_not_answer_is_asked_once_and_changes_no_other_answer(self):
         self.codex_cache('.', 'codex', 1, age_min=2)
         self.codex_cache('.', 'codex_b', 2, age_min=2)
