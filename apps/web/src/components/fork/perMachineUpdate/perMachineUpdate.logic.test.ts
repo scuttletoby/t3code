@@ -3,6 +3,7 @@ import { markRunsNewestBuild } from "@t3tools/contracts/rpc";
 import { type ServerConfig } from "@t3tools/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
+import { APP_VERSION } from "~/branding";
 import { resolveServerConfigVersionMismatch } from "~/versionSkew";
 import { collectServerUpdateTargets } from "../../sidebar/updateEverything.logic";
 
@@ -197,6 +198,32 @@ describe("perMachineUpdate.logic", () => {
       expect(targets).toHaveLength(offers);
       expect(skipped).toEqual([]);
     }
+  });
+
+  it("skips only the machine serving this web-only release and offers the next server update", () => {
+    const old = makeServerConfig({ serverVersion: "0.0.1" });
+    const live = { ...old, environment: { ...old.environment, liveWebVersion: APP_VERSION } };
+    expect(resolveServerConfigVersionMismatch(old)?.clientVersion).toBe(APP_VERSION);
+    expect(resolveServerConfigVersionMismatch(live)).toBeNull();
+    expect(
+      resolveServerConfigVersionMismatch({
+        environment: { ...live.environment, liveWebVersion: "0.0.2" },
+      })?.clientVersion,
+    ).toBe(APP_VERSION);
+
+    const machines = [live, old].map((serverConfig, index) => ({
+      environmentId: index === 0 ? ENV_PRIMARY : ENV_REMOTE,
+      label: "Server",
+      serverConfig,
+      connected: true,
+      hostedByThisApp: false,
+      canMaintain: true,
+      updateState: { status: "idle" } as const,
+    }));
+    const offered = (version: string) =>
+      collectServerUpdateTargets(machines, version).targets.map((target) => target.environmentId);
+    expect(offered(APP_VERSION)).toEqual([ENV_REMOTE]);
+    expect(offered("1.0.0")).toEqual([ENV_PRIMARY, ENV_REMOTE]);
   });
 
   it("surfaces a copy-command target only for connected manual-update skipped rows", () => {

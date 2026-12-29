@@ -100,7 +100,7 @@ export function Action({
             if (state.status === "failed") {
               return !isServerUpdateFailureDismissed(state);
             }
-            if (runsNewestBuild(env.serverConfig)) return false;
+            if (runsNewestBuild(env.serverConfig, machine.targetVersion)) return false;
             const mismatch =
               resolveServerConfigVersionMismatch(env.serverConfig, messages) ??
               resolveVersionMismatch(

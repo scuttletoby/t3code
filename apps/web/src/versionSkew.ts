@@ -87,7 +87,7 @@ export function resolveServerConfigVersionMismatch(
   serverConfig: Pick<ServerConfig, "environment"> | null | undefined,
   resolve: MessageResolver = mSource,
 ): VersionMismatch | null {
-  if (runsNewestBuild(serverConfig)) return null; // Fork: there is nothing newer to offer
+  if (runsNewestBuild(serverConfig, APP_VERSION)) return null; // Fork: no update for this target
   return resolveVersionMismatch(serverConfig?.environment.serverVersion, APP_VERSION, resolve);
 }
 

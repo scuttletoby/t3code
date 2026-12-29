@@ -102,7 +102,7 @@ export function serverUpdatesNeedYou(
       continue;
     }
     const mismatch = resolveVersionMismatch(serverVersion, clientVersion);
-    if (!mismatch || runsNewestBuild(serverConfig)) continue;
+    if (!mismatch || runsNewestBuild(serverConfig, clientVersion)) continue;
     rows.push({
       environmentId: machine.environmentId,
       machineLabel: machine.label,

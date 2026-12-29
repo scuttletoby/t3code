@@ -113,7 +113,7 @@ export function collectServerUpdateTargets(
     ) {
       continue;
     }
-    if (runsNewestBuild(config)) continue; // Fork: nothing newer for this machine
+    if (runsNewestBuild(config, targetVersion)) continue; // Fork: no update for this target
     const skip = (reason: string) =>
       skipped.push({ environmentId: machine.environmentId, label: machine.label, reason });
     const reason = serverUpdateSkipReason(machine, targetVersion, resolve);

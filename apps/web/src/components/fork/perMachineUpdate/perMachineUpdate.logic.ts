@@ -226,7 +226,7 @@ export function resolveRowServerTarget(
   if (isDesktop && isUiHostEnvironment(environment, true)) return null;
   const config = environment.serverConfig;
   if (config === null || !canMaintain) return null;
-  if (runsNewestBuild(config)) return null;
+  if (runsNewestBuild(config, targetVersion)) return null;
   if (resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null) return null;
   if (managedUpdatesDenial(config.managedPolicy) !== undefined) return null;
 
@@ -268,6 +268,7 @@ export function resolveSkippedManualTarget(
   if (environment === undefined || environment.connection.phase !== "connected") return null;
   const config = environment.serverConfig;
   if (config === null) return null;
+  if (runsNewestBuild(config, targetVersion)) return null;
   if (resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null) return null;
   if (managedUpdatesDenial(config.managedPolicy) !== undefined) return null;
   const selfUpdate = resolveServerSelfUpdateCapability(config);
