@@ -20,6 +20,7 @@ still has the old piece open adds its row there. Plain Python 3 standard library
 """
 import datetime, errno, fcntl, json, os, re, stat, time
 
+_outbox = None
 MB = 1 << 20
 MAX_LINE = 64 << 10             # one row at most; the usual one is under 1 KB
 READ_TRIES = 5                  # a read that meets a new name half-way starts again, at most this many times
@@ -64,6 +65,15 @@ def append(path, record, max_line=MAX_LINE):
         size = st.st_size + len(line)
     finally:
         os.close(fd)
+    if os.path.lexists(os.path.join(os.path.dirname(path), '.measurements')):
+        try:
+            import kit_load
+            global _outbox
+            if _outbox is None:
+                _outbox = kit_load.load('measurement', 'common/measurement.py', __file__)
+            _outbox.record(path, record)
+        except Exception as e:
+            return f'recorded, measurement unavailable ({type(e).__name__})'
     if size > keep_of(path)[1]:
         try:
             rotate(path)

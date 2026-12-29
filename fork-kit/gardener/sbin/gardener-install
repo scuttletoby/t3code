@@ -52,7 +52,7 @@ class GardenerInstaller(kit_install.Installer):
              '/usr/local/sbin/gardener-install': 'sbin/gardener-install'}
     CHECKS = ('checks/align', 'checks/checkouts', 'checks/ci-cost', 'checks/cleaner-daily', 'checks/context-budget', 'checks/disk',
               'checks/efficiency-done', 'checks/facts', 'checks/flakes', 'checks/install-drift', 'checks/label-hygiene',
-              'checks/machine-tools',
+              'checks/machine-tools', 'checks/measurement-ledger',
               'checks/queue-wait', 'checks/reservations', 'checks/review-tiers', 'checks/tool-turns', 'checks/units',
               'checks/usage-pace', 'checks/workflows-off', 'checks/worktrees')
     # the gate's own code, imported by review-tiers, never copied into the kit's source (GATE_SOURCE)
@@ -63,7 +63,8 @@ class GardenerInstaller(kit_install.Installer):
         + tuple(f'systemd/{name}' for name, _ in TIMER_UNITS) + CHECKS + GATE
     EXECUTABLE = frozenset({'bin/gardener', 'bin/fork-align', 'sbin/gardener-install'} | set(CHECKS))
     PACKAGE = 'gardener'
-    MODULES = ('__init__', 'align', 'brief', 'cli', 'config', 'contract', 'failures', 'judge', 'repairs', 'report', 'runner')
+    MODULES = ('__init__', 'align', 'brief', 'cli', 'config', 'contract', 'failures', 'judge', 'ledger',
+               'ledger_collect', 'repairs', 'report', 'runner')
     HELP = ('bin/gardener', 'gardener run')
     HAS_CONFIG = True
     KIT_STEPS = ('timer-units',)

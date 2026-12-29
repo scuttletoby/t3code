@@ -1,0 +1,8 @@
+{
+  "why": "Mirror event-loop stall observations into the opt-in private measurement outbox before the 256 KiB rotating log evicts them.",
+  "added": [
+    "import { measurementWriter } from \"../fork/measurement.ts\";",
+    "const record = measurementWriter(stallLog.filePath, \"stalls\");",
+    "record({ at: detectedAt, ...attributes });"
+  ]
+}

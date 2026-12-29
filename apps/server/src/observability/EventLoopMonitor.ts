@@ -18,6 +18,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import { measurementWriter } from "../fork/measurement.ts";
 import * as Metrics from "./Metrics.ts";
 
 // Lag is measured against this timer, so a stall can be undercounted by up to LAG_TIMER_MS.
@@ -167,6 +168,7 @@ const layerWith = (
       const latestNoticeableStall = yield* Ref.make<
         { readonly stall: ServerEventLoopStall; readonly detectedAtMs: number } | undefined
       >(undefined);
+      const record = measurementWriter(stallLog.filePath, "stalls");
       const stallSink = yield* makeAsyncRotatingFileSink({
         filePath: stallLog.filePath,
         maxBytes: stallLog.maxBytes,
@@ -221,6 +223,7 @@ const layerWith = (
             rssMb: attributes.rssMb,
           });
         }
+        record({ at: detectedAt, ...attributes });
         if (stallSink !== undefined) {
           yield* encodeStallLine({ time: detectedAt, ...attributes }).pipe(
             Effect.flatMap((line) => stallSink.write(`${line}\n`)),

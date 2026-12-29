@@ -2023,6 +2023,17 @@ def record_sample(path, record, now_s=None, *, make_state=False):
         pass
 
 
+measurement_call = None  # logging only, never part of the rule, hold or shadow identity
+
+
+def measurement_fields():
+    value = os.environ.get('HEAVY_MEASUREMENT_CALL', '')
+    if re.fullmatch(r'[0-9a-f]{16}:[0-9]{1,9}', value):
+        call, attempt = value.split(':')
+        return {'callId': call, 'attempt': int(attempt)}
+    return {}
+
+
 def record_decision(state_dir, kind, d):
     """Record both capacity answers before the caller's hold and external hook."""
     if not isinstance(d, dict) or not isinstance(d.get('growth'), dict) or not isinstance(d.get('memory'), dict):
@@ -2039,6 +2050,8 @@ def record_decision(state_dir, kind, d):
                 costMb=d['memory'].get('costMb'),
                 admit=d.get('free'),
                 owedMb=d['memory'].get('owedMb'),
+                **(measurement_fields() or ({'callId': measurement_call[0], 'attempt': measurement_call[1]}
+                                            if measurement_call and measurement_call[0] else {})),
             ),
             make_state=True,
         )
@@ -2273,7 +2286,7 @@ class Shadow:
             return
         line = {k: growth[k] for k in ('mode', 'mb', 'reserveAdmit', 'realAdmit', 'reserveOwedMb', 'realOwedMb')}
         record_sample(os.path.join(self.dir, SHADOW_FILE), dict(
-            line, atS=self.now, id=self.who, event=event, kind=name or MB_KIND, level=out['level'],
+            line, **measurement_fields(), atS=self.now, id=self.who, event=event, kind=name or MB_KIND, level=out['level'],
             chargeMb=charge_mb, untilS=until, heldMb=growth['heldMb'], agents=out['queue']['agents'],
             availableMb=memory['availableMb'], marginMb=memory['marginMb'],
             severeMb=memory['marginMb'] * severe_percent // 100), make_state=True)
@@ -3767,7 +3780,10 @@ def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False, step=Non
         (['--mb', str(mb)] if mb is not None else []) + (['--fresh'] if fresh else [])
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             start_new_session=True, env=dict(os.environ, **{FOR_ENV: job}) if job else None)
+                             start_new_session=True, env=dict(os.environ, **{FOR_ENV: job},
+                                 HEAVY_MEASUREMENT_CALL='%s:%d' % measurement_call
+                                 if measurement_call and measurement_call[0] else '')
+                             if job else None)
     except OSError as e:
         return 'unavailable', f'heavy facts cannot run ({e.strerror})', None
     try:

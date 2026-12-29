@@ -79,7 +79,7 @@ import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import hosted_jobs, load_gate, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
+import hosted_jobs, load_gate, measurement, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
 try:   # the owner's fast day: a daytime review start is refused (common/daytime_review.py, owner 12-19)
     import daytime_review  # noqa: E402
 except ImportError as _e:   # a missing module holds every review item (never starts one unchecked); writers run
@@ -7505,7 +7505,14 @@ class Filler:
                 continue
             exp = parse_time(it.get('expires'))
             if exp is not None and self.w.now() >= exp:
-                self.note(key, f'not starting backlog/{name}: it expired at {it["expires"]}; delete it')
+                message = f'not starting backlog/{name}: it expired at {it["expires"]}; delete it'
+                if not self.preview and self.notes.get(key) != message:
+                    measurement.record(
+                        self.ledger_path,
+                        dict(it, at=it['expires'], jobKind=it.get('jobKind') or job_kind_of(it)),
+                        'expiry',
+                    )
+                self.note(key, message)
                 continue
             out, off = (False, None) if it.get('pick') and not it.get('area') else self.off_focus(it)
             if off:
@@ -8799,6 +8806,7 @@ def append_ledger(path, entry):
         f.write(prefix + line)
         f.flush()
         os.fsync(f.fileno())
+    measurement.record(path, entry)
 
 
 def append_link_latency(path, entry, max_bytes=LINK_LATENCY_MAX_BYTES):
@@ -8877,6 +8885,9 @@ def build_run_ledger_entry(rec):
         'instance': instance,
         'family': family,
     }
+    for key in ('repo', 'head'):
+        if rec.get(key):
+            ledger[key] = rec[key]
     if rec.get('requestId'):
         ledger['requestId'] = rec['requestId']
     if driver_kind:

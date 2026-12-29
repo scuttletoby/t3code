@@ -70,7 +70,7 @@ SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'sbi
                 'lib/heavy_queue.py', 'lib/heavy_delegation.py',
                 'lib/heavy_measure.py', 'lib/kit_load.py', 'lib/heavy_signals.py', 'lib/heavy_folders.py', 'lib/heavy_history.py',
                 'common/machine_file.py', 'common/kit_install.py',
-                'common/alert.py',
+                'common/alert.py', 'common/measurement.py',
                 'systemd/heavy-sweep.service',
                 'systemd/heavy-sweep.timer', 'lib/heavy_facts.py', 'lib/capacity_rule.py', 'lib/capacity_readings.py',
                 'bin/t3-capacity', 'bin/agent-slots', 'common/free_contract.py', 'common/t3_slot_count.py',
