@@ -24,8 +24,31 @@ CREATE TABLE IF NOT EXISTS beats(kind TEXT PRIMARY KEY, at INTEGER, running INTE
 CREATE TABLE IF NOT EXISTS gaps(kind TEXT, since INTEGER, until INTEGER, reason TEXT);
 PRAGMA user_version=1;`;
 
+const outagePath = (root: string, kind: Kind) => NodePath.join(root, kind + ".outage");
+
+function markOutage(root: string, kind: Kind) {
+  try {
+    NodeFS.writeFileSync(outagePath(root, kind), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch {
+    // Already marked, or even the marker cannot be written. Let the heartbeat expire.
+    return false;
+  }
+}
+
 export const openLogArchive = (file: string, kind: Kind) =>
-  Clock.clockWith((clock) => Effect.promise(() => open(file, kind, clock)));
+  Clock.clockWith((clock) =>
+    Effect.tryPromise({
+      try: () => open(file, kind, clock),
+      catch: (cause) => new Error("Log archive unavailable", { cause }),
+    }).pipe(
+      Effect.catch(() =>
+        Effect.logWarning(
+          `The ${kind} log archive could not open. Using normal log rotation and retention until restart.`,
+        ).pipe(Effect.as(undefined)),
+      ),
+    ),
+  );
 
 async function open(file: string, kind: Kind, clock: Clock.Clock) {
   const dir = NodePath.dirname(file);
@@ -36,16 +59,19 @@ async function open(file: string, kind: Kind, clock: Clock.Clock) {
   if (!info.isDirectory() || info.uid !== process.getuid?.() || info.mode & 0o077) {
     throw new Error("Unsafe log archive directory");
   }
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(NodePath.join(root, "producer.sqlite"), { timeout: 1000 });
+  let db: NodeSqlite.DatabaseSync | undefined;
   try {
+    const { DatabaseSync } = await import("node:sqlite");
+    // Never wait on the server event loop for another writer or the collector.
+    db = new DatabaseSync(NodePath.join(root, "producer.sqlite"), { timeout: 0 });
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (version !== 0 && version !== 1) throw new Error("Unknown log receipt schema");
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     if (!version) db.exec(schema);
     return new LogArchive(root, dir, file, kind, db, clock);
   } catch (error) {
-    db.close();
+    markOutage(root, kind);
+    db?.close();
     throw error;
   }
 }
@@ -53,9 +79,52 @@ async function open(file: string, kind: Kind, clock: Clock.Clock) {
 export class LogArchive {
   private readonly active = new Map<string, Pin>();
   private readonly clock: Clock.Clock;
-  readonly pulse = Effect.sleep(minute).pipe(
-    Effect.andThen(Effect.sync(() => this.tick())),
-    Effect.forever,
+  private readonly restart = new Set<string>();
+  private readonly pending = new Map<string, number>();
+  private warned = false;
+  private marked = false;
+
+  // Yield a real event-loop turn between files. No transaction spans a yield.
+  // Rotation and retention independently seal before moving or deleting a file.
+  readonly adopt = Effect.suspend(() =>
+    Effect.forEach(
+      [...this.restart],
+      (file) =>
+        Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve))).pipe(
+          Effect.andThen(() => {
+            try {
+              if (
+                this.restart.has(file) &&
+                !this.active.has(file) &&
+                NodeFS.lstatSync(file, { throwIfNoEntry: false })
+              ) {
+                this.seal(this.pin(file), "restart");
+              }
+              this.restart.delete(file);
+            } catch {
+              this.gap("restart");
+              this.marked ||= markOutage(this.root, this.kind);
+              if (!this.warned) {
+                this.warned = true;
+                return Effect.logWarning(
+                  `The ${this.kind} log archive could not seal existing logs. Retrying in one minute.`,
+                );
+              }
+            }
+            return Effect.void;
+          }),
+        ),
+      { discard: true },
+    ),
+  );
+  readonly pulse = this.adopt.pipe(
+    Effect.andThen(
+      Effect.sleep(minute).pipe(
+        Effect.andThen(this.adopt),
+        Effect.andThen(Effect.sync(() => this.tick())),
+        Effect.forever,
+      ),
+    ),
     Effect.interruptible,
     Effect.withTracerEnabled(false),
   );
@@ -77,9 +146,6 @@ export class LogArchive {
     this.root = root;
     this.db = db;
     this.kind = kind;
-    this.beat(true, true);
-    // Catch old idle bases and interrupted rotations before the first retention sweep.
-    db.exec("BEGIN IMMEDIATE");
     const prefix = NodePath.parse(file).name + ".";
     for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile()) continue;
@@ -90,16 +156,23 @@ export class LogArchive {
           : !base.startsWith(prefix) || !base.endsWith(".log")
       )
         continue;
-      const name = NodePath.join(dir, entry.name);
-      const pin = this.pin(name);
-      try {
-        this.seal(pin, "restart");
-      } catch {
-        this.gap("restart");
-        this.active.set(name, pin);
-      }
+      this.restart.add(NodePath.join(dir, entry.name));
     }
+    const marker = outagePath(root, kind);
+    const outage = NodeFS.lstatSync(marker, { throwIfNoEntry: false });
+    db.exec("BEGIN IMMEDIATE");
+    if (outage) {
+      const now = this.clock.currentTimeMillisUnsafe();
+      db.prepare("INSERT INTO gaps VALUES(?,?,?,?)").run(
+        kind,
+        Math.min(now, Math.floor(outage.mtimeMs)),
+        now,
+        "outage",
+      );
+    }
+    this.beat(true, true);
     db.exec("COMMIT");
+    if (outage) NodeFS.unlinkSync(marker);
   }
 
   private beat(running: boolean, start = false) {
@@ -114,17 +187,38 @@ export class LogArchive {
       .prepare(`INSERT INTO days VALUES(?,?,?,?,?)
       ON CONFLICT(kind,day) DO UPDATE SET last=excluded.last,writes=writes+excluded.writes`)
       .run(this.kind, day(now), now, now, this.writes);
-    this.writes = 0;
     this.db
       .prepare("INSERT OR REPLACE INTO beats VALUES(?,?,?)")
       .run(this.kind, now, Number(running));
+    this.writes = 0;
+  }
+
+  private recordGap(reason: string, since: number, now: number) {
+    this.db.prepare("INSERT INTO gaps VALUES(?,?,?,?)").run(this.kind, since, now, reason);
+    this.dropped.set(reason, now);
+    this.pending.delete(reason);
   }
 
   gap(reason: string) {
     const now = this.clock.currentTimeMillisUnsafe();
-    if (now - (this.dropped.get(reason) ?? -minute) < minute) return;
-    this.db.prepare("INSERT INTO gaps VALUES(?,?,?,?)").run(this.kind, now, now, reason);
-    this.dropped.set(reason, now);
+    if (this.pending.has(reason) || now - (this.dropped.get(reason) ?? -minute) < minute) return;
+    try {
+      this.recordGap(reason, now, now);
+    } catch {
+      this.pending.set(reason, now);
+      this.marked ||= markOutage(this.root, this.kind);
+    }
+  }
+
+  private heartbeat(running: boolean) {
+    const now = this.clock.currentTimeMillisUnsafe();
+    for (const [reason, since] of this.pending) this.recordGap(reason, since, now);
+    if (this.restart.size && running) return;
+    this.beat(running);
+    if (running && this.marked) {
+      NodeFS.rmSync(outagePath(this.root, this.kind), { force: true });
+      this.marked = false;
+    }
   }
 
   // The writer pins the inode once, before appending. The collector never follows
@@ -157,13 +251,23 @@ export class LogArchive {
 
   writer<E>(files: FileSystem.FileSystem, file: string, fail: (cause: unknown) => E) {
     return (buffer: Buffer) =>
-      Effect.try({ try: () => this.start(file), catch: fail }).pipe(
+      Effect.sync(() => this.target(file)).pipe(
         Effect.flatMap((target) =>
           files.writeFile(target, buffer, { flag: "a" }).pipe(Effect.mapError(fail)),
         ),
         Effect.ensuring(Effect.sync(() => this.finish(file))),
         Effect.as(buffer.length),
       );
+  }
+
+  private target(file: string) {
+    try {
+      return this.start(file);
+    } catch {
+      this.gap("write");
+      this.restart.add(file);
+      return file;
+    }
   }
 
   private start(file: string) {
@@ -173,6 +277,7 @@ export class LogArchive {
       if (!NodeFS.existsSync(file)) NodeFS.closeSync(NodeFS.openSync(file, "wx", 0o600));
       pin = this.pin(file);
       this.active.set(file, pin);
+      this.restart.delete(file);
     }
     const now = this.clock.currentTimeMillisUnsafe();
     if (Math.floor(pin.at / 86400000) !== Math.floor(now / 86400000)) this.seal(pin, "midnight");
@@ -183,10 +288,8 @@ export class LogArchive {
 
   private finish(file: string) {
     const pin = this.active.get(file);
-    if (pin) {
-      pin.writing = false;
-      this.writes++;
-    }
+    if (pin) pin.writing = false;
+    this.writes++;
   }
 
   private seal(pin: Pin, reason: string) {
@@ -232,7 +335,8 @@ export class LogArchive {
       this.db.prepare("UPDATE pins SET pos=?,reason=? WHERE id=?").run(stat.size, reason, pin.id);
       this.db.exec("RELEASE seal");
     } catch (error) {
-      this.db.exec("ROLLBACK TO seal; RELEASE seal");
+      // SQLITE_FULL can roll the transaction back itself.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -254,24 +358,35 @@ export class LogArchive {
 
   appendSync(file: string, text: string) {
     try {
-      NodeFS.appendFileSync(this.start(file), text);
+      NodeFS.appendFileSync(this.target(file), text);
     } catch (error) {
       this.gap("write");
       throw error;
     } finally {
       this.finish(file);
     }
-    const pin = this.active.get(file);
-    if (pin) this.seal(pin, "shutdown");
+    try {
+      const pin = this.active.get(file);
+      if (pin) this.seal(pin, "shutdown");
+    } catch {
+      this.gap("shutdown");
+    }
   }
 
   rotate(file: string) {
-    const pin = this.active.get(file) ?? this.pin(file);
-    this.seal(pin, "rotate");
-    this.active.delete(file);
+    try {
+      const pin = this.active.get(file) ?? this.pin(file);
+      this.seal(pin, "rotate");
+      this.active.delete(file);
+      this.restart.delete(file);
+      return true;
+    } catch {
+      this.gap("rotate");
+      return false;
+    }
   }
 
-  canRemoveParked(file: string) {
+  canRemove(file: string) {
     try {
       this.evict(file);
       return true;
@@ -288,6 +403,7 @@ export class LogArchive {
     )
       return;
     this.seal(this.pin(file), "evict");
+    this.restart.delete(file);
     this.active.delete(file);
   }
 
@@ -299,9 +415,9 @@ export class LogArchive {
           this.active.delete(file);
         }
       }
-      this.beat(true);
+      this.heartbeat(true);
     } catch {
-      // The heartbeat must go stale if even a gap cannot be committed.
+      this.gap("idle");
     }
   }
 
@@ -318,9 +434,14 @@ export class LogArchive {
           this.gap("shutdown");
         }
       }
-      this.beat(false);
-    } finally {
+      this.heartbeat(false);
+    } catch {
+      this.gap("shutdown");
+    }
+    try {
       this.db.close();
+    } catch {
+      // Never let an optional archive interrupt the server's finalizers.
     }
   }
 }

@@ -35,6 +35,10 @@ def date(ms):
 
 def private(folder):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_private(folder)
+
+
+def check_private(folder):
     s = folder.lstat()
     if not stat.S_ISDIR(s.st_mode) or s.st_mode & 0o077 or s.st_uid != os.getuid():
         raise ValueError('unsafe directory')
@@ -109,14 +113,48 @@ def publish(queue, row, out, expected):
         part.unlink(missing_ok=True)
 
 
-def report(db, now):
+def alive(db, queue, kind, now):
+    if (queue / (kind + '.outage')).exists():
+        return False
+    beat = db.execute('SELECT at,running FROM beats WHERE kind=?', (kind,)).fetchone()
+    return beat and beat[1] and 0 <= now - beat[0] <= 180000
+
+
+def health(queue, root):
+    # A failed open cannot update SQLite. Never let a cached idle report
+    # mask an outage between collector runs.
+    now = int(time.time() * 1000)
+    check_private(queue)
+    source = queue / 'producer.sqlite'
+    regular(source)
+    db = sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=1)
+    try:
+        if db.execute('PRAGMA user_version').fetchone()[0] != 1:
+            raise ValueError('unknown source schema')
+        down = [kind for kind in KINDS if not alive(db, queue, kind, now)]
+    finally:
+        db.close()
+    dst = sqlite3.connect((root / 'inventory.sqlite').as_uri() + '?mode=ro', uri=True)
+    try:
+        row = dst.execute('SELECT state FROM history ORDER BY day DESC LIMIT 1').fetchone()
+        result = json.loads(row[0])
+    finally:
+        dst.close()
+    if not 0 <= now - result['at'] < 600000:
+        result.update(ok=False, stale=True)
+    if down:
+        result.update(ok=False, outage=True)
+        result['streams'].update(dict.fromkeys(down, 'outage'))
+        result['incomplete'] = sorted(set(result['incomplete']) | {date(now)})
+    return result
+
+
+def report(db, queue, now):
     today = date(now)
     dates = {date(now - i * DAY) for i in range(30)}
     gaps = set()
     states = {}
     for kind in KINDS:
-        beat = db.execute('SELECT at,running FROM beats WHERE kind=?', (kind,)).fetchone()
-        alive = beat and beat['running'] and 0 <= now - beat['at'] <= 180000
         days = {r['day']: r for r in db.execute(
             'SELECT * FROM days WHERE kind=? AND day>=?', (kind, min(dates)))}
         damaged = set()
@@ -128,7 +166,7 @@ def report(db, now):
             if (not r or d in damaged or r['first'] % DAY > 180000 or
                     (d != today and r['last'] % DAY < DAY - 180000)):
                 gaps.add(d)
-        if not alive or today not in days:
+        if not alive(db, queue, kind, now) or today not in days:
             states[kind] = 'outage'
             gaps.add(today)
         elif db.execute("SELECT 1 FROM receipts WHERE kind=? AND reason='rotate' AND at>=? LIMIT 1",
@@ -190,7 +228,7 @@ def collect(home, queue, root, audit):
     for kind in KINDS:
         private(root / kind)
     sync(root)
-    states, gaps = report(db, now)
+    states, gaps = report(db, queue, now)
     pressure = any(shutil.disk_usage(d).free < RESERVE for d in (root, queue))
     errors = pending = copied = 0
     # Reconcile the independent index with actual directory entries every run.
@@ -342,10 +380,7 @@ def main():
                           collector=(root / 'inventory.sqlite').is_file(),
                           logs=args.logs.is_dir(), **legacy(home))
         elif args.action == 'health':
-            db = sqlite3.connect((root / 'inventory.sqlite').as_uri()+'?mode=ro', uri=True)
-            result = json.loads(db.execute('SELECT state FROM history ORDER BY day DESC LIMIT 1').fetchone()[0])
-            if not 0 <= time.time()*1000 - result['at'] < 600000:
-                result.update(ok=False, stale=True)
+            result = health(queue, root)
         else:
             result = run(home, queue, root, args.action == 'audit')
     except (OSError, ValueError, sqlite3.Error, TypeError, KeyError) as e:

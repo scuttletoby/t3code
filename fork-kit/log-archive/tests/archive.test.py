@@ -1,8 +1,10 @@
 """Private temporary archives, including the two commit boundaries."""
 import gzip
+import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,8 +22,8 @@ class Archive(unittest.TestCase):
         mask = os.umask(0o077)
         self.addCleanup(os.umask, mask)
         self.home = Path(tmp.name)
-        self.root = self.home / 'v2'
-        self.queue = self.home / 'spool'
+        self.root = self.home / '.local/share/t3-log-archive/v2'
+        self.queue = self.home / '.archive-v1'
         self.queue.mkdir()
         self.db = sqlite3.connect(self.queue / 'producer.sqlite')
         self.addCleanup(self.db.close)
@@ -63,6 +65,24 @@ class Archive(unittest.TestCase):
 
     def collect(self):
         return archive.run(self.home, self.queue, self.root)
+
+    def test_failed_open_overrides_a_recent_running_heartbeat(self):
+        self.assertTrue(self.collect()['ok'])
+        outage = self.queue / 'provider.outage'
+        outage.touch()
+        check = subprocess.run([sys.executable, '-IB', archive.__file__, 'health',
+                                '--logs', str(self.home)], env={'HOME': str(self.home)},
+                               capture_output=True, check=False)
+        self.assertEqual(check.returncode, 1)
+        cached = json.loads(check.stdout)
+        self.assertFalse(cached['ok'])
+        self.assertEqual(cached['streams']['provider'], 'outage')
+        result = self.collect()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['streams']['provider'], 'outage')
+        self.assertIn(self.day, result['incomplete'])
+        outage.unlink()
+        self.assertTrue(self.collect()['ok'])
 
     def test_idle_outage_old_index_and_empty_days(self):
         health = self.collect()

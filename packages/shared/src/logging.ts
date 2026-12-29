@@ -87,7 +87,7 @@ function makeRotation<E>(fs: RotationFileSystem<E>, filePath: string, maxFiles: 
   const settle = Effect.gen(function* () {
     if (!(yield* fs.exists(journal))) return true;
     if (!(yield* fs.exists(staged))) {
-      if (fs.archive && !fs.archive.canRemoveParked(parked)) return false;
+      if (fs.archive && !fs.archive.canRemove(parked)) return false;
       // Publication committed. Cleanup may wait, but the parked slot cannot be reused yet.
       return yield* Effect.andThen(fs.remove(parked), fs.remove(journal)).pipe(Effect.isSuccess);
     }
@@ -337,7 +337,6 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
     .pipe(Effect.mapError(failure("initialize")));
   const archive = options.archive;
   const writePinned = archive?.writer(fs, options.filePath, failure("write"));
-  const before = (action: () => void) => Effect.try({ try: action, catch: failure("rotate") });
   const rotation = makeRotation(
     {
       archive,
@@ -362,7 +361,7 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
       const suffix = Number(suffixText);
       if (!Number.isInteger(suffix) || String(suffix) !== suffixText || suffix <= options.maxFiles)
         continue;
-      if (archive) yield* before(() => archive.evict(path.join(directory, entry)));
+      if (archive && !archive.canRemove(path.join(directory, entry))) continue;
       yield* fs.remove(path.join(directory, entry), { force: true });
     }
   }).pipe(Effect.mapError(failure("prune")));
@@ -397,7 +396,11 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
             needsRecovery = !recovered;
           }
           if (!needsRecovery && currentSize > 0 && currentSize + buffer.length > options.maxBytes) {
-            if (archive) yield* before(() => archive.rotate(options.filePath));
+            if (archive && writePinned && !archive.rotate(options.filePath)) {
+              // Keep appending until the archive can seal the whole tail.
+              currentSize += yield* writePinned(buffer);
+              return;
+            }
             needsRecovery = !(yield* runRotation(rotation.rotate));
             currentSize = 0;
           }

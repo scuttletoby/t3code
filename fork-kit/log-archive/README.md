@@ -40,9 +40,10 @@ python3 -IB fork-kit/log-archive/bin/archive.py health
 python3 -IB fork-kit/log-archive/bin/archive.py audit
 ```
 
-Health reads the last collector result, fails after ten minutes and exposes only
-counts, UTC dates and fixed states. On Linux, keep the service and timer in the
-existing Gardener units check and unit-watch user scope. The service fails on
+Health checks the current writer heartbeats and outage markers alongside the last
+collector result. It fails if that result is ten minutes old. It exposes only counts,
+UTC dates and fixed states. Pass the same `--logs` option to health and audit.
+On Linux, keep the service and timer in the existing Gardener units check and unit-watch user scope. The service fails on
 current outage, pressure, backlog, missing objects or recent loss. The normal
 unit-watch hold and deduplication apply. On a desktop read health over the existing
 fleet connection. Check the first two scheduled runs and run audit before acceptance.
@@ -57,11 +58,12 @@ Both audit and collect take the collector lock and can publish and expire object
   sequence includes zero-byte eviction records. Reopening an idle file continues
   from its last sealed position. The collector reads just that range through one
   descriptor. It never follows numbered files or looks up a live basename.
-- Before the first retention sweep the writer adopts existing logs, including
-  staged rotations. It checks idle files every minute, seals on rotation, UTC
-  change and shutdown, and requires a durable receipt before removing an old
-  base, parked backup or overflow file. After a crash the next startup picks up
-  unsealed tails. A stopped writer or missed heartbeat leaves an incomplete date.
+- The writer scans existing logs, including staged rotations, and seals one file
+  per event-loop turn in the background. Each seal commits independently. Rotation
+  and retention check the actual file even if the scan has yet to reach it. The
+  writer checks idle files every minute and seals on rotation, UTC change and
+  shutdown. After a crash the next startup resumes at each committed offset.
+  A stopped writer or missed heartbeat leaves an incomplete date.
   In-memory records can be lost on abrupt exit. No claim is made about events
   before logging, or dates predating the writer.
 - Each producer records first and last heartbeat and append activity per UTC day.
@@ -81,9 +83,24 @@ Both audit and collect take the collector lock and can publish and expire object
   coverage. No backup or snapshot settings change.
 - The queue admits at most 4,096 outstanding receipts and 2 GiB of sealed bytes.
   Up to 256 copies run per pass. Under 8 GiB free, or at the queue limit, record
-  pressure and refuse eviction. This can prevent new writes. If the disk cannot
-  even commit a warning the heartbeat or collector must fail. Never clear a queue
-  to fix pressure.
+  pressure and refuse eviction. Never clear a queue to fix pressure.
+
+## When the archive is unavailable
+
+- If the archive cannot open, the affected writer warns once and uses ordinary
+  rotation and provider age and size limits until the next server start. Keeping
+  those limits protects the server disk. Files removed during that outage may
+  have no archive copy. A private per-stream outage marker overrides even a
+  recent heartbeat. An unsafe directory fails health without writing into it.
+- Once open, the writer requires a durable handoff before deleting any provider
+  base, parked backup or overflow file. If sealing fails, appends continue while
+  the log disk allows. Rotation and removal can fall behind and files can exceed
+  their usual limits. Restore space promptly. Failed startup seals retry every
+  minute. A gap that cannot be recorded is retried before the next heartbeat.
+  If even the marker cannot be created, the heartbeat expires after three minutes.
+- On the next successful open the writer records the outage and picks up surviving
+  log tails. It cannot restore overwritten files. Check incomplete dates after
+  recovery.
 
 ## Recovery
 

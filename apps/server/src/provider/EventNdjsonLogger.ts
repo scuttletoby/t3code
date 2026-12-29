@@ -436,6 +436,7 @@ async function isProviderLogFile(
 }
 
 async function enforceRetention(input: {
+  readonly initial?: boolean;
   readonly archive: Effect.Success<ReturnType<typeof ForkLogging.openLogArchive>>;
   readonly directory: string;
   readonly maxTotalBytes: number;
@@ -444,6 +445,9 @@ async function enforceRetention(input: {
   readonly filePrefix: string;
   readonly now: number;
 }): Promise<RetentionResult> {
+  // With the archive, expired logs can require hundreds of durable handoffs.
+  // Run that first sweep on the writer after returning the store.
+  if (input.initial && input.archive) return { failures: [] };
   const failures: Array<FileOperationFailure> = [];
   interface RetentionEntry {
     readonly name: string;
@@ -689,6 +693,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   const initializedAt = yield* Clock.currentTimeMillis;
   const initialRetention = yield* Effect.promise(() =>
     enforceRetention({
+      initial: true,
       archive,
       directory,
       maxTotalBytes: resolved.maxTotalBytes,
@@ -761,6 +766,11 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
       );
     }
   }, Effect.uninterruptible);
+
+  if (archive) {
+    writerState.lastRetentionAt = Number.NEGATIVE_INFINITY;
+    yield* Effect.forkIn(writer.withPermit(flush([])), timerScope);
+  }
 
   // Detach only after acquiring the writer so at most one batch waits behind the active append.
   const flushPending = writer.withPermit(
