@@ -32,11 +32,7 @@ import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
-import {
-  settlementLinks,
-  settlementThread,
-  visibleSettlementLinks,
-} from "../fork/finishedPullRequests.ts";
+import * as Finished from "../fork/finishedPullRequests.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -134,7 +130,7 @@ function linkTerminalAtMs(link: SettlementPullRequestLink): number {
 function settlementPullRequestLinks(
   links: ReadonlyArray<SettlementPullRequestLink>,
 ): ReadonlyArray<SettlementPullRequestLink> {
-  links = settlementLinks(links);
+  links = Finished.settlementLinks(links);
   return visibleThreadPullRequests(links).filter((link) => {
     if (link.snapshot === null || link.snapshot.state === "open") return true;
     const linkedAtMs = Date.parse(link.linkedAt);
@@ -413,7 +409,7 @@ export const make = Effect.gen(function* () {
     threadId?: ThreadId,
   ) {
     // Hidden ownership also counts for retention and branch lookups in other threads.
-    const visibleThreadPullRequests = visibleSettlementLinks;
+    const visibleThreadPullRequests = Finished.visibleSettlementLinks;
     // Consume before any yield; a completion that arrives during this sweep queues a rerun.
     const completedRunId = threadId === undefined ? undefined : completedRunIds.get(threadId);
     if (threadId !== undefined) completedRunIds.delete(threadId);
@@ -500,7 +496,7 @@ export const make = Effect.gen(function* () {
     const lookupCandidates = (yield* Effect.forEach(
       candidates,
       (thread) => {
-        thread = settlementThread(thread);
+        thread = Finished.settlementThread(thread);
         if (settlesWithoutTimer(thread)) return settleThread(thread, null);
         const projectSettings = resolveProjectSettings(settings, thread.projectId).settings;
         // Skip no-op decisions; actual settlement still reads fresh settings before dispatch.
