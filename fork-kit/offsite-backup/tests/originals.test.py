@@ -368,6 +368,7 @@ class Archive(unittest.TestCase):
         )
         self.assertGreater((conv / f"{ID}.db-wal").stat().st_size, 0)
         media = root / "media_cas"
+        self.assertFalse(vault.incomplete(self.capture()))
         media.mkdir()
         (media / ("b" * 64)).write_bytes(b"image")
         secret = root / "credentials.json"
@@ -388,6 +389,8 @@ class Archive(unittest.TestCase):
             db.commit()
             changed = self.check()
             self.assertEqual((changed["filesRead"], changed["pending"]), (1, 1))
+        media.rename(root / "old-media")
+        self.assertEqual(self.check()["missing"], 1)
         result = self.restored()
         self.assertEqual(len(result), 4)
         for item, p in result:
@@ -453,6 +456,84 @@ class Archive(unittest.TestCase):
         )
         db.commit()
         return db
+
+    def test_coverage_survives_local_expiry_but_requires_the_right_scope(self):
+        self.t3()
+        project = self.root / "claude/one/project"
+        memory = project / "memory"
+        memory.mkdir()
+        (memory / "notes.md").write_text("notes")
+        side = project / ID / "tool-results"
+        side.mkdir(parents=True)
+        (side / "result.txt").write_text("output")
+        other = ID.replace("1", "2")
+        (project / f"{other}.jsonl").write_text(json.dumps({"sessionId": other}) + "\n")
+        history = sqlite3.connect(self.source("history") / "history.sqlite")
+        self.addCleanup(history.close)
+        history.execute("CREATE TABLE sessions(machine,source,account,session_id,is_subagent)")
+        history.execute("INSERT INTO sessions VALUES('local','claude','one',?,0)", (ID,))
+        history.commit()
+        recovery = self.root / "cache/project"
+        recovery.mkdir(parents=True)
+        (project / f"{ID}.jsonl").rename(recovery / f"{ID}.jsonl")
+        self.assertEqual(self.check()["missingNative"], 1)
+        self.cfg["sources"].append(dict(self.cfg["sources"][0], root=str(recovery.parent)))
+        self.assertFalse(vault.incomplete(self.capture()))
+        self.cfg["sources"].pop()
+        (side / "result.txt").rename(self.root / "output")
+        for scan in (self.check, self.capture, self.check):
+            result = scan()
+            self.assertEqual(result["archivedOnly"], 2)
+            self.assertFalse(vault.incomplete(result))
+        history.execute("UPDATE sessions SET account='two'")
+        history.commit()
+        self.assertEqual(self.check()["missingHistory"], 1)
+        (memory / "unknown.jsonl").write_bytes(LINE)
+        self.assertEqual(self.check()["skipped"], 1)
+
+    def test_explicit_gap_acceptance_is_atomic_and_never_covers_a_new_gap(self):
+        db = self.t3()
+        db.executescript("DELETE FROM orchestration_events")
+        item = {"id": "m", "threadId": "t", "reason": "ordering lost before capture"}
+        request = dict(origin="local", owner="user", account="one", items=[item])
+
+        def accept():
+            return vault.run("accept-gaps", self.archive, request)
+
+        with self.assertRaises(ValueError):
+            accept()
+        self.assertEqual(self.capture()["promptGaps"], 1)
+        with patch.object(vault.Inventory, "verify", side_effect=OSError):
+            with self.assertRaises(OSError):
+                accept()
+        self.assertEqual(self.check()["promptGaps"], 1)
+        with self.assertRaises(ValueError):
+            vault.run("accept-gaps", self.archive, dict(request, items=[item, dict(item, id="absent")]))
+        self.assertEqual(self.check()["promptGaps"], 1)
+        for _ in range(2):
+            accept()
+            for scan in (self.capture, self.check):
+                result = scan()
+                self.assertEqual(result["acceptedPromptGaps"], 1)
+                self.assertFalse(vault.incomplete(result))
+        db.executescript("""
+            INSERT INTO orchestration_v2_projection_messages
+            SELECT 'new', json_set(payload_json,'$.id','new'), 'user','t'
+            FROM orchestration_v2_projection_messages;
+        """)
+        for scan in (self.capture, self.check):
+            result = scan()
+            self.assertEqual((result["promptGaps"], result["acceptedPromptGaps"]), (1, 1))
+            self.assertTrue(vault.incomplete(result))
+        self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 1)
+        self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 1)
+        db.executescript("""
+            UPDATE orchestration_v2_projection_messages
+            SET payload_json=replace(payload_json,'last','edit')
+        """)
+        self.assertEqual(self.capture()["promptGaps"], 2)
+        with self.assertRaises(ValueError):
+            accept()
 
     def test_prune_between_capture_and_check_and_interrupted_rescan(self):
         db = self.t3()

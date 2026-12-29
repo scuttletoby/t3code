@@ -174,11 +174,13 @@ Keep the configuration private, outside the checkout. For example, with invented
   agent-history. Its optional `sessions` inventory is independent evidence, never a
   substitute for the originals. Omit a root to declare unavailable coverage.
 - Claude includes project session JSONL, subagents, titles and supported tool results.
+  Markdown documents directly in project memory folders are outside that inventory.
   Codex includes dated rollouts and flat archived rollouts. A move changes the restore
   path and retains a single identity. Compressed rollouts require the `zstd` executable
   and temporary space for one decoded file. They restore as the original JSONL.
   A second UUID suffix identifies a separate file for the same session. Neon reads only UUID conversation databases
-  and digest-named media in `media_cas`. A stable database and WAL pair is recovered
+  and digest-named media in `media_cas`. The folder is optional. Previously observed
+  media that disappears still fails the check. A stable database and WAL pair is recovered
   in a private temporary directory and exported through SQLite backup. A changed
   pair, unexpected schema or unknown media layout leaves coverage incomplete.
 - T3 reads version 2 user `message.updated` payloads from `orchestration_events`
@@ -210,6 +212,21 @@ schedule. Run check separately and monitor both exit codes as well as a missed s
 Both commands need write access to the private store and should run one at a time.
 Check records scan progress and retries. Only capture saves source bytes and advances
 the capture time used by `maxAgeSeconds`.
+
+### Reviewing historical prompt gaps
+
+When pruning preceded the first capture of an event, its projected prompt can
+survive without its event ID and ordering. Review each such loss privately. To
+acknowledge it, run `"$tool" accept-gaps "$store" "$decisions"` with a private JSON
+file for one T3 source. Supply its `origin`, `owner`, `account` and an `items` array.
+Each item needs the message `id`, `threadId` and a nonempty `reason`.
+
+The sealed inventory records each decision against the exact archived prompt.
+Import is atomic and repeatable. It refuses unknown prompts and messages with
+archived events. It does not refresh the capture time or scheduled receipt.
+Scans report matching losses as `acceptedPromptGaps`. New gaps, changed prompts
+and conflicting events still fail. Keep the decision file private and use the
+updated kit for subsequent scans.
 
 ### After agent-history drains on macOS
 
@@ -275,8 +292,12 @@ The first scan of a version 1 store reads everything and upgrades the inventory
 in place. Use the updated tool for that store afterward. The keyed seal covers
 scan state and revisions. A transaction commits them together with any new blocks
 after verification. An interruption rolls the transaction back. A partial scan
-keeps readable originals and reports gaps. Empty input, missing and shorter files
-remain failures. Earlier revisions survive and returning files are read again.
+keeps readable originals and reports gaps. Register a trusted recovery directory
+as another root with the same provider, origin, owner and account. A verified
+session or sidecar absent from those roots counts as `archivedOnly`. Archived
+sessions also satisfy matching native and history references. Empty inputs,
+unavailable roots, unresolved retries, shorter files and other missing items
+still fail. Returning files are read again.
 
 `filesRead` and `filesUnchanged` count provider files read and reused respectively
 (a Neon database with its WAL counts once). Reuse contributes no `sourceBytes`.
