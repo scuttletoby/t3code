@@ -956,8 +956,8 @@ echo '[{"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"},
 echo "Install" > "$root/notes.md"
 if run "$root/work" draft v0.1.9-fork.3 "$(git -C "$root/work" rev-parse HEAD)" "$root/notes.md" \
   && grep -q 'since v0.1.8-fork.1' "$root/api/notes" && ! grep -q 'own change' "$root/api/notes" \
-  && grep -A2 '^### In the app' "$root/api/notes" | grep -qx -- '- show the account' \
-  && grep -A4 'Other changes' "$root/api/notes" | grep -qx -- '- cache builds'; then
+  && grep -qx -- '- show the account' <<< "$(grep -A2 '^### In the app' "$root/api/notes")" \
+  && grep -qx -- '- cache builds' <<< "$(grep -A4 'Other changes' "$root/api/notes")"; then
   pass "draft: shows app changes since the last publication across a rebase, missing release and draft"
 else
   fail "draft: shows app changes since the last publication across a rebase, missing release and draft"
