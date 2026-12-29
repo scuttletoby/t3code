@@ -10,7 +10,9 @@ and one area's work is one unit: one pull request for its issues, one lens run f
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or copy the matching
-[`common/`](../common/) directory alongside `bin/` so the filler and its hosted job counter stay in sync.
+[`common/`](../common/) directory alongside `bin/`. Install `common/filler_work.py` before updating the executable. It shares the
+make-room and template readers and owner instructions with the caretaker. A rendered brief that differs
+from its expansion must be corrected before launch.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task

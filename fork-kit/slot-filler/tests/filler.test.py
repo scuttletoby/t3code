@@ -4206,6 +4206,17 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), [])
         self.assertEqual(self.add(it)[0], 0)
         self.assertEqual(sf.read_json(os.path.join(self.q, 't1.json')), it)
+        filler = sf.Filler(self.cfg, self.w)
+        path, why = filler.render_template(it)
+        self.assertIsNone(why)
+        self.assertEqual(filler.render_template(it), (path, None))
+        self.assertIn('Fix #1.', filler.new_prompt(dict(it, id='t1.r1', brief=path), 'local'))
+        with open(path, 'w') as f:
+            f.write('Other work')
+        self.assertIsNone(filler.render_template(it)[0])
+        self.assertEqual(self.add(dict(it, id='t1'), check=True)[0], 3)
+        with self.assertRaises(OSError):
+            filler.new_prompt(dict(it, brief=path), 'local')
 
     def test_a_brief_that_gates_on_a_load_condition_is_refused(self):
         """#2387: work is gated on the capacity check only (common/load_gate.py, which rule-guard uses for
@@ -4475,6 +4486,30 @@ class AddItem(Base):
             rc = sf.add(self.cfg, json.dumps(self.spec('w1')), world=self.w, out=out, err=err, as_json=True)
         wait.assert_called_once()
         self.assertEqual((rc, json.loads(out.getvalue())['state']), (0, 'queued'))
+        self.assertEqual(self.queue_names(), ['w1.json'])
+
+    def test_conditional_add_checks_after_waiting_and_still_accepts_replays(self):
+        item = self.spec('w1')
+        f = sf.Filler(self.cfg, self.w)
+        paths = (self.q, f.backlog_dir, f.started_dir)
+        snapshot = json.dumps(
+            {'folders': {p: sf.filler_work.version(p, directory=True) for p in paths}, 'files': {f.room_path: None}}
+        )
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, 'filler.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def finish(_seconds):
+                self.write('state/room.json', '{}')
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+            with patch.object(sf.time, 'sleep', side_effect=finish) as wait:
+                self.assertEqual(self.add(item, condition=snapshot)[0], 3)
+            wait.assert_called_once()
+        self.assertEqual(self.queue_names(), [])
+        os.remove(f.room_path)
+        self.assertEqual(self.add(item, condition=snapshot)[0], 0)
+        self.assertEqual(self.add(item, condition=snapshot)[0], 0)
         self.assertEqual(self.queue_names(), ['w1.json'])
 
     def test_backlog_items_and_ids_shared_with_the_queue(self):

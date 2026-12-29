@@ -873,9 +873,9 @@ def agent_text(work):
         return None
     parts = list(work.live_titles)
     for _where, _p, it in work.items:
-        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it)]
+        parts += [str(it.get('title') or ''), work.instructions(it)]
     for it in work.started:
-        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it, started=True)]
+        parts += [str(it.get('title') or ''), work.instructions(it, started=True)]
     return None if work.gaps else '\n'.join(parts)
 
 

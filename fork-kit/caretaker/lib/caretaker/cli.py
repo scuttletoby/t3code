@@ -351,7 +351,7 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         rs['leave'] = {k: v for k, v in rs['leave'].items() if now - v < 60 * 86400}
         summary['repos'][name] = {}
         ctx = {'cfg': r, 'repo': repo, 'queued': rs['queued'], 'docQueued': rs['docQueued'], 'owned': {},
-               'leave': rs['leave']}
+               'leave': rs['leave'], 'work': work}
         ctxs[name] = ctx
         actions = []
         if r.get('onRelease'):
@@ -749,7 +749,7 @@ def main(argv=None):
         f = cfg['filler']
         parents = cfg.get('parents') or []
         work = Work(f.get('queueDir'), f.get('defaultRepo'), parents, t3, f.get('backlogDir'),
-                    f.get('briefTemplates')).load()
+                    f.get('briefTemplates'), f.get('stateDir')).load()
         if a.command == 'prune':
             if not cfg.get('prune'):
                 print('caretaker: no "prune" in the config', file=sys.stderr)

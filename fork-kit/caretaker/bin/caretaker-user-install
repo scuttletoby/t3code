@@ -12,8 +12,8 @@
                                              prints the line that pins its key to `caretaker receive NAME` there
   caretaker-user-install --report-uninstall  stop and remove that reporter
 
-Copies bin/caretaker, lib/caretaker/*.py and common/t3_api.py to ~/.local/share/fork-kit/caretaker (a new copy beside
-the old, swapped in one rename), writes the systemd user units from systemd/, and enables the timer. It first loads
+Copies bin/caretaker, lib/caretaker/*.py and common/{t3_api,filler_work}.py to ~/.local/share/fork-kit/caretaker
+(a new copy beside the old, swapped in one rename), writes the systemd user units, and enables the timer. It loads
 the config with the new copy and installs nothing when the caretaker refuses it. Safe to run again. No root.
 --report is done only when the scheduler's own first run of the reporter succeeded (its exit status): a reporter that
 cannot read or send from where the scheduler runs it is an error now, not a silent minute job.
@@ -55,7 +55,8 @@ def refuse_on_pc_agents():
 
 def files():
     out = [('bin/caretaker', os.path.join(KIT, 'bin', 'caretaker')),
-           ('common/t3_api.py', os.path.join(COMMON, 't3_api.py'))]
+           ('common/t3_api.py', os.path.join(COMMON, 't3_api.py')),
+           ('common/filler_work.py', os.path.join(COMMON, 'filler_work.py'))]
     for p in sorted(glob.glob(os.path.join(KIT, 'lib', 'caretaker', '*.py'))):
         out.append((f'lib/caretaker/{os.path.basename(p)}', p))
     return out

@@ -41,6 +41,7 @@
         "apps/server/src/usage/UsagePacingGate.ts",
         "docs/fork/**",
         "fork-kit/agent-guards/lib/agent_guards/**",
+        "fork-kit/common/filler_work.py",
         "fork-kit/common/machine_file.py",
         "fork-kit/common/measurement.py",
         "fork-kit/common/pc_in_use.py",

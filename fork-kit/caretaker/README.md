@@ -29,15 +29,19 @@ files and parent threads; nothing about a project or machine lives in this kit.
 the PR (its `pr` field, id, title or brief), a started item whose T3 task is live, or a live T3 child whose title
 names it. Set `filler.backlogDir` if the backlog lives outside the default `backlog/` next to the queue.
 For templated work, set `filler.briefTemplates` to the same folder the slot filler uses. Queued and backlog
-items use the template and its variables. Started tasks use their saved brief. If the template cannot be resolved,
-pruning waits and the affected writers wait. Without `filler.defaultRepo`, a writer with no explicit repository
-counts wherever its PR number matches.
-If the work needed to rule out a duplicate cannot be read, the writer waits for the next pass. A conflict
-resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
+items use the template and its variables. Any saved output must match that expansion. Started tasks use their
+saved brief. Owner instructions count in both cases. Jobs stopped by make-room stay active until give-back
+clears them from the filler's `stateDir/room.json`. If work cannot be read, pruning and affected writers wait.
+Without `filler.defaultRepo`, a writer with no explicit repository counts wherever its PR number matches.
+A conflict resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
 fallback.
 
-The caretaker asks T3 once per configured parent and once per additional parent found in started items,
-up to 32 additional parents per pass, newest start first. It reads all retained starts, including long runs.
+Before submitting a PR writer the caretaker reads work again for that candidate. The filler checks the
+snapshot under its add lock. Update both kits together, including `common/filler_work.py`. An older filler
+will refuse the conditional add.
+
+For each snapshot the caretaker asks T3 once per configured parent and once per additional parent found in started items,
+up to 32 additional parents per snapshot, newest start first. It reads all retained starts, including long runs.
 A deleted or archived parent can still list running children. An extra parent refused without a usable list, or
 beyond the limit, keeps its own items in use. A configured parent refused without a usable list leaves work
 unknown, as does a server or authentication failure.

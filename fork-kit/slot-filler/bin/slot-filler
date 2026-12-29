@@ -79,7 +79,7 @@ import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import hosted_jobs, load_gate, measurement, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
+import filler_work, hosted_jobs, load_gate, measurement, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
 try:   # the owner's fast day: a daytime review start is refused (common/daytime_review.py, owner 12-19)
     import daytime_review  # noqa: E402
 except ImportError as _e:   # a missing module holds every review item (never starts one unchecked); writers run
@@ -121,9 +121,7 @@ TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief fol
 WINDOWS_NO_KIT = ('\n\nThis machine runs Windows: the commands `t3-capacity` and `heavy` do not exist here, whatever '
                   'the text above says.{tests}\n')
 WINDOWS_TESTS = ' Run only the tests you touched, one at a time, and leave whole-repo checks to CI.'
-TEMPLATE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-TEMPLATE_VAR_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
-TEMPLATE_FIELD_RE = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
+TEMPLATE_FIELD_RE = filler_work.TEMPLATE_FIELD_RE
 # A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
 # or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
 # $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
@@ -131,7 +129,7 @@ PATH_RE = re.compile(r'(?<![\w.~/:$}-])((?:~|\$HOME|\$\{HOME\})(?:/[\w.@+-]+)+|/
 QUOTED_HOME_RE = re.compile(r'(["\'])(\$HOME|\$\{HOME\})\1(?=/)')
 PATH_MORE_RE = re.compile(r' +[\w.@+-]+(?:/[\w.@+-]+)*')
 PATH_SPACES = 8
-MAX_INLINE = 100_000
+MAX_INLINE = filler_work.MAX_INLINE
 AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
 COUNT_GRACE = datetime.timedelta(minutes=5)  # includes the normal two-minute cache window
@@ -180,9 +178,7 @@ def routine_kit_item(it):
             or (iid.startswith('care-') and re.match(r'(?:(?:red|conflict|idle|green|infra) #\d+: |tidy )', title)))
 
 
-def owner_key(it):
-    value = [it['repo'].lower(), it.get('backlog') or it.get('retryOf') or it['id'], it['ownerChoices']]
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+owner_key = filler_work.owner_key
 
 
 def trusted_comment(row):
@@ -296,7 +292,7 @@ BACKOFF_MAX_S = 15 * 60
 CLAIM_S = 15 * 60       # how long after its last ask an unanswered start whose item left the queue is kept
 MALFORMED_MARKER = 'malformed_marker'   # the `stopped` code of a marker whose request can never be looked up
 REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
-ROOM_FILE = 'room.json'    # the hosts make-room keeps free, and the jobs it stopped there
+ROOM_FILE = filler_work.ROOM_FILE    # the hosts make-room keeps free, and the jobs it stopped there
 ROOM_BY = 'slot-filler make-room'    # the server's MACHINE_ROOM_BY (apps/server/src/fork/machineRoom.ts)
 ROOM_POLL_S = 10
 ROOM_CACHE_S = 150    # pc-agents hands a WSL distro's file cache back in its 2-minute check
@@ -2459,39 +2455,16 @@ class Filler:
         """(the rendered brief's path, None) or (None, why refused) for an item with `template` + `vars` (#870 S5).
         The text is written once to <queueDir>/briefs/<id>.<hash>.md: an edited template or var makes a new file, so
         a started record keeps the text its task got (the in-flight marker keeps the task text itself)."""
-        name, given = it.get('template'), it.get('vars', {})
-        if not (isinstance(name, str) and TEMPLATE_NAME_RE.fullmatch(name)):
-            return None, '"template" must name a template (letters, digits, _ -), a file <name>.md of "briefTemplates"'
-        if not (isinstance(given, dict) and all(
-                TEMPLATE_VAR_RE.fullmatch(k) and (isinstance(v, str) or type(v) is int) for k, v in given.items())):
-            return None, '"vars" must map names to text or whole numbers'
-        folder = self.cfg.get('briefTemplates')
-        if not folder:
-            return None, 'the config names no "briefTemplates" folder: give a "brief" file'
-        path = os.path.join(expand(folder), name + '.md')
         try:
-            with open(path, encoding='utf-8') as f:
-                text = f.read(MAX_INLINE + 1)
-        except FileNotFoundError:
-            return None, f'no template {name} ({path} is missing)'
-        except (OSError, UnicodeError) as e:
-            return None, f'template {path} cannot be read ({getattr(e, "strerror", None) or e})'
-        fields = set(TEMPLATE_FIELD_RE.findall(text))
-        missing, unused = sorted(fields - set(given)), sorted(set(given) - fields)
-        if not text.strip():
-            return None, f'template {path} is empty'
-        if missing:
-            return None, f'template {name} needs vars: {", ".join(missing)}'
-        if unused:
-            return None, f'template {name} does not use vars: {", ".join(unused)}'
-        text = TEMPLATE_FIELD_RE.sub(lambda m: str(given[m.group(1)]), text)
+            brief, text, saved = filler_work.template_brief(it, expand(self.cfg.get('briefTemplates')), self.q)
+        except (OSError, ValueError) as e:
+            return None, str(e)
         why = load_gate_problem(text)
         if why:
             return None, why
-        brief = os.path.join(self.q, 'briefs', f'{it["id"]}.{hashlib.sha256(text.encode()).hexdigest()[:12]}.md')
         if self.preview:
-            self.preview_briefs[brief] = text[:MAX_INLINE + 1]
-        elif not os.path.isfile(brief):
+            self.preview_briefs[brief] = text
+        elif not saved:
             try:
                 os.makedirs(os.path.dirname(brief), exist_ok=True)
                 with open(f'{brief}.tmp-{os.getpid()}', 'w', encoding='utf-8') as f:
@@ -2539,7 +2512,7 @@ class Filler:
                     raise
                 a = {'gone': True, 'children': e.children}
             # A job make-room stopped goes on later: until then it is live, so nothing starts a second one for its work.
-            stopped = {r['taskId'] for e in self.rooms().values() for r in e['stopped']}
+            stopped = filler_work.stopped_tasks(self.rooms())
             kids = [dict(c, live=True, status='waiting') if c.get('taskId') in stopped else c
                     for c in a.get('children') or []]
             self.parents[parent] = {'children': kids, 'settled': a.get('parentSettled') is True,
@@ -2798,7 +2771,7 @@ class Filler:
         return (OWNER_HELP + ' ' + str(self.cfg.get('ownerChoicesGuidance') or '')).strip()
 
     def choice_path(self, folder, key):
-        return os.path.join(self.state, 'owner-choices', folder, key + '.json')
+        return filler_work.choice_path(self.state, folder, key)
 
     def owner_rows(self, endpoint, query=''):
         page = 1
@@ -6884,6 +6857,8 @@ class Filler:
             else:
                 with open(it['brief'], encoding='utf-8') as f:
                     text = f.read(MAX_INLINE + 1)
+                if it.get('template') and not it['brief'].endswith(filler_work.rendered_suffix(text)):
+                    raise OSError('rendered brief changed before launch')
             fmt = lens_format_tail(fmt, text)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
@@ -6936,13 +6911,7 @@ class Filler:
         if bundle:
             env = self.cfg['machines'][name].get('environmentId')
             prompt += BUNDLE_DELIVERY if env and env != self.cfg.get('environmentId') else LOCAL_DELIVERY
-        choices = it.get('ownerChoices', {})
-        if choices.get('type') == 'listed':
-            prompt += '\n\nChoices to implement:\n' + '\n'.join(
-                f'- {row["choice"]}: {row["pick"]}' for row in choices['entries'])
-        if choices.get('type') == 'ask-first':
-            prompt += f'\n\n{choices["question"]}\n' + '\n'.join(choices['options']) + '\n' + it.get('ownerAnswer', '')
-        return prompt
+        return prompt + filler_work.owner_instructions(it)
 
     def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
         """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
@@ -8596,13 +8565,7 @@ class Filler:
         stopped jobs, which would then count as ended and start a second time."""
         if self.rooms_read is None:
             try:
-                got = read_json(self.room_path)
-                for e in got.values():
-                    e['held'], e['release'], int(e['floorMb'])
-                    for r in e['stopped']:
-                        r['taskId'], r['parentThreadId'], r['machine'], r['title']
-            except FileNotFoundError:
-                got = {}
+                got = filler_work.read_rooms(self.room_path)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 raise ApiError(f'{self.room_path} is unreadable ({type(e).__name__}: {e}): it names the jobs make-room '
                                'stopped; mend it, or delete it if there are none') from None
@@ -9702,7 +9665,7 @@ def receipt(out, err, as_json, state, iid, line, **more):
 
 
 def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S,
-        as_json=False, allow_brief_refusal=False):
+        as_json=False, allow_brief_refusal=False, condition=None):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
     be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
@@ -9730,12 +9693,12 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
                           'if interrupted.', file=err, flush=True)
                     said = now
                 time.sleep(0.2)
-        return add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal)
+        return add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal, condition)
     finally:
         os.close(fd)
 
 
-def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal):
+def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal, condition=None):
     f = Filler(cfg, world or World(cfg), preview=True)
     where = 'backlog' if backlog else 'queue'
 
@@ -9810,6 +9773,29 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
+    # A replay above publishes nothing. For a new caretaker writer, check the exact inputs of its
+    # last read here, under the same exclusive lock as publication and before changing the directory.
+    if condition is not None:
+        try:
+            snapshot = json.loads(condition)
+            folders, files = snapshot['folders'], snapshot['files']
+            if (
+                not isinstance(folders, dict)
+                or not isinstance(files, dict)
+                or not folders.get(f.q)
+                or f.backlog_dir not in folders
+                or f.started_dir not in folders
+                or f.room_path not in files
+                or not filler_work.unchanged(folders, files)
+            ):
+                return refuse('work changed since the caretaker checked')
+            try:
+                if any(n.endswith('.json') for n in os.listdir(f.inflight_dir)):
+                    return refuse('a launch is in flight')
+            except FileNotFoundError:
+                pass
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return refuse('cannot verify the caretaker work snapshot')
     os.makedirs(folder, exist_ok=True)
     clean_stale_tmp(folder)
     tmp = f'{path}.tmp-{os.getpid()}'
@@ -9947,6 +9933,7 @@ def main(argv=None):
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--allow-brief-refusal', action='store_true',
                     help='add: accept an item even when a listed machine will refuse its brief')
+    ap.add_argument('--if-unchanged', action='store_true', help='add: require the caretaker work snapshot on stdin')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
     ap.add_argument('--if-due', action='store_true', help='run: only when something changed or the next run is due')
@@ -9967,6 +9954,8 @@ def main(argv=None):
     ap.add_argument('--parent', nargs='?', const='', help='status: only this parent thread\'s items (no value: '
                                                          '$T3CODE_THREAD_ID, which T3 gives its state sources)')
     a = ap.parse_args(argv)
+    if a.if_unchanged and (a.command != 'add' or a.file == '-' or a.check or a.backlog):
+        ap.error('--if-unchanged needs add FILE and a work snapshot on stdin')
     if a.allow_brief_refusal and a.command != 'add':
         ap.error('--allow-brief-refusal is for add')
     if a.command == 'restore':
@@ -10035,7 +10024,8 @@ def main(argv=None):
                 receipt(sys.stdout, sys.stderr, True, 'refused', None, '', why=f'cannot read {a.file}')
             return 2
         return add(cfg, text, backlog=a.backlog, check=a.check, as_json=a.json,
-                   allow_brief_refusal=a.allow_brief_refusal)
+                   allow_brief_refusal=a.allow_brief_refusal,
+                   condition=sys.stdin.read() if a.if_unchanged else None)
     if parent is not None:
         return parent_status(cfg, parent)
     return status(cfg) if a.command == 'status' else run_once(cfg, if_due=a.if_due)

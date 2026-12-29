@@ -10,8 +10,10 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), 'common'))
 sys.dont_write_bytecode = True
 from caretaker import cli, prune  # noqa: E402
+import filler_work  # noqa: E402
 from caretaker.gh import Gh, GhError  # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -158,8 +160,8 @@ class Work:
     def refresh(self):
         return self
 
-    def _brief(self, item, started=False):
-        return ''
+    def instructions(self, item, started=False):
+        return item.get('prompt', '')
 
 
 def config(sd, worktrees=None, tags=True):
@@ -540,7 +542,8 @@ class Prune(unittest.TestCase):
         self.assertIn('heads/merged', self.hub.deletes)
 
     def test_active_files_change_after_archive(self):
-        for target in ('job', 'brief', 'template', 'lost brief', 'started'):
+        for target in ('job', 'brief', 'template', 'lost brief', 'started', 'saved', 'new saved', 'lost saved',
+                       'unreadable saved', 'new room', 'changed room', 'lost room'):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as self.sd:
                 self.check_active_change(target)
 
@@ -551,7 +554,14 @@ class Prune(unittest.TestCase):
         brief = Path(self.sd, 'do.md')
         brief.write_text('Other work')
         item = {'id': 'job', 'title': 'Work', 'kind': 'writer', 'brief': str(brief)}
-        if target == 'template':
+        room = Path(self.sd, 'room.json')
+        if target in ('changed room', 'lost room'):
+            room.write_text('{}')
+        if target == 'template' or target.endswith('saved'):
+            saved = queue / 'briefs' / ('job.' + hashlib.sha256(brief.read_bytes()).hexdigest()[:12] + '.md')
+            saved.parent.mkdir()
+            if target != 'new saved':
+                saved.write_text(brief.read_text())
             del item['brief']
             item['template'] = 'do'
         if target == 'started':
@@ -570,6 +580,18 @@ class Prune(unittest.TestCase):
                 text = 'Use origin/lonely and v2 for PR #44'
                 if target in ('job', 'started'):
                     job.write_text(json.dumps(dict(item, title=text)))
+                elif target.endswith('room'):
+                    if target == 'lost room':
+                        room.unlink()
+                    else:
+                        room.write_text('broken')
+                elif target.endswith('saved'):
+                    if target == 'lost saved':
+                        saved.unlink()
+                    elif target == 'unreadable saved':
+                        saved.write_bytes(b'\xff')
+                    else:
+                        saved.write_text(text)
                 elif target == 'lost brief':
                     brief.unlink()
                 else:
@@ -580,7 +602,79 @@ class Prune(unittest.TestCase):
         self.run_pass(cfg, work=work.refresh())
         self.assertNotIn('heads/lonely', self.hub.deletes)
         self.assertNotIn('tags/v2', self.hub.deletes)
+        if not target.startswith('lost ') or target == 'lost brief':
+            self.assertTrue(work.refresh().names(REPO, 44))
+
+    def test_paused_resumed_and_ended_work(self):
+        cfg, work = self.queue_work()
+        self.run_pass(cfg, work=work)
+        job = Path(work.queue_dir, 'started', 'job.json')
+        job.parent.mkdir()
+        brief = Path(self.sd, 'work.md')
+        brief.write_text('Use origin/lonely and v2 for PR #44')
+        rec = dict(taskId='abc', parentThreadId='p', title='Work', machine='local')
+        item = dict(rec, id='job', kind='writer', brief=str(brief))
+        job.write_text(json.dumps(item))
+        child = dict(rec, live=False, status='stopped')
+        work.t3.children.return_value = {'children': [child]}
+        room = Path(self.sd, 'room.json')
+        room.write_text(json.dumps({'host': dict(held=True, floorMb=2048, release=[], stopped=[rec])}))
+        paused = work.refresh()
+        self.run_pass(cfg, work=paused)
+        self.assertFalse({'heads/lonely', 'tags/v2'} & set(self.hub.deletes))
+        self.assertEqual(paused.names(REPO, 44), ['live task job'])
+        room.write_text('{}')
+        job.write_text(json.dumps(dict(item, taskId='resumed')))
+        child.update(taskId='resumed', live=True)
         self.assertTrue(work.refresh().names(REPO, 44))
+        child.update(live=False)
+        self.assertEqual(work.refresh().names(REPO, 44), [])
+        for bad in ('{', '{"host": {"held": true, "floorMb": 0, "release": [], "stopped": {}}}'):
+            room.write_text(bad)
+            self.assertIsNone(prune.agent_text(work.refresh()))
+            self.assertRegex(' '.join(work.refresh().names(REPO, 44)), '^unknown:')
+        room.unlink()
+        room.mkdir()
+        self.assertIsNone(prune.agent_text(work.refresh()))
+
+    def test_only_owner_instructions_in_the_prompt_count(self):
+        cfg, work = self.queue_work()
+        self.run_pass(cfg, work=work)
+        job = Path(work.queue_dir, 'job.json')
+        target = 'Use origin/lonely and v2 for PR #44'
+        item = dict(id='job', repo=REPO, title='Work', kind='writer')
+        for extra in ({}, {'ownerChoices': dict(type='none', reason=target)}):
+            job.write_text(json.dumps(dict(item, **extra)))
+            self.assertEqual(work.refresh().names(REPO, 44), [])
+        row = dict(choice='Which work?', options=[target, 'Other'], pick=target)
+        job.write_text(json.dumps(dict(item, ownerChoices=dict(type='listed', entries=[row]))))
+        queued = work.refresh()
+        self.run_pass(cfg, work=queued)
+        self.assertFalse({'heads/lonely', 'tags/v2'} & set(self.hub.deletes))
+        self.assertEqual(queued.names(REPO, 44), ['queue item job'])
+        choices = dict(type='ask-first', question='Use PR #45?', options=['See PR #46', 'Other'], pick='Other')
+        ask = dict(item, ownerChoices=choices)
+        job.write_text(json.dumps(ask))
+        pending = work.refresh()
+        self.assertEqual(pending.names(REPO, 44), [])
+        for folder in ('questions', 'closed'):
+            answer = Path(filler_work.choice_path(self.sd, folder, filler_work.owner_key(ask)))
+            answer.parent.mkdir(parents=True)
+            answer.write_text(json.dumps(dict(repo=REPO, answered=True, answer=target)))
+            self.assertFalse(pending.unchanged())
+            pending = work.refresh()
+            self.assertEqual(pending.names(REPO, 44), ['queue item job'])
+            self.assertIn(target, prune.agent_text(pending))
+            answer.unlink()
+        job.unlink()
+        job = job.parent / 'started' / job.name
+        job.parent.mkdir()
+        job.write_text(json.dumps(dict(item, taskId='abc', ownerChoices=choices, ownerAnswer=target)))
+        work.t3.children.return_value = {'children': [dict(taskId='abc', title='Work', live=True)]}
+        active = work.refresh()
+        for n in (44, 45, 46):
+            self.assertEqual(active.names(REPO, n), ['live task job'])
+        self.assertIn(target, prune.agent_text(active))
 
     def test_writer_inputs_match_the_queue_and_started_brief(self):
         cfg, work = self.queue_work()
@@ -619,6 +713,13 @@ class Prune(unittest.TestCase):
         self.assertEqual(started.names(REPO, 44), ['live task job'])
         self.assertIn('lonely', self.run_pass(cfg, work=started)['kept'])
         self.assertEqual(started.gaps, [])
+        rendered = queue / 'briefs' / ('job' + filler_work.rendered_suffix(brief.read_text()))
+        rendered.parent.mkdir(exist_ok=True)
+        rendered.write_text('Other work')
+        (queue / 'started/job.json').write_text(json.dumps(dict(item, taskId='live', brief=str(rendered))))
+        self.assertRegex(' '.join(work.refresh().names(REPO, 44)), '^unknown:')
+        self.assertIsNone(prune.agent_text(work.refresh()))
+        rendered.unlink()
         brief.unlink()
         work.t3.children.return_value = {'children': []}
         ended = work.refresh()

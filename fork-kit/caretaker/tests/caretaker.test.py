@@ -5,9 +5,12 @@ it meets old or empty state or a partial answer). A fake GitHub (World) answers 
   python3 -I -B fork-kit/caretaker/tests/caretaker.test.py"""
 import io, json, os, re, subprocess, sys, tempfile, time, unittest, urllib.parse
 from contextlib import redirect_stderr
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), 'common'))
 sys.dont_write_bytecode = True
 from caretaker import apply, cli, docs, prune, report, rules, snapshot  # noqa: E402
 from caretaker.gh import Gh, GhError  # noqa: E402
@@ -238,6 +241,9 @@ class Nobody:
         if self.unknown:
             return ['unknown: T3 down']
         return [f'item x-{n}'] if n in self.busy else []
+
+    def writer_condition(self):
+        return {}
 
     def queued_for_closed(self, repo):
         return []
@@ -504,6 +510,61 @@ class Apply(unittest.TestCase):
         self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'done')
         self.assertEqual(self.w.writes, [('delete', 'fix#2?x')])
 
+    def test_writer_rechecks_competing_work_through_add(self):
+        filler = Path(HERE).parents[1] / 'slot-filler/bin/slot-filler'
+        self.w.prs[44] = pr(44, mergeable='CONFLICTING')
+        p, cfg = view(self.w.prs[44]), rcfg()
+        t3 = mock.Mock()
+        t3.children.return_value = {'children': []}
+        for change in ('edit', 'unlink', 'edit at add', 'new job at add', 'unrelated'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
+                queue, state, conf = (Path(root, name) for name in ('queue', 'state', 'config.json'))
+                queue.mkdir()
+                paths = dict(queueDir=str(queue), stateDir=str(state))
+                conf.write_text(
+                    json.dumps(
+                        dict(
+                            paths, parentThreadId='t1', repo=REPO, machines={'here': {'maxAgents': 1, 'maxWriters': 1}}
+                        )
+                    )
+                )
+                brief = Path(root, 'work.md')
+                brief.write_text('Other work')
+                job = dict(
+                    id='job',
+                    kind='writer',
+                    title='Work',
+                    brief=str(brief),
+                    repo='o/other' if change == 'unrelated' else REPO,
+                )
+                (queue / 'job.json').write_text(json.dumps(job))
+                work = cli.Work(str(queue), REPO, ['t1'], t3, state_dir=str(state)).load()
+                self.assertEqual(work.names(REPO, 43), [])
+                target = 'Use origin/lonely and v2 for PR #44'
+                if change == 'edit':
+                    brief.write_text(target)
+                if change in ('unlink', 'unrelated'):
+                    brief.unlink()
+                seen = {f'conflict:44:{p["head"][:12]}': NOW - 3600}
+                plan, _, _ = rules.plan_prs(cfg, [p], work, seen, {}, NOW)
+
+                def submit(cmd, **kw):
+                    if change == 'edit at add':
+                        brief.write_text(target)
+                    if change == 'new job at add':
+                        (queue / 'other.json').write_text(json.dumps(dict(job, id='other', title=target)))
+                    return subprocess.run(cmd, **kw)
+
+                command = [sys.executable, '-I', '-B', str(filler), '--config', str(conf)]
+                ap = apply.Applier(
+                    self.w, self.j, True, dict(paths, command=command), root, now=lambda: NOW, run=submit
+                )
+                ctx = self.ctx(cfg=cfg, work=work)
+                for action in plan:
+                    ap._queue_writer(action, ctx)
+                self.assertEqual(bool(list(queue.glob('care-*.json'))), change == 'unrelated')
+                self.assertEqual(bool(ctx['queued']), change == 'unrelated')
+
     def test_filler_call_matches_the_slot_filler_cli(self):
         """The real slot filler of this repository reads the call and takes the items the caretaker really makes, with
         every field a writer config can set (#3071: `add` refused `head`, so no stuck PR ever got a writer)."""
@@ -527,9 +588,13 @@ class Apply(unittest.TestCase):
         plan, _, _ = rules.plan_prs(cfg, [p], Nobody(), {f'conflict:5:{p["head"][:12]}': NOW - 3600}, {}, NOW)
         doc = {'type': 'queue.doc', 'name': 'HANDOFF.md', 'path': 'docs/HANDOFF.md', 'fileKey': 'handoff',
                'digest': 'abcdef1234', 'lines': [{'line': 3, 'refs': ['#7'], 'text': 'working on #7'}]}
-        for a, n in ((plan[0], 1), (plan[0], 1), (doc, 2)):     # the same one again: still one item, no refusal
-            got = getattr(ap, '_' + a['type'].replace('.', '_'))(a, self.ctx(cfg=cfg))
-            self.assertEqual(got[0], 'done', got[1])
+        os.mkdir(queue)
+        t3 = mock.Mock()
+        t3.children.return_value = {'children': []}
+        work = cli.Work(queue, REPO, ['t1'], t3, state_dir=os.path.join(self.tmp, 'filler')).load()
+        for a, n, expected in ((plan[0], 1, 'done'), (plan[0], 1, 'skip'), (doc, 2, 'done')):
+            got = getattr(ap, '_' + a['type'].replace('.', '_'))(a, self.ctx(cfg=cfg, work=work))
+            self.assertEqual(got[0], expected, got[1])
             self.assertEqual(len([x for x in os.listdir(queue) if x.endswith('.json')]), n)
         with open(os.path.join(queue, f'care-r-conflict-5-{p["head"][:7]}.json')) as f:
             self.assertEqual({k: v for k, v in json.load(f).items() if k in ('pr', 'head')}, {'pr': 5, 'head': p['head']})
