@@ -1,0 +1,115 @@
+# log-archive: keep sealed local trace and provider logs
+
+The optional server writer and the per-user collector work together. Use a single T3
+writer per log directory on a local POSIX filesystem supporting hard links, SQLite WAL
+and directory sync. The default is off. Only enable it where these logs may be kept
+privately. The provider feed is the logger's persisted output, including its existing
+filtering and size limits. It does not replace the original session vault.
+
+## Fleet check and rollout
+
+Run the following as each active T3 service account, including desktop hosts. Use the
+normal local release checkout and a matching server build. For a nondefault logs
+directory add `--logs /absolute/logs` to **both** commands. The provider directory
+must be its `provider` child. A different trace parent needs its own deployment.
+Do not point two collectors at the same archive.
+
+```sh
+python3 -IB fork-kit/log-archive/bin/install.py
+python3 -IB fork-kit/log-archive/bin/install.py --apply
+```
+
+The first command only inventories. For a read-only fleet pass, run
+`python3 -IB - inventory < fork-kit/log-archive/bin/archive.py` over each approved
+user's existing connection. Keep a row per expected account even when unreachable.
+Record logs present, enabled marker, writer database, collector inventory, legacy
+index count and missing prefixes. An empty old index proves nothing about workload.
+An unreachable account is unknown. No credentials, names or log records belong in reports.
+
+Apply during the normal server update, before starting the new writer. The installer
+copies the collector by content hash, redirects the existing Linux user service with a
+drop-in and enables its persistent three-minute timer. On macOS it loads a LaunchAgent
+in the signed-in user's GUI domain. It creates the private marker last. Reapply the same
+command after interruption or a kit update. No restart is performed by the installer.
+The first collection may report outage until both writers have started. Keep the old
+collector, archive and backup policy in place. The drop-in replaces the polling command
+while enabled. Check for local unit conditions that could skip the new command.
+
+```sh
+python3 -IB fork-kit/log-archive/bin/archive.py health
+python3 -IB fork-kit/log-archive/bin/archive.py audit
+```
+
+Health reads the last collector result, fails after ten minutes and exposes only
+counts, UTC dates and fixed states. On Linux, keep the service and timer in the
+existing Gardener units check and unit-watch user scope. The service fails on
+current outage, pressure, backlog, missing objects or recent loss. The normal
+unit-watch hold and deduplication apply. On a desktop read health over the existing
+fleet connection. Check the first two scheduled runs and run audit before acceptance.
+Audit also decompresses all retained v2 objects and verifies their full hashes.
+Both audit and collect take the collector lock and can publish and expire objects.
+
+## What survives
+
+- The private marker is `.archive-v1` under the log directory. The writer pins the
+  inode there, appends through that link and syncs before recording a byte range in
+  `producer.sqlite`. Every stream has a monotone generation. The global receipt
+  sequence includes zero-byte eviction records. Reopening an idle file continues
+  from its last sealed position. The collector reads just that range through one
+  descriptor. It never follows numbered files or looks up a live basename.
+- Before the first retention sweep the writer adopts existing logs, including
+  staged rotations. It checks idle files every minute, seals on rotation, UTC
+  change and shutdown, and requires a durable receipt before removing an old
+  base, parked backup or overflow file. After a crash the next startup picks up
+  unsealed tails. A stopped writer or missed heartbeat leaves an incomplete date.
+  In-memory records can be lost on abrupt exit. No claim is made about events
+  before logging, or dates predating the writer.
+- Each producer records first and last heartbeat and append activity per UTC day.
+  A live writer without appends reports no workload. Appends without a size rotation
+  report no rotations. These are log writes, not an independent count of user runs.
+  Check the rolling 30 UTC dates in `incomplete` even on a healthy run. Historical
+  gaps remain visible without permanently failing a recovered service.
+- Store objects in `~/.local/share/t3-log-archive/v2/{trace,provider}/SEQ.gz` under
+  private directories. Verify a synced part by decompressing it, link without
+  replacement, sync the directory, commit the independent inventory, then acknowledge
+  with the digest. The next pass replays an interruption at any boundary. It checks
+  directory entries against the inventory and the producer on every pass. Only
+  acknowledged pins without a live name or unsealed tail can be released.
+- Only v2 trace objects expire, 30 days after sealing. Keep receipts, cumulative
+  counts, all provider objects and old archives. Legacy zstd index checks only
+  establish matching filename prefixes. They cannot establish full content or
+  coverage. No backup or snapshot settings change.
+- The queue admits at most 4,096 outstanding receipts and 2 GiB of sealed bytes.
+  Up to 256 copies run per pass. Under 8 GiB free, or at the queue limit, record
+  pressure and refuse eviction. This can prevent new writes. If the disk cannot
+  even commit a warning the heartbeat or collector must fail. Never clear a queue
+  to fix pressure.
+
+## Recovery
+
+1. Preserve the logs, pins, both databases **with their WAL files**, and the object
+   tree together using a consistent snapshot. Restore space on both filesystems.
+   Check the user service, timer and most recent health. Resolve permissions,
+   missing mounts or a stopped writer before assuming there was no work.
+2. Run `python3 -IB fork-kit/log-archive/bin/archive.py collect` as the same user.
+   Repeat while the backlog is shrinking. An interrupted part is recreated.
+   An existing final object must match the pinned bytes. Missing objects can be
+   republished while the pin survives. A lost inventory can be rebuilt from the
+   producer's acknowledgement hashes and matching objects.
+3. For an unavailable pin and missing object, restore the exact sequence from a
+   trusted snapshot. For a conflicting file, preserve it separately for diagnosis
+   before restoring the verified copy. Never reset a sequence, delete an index to
+   suppress an error or reuse the archive for a different writer. Unknown schemas
+   require the matching release. Run audit and compare counts. Unrecoverable dates
+   stay incomplete and require incident follow-up.
+4. To roll back, stop the writer during normal maintenance, drain the collector,
+   preserve the private marker directory under a separate name on the same
+   filesystem, and restore the previous service command or LaunchAgent. Do not
+   resume the old writer against an enabled queue or discard its preserved state.
+
+## Focused tests
+
+```sh
+python3 -IB fork-kit/log-archive/tests/archive.test.py
+vp test run apps/server/src/provider/forkLogArchive.test.ts
+```

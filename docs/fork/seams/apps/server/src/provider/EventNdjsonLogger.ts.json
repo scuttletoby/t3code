@@ -1,0 +1,19 @@
+{
+  "why": "Share one archive across provider sinks and hand off base and backup files before global retention removes them.",
+  "added": [
+    "import * as ForkLogging from \"@t3tools/shared/logging\";",
+    "readonly archive: Effect.Success<ReturnType<typeof ForkLogging.openLogArchive>>;",
+    "input.archive?.evict(filePath);",
+    "readonly archive: Effect.Success<ReturnType<typeof ForkLogging.openLogArchive>>;",
+    "archive: input.archive,",
+    "const archive = yield* ForkLogging.openLogArchive(filePath, \"provider\");",
+    "archive,",
+    "archive,",
+    "if (archive) yield* Effect.forkIn(archive.pulse, timerScope);",
+    "archive,",
+    "if (result.failures.length) archive?.gap(\"write\");",
+    "archive?.gap(\"buffer\");",
+    "const sealed = archive && (yield* archive.afterDrain(shutdown));",
+    "if (sealed) return { filePath, logger, close: () => sealed };"
+  ]
+}

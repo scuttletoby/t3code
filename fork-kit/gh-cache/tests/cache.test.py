@@ -285,6 +285,12 @@ class Cache(unittest.TestCase):
             [(200, 'actions/jobs'), (304, 'actions/jobs'), (200, 'actions/jobs')],
         )
         self.assertEqual([r['remaining'] for r in rows if r.get('u') == 't3-server'], [123])
+        import gzip
+        sealed = self.mkdir('.local/share/t3-log-archive/v2/trace')
+        with gzip.open(os.path.join(sealed, '1.gz'), 'wt') as f:
+            print(json.dumps(span), json.dumps(dict(span, spanId='two')), sep='\n', file=f)
+        archived = subprocess.check_output(cmd + ['--jsonl', '--archive'], env=self.env)
+        self.assertEqual(len([s for s in archived.splitlines() if json.loads(s).get('u') == 't3-server']), 2)
         self.assertIn(b'worker actions/jobs', subprocess.check_output(cmd, env=self.env))
         ssh = os.path.join(self.tmp, 'fake-bin', 'ssh')
         with open(ssh, 'w') as f:

@@ -1,0 +1,20 @@
+{
+  "why": "Give the async sink an optional local archive. Write through its pinned inode and commit ranges before rotation, parked-file cleanup or pruning.",
+  "added": [
+    "import { type LogArchive } from \"./forkLogArchive.ts\";",
+    "export { openLogArchive } from \"./forkLogArchive.ts\";",
+    "readonly archive?: LogArchive | undefined;",
+    "readonly archive?: LogArchive | undefined;",
+    "if (fs.archive && !fs.archive.canRemoveParked(parked)) return false;",
+    "const archive = options.archive;",
+    "const writePinned = archive?.writer(fs, options.filePath, failure(\"write\"));",
+    "const before = (action: () => void) => Effect.try({ try: action, catch: failure(\"rotate\") });",
+    "archive,",
+    "if (archive) yield* before(() => archive.evict(path.join(directory, entry)));",
+    "if (archive) yield* before(() => archive.rotate(options.filePath));",
+    "if (writePinned) {",
+    "currentSize += yield* writePinned(buffer);",
+    "return; // The pinned append already wrote the active file.",
+    "} // Fork archive"
+  ]
+}

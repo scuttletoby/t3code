@@ -7,7 +7,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
+import { type LogArchive } from "./forkLogArchive.ts";
+export { openLogArchive } from "./forkLogArchive.ts";
+
 export interface RotatingFileSinkOptions {
+  readonly archive?: LogArchive | undefined;
   readonly filePath: string;
   readonly maxBytes: number;
   readonly maxFiles: number;
@@ -46,6 +50,7 @@ const isFileNotFoundError = (cause: unknown): cause is NodeJS.ErrnoException =>
   cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 
 interface RotationFileSystem<E> {
+  readonly archive?: LogArchive | undefined;
   exists(path: string): Effect.Effect<boolean, E>;
   isDirectory(path: string): Effect.Effect<boolean, E>;
   rename(source: string, target: string): Effect.Effect<void, E>;
@@ -82,6 +87,7 @@ function makeRotation<E>(fs: RotationFileSystem<E>, filePath: string, maxFiles: 
   const settle = Effect.gen(function* () {
     if (!(yield* fs.exists(journal))) return true;
     if (!(yield* fs.exists(staged))) {
+      if (fs.archive && !fs.archive.canRemoveParked(parked)) return false;
       // Publication committed. Cleanup may wait, but the parked slot cannot be reused yet.
       return yield* Effect.andThen(fs.remove(parked), fs.remove(journal)).pipe(Effect.isSuccess);
     }
@@ -329,8 +335,12 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
   yield* fs
     .makeDirectory(directory, { recursive: true })
     .pipe(Effect.mapError(failure("initialize")));
+  const archive = options.archive;
+  const writePinned = archive?.writer(fs, options.filePath, failure("write"));
+  const before = (action: () => void) => Effect.try({ try: action, catch: failure("rotate") });
   const rotation = makeRotation(
     {
+      archive,
       exists: fs.exists,
       isDirectory: (path) => fs.lstat(path).pipe(Effect.map((stat) => stat.type === "Directory")),
       rename: fs.rename,
@@ -352,6 +362,7 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
       const suffix = Number(suffixText);
       if (!Number.isInteger(suffix) || String(suffix) !== suffixText || suffix <= options.maxFiles)
         continue;
+      if (archive) yield* before(() => archive.evict(path.join(directory, entry)));
       yield* fs.remove(path.join(directory, entry), { force: true });
     }
   }).pipe(Effect.mapError(failure("prune")));
@@ -386,9 +397,14 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
             needsRecovery = !recovered;
           }
           if (!needsRecovery && currentSize > 0 && currentSize + buffer.length > options.maxBytes) {
+            if (archive) yield* before(() => archive.rotate(options.filePath));
             needsRecovery = !(yield* runRotation(rotation.rotate));
             currentSize = 0;
           }
+          if (writePinned) {
+            currentSize += yield* writePinned(buffer);
+            return; // The pinned append already wrote the active file.
+          } // Fork archive
           yield* fs
             .writeFile(options.filePath, buffer, { flag: "a" })
             .pipe(Effect.mapError(failure("write")));
