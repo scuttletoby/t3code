@@ -703,6 +703,8 @@ or the release changed.
   secret of its own. Once per release; the next ticks only look at that pull request. One **closed without
   merging** is reported (`align.bump-closed`), never reopened: close it only with a hold. A failed bump is tried
   again after `retryMinutes`.
+- Both `fork-align kits` (preview) and `fork-align kits --apply` require root. On a host without full sudo, leave
+  configured upgrades to the root timer. Agents must not run either command or a kit installer with sudo.
 - `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root) compares the latest tag with
   the `ci-release` tip. When a kit needs an upgrade, one GitHub branch read must confirm that exact commit is
   still the protected tip. If Git already shows the new tag at the tip but the protected branch API still

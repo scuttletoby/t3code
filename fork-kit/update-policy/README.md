@@ -231,14 +231,40 @@ and the baseline check says so every day. `"alertCommand": []` used to mean "the
 means "use the shared channel", and there is no way to turn alerts off for this kit alone. `update-policy test-alert` (as root) sends one alert, event `test`,
 through the same command and says which one took it: run it after writing the machine file.
 
+To post to a private issue through [gh-apps](../gh-apps/README.md), give the App permission to comment there.
+Use the absolute wrapper path, name the repository explicitly (the working directory is `/`) and pass the body on
+stdin. Replace the repository and issue number with a destination approved for host details.
+
+```json
+{
+  "alertCommand": [
+    "/usr/local/bin/gh-as",
+    "--repo",
+    "OWNER/REPO",
+    "gh",
+    "issue",
+    "comment",
+    "42",
+    "--body-file",
+    "-"
+  ]
+}
+```
+
+The wrapper uses the configured App without a personal login. It can also be called from an existing alert
+script running as an authorized agent user. Have the script return the wrapper's exit status. Check delivery
+with `update-policy test-alert` and `update-policy status`. A failed tick stays visible as `lastAlertError` even
+if another alert in that tick succeeds. A later successful delivery clears it. Login, exposure and test alerts
+report their own last failure until their next successful send. Running the test twice posts twice.
+
 It gets the text on stdin and `UPDATE_POLICY_EVENT` (`restart-pending`, `live-restart-pending`, `restart-failed`,
 `apt-restarts`, `back-up`, `drift`, `exposure`, `login-failures`, `new-port`, `disk-full`, `backup-missed`, `test`) and `UPDATE_POLICY_HOST` in a plain environment, with the
 channel's names of the same (`FORK_KIT_ALERT_KIT` is `update-policy`, `FORK_KIT_ALERT_EVENT`,
 `FORK_KIT_ALERT_HOST`); it runs as root from `/`, for at most the channel's `timeoutSeconds` (60 with
 `alertCommand`), and all the alerts of one run together for at most 150 s (75 s for `exposure-alert`, which runs
 under the exposure unit's 90 s stop limit), well inside the units' 5 minutes: alerts that hang still leave the tick
-time to save that they failed and to restart. An alert with nothing left of that is not sent and counts as failed. Exit 0 is sent. A failure goes to the journal, fails the
-unit, and is drift in the next baseline check until an alert goes out again. **No secrets in its arguments:**
+time to save that they failed and to restart. An alert with nothing left of that is not sent and counts as failed. Exit 0 is sent. A failure goes to the journal and fails the
+command. The baseline also checks the tick and login alert records. **No secrets in its arguments:**
 every user can read a running program's arguments in `/proc`. Put a token in a root-only file (mode 600) that the
 command reads; an argument that looks like one (`ghp_...`, `github_pat_...`, `sk-...`, `xox...-`, a long hex or
 base64 run) is refused. Without a machine file there is no alert command either: a broken file is only logged
