@@ -25,10 +25,10 @@ Per project, once a night, inside the project's window (UTC, from its config):
    `groupLines` changed lines (default 1500, what one review pass reads; a bigger PR is a group alone). Areas never
    mix, and critical and normal changes are never in one group. `maxGroups` is the night's cost limit: the groups
    past it (the newest) are deferred to the next night, listed on the report issue.
-   - every group: one Opus 5.5 high lens (`na-<project>-<yyyymmdd>-<group>-a`);
+   - every group: one lens (Opus 5.5 high by default) (`na-<project>-<yyyymmdd>-<group>-a`);
    - a critical group (a path in `criticalPaths`, or one the merge gate's own review rules weigh critical, read from
-     `criticalFrom`): a second, independent lens (`...-b`) on the slot filler's `audit-second` job kind: Neon high
-     when it has usage, else Opus high. It never waits for Neon (see the host setup below).
+     `criticalFrom`): a second, independent lens (`...-b`) on the slot filler's `secondSeatJobKind`
+     (default `audit-second`). The host setup below gives examples with and without Claude.
 
    A merged PR that CI's [root-cause](../../fork-ci/actions/root-cause/README.md) check annotated as a bug fix adds
    those notes and the root-cause questions to its group's brief, and a `cause:` line to the report
@@ -38,8 +38,8 @@ Per project, once a night, inside the project's window (UTC, from its config):
    and report as one comment each on the night's report issue (label `nightly-audit`). A report counts only from
    the lenses' login (`reportAuthors`, else the login this machine's `gh` runs as) and with a header naming its own
    seat (`lens: nightly-a|b`) and the night's target (`read at:`): the item ids can be read off the issue, and a
-   report's findings become a writer's brief. The brief fills in the header's `reviewer:` from the launch setting: a
-   model cannot see its own effort, and when asked for it, it guesses.
+   report's findings become a writer's brief. At dispatch the filler supplies the selected model ID for the
+   `reviewer:` header. The issue lists unread item IDs until their reports arrive, even after the window closes.
 
    Text others wrote (titles, paths, findings, errors) stands in every brief as a code span, so the slot filler's
    brief rules read it as data. An item the slot filler still refuses stops nothing else: its group is shown on the
@@ -147,7 +147,46 @@ eligible machine review while only `build` writes. `slotFiller`: the filler comm
 `add`). `reportAuthors` (optional): the GitHub logins trusted to post lens reports and
 writer leftovers. Defaults to the login `gh api user` names (an App's `name[bot]`).
 
-The slot filler needs the `audit-second` job kind in its `modelTiers` (Neon high first, then Opus high; not
+### Choosing reviewers and fix writers
+
+Set `firstSeatJobKind`, `secondSeatJobKind` and `writerJobKind` on a host `projects[]` entry or in the project's
+`.github/nightly-audit.json`. The host wins per key. A tier supplies the model, provider, account and effort.
+Other `item` and `writerItem` fields such as machines and priority still apply. The writer setting covers findings,
+minors and failed suites. Without overrides, the first reviewer and writers use Opus 5.5 high.
+
+**Example without Claude.** Update the slot filler and its matching `common/` first, then reinstall nightly-audit
+as below. Configure signed-in Codex and Antigravity instances in the filler's
+[`machines.*.providers`](../slot-filler/README.md) with usage readings. Merge these keys into its `modelTiers`:
+
+```json
+{
+  "audit-astra": [{ "provider": "codex", "model": "gpt-6.3-astra", "effort": "high" }],
+  "audit-neon": [{ "provider": "antigravity", "model": "gemini-4-neon", "effort": "high" }]
+}
+```
+
+Add the three job kinds beside `name` and `repo` in the nightly-audit host project:
+
+```json
+{
+  "name": "app",
+  "repo": "example/app",
+  "firstSeatJobKind": "audit-astra",
+  "secondSeatJobKind": "audit-neon",
+  "writerJobKind": "audit-astra"
+}
+```
+
+The audit checks the configured kinds before starting the night. An unknown kind stops that project before any
+work or marker change. The night saves the kind names and critical groups' family choices. Changing or removing
+the settings applies to the next night. Already queued items keep their original requests, including any Claude
+items from an older night. Keep the referenced filler tiers available while those items finish.
+
+For critical groups the audit reserves different configured families where possible. If both tiers have only
+one family between them, the issue names it. A full account still counts as configured. When all allowed
+accounts are full the item waits, even if a Claude fallback is available for untiered lenses.
+
+**Original setup.** With no job kinds specified, define `audit-second` in `modelTiers` (Neon high first, then Opus high; not
 `requiresDifferentFamily`, which would make the second reviewer wait for Neon):
 
 ```json

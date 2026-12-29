@@ -25,6 +25,10 @@ installer = load('nightly_audit_install', 'nightly-audit-user-install')
 REPO = 'o/demo'
 FILLER = r'''
 import json, os, sys
+if sys.argv[1:] == ['tier-families', '-']:
+    print(json.dumps({'audit-first': ['openai'], 'audit-second': ['google'], 'both': ['openai', 'google'],
+                      'audit-write': ['openai'], 'mixed': ['claude', 'google']}))
+    sys.exit(0)
 if sys.argv[1:3] != ['--json', 'add']:     # the real slot filler takes its options before the command
     sys.exit(2)
 item = json.load(open(sys.argv[-1]))
@@ -286,6 +290,88 @@ class Night(unittest.TestCase):
         self.tick('2026-12-21T01:15:00Z')
         self.assertEqual(self.state()['markers']['lastPassed'], new)
         self.assertEqual([i['state'] for i in self.gh.issues if 'nightly-audit: demo' in i['body']], ['closed'] * 2)
+
+    def host_kinds(self, **kinds):
+        host = na.load_host(self.host)
+        host['projects'][0] = {k: v for k, v in host['projects'][0].items() if not k.endswith('JobKind')}
+        host['projects'][0].update(kinds)
+        na.write_json(self.host, host)
+
+    def test_host_tiers_win_and_stay_for_the_open_night_after_removal(self):
+        self.gh.config.update(firstSeatJobKind='both', secondSeatJobKind='both', writerJobKind='both')
+        self.host_kinds(firstSeatJobKind='audit-first', secondSeatJobKind='audit-second', writerJobKind='audit-write')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = self.queued()
+        self.host_kinds()
+        self.report(a, major='db/x:1 wrong -> right')
+        self.report(b)
+        self.tick()
+        jobs = [self.job(i)[0] for i in self.queued()]
+        self.assertEqual([it.get('jobKind') for it in jobs], ['audit-first', 'audit-second', 'audit-write'])
+        self.assertFalse(any('model' in it or 'effort' in it for it in jobs))
+        self.assertIn('reviewer: <your model id>', self.job(a)[1])
+
+    def test_an_open_legacy_night_keeps_its_queued_models_and_writer(self):
+        self.commit('app/x', 'App (#1)')
+        self.tick()
+        a, = self.queued()
+        queued = self.job(a)
+        self.host_kinds(firstSeatJobKind='audit-first', writerJobKind='audit-write')
+        self.report(a, major='app/x:1 wrong -> right')
+        self.tick()
+        self.assertEqual(self.job(a), queued)
+        self.assertEqual(self.job(self.queued()[1])[0]['model'], 'claude-opus-5-5')
+
+    def test_second_only_tier_excludes_the_default_first_reviewer(self):
+        self.host_kinds(secondSeatJobKind='mixed')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = (self.job(i)[0] for i in self.queued())
+        self.assertEqual(a['model'], 'claude-opus-5-5')
+        self.assertEqual(b.get('otherReviewerFamily'), 'claude')
+
+    def test_critical_pair_reserves_the_only_second_family(self):
+        self.gh.config.update(firstSeatJobKind='both', secondSeatJobKind='audit-first')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = (self.job(i)[0] for i in self.queued())
+        self.assertEqual(a.get('excludeFamilies'), ['openai'])
+        self.assertEqual(b.get('otherReviewerFamily'), 'google')
+
+    def test_critical_single_family_is_disclosed(self):
+        self.host_kinds(firstSeatJobKind='audit-first', secondSeatJobKind='audit-first')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        self.assertEqual(len(self.queued()), 2)
+        self.assertIn('one family (openai)', self.gh.issues[0]['body'])
+
+    def test_unreported_seats_stay_visible_after_the_window(self):
+        self.host_kinds(firstSeatJobKind='audit-first')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = self.queued()
+        self.gh.finish_runs('success')
+        self.tick('2026-12-19T06:00:00Z')
+        self.assertIn(f'Unread: `{a}`, `{b}`', self.gh.issues[0]['body'])
+        self.assertIsNone(self.state()['markers']['lastAudited'])
+        self.report(a)
+        self.tick('2026-12-19T06:10:00Z')
+        self.assertIn(f'Unread: `{b}`', self.gh.issues[0]['body'])
+        self.report(b)
+        self.tick('2026-12-19T06:20:00Z')
+        self.assertNotIn('Unread:', self.gh.issues[0]['body'])
+        self.assertEqual(self.state()['markers']['lastAudited'], self.gh.head)
+
+    def test_unknown_kind_stops_before_any_work_or_marker(self):
+        self.commit('app/x', 'App (#1)')
+        self.host_kinds(writerJobKind='typo')
+        self.assertIn('unknown jobKind "typo"', self.tick(want=1))
+        self.assertEqual((self.queued(), self.gh.runs, self.gh.issues), ([], [], []))
+        self.assertFalse(any(self.state()['markers'].values()))
+        self.host_kinds(writerJobKind='audit-write')
+        self.tick()
+        self.assertEqual(len(self.queued()), 1)
 
     def test_writer_fields_override_shared_fields_only_for_writers(self):
         host = na.load_host(self.host)
