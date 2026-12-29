@@ -7940,7 +7940,7 @@ MUTATIONS = {
         "is None) and same_started(done, it):", "is None) and False:",
         'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
     'add of the same item while its start is in flight is fine': (
-        "if not why and marker and same_item(path, raw):", "if False:",
+        "if not why and marker and same_item(path, raw, retry=True):", "if False:",
         'AddItem.test_a_retry_while_its_start_is_in_flight_is_the_same_item'),
     'add after a start compares what the item asked for': (
         "    if isinstance(asked, dict) and any(", "    if False and any(",
