@@ -363,6 +363,79 @@ class NamedPaths(Repo):
             with self.assertRaisesRegex(TS.AllTests, 'cannot read tools/run.sh'):
                 graph.inputs('tests/test_unseen.py', unseen)
 
+    def test_memoized_alltests_retains_no_traceback(self):   # cached failures keep the exact reason, never live frames
+        self.base({'tools/mod.py': 'X = 1\n',
+                   'tests/test_bad.py': py('import mod\n')})
+        graph = TS.Graph(TS.Repo(self.d, set(self.git('ls-files').splitlines())), [])
+        reasons = []
+        for _ in range(2):
+            with self.assertRaises(TS.AllTests) as ctx:
+                graph.inputs('tests/test_bad.py')
+            reasons.append(str(ctx.exception))
+        self.assertEqual(reasons[0], reasons[1])
+        self.assertIn('import mod: a module of that name is in the repository', reasons[0])
+        self.assertFalse(any(isinstance(v, BaseException) for v in graph.memo.values()))
+
+    def test_non_importable_drops_ast_and_keeps_resolution(self):
+        # Non-importable Python files (*.test.py, shebang scripts) drop their AST/maps after extraction, while
+        # follow_calls, symlinked non-identifier modules, namespace packages (no __init__.py) and stdlib skips hold.
+        self.base({
+            'tools/big.py': ('def fn_a():\n    return open("data/a.txt").read()\n'
+                             'def fn_b():\n    return open("data/b.txt").read()\n'),
+            'tools/real-target.py': 'SYM_P = "data/sym.txt"\n',
+            'tools/sym_mod.py': Link('real-target.py'),
+            'nspkg/sub.py': 'NS_P = "data/ns.txt"\n',
+            'tools/bin-tool': '#!/usr/bin/env python3\nimport json\nopen("data/bin.txt")\n',
+            'tests/check.test.py': py(
+                'import json\n'
+                'sys.path.insert(0, os.path.join(ROOT, "tools"))\n'
+                'sys.path.insert(0, ROOT)\n'
+                'import big\n'
+                'from sym_mod import SYM_P\n'
+                'from nspkg.sub import NS_P\n'
+                'big.fn_a()\n'
+                'open(SYM_P)\n'
+                'open(NS_P)\n'
+                'open(os.path.join(ROOT, "tools", "bin-tool"))\n'
+            ),
+            'data/a.txt': '', 'data/b.txt': '', 'data/sym.txt': '', 'data/ns.txt': '', 'data/bin.txt': '',
+        })
+        files = set(self.git('ls-files').splitlines())
+        graph = TS.Graph(TS.Repo(self.d, files), [], follow={'tools/big.py'})
+        got = graph.inputs('tests/check.test.py')[0]
+        self.assertTrue({'data/a.txt', 'data/sym.txt', 'data/ns.txt', 'data/bin.txt'} <= got, got)
+        self.assertNotIn('data/b.txt', got)
+        for rel in ('tests/check.test.py', 'tools/bin-tool'):
+            pf = graph.py[rel]
+            self.assertIsNone(pf.tree)
+            self.assertEqual(pf.parents, {})
+            self.assertEqual(pf.scope, {})
+            self.assertEqual(pf.memo, {})
+        # Stdlib-only modules not present in repo.modules / repo.dir_names are not memoized.
+        self.assertFalse(any(isinstance(k, tuple) and k[0] == 'module' and k[2] == 'json' for k in graph.memo))
+
+    def test_mid_parse_interrupt_leaves_clean_state(self):   # an interrupted parse leaves no building or memo entry
+        self.base({'tools/dep.py': 'P = "data/dep.txt"\n', 'data/dep.txt': '',
+                   'tests/test_mid.py': py('sys.path.insert(0, os.path.join(ROOT, "tools"))\n'
+                                           'from dep import P\nopen(P)\n')})
+        graph = TS.Graph(TS.Repo(self.d, set(self.git('ls-files').splitlines())), [])
+        real_parse = TS.ast.parse
+        tripped = [False]
+
+        def fail_once(src, filename='<unknown>', *a, **kw):
+            if filename == 'tools/dep.py' and not tripped[0]:
+                tripped[0] = True
+                raise KeyboardInterrupt('mid-parse')
+            return real_parse(src, filename, *a, **kw)
+
+        with mock.patch.object(TS.ast, 'parse', side_effect=fail_once):
+            with self.assertRaises(KeyboardInterrupt):
+                graph.inputs('tests/test_mid.py')
+        self.assertEqual(graph.building, set())
+        self.assertNotIn(('inputs', 'tests/test_mid.py', frozenset()), graph.memo)
+        self.assertNotIn('tools/dep.py', graph.py)
+        self.assertIn('data/dep.txt', graph.inputs('tests/test_mid.py')[0])
+
     def test_a_listed_folder_takes_in_everything_under_it(self):
         self.one("CASES = os.path.join(HERE, 'cases')\nfor n in os.listdir(CASES): pass\n",
                  {'tests/cases/a.json': ''}, 'tests/cases/new.json')
