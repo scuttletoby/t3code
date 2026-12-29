@@ -1,4 +1,5 @@
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import * as ForkRemoteChild from "../fork/remoteChild/ForkRemoteChildLook";
 import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
@@ -37,6 +38,7 @@ export function SubagentTooltipContent(props: {
   origin: OrchestrationV2Subagent["origin"];
   modelSelection?: OrchestrationV2Subagent["modelSelection"];
   provider?: ServerProvider | undefined;
+  remoteAccount?: ForkRemoteChild.RemoteAccount;
   providers?: ReadonlyArray<ServerProvider> | undefined;
   driver?: ProviderDriverKind | undefined;
   elapsed?: ReactNode;
@@ -148,6 +150,7 @@ export function SubagentTooltipContent(props: {
             showBadge={showInstanceBadge && entry?.accentColor !== undefined}
             badgeContent="none"
             badgeClassName="h-2 min-w-2 px-0"
+            {...ForkRemoteChild.tooltip(props.remoteAccount)}
             iconClassName="size-3 shrink-0 opacity-60"
           />
         ) : (

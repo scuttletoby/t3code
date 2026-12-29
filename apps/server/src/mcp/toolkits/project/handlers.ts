@@ -1,3 +1,4 @@
+import { forkLaunchProvider } from "../../../fork/remoteTaskProvider.ts";
 import {
   type EnvironmentId,
   GitRefName,
@@ -722,6 +723,9 @@ const launchesThread = McpToolAccess.startsThreads(
       return withOutsideNext(scope, {
         threadId: thread.id,
         link,
+        ...(linkOrigin &&
+          input.delegatedFrom &&
+          (yield* forkLaunchProvider(thread.modelSelection))),
         projectId: thread.projectId,
         modelSelection: thread.modelSelection,
         runId: run?.id ?? null,

@@ -1,45 +1,32 @@
 // Fork (remote child look, fork issue 1599): a lineage row for a task on a linked machine keeps
 // its provider icon and marks the machine offline. Each test names the question it answers.
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import { remoteTaskAppearance } from "@t3tools/client-runtime/fork/remote-task";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
-import { machineUnreachable, remoteChildDriver } from "./remoteChildLook.logic";
+import { machineUnreachable } from "./remoteChildLook.logic";
 
-const claude = ProviderDriverKind.make("claudeAgent");
-const codex = ProviderDriverKind.make("codex");
-const instance = (id: string) => ProviderInstanceId.make(id);
-const isDriver = (kind: string) => kind === "claudeAgent" || kind === "codex";
-
-describe("remoteChildDriver", () => {
-  it("the machine there's own provider wins while this client has its list", () => {
-    expect(
-      remoteChildDriver({
-        remoteProvider: { instanceId: instance("work"), driver: codex },
-        providerInstanceId: instance("work"),
-        isDriver,
-      }),
-    ).toBe(codex);
-  });
-
-  it("an unreachable machine (no list there): the task record's instance id when it names a driver, else none", () => {
-    // A link that expired takes the list away too; the default instance keeps its icon.
-    expect(
-      remoteChildDriver({
-        remoteProvider: undefined,
-        providerInstanceId: instance("claudeAgent"),
-        isDriver,
-      }),
-    ).toBe(claude);
-    // A named instance's driver is not known here: the plain robot, never a guess.
-    expect(
-      remoteChildDriver({
-        remoteProvider: undefined,
-        providerInstanceId: instance("work"),
-        isDriver,
-      }),
-    ).toBeUndefined();
-  });
+it("prefers the live account, then the parent's linked lookup, then the launch snapshot", () => {
+  const id = ProviderInstanceId.make("work");
+  const account = { instanceId: id, driver: ProviderDriverKind.make("codex"), displayName: "C1" };
+  const remote = {
+    environmentId: EnvironmentId.make("linked"),
+    threadId: ThreadId.make("child"),
+    label: "Rig",
+  };
+  const saved = { ...remote, provider: account };
+  const renamed = { ...account, displayName: "C2" };
+  const live = { ...account, displayName: "C3" };
+  expect(remoteTaskAppearance(saved, id, live, [renamed])?.displayName).toBe("C3");
+  expect(remoteTaskAppearance(saved, id, undefined, [renamed])?.displayName).toBe("C2");
+  expect(remoteTaskAppearance(remote, id, undefined, [renamed])?.displayName).toBe("C2");
+  expect(remoteTaskAppearance(saved, id, undefined, [])?.displayName).toBe("C1");
+  expect(remoteTaskAppearance(remote, id, undefined, [])).toBeUndefined();
+  expect(
+    remoteTaskAppearance(remote, ProviderInstanceId.make("claudeAgent"), undefined, [])?.driver,
+  ).toBe("claudeAgent");
 });
 
 describe("machineUnreachable", () => {

@@ -69,6 +69,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { persistQuery, type QueryPersistence } from "./queryPersistence.ts";
+import { createRemoteProviders } from "../fork/remoteTaskProviders.ts";
 import * as ForkNewestBuild from "../fork/newestBuild.ts"; // Fork: nothing newer is no failure
 import { sameData } from "./sameData.ts";
 import { readWrappedThreadHistory } from "./wrappedThreadHistory.ts";
@@ -1608,6 +1609,7 @@ export function createServerEnvironmentAtoms<R, E>(
     threadGroupsEnabledAtom,
     usageModelFilterAtom,
     providersValueAtom,
+    remoteProviders: createRemoteProviders(runtime),
     /** A thread's MCP servers and skills; `enabled` reads its overrides as of the last fetch. */
     toolsList: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:tools-list",

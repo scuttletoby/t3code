@@ -1,3 +1,4 @@
+import * as ForkRemote from "@t3tools/client-runtime/fork/remote-task";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -229,10 +230,14 @@ export function useSubagentProvider(
   const provider = providers.find(
     (candidate) => candidate.instanceId === subagent.providerInstanceId,
   );
+  const forkPeer = provider ? undefined : subagent.remoteChild?.environmentId;
+  const forkLinked = useAtomValue(serverEnvironment.remoteProviders(environmentId, forkPeer));
+  const forkAccount = ForkRemote.forSubagent(subagent, provider, forkLinked);
   return {
     provider,
     showBadge: provider !== undefined && shouldShowInstanceBadge(provider, providers),
     driver: provider?.driver ?? (subagent.remoteChild === undefined ? subagent.driver : undefined),
+    ...(forkAccount && { account: forkAccount, driver: forkAccount.driver }),
   };
 }
 
@@ -244,6 +249,8 @@ export function SubagentProviderMark(props: {
 }) {
   const theme = useTheme();
   const { provider, showBadge, driver } = props.provider;
+  const badge = ForkRemote.mobileBadge(props.provider.account, props.size, provider?.iconUrl);
+  if (badge) return <ProviderInstanceIcon driver={badge.driver} {...badge.props} />;
   const name = provider ? resolveProviderInstanceDisplayName(provider) : null;
   return showBadge && provider && name !== null ? (
     <ProviderInstanceIcon

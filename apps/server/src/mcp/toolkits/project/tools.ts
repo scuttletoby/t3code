@@ -11,6 +11,7 @@ import {
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   OrchestrationV2DelegatedFrom,
+  RemoteTaskProvider,
   OrchestrationV2WorkflowOrigin,
   OrchestrationV2RunStatus,
 } from "@t3tools/contracts/orchestrationV2";
@@ -253,6 +254,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     link: Schema.optional(Schema.String),
     projectId: ProjectId,
     modelSelection: ModelSelection,
+    provider: Schema.optional(RemoteTaskProvider),
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
     next: Schema.optional(Schema.String),

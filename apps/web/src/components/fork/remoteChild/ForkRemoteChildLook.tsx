@@ -5,39 +5,80 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
-
+import type { OrchestrationV2RemoteTaskChild } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RemoteTaskProvider } from "@t3tools/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
-import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
-
+import { remoteTaskAppearance, type RemoteAccount } from "@t3tools/client-runtime/fork/remote-task";
+import { serverEnvironment } from "../../../state/server";
 import { environmentPresentations } from "../../../state/presentation";
-import { machineUnreachable, remoteChildDriver } from "./remoteChildLook.logic";
+import { machineUnreachable } from "./remoteChildLook.logic";
 
-const isKnownDriver = (kind: string) => getProviderClient(kind) !== undefined;
+export function badge(account: RemoteAccount) {
+  if (!account?.showBadge) return {};
+  const { displayName, accentColor } = account;
+  return { displayName, accentColor, showBadge: true };
+}
 
-/** The row's props as upstream passes them: the task record and the provider there. */
+export function relationship(account: RemoteAccount) {
+  if (!account) return {};
+  return {
+    driver: account.driver,
+    remoteAccount: account,
+    ...(account.showBadge && { anyInstanceBadge: true }),
+  };
+}
+
+export function avatar(account: RemoteAccount) {
+  return account
+    ? {
+        driver: account.driver,
+        ...badge(account),
+        ...(account.showBadge && { anyInstanceBadge: true }),
+      }
+    : {};
+}
+
+export function tooltip(account: RemoteAccount) {
+  return account?.showBadge
+    ? { ...badge(account), badgeContent: "initials" as const, badgeClassName: "" }
+    : {};
+}
+
+export type { RemoteAccount };
+
+export function useAccount(
+  parentId: EnvironmentId,
+  remote: OrchestrationV2RemoteTaskChild | undefined,
+  instanceId: ProviderInstanceId,
+  live: RemoteTaskProvider | undefined,
+) {
+  const linked = useAtomValue(
+    serverEnvironment.remoteProviders(parentId, live ? undefined : remote?.environmentId),
+  );
+  return remoteTaskAppearance(remote, instanceId, live, linked);
+}
+
 export function useRemoteChildLook(row: {
+  readonly parentRef: { readonly environmentId: EnvironmentId };
   readonly agent: {
     readonly providerInstanceId: ProviderInstanceId;
-    readonly remoteChild: { readonly environmentId: EnvironmentId };
+    readonly remoteChild: OrchestrationV2RemoteTaskChild;
   };
-  readonly provider: ServerProvider | undefined;
-}): { readonly driver: ProviderDriverKind | undefined; readonly offline: boolean } {
+  readonly provider: RemoteTaskProvider | undefined;
+}) {
   const { agent } = row;
-  // One boolean, like upstream's row reads its machine: other config updates do not re-render it.
+  const account = useAccount(
+    row.parentRef.environmentId,
+    agent.remoteChild,
+    agent.providerInstanceId,
+    row.provider,
+  );
   const offline = useAtomValue(
     environmentPresentations.presentationAtom(agent.remoteChild.environmentId),
     machineUnreachable,
   );
-  return {
-    driver: remoteChildDriver({
-      remoteProvider: row.provider,
-      providerInstanceId: agent.providerInstanceId,
-      isDriver: isKnownDriver,
-    }),
-    offline,
-  };
+  return { account, offline };
 }
 
 export function OfflineMark() {

@@ -120,6 +120,7 @@ export * from "./forkArmedSweep.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
+export * from "./forkRemoteTaskProvider.ts";
 export * from "./forkGuardApprovals.ts";
 export * from "./forkHostTools.ts";
 export * from "./forkIssuesConfig.ts";

@@ -1,3 +1,4 @@
+import * as ForkRemoteChild from "../fork/remoteChild/ForkRemoteChildLook";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { mSource, msg } from "gt-react";
@@ -56,6 +57,7 @@ export function threadRelationshipStatusLabel(
 export function ThreadRelationshipIcon({
   driver,
   provider,
+  remoteAccount,
   providerEntries = [],
   anyInstanceBadge = hasInstanceBadge(providerEntries),
   status,
@@ -63,6 +65,7 @@ export function ThreadRelationshipIcon({
 }: {
   driver?: ProviderDriverKind | undefined;
   provider?: ServerProvider | undefined;
+  remoteAccount?: ForkRemoteChild.RemoteAccount;
   providerEntries?: ReadonlyArray<ProviderInstanceEntry>;
   /** For rows that can't take `providerEntries` but sit in the same list as rows that do. */
   anyInstanceBadge?: boolean;
@@ -84,6 +87,7 @@ export function ThreadRelationshipIcon({
           acpRegistryAgentId={entry?.acpRegistryAgentId}
           acpRegistryIconUrl={entry?.acpRegistryIconUrl ?? provider?.iconUrl}
           showBadge={showInstanceBadge}
+          {...ForkRemoteChild.badge(remoteAccount)}
           size="compact"
           iconClassName={iconClassName}
           className="z-auto"

@@ -1,6 +1,6 @@
 // Fork (remote child look, fork issue 1599): the lineage row for a task delegated to a linked
 // machine, rendered whole. Each test names the question it answers. Mocks as upstream's
-// ThreadRelationshipsControl.browser.test.tsx, whose own file the fork does not change.
+// ThreadRelationshipsControl.browser.test.tsx.
 import "~/index.css";
 import { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -19,7 +19,7 @@ vi.mock(import("../../../state/query"), async (original) => ({
   useEnvironmentQuery: (() => ({ data: null, isSuccess: false, isPending: false })) as never,
 }));
 // The offline mark reads the machine's presentation atom, a real one here so a phase change
-// re-renders the row as in the app; every other atom reads `false`.
+// re-renders the row as in the app.
 vi.mock(import("@effect/atom-react"), async (original) => {
   const actual = await original();
   return {
@@ -131,7 +131,11 @@ function remoteTask(
 
 it("a child on an unreachable machine keeps its icon from the task record, never a local instance's, and is marked offline", async () => {
   const projection = makeThreadProjectionFixture();
-  state.phases = new Map([[there, "offline"]]);
+  const connected = EnvironmentId.make("connected");
+  state.phases = new Map([
+    [there, "offline"],
+    [connected, "connected"],
+  ]);
   // This machine has an instance named "work" too, on another driver than the one there.
   state.providers = new Map([
     [
@@ -144,11 +148,27 @@ it("a child on an unreachable machine keeps its icon from the task record, never
       ],
     ],
   ]);
+  state.providers.set(connected, [{ instanceId: "old", driver: "claudeAgent", displayName: "A2" }]);
+  const olderTask = remoteTask("Older task", "old", projection);
+  const saved = remoteTask("Saved account task", "codex_123", projection);
   state.projection = {
     ...projection,
     subagents: [
       remoteTask("Default instance task", "claudeAgent", projection),
       remoteTask("Named instance task", "work", projection),
+      { ...olderTask, remoteChild: { ...olderTask.remoteChild, environmentId: connected } },
+      {
+        ...saved,
+        remoteChild: {
+          ...saved.remoteChild,
+          provider: {
+            instanceId: "codex_123",
+            driver: "codex",
+            displayName: "C1",
+            accentColor: "#336699",
+          },
+        },
+      },
     ],
   };
   await using screen = await render(
@@ -174,6 +194,18 @@ it("a child on an unreachable machine keeps its icon from the task record, never
   const named = await row("Named instance task");
   expect(named.querySelector(".lucide-bot")).not.toBeNull();
   expect(named.querySelector('[data-testid="fork-remote-child-offline"]')).not.toBeNull();
+
+  const account = await row("Saved account task");
+  expect(account.querySelector(".lucide-bot")).toBeNull();
+  expect(account.querySelector('[data-provider-accent-color="#336699"] svg')).not.toBeNull();
+  expect(account.textContent).toContain("C1");
+  expect(account.textContent).toContain("on Rig");
+  expect(account.textContent).toContain("offline");
+
+  const older = await row("Older task");
+  expect(older.querySelector(".lucide-bot")).toBeNull();
+  expect(older.textContent).toContain("A2");
+  expect(older.textContent).not.toContain("offline");
 
   // The machine comes back: the mark clears.
   appAtomRegistry.set(environmentPresentations.presentationAtom(there) as never, {
