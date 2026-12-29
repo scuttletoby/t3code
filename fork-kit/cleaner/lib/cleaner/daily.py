@@ -417,6 +417,13 @@ def stopped_early(cfg, today, wday=None, status=None):
     return None
 
 
+def _continuation(status, window, day):
+    # Legacy stops only timestamp the latest attempt, which may be outside the original window.
+    # Queue unknown origins when scheduling is enabled. Keep known manual and emergency stops direct.
+    scheduled = status.get('scheduled')
+    return _status_day(status, window) or day, bool(window) if scheduled is None else scheduled
+
+
 def read_status(cfg, name=STATUS_FILE):
     """The status file as a dict; {} when there is none or it cannot be read."""
     try:
@@ -509,14 +516,7 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
         status = read_status(cfg)
         early = stopped_early(cfg, today, wday, status)
         if early and cfg.daily_mode == 'run' and cfg.whole_run_window:
-            # Older stops have no origin flag. Infer it from the start time in that case.
-            scheduled = status.get('scheduled')
-            if scheduled is None:
-                start = _parse_stamp(status.get('at'))
-                scheduled = start is not None and window_day(cfg.whole_run_window, start) is not None
-            if scheduled and wday is None:
-                # A stop after midnight can resume past the window's end. Keep the next window free.
-                run_day = _status_day(status, cfg.whole_run_window) or run_day
+            run_day, scheduled = _continuation(status, cfg.whole_run_window, run_day)
         try:
             left = free(cfg.low_free_path)
         except OSError as ex:
@@ -586,8 +586,14 @@ def _finish(cfg, say, at, lines, final, budget, run_day=None, scheduled=False):
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
     day = run_day or today
     before_status = read_status(cfg)
-    status = {'version': STATUS_VERSION, 'at': _stamp(at), 'day': day, 'mode': cfg.daily_mode, 'exit': final,
-              'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
+    status = {
+        'version': STATUS_VERSION,
+        'at': _stamp(at),
+        'mode': cfg.daily_mode,
+        'exit': final,
+        'summary': lines[-1] if lines else '',
+        'unread': [l for l in lines if l.startswith('  ')][:40],
+    }
     if budget.left:
         status['stoppedEarly'] = {'left': budget.left, 'deleted': budget.deleted}
         status['scheduled'] = scheduled
@@ -595,7 +601,8 @@ def _finish(cfg, say, at, lines, final, budget, run_day=None, scheduled=False):
         before = stopped_early(cfg, today, day if cfg.whole_run_window else None, before_status)
         if before is not None:
             status['stoppedEarly'] = before
-            status['scheduled'] = before_status.get('scheduled', scheduled)
+            day, status['scheduled'] = _continuation(before_status, cfg.whole_run_window, day)
+    status['day'] = day
     if cfg.daily_mode == 'run':
         prior_done, prior_tries = _whole_state(cfg, day, status=before_status)
         if (final == 0 and not status.get('stoppedEarly')) or prior_done:
