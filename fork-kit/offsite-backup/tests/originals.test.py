@@ -161,6 +161,28 @@ class Archive(unittest.TestCase):
             [p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2, b"{}\n"]
         )
 
+    @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
+    def test_compressed_rollouts_keep_session_and_distinct_parts(self):
+        root = self.source("codex")
+        (root / "archived_sessions").mkdir()
+        active = root / "sessions/2025/01/01"
+        active.mkdir(parents=True)
+        stem = f"rollout-2025-01-01T00-00-00-{ID}"
+        line = json.dumps({"payload": {"id": ID}}).encode() + b"\n"
+        plain = active / f"{stem}.jsonl"
+        plain.write_bytes(line)
+        self.capture()
+        plain.unlink()
+        for suffix, data in [("", line), (f"_{ID.replace('1', 'a')}", line * 2)]:
+            path = active / f"{stem}{suffix}.jsonl.zst"
+            path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data))
+        result = self.capture()
+        self.assertFalse(vault.incomplete(result), result)
+        self.assertEqual((result["nativeSessions"], result["destinationItems"]), (1, 2))
+        self.assertEqual([p.read_bytes() for _, p in self.restored()], [line, line * 2])
+        path.write_bytes(path.read_bytes()[:-1])
+        self.assertEqual(self.check()["unverified"], 1)
+
     def test_scopes_moves_and_aliases(self):
         self.claude()
         self.claude("two")
