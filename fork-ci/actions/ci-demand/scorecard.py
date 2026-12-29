@@ -282,6 +282,7 @@ def read_ci(source, cfg, end, over=True):
         return runs.setdefault(rid, {'id': rid, 'revision': None, 'at': None, 'workflow': None, 'conclusion': None,
                                      'attempts': 1, 'jobs': {}})
     history = getattr(source, 'history', None)
+    gaps = history.read_gaps() if history else {}
     if history:
         source.found = True
     docs = history.pages() if history else ((path, None) for path in sorted(
@@ -361,7 +362,7 @@ def read_ci(source, cfg, end, over=True):
         if history:
             r['refresh'] = stale or not r['conclusion']
             r['observed_attempt'] = seen.get(r['id'], 0)
-            r['no_jobs'] |= r['refresh']
+            r['no_jobs'] |= r['refresh'] or int(r['id']) in gaps
         r['attempts'] = max([r['attempts'], *(j['attempt'] for j in jobs)])
         r['rerun_later'] = False
         if r['id'] in later:   # its result on this day is not known: the attempts it had made by then, no conclusion
@@ -397,6 +398,8 @@ def read_ci(source, cfg, end, over=True):
     for d in sorted(days):
         if d <= last:
             listed, missing, empty = walk(day_start(d), day_start(d) + DAY - dt.timedelta(seconds=1))
+            if str(d) in gaps and not missing and not empty:
+                empty = 1   # the saved list predates a failed refresh
             source.intervals[str(d)] = dict(listed=listed, missing=missing, holes=empty)
             unlisted, holes = unlisted + missing, holes + empty
     if source.found:

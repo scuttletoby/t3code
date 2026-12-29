@@ -26,7 +26,7 @@ For each day (a run belongs to the UTC day it was created), then a `total` row:
 | cancelled / failed share | of the day's completed runs (skipped runs included); failed = `failure`, `timed_out`, `startup_failure`      |
 | queue wait               | job `created_at -> started_at`: n, p50, p90 (nearest rank), max, per runner label set (`self-hosted,build`)  |
 | never reached a runner   | jobs with no runner: cancelled while queued (not in the wait numbers), or still queued now                   |
-| runs without jobs        | runs whose jobs were not read because the run stopped early (see below)                                      |
+| runs without jobs        | runs whose jobs could not be verified or were not read before a stop                                         |
 | jobs without queue time  | jobs read in a batch (`--jobs batch`): their hours count, their queue wait is not known                      |
 
 Skipped jobs count nowhere; skipped runs count as runs but cost no request. `--json` prints the same numbers as one
@@ -115,7 +115,7 @@ Two choices to keep in mind when comparing before and after:
   locale (a BOM is fine in the config file).
 - Exit codes: 0 complete, 2 bad arguments (also a config file that is not JSON or not of the shape above) or an API
   error (404, no access, network down after retries, an outage of repeated 5xx or too many runs with 5xx, an
-  answer with a field missing or of the wrong type), 3 incomplete (budget or isolated run 5xx).
+  answer with a field missing or of the wrong type), 3 incomplete (budget, inconsistent pages or isolated run 5xx).
   A bad file or answer is one line on stderr, not a traceback. An incomplete run also says so in one line on stderr
   (`ci-demand: OWNER/REPO INCOMPLETE (exit 3): <why>; N runs without jobs`), with `--json` too. A caller that goes on
   after exit 3 (the scorecard still runs on what was saved) must still report it, never turn it into a success.
@@ -360,13 +360,17 @@ reader=(python3 -IB history.py --lib "$GARDENER/lib" --ledger "$LEDGER")
 
 A completed run can share a page with a run waiting for days. The ordinary cache refuses that page.
 The ledger keeps its membership and completed neighbours, leaves the day open and checks it again
-after it ages out of the normal window. A short HTTP 200 page, duplicate IDs, inconsistent totals or
-an unsplittable search cap stop the read as incomplete (exit 3). Each scorecard covers the whole
-history through that date. Count a missing interval once across snapshots. The affected UTC dates
-are in `ci.intervals`. Older snapshots without `final` reopen if they recorded missing pages.
+after it ages out of the normal window. A short HTTP 200 page, duplicate IDs, inconsistent totals,
+an unsplittable search cap or unsettled jobs on a completed run leave a gap for that day or run.
+The reader reports the reason, continues with other items and exits 3. When pages disagree, it
+refreshes cached pages once and reuses live answers. Request and rate limits still stop the read.
+Each scorecard covers the whole history through that date. Count a missing interval once across
+snapshots. The affected UTC dates are in `ci.intervals`. Older snapshots without `final` reopen if they
+recorded missing pages.
 
-- `demand --days` also retries up to three older open days, oldest first, using the same API client,
-  request cap, reserve and shared rate limits. Only the requested days enter its printed totals.
+- `demand --days` reads the requested lists and jobs first, then retries up to three older open days
+  using the same API client, request cap, reserve and shared rate limits. Each pass resumes after the
+  last attempted day and wraps around. Only the requested days enter its printed totals.
   Use `--since DAY --until DAY` to target a known interval. Forward late workflow events through
   `demand --run ID` with the same config, cache and share. An unobserved rerun outside the refreshed
   dates requires an event or an explicit reread.
@@ -378,14 +382,17 @@ are in `ci.intervals`. Older snapshots without `final` reopen if they recorded m
   `hour` stores day buckets at UTC midnight, including queue and execution histograms, retries, jobs
   cancelled or never started, unknown pool and queue counts. `api` buckets count demand requests
   and observed API costs by resource. A smaller bucket cannot replace a fuller one.
-- `ci_day` records list and job coverage. `ci_transition` keeps changes including repair. For a day
+- `ci_day` records list and job coverage. `ci_transition` keeps changes including repair. `ci_gap`
+  keeps a failed read visible over older receipts until a successful read clears it. `ci_cursor`
+  stores the repair and enrichment positions for each repository. For a day
   confirmed lost at the source use `lost --config "$CONFIG" --day YYYY-MM-DD` on the same reader.
   This stops automatic retries and leaves the gap visible. An explicit successful repair closes it.
   Empty, corrupted and older unsupported inputs do not certify zero activity.
 - Batch-only jobs lack pool and queue data. To fill them separately run
   `"${reader[@]}" enrich --config "$CONFIG" --cache "$CACHE" --share-file "$SHARE" --max-requests 200`.
   This uses REST job pages only, resumes from saved pages and never repeats the list or GraphQL pass.
-  Repeat after a budget stop and rebuild the scorecard. Coverage of IDs alone cannot prove these fields.
+  Repeat after a budget stop and rebuild the scorecard. An inconsistent run remains open and the next
+  pass starts after it. Coverage of IDs alone cannot prove these fields.
 - Feed the existing dispatcher journal with
   `journalctl --user -t fork-github -o json | "${reader[@]}" fleet --host "$HOST"`.
   Overlapping exports deduplicate by a hash of the journal cursor. Counts include dispatcher and

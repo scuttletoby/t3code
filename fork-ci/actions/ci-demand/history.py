@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS ci_day(
 CREATE TABLE IF NOT EXISTS ci_transition(
  repo, day, at, status, missing, holes, incomplete
 );
+CREATE TABLE IF NOT EXISTS ci_gap(
+ repo, item, reason, PRIMARY KEY(repo,item)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ci_cursor(
+ repo, kind, position, PRIMARY KEY(repo,kind)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_retry(
  repo, run, day, attempt, PRIMARY KEY(repo,run)
 ) WITHOUT ROWID;
@@ -73,6 +79,7 @@ class History:
     def begin(self, repo, since=None, until=None):
         self.repo = repo
         self.prefix = f'repos/{repo}/actions/runs'
+        self.gaps = self.read_gaps()
         with self.db:
             while since and since <= until:
                 self.db.execute("INSERT OR IGNORE INTO ci_day VALUES(?,?,'pending',0,0,0)", (repo, str(since)))
@@ -82,11 +89,34 @@ class History:
         first, = self.db.execute('SELECT min(day) FROM ci_day WHERE repo=?', (self.repo,)).fetchone()
         return min(default, dt.date.fromisoformat(first)) if first else default
 
+    def read_gaps(self):
+        # ISO dates identify run lists, integer run IDs identify jobs. A previous full receipt
+        # must not certify a failed refresh, even after the reader or scorecard restarts.
+        return dict(self.db.execute('SELECT item,reason FROM ci_gap WHERE repo=?', (self.repo,)))
+
+    def gap(self, item, reason):
+        if self.gaps.get(item) == reason:
+            return
+        with self.db:
+            if reason:
+                self.db.execute('INSERT OR REPLACE INTO ci_gap VALUES(?,?,?)', (self.repo, item, reason))
+                self.gaps[item] = reason
+            else:
+                self.db.execute('DELETE FROM ci_gap WHERE repo=? AND item=?', (self.repo, item))
+                self.gaps.pop(item, None)
+
+    def cursor(self, kind):
+        row = self.db.execute('SELECT position FROM ci_cursor WHERE repo=? AND kind=?', (self.repo, kind)).fetchone()
+        return row[0] if row else ''
+
+    def advance(self, kind, position):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO ci_cursor VALUES(?,?,?)', (self.repo, kind, position))
+
     def repairs(self, since):
-        # The normal window goes first. A stopped backfill remains pending even before the first receipt.
         return [dt.date.fromisoformat(day) for day, in self.db.execute(
-            "SELECT day FROM ci_day WHERE repo=? AND day<? AND status IN ('open','pending') ORDER BY day LIMIT 3",
-            (self.repo, str(since)))]
+            "SELECT day FROM ci_day WHERE repo=? AND day<? AND status IN ('open','pending') "
+            "ORDER BY day<=?, day LIMIT 3", (self.repo, str(since), self.cursor('repair')))]
 
     def enrich(self, args):
         """One REST job read per batch-only run. Never re-list a day or repeat GraphQL."""
@@ -95,15 +125,21 @@ class History:
         api = demand.Api(args.cache, args.max_requests, None, max_wait=args.max_wait, share_file=args.share_file)
         api.history = self
         keys = [key for key, in self.db.execute(
-            "SELECT key FROM ci_page WHERE repo=? AND key LIKE '%/jobs?via=graphql#attempt=1' ORDER BY key", (repo,))]
-        done = 0
+            "SELECT key FROM ci_page WHERE repo=? AND key LIKE '%/jobs?via=graphql#attempt=1' "
+            "ORDER BY key<=?, key", (repo, self.cursor('enrich')))]
+        done, incomplete = 0, False
         try:
             for key in keys:
                 rid = int(key.split('/')[-2])
                 run = dict(id=rid, run_attempt=1, status='completed')
-                jobs = demand.run_jobs(api, repo, run)
-                if not all(j.get('status') == 'completed' for j in jobs):
-                    raise demand.Budget('jobs still running')
+                try:
+                    demand.run_jobs(api, repo, run)
+                except demand.Gap as e:
+                    incomplete = True
+                    print(f'INCOMPLETE: {e}', file=sys.stderr)
+                    self.advance('enrich', key)
+                    api.check()
+                    continue
                 done += 1
         except demand.Budget as e:
             print(f'INCOMPLETE: {e}; {done} runs checked', file=sys.stderr)
@@ -112,7 +148,7 @@ class History:
             print(f'ci history: {e}', file=sys.stderr)
             return 2
         print(f'{done} runs checked, {api.requests} requests')
-        return 0
+        return 3 if incomplete else 0
 
     def stale(self, runs):
         return [rid for rid, attempt in self.db.execute(
