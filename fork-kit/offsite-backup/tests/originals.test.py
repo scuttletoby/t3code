@@ -1,6 +1,7 @@
 """Focused synthetic tests. Run directly with python3 -IB."""
 
 import hmac
+from contextlib import closing
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from offsitebackup import originals as vault
 
+WINDOWS = os.name == "nt"
 ID = "11111111-2222-4333-8444-555555555555"
 LINE = json.dumps({"sessionId": ID}).encode() + b"\n"
 
@@ -75,6 +77,13 @@ class Archive(unittest.TestCase):
         job = Path(__file__).resolve().parents[1] / "macos/drain-and-capture"
 
         def drain(script):
+            if WINDOWS:
+                with file.open("ab") as stream:
+                    stream.write(b"{}\n")
+                return subprocess.run(
+                    [sys.executable, "-IB", job.parents[1] / "bin/provider-archive",
+                     "after-drain", self.archive, config], capture_output=True
+                )
             return subprocess.run(
                 [job, self.archive, config, "/bin/sh", "-c", script, "drain", file],
                 capture_output=True,
@@ -83,7 +92,8 @@ class Archive(unittest.TestCase):
 
         with self.assertRaises(FileNotFoundError):
             vault.scheduled("status", self.archive, self.cfg)
-        self.assertEqual(drain("exit 7").returncode, 7)
+        if not WINDOWS:
+            self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
             vault.scheduled("status", self.archive, self.cfg)
 
@@ -155,6 +165,7 @@ class Archive(unittest.TestCase):
             schedule()
         self.assertEqual(schedule("status")[1], 1)
         self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
+        self.assertEqual(schedule(), ({"skipped": 1, "ok": 1}, 0))
         path = self.archive / "provider-archive-receipt.json"
         for partial in (
             b"{",
@@ -179,7 +190,7 @@ class Archive(unittest.TestCase):
             [p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2, b"{}\n"]
         )
 
-    @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
+    @unittest.skipUnless(WINDOWS or shutil.which("zstd"), "requires zstd")
     def test_compressed_rollouts_keep_session_and_distinct_parts(self):
         root = self.source("codex")
         (root / "archived_sessions").mkdir()
@@ -193,7 +204,11 @@ class Archive(unittest.TestCase):
         plain.unlink()
         for suffix, data in [("", line), (f"_{ID.replace('1', 'a')}", line * 2)]:
             path = active / f"{stem}{suffix}.jsonl.zst"
-            path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data))
+            if WINDOWS:
+                from compression import zstd
+                path.write_bytes(zstd.compress(data))
+            else:
+                path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data))
         result = self.capture()
         self.assertFalse(vault.incomplete(result), result)
         self.assertEqual((result["nativeSessions"], result["destinationItems"]), (1, 2))
@@ -236,7 +251,8 @@ class Archive(unittest.TestCase):
         mtime = file.stat().st_mtime_ns
         file.write_bytes(changed)
         os.utime(file, ns=(mtime, mtime))
-        self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
+        if not WINDOWS:
+            self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
         with (
             patch.object(vault.Inventory, "verify", side_effect=OSError),
             self.assertRaises(OSError),
@@ -255,7 +271,7 @@ class Archive(unittest.TestCase):
         self.assertEqual(
             {p.read_bytes() for _, p in self.restored()}, {LINE, changed, b"{}\n"}
         )
-        with sqlite3.connect(self.archive / "originals.sqlite") as db:
+        with closing(sqlite3.connect(self.archive / "originals.sqlite")) as db, db:
             db.execute("DELETE FROM revisions WHERE n=1")
         with self.assertRaises(ValueError):
             vault.run("verify", self.archive)
@@ -273,6 +289,11 @@ class Archive(unittest.TestCase):
             # The first capture was too close to the last write.
             self.assertEqual(self.capture()["filesRead"], 1)
             self.assertEqual(opened.call_count, 2)
+            if WINDOWS:
+                for scan in (self.capture, self.check):
+                    result = scan()
+                    self.assertEqual((result["filesRead"], result["revisions"]), (1, 2))
+                return
             opened.reset_mock()
             for scan in (self.capture, self.check):
                 result = scan()
@@ -300,6 +321,33 @@ class Archive(unittest.TestCase):
 
     def test_changed_while_read_retries_escalates_and_survives_loss(self):
         file = self.claude()
+        if WINDOWS:
+            import _winapi
+
+            with vault.sources.opened(file.parent, file.name):
+                rotated = file.rename(file.with_suffix(".old"))
+                rotated.rename(file)
+            lock = _winapi.CreateFile(str(file), _winapi.GENERIC_READ, 0, 0,
+                                      _winapi.OPEN_EXISTING, 0, 0)
+            try:
+                self.assertEqual(self.capture()["unverified"], 1)
+            finally:
+                _winapi.CloseHandle(lock)
+            read = vault.sources.session_valid
+
+            def append(*args):
+                valid = read(*args)
+                with file.open("ab") as writer:
+                    writer.write(LINE)
+                return valid
+
+            with patch.object(vault.sources, "session_valid", append):
+                changed = self.capture()
+            self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 1))
+            self.assertEqual(changed["destinationItems"], 0)
+            self.assertFalse(vault.incomplete(self.capture()))
+            self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE * 2])
+            return
         add = vault.Inventory.add
 
         def busy(archive, identity, path, stream):
@@ -367,7 +415,7 @@ class Archive(unittest.TestCase):
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             result = self.capture()
             self.assertEqual((result["filesRead"], result["revisions"]), (1, 3))
-            self.assertEqual(self.check()["filesUnchanged"], 1)
+            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 1)
         self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
         self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
         with db:
@@ -391,7 +439,11 @@ class Archive(unittest.TestCase):
         (media / ("b" * 64)).write_bytes(b"image")
         secret = root / "credentials.json"
         secret.write_bytes(b"excluded")
-        (media / ("a" * 64)).symlink_to(secret)
+        link = media / ("a" * 64)
+        if WINDOWS:
+            link.hardlink_to(secret)
+        else:
+            link.symlink_to(secret)
         (conv / "settings.db").write_bytes(b"excluded")
         file = self.claude()
         side = file.parent / ID / "subagents"
@@ -402,11 +454,11 @@ class Archive(unittest.TestCase):
         (file.parent / ID / "tool-results" / "credentials.txt").write_bytes(b"excluded")
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             self.assertEqual(self.capture()["skipped"], 3)
-            self.assertEqual(self.check()["filesUnchanged"], 4)
+            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 4)
             db.execute("INSERT INTO steps VALUES(8)")
             db.commit()
             changed = self.check()
-            self.assertEqual((changed["filesRead"], changed["pending"]), (1, 1))
+            self.assertEqual((changed["filesRead"], changed["pending"]), (4 if WINDOWS else 1, 1))
         media.rename(root / "old-media")
         self.assertEqual(self.check()["missing"], 1)
         result = self.restored()
@@ -414,7 +466,7 @@ class Archive(unittest.TestCase):
         for item, p in result:
             self.assertNotIn(b"excluded", p.read_bytes())
             if item["path"].endswith(".db"):
-                with sqlite3.connect(p) as restored:
+                with closing(sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)) as restored:
                     self.assertEqual(
                         restored.execute("SELECT * FROM steps").fetchall(), [(7,)]
                     )
@@ -754,7 +806,7 @@ class Archive(unittest.TestCase):
 
     def test_old_empty_inaccessible_stale_and_destination_damage(self):
         old = self.source("t3", accounts={})
-        with sqlite3.connect(old / "statev2.sqlite") as db:
+        with closing(sqlite3.connect(old / "statev2.sqlite")) as db, db:
             db.execute("CREATE TABLE unrelated(n)")
 
         self.assertTrue(self.capture()["unverified"])
@@ -765,7 +817,7 @@ class Archive(unittest.TestCase):
         self.capture()
         with patch("time.time", return_value=1):
             self.assertTrue(vault.run("check", self.archive, self.cfg)["stale"])
-        with sqlite3.connect(self.archive / "originals.sqlite") as db:
+        with closing(sqlite3.connect(self.archive / "originals.sqlite")) as db, db:
             db.execute("DELETE FROM blocks")
         with self.assertRaises(ValueError):
             vault.run("check", self.archive, self.cfg)
