@@ -74,6 +74,7 @@ class Machine:
         self.home, self.queue = os.path.join(tmp, 'home'), os.path.join(tmp, 'queue')
         self.reserve, self.cache = os.path.join(tmp, 'reserve.d'), os.path.join(tmp, 'cache', 'heavy-facts.json')
         self.held = []
+        self.starts = {}
         for d in (self.home, os.path.join(self.queue, 'heavy.slice'), self.reserve, os.path.dirname(self.cache)):
             os.makedirs(d)
         os.makedirs(self.root, mode=0o755)
@@ -104,6 +105,9 @@ class Machine:
         if peak_mb is not None:                     # memory.peak: the cgroup's high-water mark (current, with cache)
             self.write(folder + '/memory.peak', f'{peak_mb * MB}\n')
         self.write(folder + '/cgroup.procs', ''.join(f'{p}\n' for p in pids))
+        # Existing fixtures model independent, established agents, with the same clock as facts.
+        stamp = self.starts.setdefault(folder, NOW_S - 7200 - 60 * len(self.starts))
+        os.utime(self.root + folder, (stamp, stamp))
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
 
@@ -224,9 +228,9 @@ class Ledger(Case):
         self.assertLess(d['fits'][WRITER], idle['fits'][WRITER])
         self.assertLess(d['memory']['freeMb'], idle['memory']['freeMb'])
 
-    def test_idle_agents_owe_their_usual_use_and_a_few_growths_whatever_their_age(self):
+    def test_established_idle_agents_owe_their_usual_use_and_a_few_growths(self):
         # #882 S7: six agents at 100 MB owe their usual use (6 x 284) and two whole growths (2 x 384): 2472, so a light
-        # agent fits (5500 - 1639 - 2472 = 1389) seconds after they started, as an hour later. Their whole debts
+        # agent fits (5500 - 1639 - 2472 = 1389) once their startup window ends. Their whole debts
         # (6 x 668 = 4008) would leave no room.
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 5500))
         for i in range(6):
@@ -246,7 +250,7 @@ class Ledger(Case):
             self.m.write(box + '/memory.pressure', CALM)
         d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 3)
-        self.assertEqual(d['memory']['owedMb'], self.owed(100, 100, 100))
+        self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(WRITER) - 100))
         self.assertTrue(any('t3code-b-0a1b2c3d.scope is not below an app-t3code slice' in n for n in d['notes']),
                         d['notes'])
 
@@ -289,7 +293,7 @@ class Ledger(Case):
         with mock.patch.object(hf, '_read', refused):
             d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 4, d['notes'])
-        self.assertEqual(d['memory']['owedMb'], self.owed(100, 0, 0, 0))
+        self.assertEqual(d['memory']['owedMb'], 4 * self.cost(WRITER) - 100)
         # just made: systemd has not moved its process in yet, so populated 0 is not proof; nor is an unknown age
         for name in ('run-none', 'run-garbled', 'run-locked'):
             shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
@@ -304,7 +308,7 @@ class Ledger(Case):
         with mock.patch.object(hf.os, 'stat', no_age):
             d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 3, d['notes'])
-        self.assertEqual(d['memory']['owedMb'], self.owed(100, 0, 0))
+        self.assertEqual(d['memory']['owedMb'], 3 * self.cost(WRITER) - 100)
         self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
         # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
         for name in ('run-starting', 'run-ageless'):
@@ -2838,6 +2842,22 @@ class AgentCosts(Case):
         self.assertEqual(real_d['memory']['owedMb'], 3 * self.cost(WRITER))
         self.assertEqual(real_d['memory']['costMb'], self.cost(WRITER))
 
+    def test_a_new_agent_owes_outside_the_shared_amount_until_its_scope_is_ten_minutes_old(self):
+        self.shadow_machine()
+        born = lambda i, at_s: os.utime(self.m.root + AGENTS + '/' + self.unit(i), (at_s, at_s))
+        for i in range(2):
+            born(i, NOW_S)
+        # The age is the scope's: a reader with no memory (another cache each time, a restarted T3) says the same. The
+        # job owes 368, each new agent 3072 - 200.
+        for age in (0, 6, 180, 599):
+            self.assertEqual(self.ask_mode('real', after_s=age)[1], 368 + 2 * 2872, f'age {age}')
+        self.assertEqual(self.ask_mode('real', after_s=606)[1], 368 + 900)
+        # both settled in one moment: they share the amount (900 x 3 / 2), the one after them owes on its own
+        self.m.agent(None, 200, unit=self.unit(2))
+        born(2, NOW_S + 606)
+        self.assertEqual(self.ask_mode('real', after_s=612)[1], 368 + 1350 + 2872)
+        self.assertEqual(self.ask_mode('reserve', after_s=618)[1], 368 + 2 * 2872 + 2872)
+
     def test_read_only_gate_matches_t3_for_agent_light(self):
         # #2523 point 6: agent-light uses the same read-only gate as T3's readOnlyGate.
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000, swap_total=4096, swap_free=2048))
@@ -5041,9 +5061,9 @@ class MacOS(Case):
 
     VM_STAT = ('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:  100000.\n'
                'Pages active:  300000.\nPages inactive:  200000.\nPages speculative:  10000.\n')
-    PS = (f'  101 {UID} 204800 /opt/claude --resume HOME=/h T3CODE_THREAD_ID=thread-1 PATH=/bin\n'
-          f'  102 {UID} 102400 node test.js T3CODE_THREAD_ID=thread-1\n'
-          f'  103 {UID} 51200 codex app-server T3CODE_THREAD_ID=thread-2\n'
+    PS = (f'  101 {UID} 204800 01:00:00 /opt/claude --resume HOME=/h T3CODE_THREAD_ID=thread-1 PATH=/bin\n'
+          f'  102 {UID} 102400 00:01 node test.js T3CODE_THREAD_ID=thread-1\n'
+          f'  103 {UID} 51200 02:00 codex app-server T3CODE_THREAD_ID=thread-2\n'
           f'  104 {UID + 1} 999999 claude T3CODE_THREAD_ID=thread-3\n'          # another user's: not seen
           f'  105 {UID} 400000 /Applications/Browser\n'                          # not an agent
           f"  106 {UID} 3000 grep -o T3CODE_THREAD_ID=[^ ]*\n"                  # names it only: not an agent
@@ -5299,8 +5319,9 @@ class RedCheck(Case):
         return len(result.failures) + len(result.errors)
 
     def test_without_the_agent_scope_count_the_agent_test_fails(self):
-        mod = self.broken("                pieces.append(dict({'kind': kind, 'demandMb': demand}, **({'project': project} "
-                          "if project else {})))\n", '                pass\n')
+        mod = self.broken("                pieces.append(dict({'kind': kind, 'demandMb': demand, 'agentScope': s},\n"
+                          "                                   **({'project': project} if project else {})))\n",
+                          '                pass\n')
         self.assertGreater(self.failing(Ledger, 'test_agent_scopes_count_as_writers', mod), 0)
         self.assertEqual(self.failing(Ledger, 'test_agent_scopes_count_as_writers', hf), 0)
 

@@ -262,6 +262,41 @@
       "expect": { "owedMb": 5667, "freeMb": 1761, "admit": true, "reason": "fits" }
     },
     {
+      "name": "Starting agents owe outside the one amount",
+      "why": "Two started a moment ago: 2 x (3072 - 150) = 5844, beside the 2700 of the two others. Free 14000 - 1572 - 8544.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "expect": { "owedMb": 8544, "freeMb": 3884, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "Starting agents owe their whole debt under today's rule",
+      "why": "Three starting: 3 x 2922 = 8766; the settled one 234 and its growth of 2688. Free 14000 - 1572 - 11688 = 740.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "expect": { "owedMb": 11688, "freeMb": 740, "admit": false, "reason": "budget" }
+    },
+    {
       "name": "One amount: ten idle agents hold it once",
       "why": "Ten writers at 150 MB could each grow 2922; together they were measured to grow 2700. The margin is 1572, free 4728.",
       "facts": "idle-agents-16gb",

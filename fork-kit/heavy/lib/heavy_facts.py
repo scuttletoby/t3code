@@ -88,10 +88,13 @@ import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 10                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 11                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 #                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
 #                                                 10: verified empty job slice and idle recovery timer (#2850)
+#                                                 11: agents marked `starting` (#2523)
+AGENT_SETTLE_SECONDS = 600                      # #2523: how long a new agent counts as `starting` (README.md there, as
+#                                                 `AGENT_SETTLE_MS` in slotObserve.ts): the time the shared amount covers
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -1369,7 +1372,8 @@ def other_users(rule, host, uid, heavy_rel, owners, base, errors, empty=None, or
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
                 # #882 D5: this user's runs are no evidence about another's agents: the start cost, never learned
-                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand, 'unlearned': True})
+                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand, 'unlearned': True,
+                               'agentScope': s})
                 agents[s] = (agent_unit(os.path.basename(s)), demand, agent_box)
     return pieces, jobs, agents, blind, notes
 
@@ -1585,7 +1589,7 @@ def cgroup_tier(cgroup, uid):
 GATE_TIERS = ('full', 'machine', 'macos')       # tiers whose answer can be free (basic never is)
 DARWIN_LEVELS = ('ok', 'elevated', 'severe')
 PS = '/bin/ps'
-PS_ARGS = ('-A', '-E', '-ww', '-o', 'pid=,uid=,rss=,command=')
+PS_ARGS = ('-A', '-E', '-ww', '-o', 'pid=,uid=,rss=,etime=,command=')
 # a thread id as T3 makes them (a UUID, mcp:launch:<hex>); a command line that only names the variable (a grep for it)
 # is no agent
 THREAD_RE = re.compile(r'(?:^|\s)T3CODE_THREAD_ID=([A-Za-z0-9:._-]{1,200})(?=\s|$)')
@@ -1603,13 +1607,13 @@ def machine_tier(host, m, uid):
 
 
 def darwin_agents(host, uid):
-    """macOS has no cgroups: this user's T3 agents from `ps -E` ({thread id: MB its processes hold}), or None when ps
+    """macOS has no cgroups: this user's T3 agents from `ps -E` ({thread id: (MB, oldest process age)}), or None when ps
     gives no answer. T3 starts every agent with T3CODE_THREAD_ID and all it starts inherit it, so the processes that
     carry one thread's id are one agent (its scope on Linux); their RSS added up is its demand (shared pages count
     in each: a higher demand owes less, the OS pressure level brakes the rest). ps shows the environment a process
     started with: a shell that set the variable itself is not counted, so the demand can read low (owing more,
     the safe side), while the agent's own CLI always carries it. ps shows the environment of this
-    user's processes only. A line that is not "pid uid rss command" is skipped; an answer with no such line at all is
+    user's processes only. A line that is not "pid uid rss etime command" is skipped; an answer with no such line at all is
     no answer."""
     out = host.run(PS, list(PS_ARGS))
     if not isinstance(out, str):
@@ -1624,7 +1628,11 @@ def darwin_agents(host, uid):
             continue
         found = THREAD_RE.search(parts[3])
         if found:
-            agents[found.group(1)] = agents.get(found.group(1), 0) + int(parts[2]) // 1024
+            # BSD ps etime is [[dd-]hh:]mm:ss. Unknown ages stay on the safe side.
+            elapsed = re.fullmatch(r'(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)', parts[3].split()[0])
+            age = sum(int(n or 0) * scale for n, scale in zip(elapsed.groups(), (86400, 3600, 60, 1))) if elapsed else 0
+            mb, oldest = agents.get(found.group(1), (0, 0))
+            agents[found.group(1)] = mb + int(parts[2]) // 1024, max(oldest, age)
     return agents if lines else None
 
 
@@ -2349,6 +2357,22 @@ def owes_of(where, ticket, demand, now, heavy_box, scope):
     return owes if cr.is_num(owes) and owes >= 0 else None
 
 
+def mark_agent_starts(pieces, now_s):
+    """#2523: an agent younger than AGENT_SETTLE_SECONDS is `starting`: it owes its cost less its use, outside the
+    amount all agents share. Its age is its scope folder's (a folder made inside only makes it younger), so it is right
+    on the first reading after a restart of T3 or of the kit; an age that cannot be read is young. The scope's path
+    never goes into the facts cache."""
+    for piece in pieces:
+        scope, age = piece.pop('agentScope', None), piece.pop('agentAge', None)
+        if scope is not None:
+            try:
+                age = now_s - os.stat(ROOT + scope).st_mtime
+            except OSError:
+                age = 0
+        if age is not None and age < AGENT_SETTLE_SECONDS:
+            piece['starting'] = True
+
+
 def read_machine(rule, where, carry, now):
     """This machine's readings now: what the cache keeps (the same for every caller with these settings)."""
     notes = []
@@ -2441,7 +2465,8 @@ def read_machine(rule, where, carry, now):
                 growth[s] = (unit, demand, agent_box)
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 project = agent_project(s)
-                pieces.append(dict({'kind': kind, 'demandMb': demand}, **({'project': project} if project else {})))
+                pieces.append(dict({'kind': kind, 'demandMb': demand, 'agentScope': s},
+                                   **({'project': project} if project else {})))
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
                 # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
@@ -2459,7 +2484,8 @@ def read_machine(rule, where, carry, now):
             tier = 'basic'
             notes.append(f'{PS} {" ".join(PS_ARGS)} gave no answer: T3 agents cannot be counted, never free')
         for thread in sorted(found or ()):
-            pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': found[thread]})
+            mb, age = found[thread]
+            pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': mb, 'agentAge': age})
             agents += 1
     if full:
         more, jobs, other_agents, blind, more_notes = other_users(
@@ -2476,6 +2502,7 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
+    mark_agent_starts(pieces, now.timestamp())
     # Missing managers and scopes that ended during the walk are normal. A closed subtree can hide agents.
     unreadable = next((e for e in errors if e.errno != errno.ENOENT), None)
     if unreadable:
@@ -2850,7 +2877,7 @@ def pending_pieces(rule, learned, pending, project):
         if mb is None:
             mb = cr.cost_of(rule, rk, kind_learned(rule, learned, raw, rk), None)['mb']
         total += count * mb
-        piece = {'kind': rk, 'demandMb': None}
+        piece = {'kind': rk, 'demandMb': None, 'starting': True}
         piece['declaredMb'] = max(0, mb - spec['startMb']) if spec.get('plusDeclared') else mb
         pieces.extend([piece] * count)
     return pieces, total
