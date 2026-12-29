@@ -385,6 +385,7 @@ class Night(unittest.TestCase):
         self.report(lens, major='app/a.py:1 wrong -> right')
         self.tick()
         review, fix = (self.job(i)[0] for i in self.queued())
+        self.assertEqual([i['ownerChoices']['type'] for i in (review, fix)], ['none', 'none'])
         self.assertNotIn('machines', review)
         self.assertEqual((review['priority'], fix['priority']), (4, 7))
         self.assertEqual((fix['repo'], fix['machines']), (REPO, ['build']))

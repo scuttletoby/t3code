@@ -3,8 +3,13 @@
   "inputs": [
     {
       "test": "fork-kit/caretaker/**",
-      "reads": ["fork-kit/caretaker/**", "fork-kit/common/**", "fork-kit/slot-filler/**"],
-      "why": "its own folder, and the shared T3 client it loads and installs (common/t3_api.py), and the slot filler its tests queue writers through"
+      "reads": [
+        "fork-kit/agent-guards/lib/agent_guards/**",
+        "fork-kit/caretaker/**",
+        "fork-kit/common/**",
+        "fork-kit/slot-filler/**"
+      ],
+      "why": "its own folder, the shared T3 client it loads and installs (common/t3_api.py), the slot filler its tests queue writers through and the guard library the filler loads"
     }
   ]
 }

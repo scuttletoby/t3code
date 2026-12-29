@@ -1031,6 +1031,7 @@ class Audit:
         if self.dry:
             self.log(p['name'], f'would queue {item["id"]}')
             return
+        item.setdefault('ownerChoices', {'type': 'none', 'reason': 'Review or repair existing work.'})
         fd, path = tempfile.mkstemp(prefix='item-', suffix='.json')
         with os.fdopen(fd, 'w') as f:
             json.dump(item, f)
