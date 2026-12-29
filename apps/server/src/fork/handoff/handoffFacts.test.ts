@@ -52,7 +52,7 @@ import {
   handoffMessageText,
   handoffNewerRules,
 } from "./handoffMessage.ts";
-import { newerMessages } from "./handoffNewer.ts";
+import { queuedSenders } from "./handoffNewer.ts";
 import * as OwnHandoffRead from "./ownHandoffRead.ts";
 
 const base = projection({ usedTokens: 160_000 });
@@ -637,32 +637,36 @@ describe("handoffMessageText", () => {
     expect(message).toContain("No handoff source is set,");
   });
 
-  // Part of it is not in the text, or it is a command to the session: it comes by itself first.
-  it.each([
-    ["an attachment", { attachments: [{}] }, {}],
-    ["a slash command", { text: "/compact" }, {}],
-    ["a held queue", {}, { queueHeld: true }],
-    ["over 8,000 characters", { text: "x".repeat(8_001) }, {}],
-  ])("a next queued message with %s waits for its own turn", (_case, message, run) => {
-    const id = MessageId.make("message-next");
-    const waiting = newerMessages(
+  it("leaves all queued text to its own turn, excluding the handoff itself", () => {
+    const queued = { ...base.runs[0]!, status: "queued" as const };
+    const next = MessageId.make("next");
+    const held = MessageId.make("held");
+    const waiting = queuedSenders(
       {
-        runs: [{ ...base.runs[0]!, status: "queued", userMessageId: id, ...run }],
-        messages: [{ ...base.messages[0]!, id, ...message } as Records["messages"][number]],
+        runs: [
+          queued,
+          { ...queued, id: RunId.make("next"), userMessageId: next },
+          { ...queued, id: RunId.make("held"), userMessageId: held, queueHeld: true },
+        ],
+        messages: [
+          { ...base.messages[0]!, id: next, text: "Send once" },
+          { ...base.messages[0]!, id: held, text: "/compact" },
+        ],
       },
-      undefined,
+      queued,
     );
-    expect(waiting).toMatchObject([{ from: "the person", complete: false }]);
-    expect(
-      handoffMessageText({
-        records: base,
-        sourceRunId: runId,
-        number: 1,
-        nowIso: "2026-11-15T12:00:00.000Z",
-        modelSelection: base.thread.modelSelection,
-        newerMessages: waiting,
-      }).endsWith(handoffNewerRules(1)),
-    ).toBe(true);
+    expect(waiting).toEqual(["the person", "the person"]);
+    const message = handoffMessageText({
+      records: base,
+      sourceRunId: runId,
+      number: 1,
+      nowIso: "2026-11-15T12:00:00.000Z",
+      modelSelection,
+      queuedSenders: waiting,
+    });
+    expect(message.endsWith(handoffNewerRules(2))).toBe(true);
+    expect(message).not.toContain("Send once");
+    expect(message).not.toContain("/compact");
   });
 
   it("says none when there are no children or watched PRs", () => {
