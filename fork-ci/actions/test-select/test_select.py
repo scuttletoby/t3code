@@ -131,6 +131,9 @@ class AllTests(Exception):
     """Every test runs, for this reason."""
 
 
+_ALLTESTS = object()
+
+
 ZERO_SHA = re.compile(r'0{40}|0{64}')
 
 
@@ -219,6 +222,8 @@ class Repo:
         self.modules |= {posixpath.basename(d) for d in self.dirs if d + '/__init__.py' in self.files}
         self.tracked = set(files)   # on disk; a changed path that is not was deleted
         self.links = {f for f in self.files if os.path.islink(os.path.join(self.root, f))}
+        self.dir_names = ({posixpath.basename(d) for d in self.dirs if d}
+                          | {posixpath.basename(link) for link in self.links})
         self.memo = {}
         # A tracked symlink (to a file or a folder) counts as its target too: link -> the target's path in the
         # repository; target -> the links that reach it (a change to the link itself picks the target's tests).
@@ -514,13 +519,39 @@ class PyFile:
             return None
         return top.name if any(chain[-2] is s for s in top.body) else None   # not a default or an annotation
 
+    def release_ast(self, keep_owner=True):
+        """Drop build-time AST and evaluation state after this file's outputs are extracted."""
+        self.tree = None
+        self.parents = {}
+        self.scope = {}
+        self.up = {}
+        self.globals = {}
+        self.binds = {}
+        self.attrs = {}
+        self.returns = {}
+        self.defs = set()
+        self.modules = set()
+        self.alias = {}
+        self.star = set()
+        self.memo = {}
+        self.resolver = None
+        if not keep_owner:
+            self.owner = {}
+
     def calls(self):
         """follow_calls: ({top-level function: the names its body says}, the names the rest of the file says, why
         a name it reaches cannot be worked out or None). A name is any identifier: of a variable, an attribute, an
         import, or a word in a string ('tools.big.f' in mock.patch, a `python -c` line)."""
         if self._calls is None:
+            tree = self.tree
+            if tree is None:
+                try:
+                    with open(self.abs, 'rb') as f:
+                        tree = ast.parse(f.read(), filename=self.rel)
+                except (OSError, SyntaxError, ValueError) as e:
+                    raise AllTests(f'cannot parse {self.rel} ({type(e).__name__}: {str(e)[:120]}), a test input')
             units, top = {}, set()
-            for stmt in self.tree.body:
+            for stmt in tree.body:
                 if self.unit(stmt):
                     body = units.setdefault(stmt.name, set())
                     for s in stmt.body:
@@ -529,7 +560,7 @@ class PyFile:
                         top |= identifiers(part) if part is not None else set()
                 else:
                     top |= identifiers(stmt)
-            self._calls = (units, top, reflection(self.tree, self.rel))
+            self._calls = (units, top, reflection(tree, self.rel))
         return self._calls
 
     def module_paths(self, node, name):
@@ -1146,13 +1177,23 @@ class Graph:
         self.py, self.text, self.text_always, self.memo = {}, {}, {}, {}
         self.building = set()
 
+    def _importable(self, rel):
+        """Whether Graph.imported() can ever resolve an import to rel."""
+        base = posixpath.basename(rel)
+        return (base.endswith('.py') and base[:-3].isidentifier()) or bool(self.repo.links_to(rel))
+
     def pyfile(self, rel):
         if rel not in self.py:
             self.building.add(rel)
             try:
-                self.py[rel] = PyFile(self.repo, rel, self.imported)
+                pf = PyFile(self.repo, rel, self.imported)
             finally:
                 self.building.discard(rel)
+            if not self._importable(rel):
+                if self.follow:
+                    pf.calls()
+                pf.release_ast(keep_owner=rel in self.follow)
+            self.py[rel] = pf
         return self.py[rel]
 
     def imported(self, pf, level, module, name, depth):
@@ -1277,7 +1318,12 @@ class Graph:
 
     def module(self, level, name, names, pf, search):
         """Repository files an import loads: [] for a module outside the repository, None when not found here."""
-        key = ('module', level, name, tuple(names or ()), pf.rel, frozenset(search))
+        if not level:
+            top = next((p for p in name.split('.') if p), '')
+            if not top or (top not in self.repo.modules and top not in self.repo.dir_names):
+                return []
+        key = ('module', level, name, tuple(names or ()), pf.rel) if level else (
+            'module', level, name, tuple(names or ()), pf.rel, frozenset(search))
         if key not in self.memo:
             self.memo[key] = self._module(level, name, names, pf, search)
         return self.memo[key]
@@ -1360,10 +1406,11 @@ class Graph:
             try:
                 self.memo[key] = self._inputs(test, unseen)
             except AllTests as e:
-                self.memo[key] = e
-        if isinstance(self.memo[key], AllTests):
-            raise self.memo[key]
-        return self.memo[key]
+                self.memo[key] = (_ALLTESTS, str(e))
+        got = self.memo[key]
+        if len(got) == 2 and got[0] is _ALLTESTS:
+            raise AllTests(got[1])
+        return got
 
     def reached(self, module, closure, extra=frozenset()):
         """follow_calls: the top-level functions of `module` this test's other files can reach (frozenset), or None
