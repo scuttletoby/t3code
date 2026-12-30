@@ -1,0 +1,5 @@
+- Change: Light pull requests check schema inputs and lint changed fork workflows. A failed main release opens or updates an issue for each failed job and step. The next successful publication closes those issues.
+- Why: Catch release blockers before merge and make failures on main visible.
+- Setting: none
+- Default: on for light pull requests and main releases
+- PR: [#3245](https://github.com/scuttletoby/t3code/issues/3245)

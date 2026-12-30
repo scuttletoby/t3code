@@ -21,9 +21,9 @@ name: Fork tests
 # side by side in `workflows` and `tooling_tests`.
 # Every pull request checks the merge commit against its base's seam list, except the owner's own pull requests
 # and their head runs (changes' `light` output). Those use the merge commit's list and check guarded files against
-# main's approvals here, since the lints, two upstream compares and separate fork-checks steps
-# still skip. The nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
-# main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
+# main's approvals here. They run the release schema check and actionlint when relevant. The fleet lint,
+# upstream compares and separate fork-checks steps still skip. The nightly audit dispatches Fork tests full
+# (fork-tests-full.yml), which calls this file on main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
 # its last run whose fork checks passed. The repository is public, so `light` is the owner's only: the pull request's
 # author is the owner or one of the owner's App bots, and so is whoever pushed its head commit (by account id;
 # .github/scripts/fork-light-lane.py, the bots in .github/fork-light-lane.json of the base commit). Any other pull
@@ -907,14 +907,43 @@ jobs:
           fi
           node .github/scripts/fork-upstream-files-check.cjs --light-pr "$PR_NUMBER" "$MAIN_SHA"
 
+      # The merge's first parent is the tested base, including on head runs. No rename
+      # detection: both the old and new paths count. Never put a filename in an output.
+      - name: Select light release checks
+        id: release_paths
+        if: needs.changes.outputs.light == 'true'
+        run: |
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const { execFileSync } = require("node:child_process");
+          const { isSchemaInput } = require("./.github/scripts/fork-schema-check.cjs");
+          const paths = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"],
+            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0");
+          console.log("schema=" + paths.some(isSchemaInput));
+          console.log("workflows=" + paths.some(file => /^\.github\/workflows\/fork-[^/]*\.yml$/.test(file)));
+          NODE
+
+      - name: Check light pull request schema changes
+        if: steps.release_paths.outputs.schema == 'true'
+        run: |
+          set -euo pipefail
+          . .github/scripts/fork-git-retry.sh
+          # Batch the schema import walk's usual reads in this sparse checkout. These are
+          # fetch hints only. The check still follows every import on both sides.
+          {
+            git ls-tree -r HEAD -- apps/server/src/{persistence,orchestration-v2,rawAsset.ts} \
+              packages/{contracts,shared}/src package.json | awk '$2 == "blob" {print $3}'
+            git diff --raw --no-renames --no-abbrev HEAD^1 HEAD | git_raw_blobs
+          } > "$RUNNER_TEMP/schema-blobs"
+          git_fetch_blobs "$RUNNER_TEMP/schema-blobs"
+          node .github/scripts/fork-schema-check.cjs HEAD^1 HEAD
+
       # Pinned release, verified by checksum, downloaded with retries (as fork-secret-scan.yml's gitleaks,
       # fork-release-downloads.test.py). Upstream's own workflows use runner
       # labels this fork does not have, so only the fork's workflows are linted.
-      # This step, the shellcheck one and the two upstream compares skip on the owner's own pull request and its head
-      # runs (changes' `light`). Every other run, including Fork tests full, runs them.
+      # Light runs lint only on fork workflow edits. Other runs always lint.
       # Test: fork-contracts.test.py (pr-checks-nightly).
       - name: Lint fork workflows (actionlint)
-        if: ${{ needs.changes.outputs.light != 'true' }}
+        if: ${{ !cancelled() && (needs.changes.outputs.light != 'true' || steps.release_paths.outputs.workflows == 'true') }}
         env:
           VERSION: 1.7.12
           SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
