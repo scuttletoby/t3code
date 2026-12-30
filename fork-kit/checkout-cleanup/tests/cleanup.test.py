@@ -966,6 +966,15 @@ class Keeps(Case):
                         os.chmod(blocked, 0o700)
                 self.assertEqual((code, os.path.isdir(lender)), (int(bool(blocked)), True), text)
                 self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+        with self.subTest('the configured root itself borrows'):
+            lender, other = self.clone('lender-at-root'), self.at('other')
+            self.git(self.top, 'clone', '-q', '--shared', lender, other)
+            self.section['roots'][0]['match'] = ['lender-at-root']
+            self.section['roots'].append({'path': other, 'match': ['never']})
+            self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+            self.stays(lender, 'borrows its objects')
+            self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+            self.section['roots'].pop()
         # A nested repository is visible to the dependency walk only.
         child = self.clone('outer/child')
         self.section['roots'][0]['match'] = ['child']
@@ -1114,6 +1123,22 @@ class Roots(Case):
             with self.subTest(bad), self.assertRaises(tool.Refused):
                 self.settings()
         self.assertTrue(os.path.isfile(os.path.join(main, 'a.txt')))
+
+    def test_overlapping_roots_keep_the_deepest_borrower_search_and_their_own_limits(self):
+        path = self.clone()
+        nested = os.path.join(self.root, 'nested')
+        borrower = os.path.join(nested, 'sub', 'excluded')
+        self.git(self.top, 'clone', '-q', '--shared', path, borrower)
+        alias = self.at('alias')
+        os.symlink(nested, alias)
+        self.section['roots'] = [{'path': self.root, 'depth': 1}, {'path': alias, 'depth': 2, 'match': ['never']}]
+        for _ in range(2):
+            self.stays(path, 'borrows its objects')
+            self.git(borrower, 'cat-file', '-e', 'HEAD^{commit}')
+            self.assertIn('total: deleted 0, kept 0', self.event(path=[borrower])[1])
+            self.section['roots'].reverse()
+        self.section['roots'].append({'path': path})
+        self.stays(path, 'holds a configured root')
 
     def test_a_root_that_holds_the_home_folder_or_is_not_absolute_is_refused(self):
         for path in ('/', '~', self.top, 'agents'):
@@ -1284,6 +1309,165 @@ class Stops(Case):
                 self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
             if replay:
                 self.assertTrue(os.path.isfile(record), lines)
+
+    def test_a_present_root_must_still_name_the_same_directory(self):
+        for stage in ('judge', 'during', 'replay', 'replaced', 'missing', 'inaccessible', 'stable'):
+            with self.subTest(stage):
+                self.present_root(stage)
+
+    def present_root(self, stage):
+        path = self.clone(stage)
+        alias, old, new = (self.at(stage + suffix) for suffix in ('-alias', '-old', '-new'))
+        os.mkdir(old)
+        os.mkdir(new)
+        os.symlink(old, alias)
+        other = os.path.join(new, 'other')
+        self.section['roots'] = [{'path': self.root}, {'path': alias, 'depth': 1, 'match': ['never']}]
+        lender, record = self.interrupt(path, True) if stage == 'replay' else (path, None)
+        if stage in ('judge', 'during', 'replay'):
+            self.git(self.top, 'clone', '-q', '--shared', lender, other)
+        judge, follow = tool.Run.judge, tool.Dependencies.follow
+
+        def change():
+            if stage == 'replaced':
+                os.rename(old, old + '-saved')
+                os.mkdir(old)
+            elif stage != 'stable':
+                os.unlink(alias)
+                if stage != 'missing':
+                    os.symlink(alias if stage == 'inaccessible' else new, alias)
+
+        def after_judge(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            if stage != 'during':
+                change()
+
+        def during(inventory, original):
+            follow(inventory, original)
+            if stage in ('during', 'replay') and os.path.realpath(alias) == old:
+                change()
+
+        with mock.patch.object(tool.Run, 'judge', after_judge), mock.patch.object(tool.Dependencies, 'follow', during):
+            code, text = self.event(path=[path])
+        if stage == 'stable':
+            self.assertEqual((code, os.path.exists(path)), (0, False), text)
+            return
+        self.assertEqual((code, os.path.isdir(lender)), (1, True), text)
+        if stage in ('judge', 'during', 'replay'):
+            self.git(os.path.join(alias, 'other'), 'cat-file', '-e', 'HEAD^{commit}')
+            if record:
+                self.assertEqual(self.event(thread=['other'])[0], 1)
+                self.assertTrue(os.path.isfile(record))
+            else:
+                self.stays(path, 'borrows its objects')
+            shutil.rmtree(other)
+        self.section['roots'].pop()
+        self.goes(path)
+        self.assertFalse(os.path.exists(lender))
+
+    def test_a_new_disk_in_build_output_keeps_the_checkout_without_statting_plain_files(self):
+        path = self.clone()
+        folder = os.path.join(path, 'node_modules', 'cache')
+        file = self.write(os.path.join(folder, 'output'), 'generated')
+        lstat = os.lstat
+        with mock.patch.object(tool.os, 'lstat', wraps=lstat) as calls:
+            tool.nothing_inside(path)
+        self.assertNotIn(mock.call(file), calls.call_args_list)
+
+        def mounted(name, *args, **kwargs):
+            st = lstat(name, *args, **kwargs)
+            if isinstance(name, str) and tool.DELETING in name and name.endswith('/cache'):
+                return mock.Mock(st_mode=st.st_mode, st_dev=st.st_dev + 1, st_file_attributes=0)
+            return st
+
+        with mock.patch.object(tool.os, 'lstat', mounted):
+            self.stays(path, 'another disk')
+        self.goes(path)
+
+    def test_a_repository_added_deep_in_build_output_before_the_move_survives(self):
+        path, judge = self.clone(), tool.Run.judge
+        nested = os.path.join(path, 'node_modules', 'cache', 'nested.git')
+
+        def late(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            self.git(self.top, 'clone', '-q', '--bare', self.url(), nested)
+            private = self.git(nested, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'private')
+            self.git(nested, 'update-ref', 'refs/heads/private', private)
+
+        with mock.patch.object(tool.Run, 'judge', late):
+            self.stays(path, 'another git folder')
+        self.stays(path, 'another git folder')
+        self.assertEqual(self.git(nested, 'log', '-1', '--format=%s', 'private'), 'private')
+
+    def test_shared_refs_must_protect_the_drop_until_the_registration_goes(self):
+        for stage in ('judge', 'history', 'intact', 'admin', 'after-tree', 'stable'):
+            with self.subTest(stage):
+                self.rescue(stage)
+
+    def rescue(self, stage):
+        path = self.worktree(stage, stage)
+        owner, admin = self.at('home', 'main'), tool.worktree_admin(path)
+        self.section['stateDir'] = self.at('state-' + stage)
+        self.git(path, 'switch', '--detach')
+        self.commit(path, 'private-' + stage)
+        private = self.git(path, 'rev-parse', 'HEAD')
+        self.git(path, 'reset', '--hard', 'HEAD~1')
+        ref = 'refs/' + ('tags/' if stage == 'intact' else 'heads/') + 'rescue-' + stage
+        if stage != 'history':
+            self.git(owner, 'update-ref', ref, private)
+        replay = stage in ('intact', 'admin')
+        if replay:
+            half, record = self.interrupt(path, True)
+            if stage == 'admin':
+                shutil.rmtree(half)
+        judge, follow, remove, git = tool.Run.judge, tool.Dependencies.follow, tool.remove_tree, tool.git
+
+        def drop():
+            self.git(owner, 'update-ref', '-d', ref)
+            self.assertNotIn(private, self.git(owner, 'rev-list', '--all').split())
+            self.assertIn(private, self.git(owner, 'rev-list', '--all', '--reflog').split())
+
+        def late(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            if stage == 'judge':
+                drop()
+
+        def during(inventory, original):
+            follow(inventory, original)
+            if replay:
+                drop()
+
+        def after_tree(folder):
+            remove(folder)
+            if stage == 'after-tree' and folder != admin:
+                drop()
+
+        def temporary(cwd, *args, **kwargs):
+            if stage == 'history' and args[:2] == ('rev-list', '--stdin'):
+                self.git(owner, 'update-ref', ref, private)
+                try:
+                    return git(cwd, *args, **kwargs)
+                finally:
+                    drop()
+            return git(cwd, *args, **kwargs)
+
+        with (
+            mock.patch.object(tool.Run, 'judge', late),
+            mock.patch.object(tool.Dependencies, 'follow', during),
+            mock.patch.object(tool, 'remove_tree', after_tree),
+            mock.patch.object(tool, 'git', temporary),
+        ):
+            code, text = self.event(thread=['other']) if replay else self.event(path=[path])
+        if stage != 'stable':
+            self.assertTrue(os.path.isdir(admin), text)
+            self.assertNotIn(private, self.git(owner, 'rev-list', '--all').split())
+            self.assertIn(private, self.git(owner, 'rev-list', '--all', '--reflog').split())
+            if replay:
+                self.assertEqual((code, os.path.isfile(record)), (1, True), text)
+            self.git(owner, 'update-ref', ref, private)
+            code, text = self.event(path=[path])
+        self.assertEqual((code, os.path.exists(admin)), (0, False), text)
+        self.assertIn(private, self.git(owner, 'rev-list', '--all').split())
 
     def test_only_the_registration_remains_and_the_rescue_branch_or_pushed_tip_disappears(self):
         path = self.worktree()

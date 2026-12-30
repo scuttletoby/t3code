@@ -39,10 +39,11 @@ patterns when it has them. It goes only when **all** of this holds; every other 
 | nobody needs it   | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                                                             |
 | it may be deleted | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                                                                 |
 
-Within each root's depth the search for dependencies includes excluded names, nested checkouts and bare
-repositories. It skips links and Git internals when walking folders. Only the outer checkout is a deletion
-candidate. A clone or worktree stays if another checkout needs a Git directory or object store anywhere
-inside it. Unreadable or changing Git paths also prevent removal.
+The dependency search includes the configured roots themselves and, within each root's depth, excluded
+names, nested checkouts and bare repositories. It skips links and Git internals when walking folders.
+Only an outer checkout strictly below a root can go. A checkout that contains a configured root stays.
+A clone or worktree stays if another checkout needs a Git directory or object store anywhere inside it.
+Unreadable or changing Git paths also prevent removal.
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. It stays if its registration has private refs or logs besides the `HEAD` reflog, even if the
@@ -175,10 +176,14 @@ sparse or compacted.
 - **it stops half-way:** a delete first writes a journal (`stateDir/deleting/`), renames the checkout to
   `.checkout-cleanup-deleting-<name>` beside it, looks once more (git, reflogs, files, T3's threads read again,
   processes and borrowers), logs which ignored paths go, then marks the journal and removes the folder.
+  Both before and after the move, the search for embedded repositories and disks covers the whole
+  checkout, including build output beyond the borrower search depth.
   Any event can resume the delete within the original root and current depth and name limits. Recovery
   checks the remaining checkout under today's rules, including its history, files and worktree registration.
   If only the registration remains, Git must still show that its `HEAD` is pushed and that no dropped
-  work depends on its reflog. Recovery checks dependencies at both names. A checkout using the renamed folder
+  work depends on its reflog. Each history check uses a fixed set of shared branch and tag tips.
+  Cleanup compares those tips again before removing the worktree and its registration.
+  Recovery checks dependencies at both names. A checkout using the renamed folder
   prevents even a move back, including a registered worktree outside the roots. Once removal may have begun,
   any remainder that fails these checks stays with its journal for inspection (exit 1).
 - **a program opens a file in it during a run:** processes are listed anew right before the rename and right after it, so
@@ -189,7 +194,8 @@ sparse or compacted.
 - **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
   folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
 - **a root is missing or empty:** the other roots run. If a missing root appears during a run, deletion
-  waits for the next run to check it for borrowers.
+  waits for the next run to check it for borrowers. A root that disappears, changes directory identity
+  or resolves to a different target also stops deletion.
 - **a checkout or a root is a btrfs subvolume** (a folder kept out of snapshots that way): it is renamed and
   deleted like a plain folder; the kernel lets its owner delete an emptied subvolume. A subvolume or mount further
   inside a checkout keeps it.
@@ -209,7 +215,7 @@ Exit 0: done. 1: something could not be read, failed, or is half deleted. 2: ref
 - T3's own snapshots of a thread's files (`refs/t3/`) go with a clone; its thread is over by then.
 - Unregistered borrowers outside the roots or below the configured depth are not seen. The tool rechecks
   the directories, Git pointers and alternates it read, including missing files. Git writers do not take the
-  cleanup lock. A change after the final check can still race a rename or removal.
+  cleanup lock. A write after the last check of a file, root or ref can still race a rename or removal.
 - Agents that work in a folder T3 was not told about count as "no thread known": such a checkout goes only when GitHub
   says its pull request ended, and a process working in it keeps it.
 - `githubCommand` is given the time a git command has (180 s) to answer.
