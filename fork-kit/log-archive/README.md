@@ -91,9 +91,11 @@ Both audit and collect take the collector lock and can publish and expire object
 ## When the archive is unavailable
 
 - The server opts in only if the private directory exists at startup. The writer
-  opens an existing version-1 database and retries an unavailable file once a
-  minute. Until then it warns once and uses ordinary rotation and provider age
-  and size limits to protect the server disk. Files removed during that outage
+  opens an existing version-1 database without waiting for a lock. A locked,
+  missing or unprovisioned file gets another attempt once a minute. A damaged
+  database or unsupported version stays off until server restart. While the
+  archive is closed, ordinary rotation and provider age and size limits still
+  protect the server disk. Files removed during that outage
   may have no archive copy. A private per-stream outage marker overrides even a
   recent heartbeat. An unsafe directory fails health without writing into it.
 - Update the kit first. Both writer versions can use the same provisioned file.
@@ -104,8 +106,14 @@ Both audit and collect take the collector lock and can publish and expire object
   base, parked backup or overflow file. If sealing fails, appends continue while
   the log disk allows. Rotation and removal can fall behind and files can exceed
   their usual limits. Restore space promptly. Failed startup seals retry every
-  minute. A gap that cannot be recorded is retried before the next heartbeat.
+  minute. A delayed seal does not count as lost data. The next seal starts
+  at the last committed offset. A gap that cannot be recorded is retried
+  before the next heartbeat.
   If even the marker cannot be created, the heartbeat expires after three minutes.
+- If SQLite stays busy during collection, the scheduled pass exits cleanly with
+  `busy: true`. The next pass resumes from committed copies and acknowledgements.
+  A busy pass leaves the last health report in place, so prolonged contention
+  still makes health stale. A manual audit needs a complete pass to succeed.
 - On the next successful open the writer records the outage and picks up surviving
   log tails. It cannot restore overwritten files. Check incomplete dates after
   recovery.

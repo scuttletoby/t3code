@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ThreadId } from "@t3tools/contracts";
 import { it } from "@effect/vitest";
 import { makeAsyncRotatingFileSink, openLogArchive } from "@t3tools/shared/logging";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
@@ -44,33 +45,48 @@ it.layer(NodeServices.layer)("archive handoff", (it) => {
         if (state === "damaged") NodeFS.writeFileSync(source, "broken");
         if (state === "empty") NodeFS.writeFileSync(source, "");
         if (state === "unsafe") NodeFS.chmodSync(queue, 0o755);
-        if (state === "locked") provision();
+        const marker = NodePath.join(queue, "provider.outage");
+        if (state === "locked") {
+          provision();
+          NodeFS.writeFileSync(marker, "");
+          NodeFS.utimesSync(marker, 0, 0);
+          yield* TestClock.adjust("1 minute");
+        }
         using other = state === "locked" || state === "newer" ? db() : undefined;
         other?.exec(state === "locked" ? "BEGIN IMMEDIATE" : "PRAGMA user_version=9");
         const store = yield* makeEventNdjsonLogStore(path, { batchWindowMs: 0 });
         yield* store.logger("native").write({ id: "alive" }, ThreadId.make("test"));
         const log = NodePath.join(logs, "events.test.log");
         expect(NodeFS.readFileSync(log, "utf8")).toContain("alive");
-        const marker = NodePath.join(queue, "provider.outage");
         if (state !== "unsafe") expect(NodeFS.existsSync(marker)).toBe(true);
         if (state === "missing") expect(NodeFS.existsSync(source)).toBe(false);
         if (state === "empty") expect(NodeFS.statSync(source).size).toBe(0);
         if (state === "newer")
           expect(other?.prepare("PRAGMA user_version").get()?.user_version).toBe(9);
-        if (state === "locked") other?.exec("ROLLBACK");
+        if (state === "locked") {
+          yield* TestClock.adjust("1 minute");
+          expect(NodeFS.statSync(marker).mtimeMs).toBe(0);
+          other?.exec("ROLLBACK");
+        }
+        if (state === "damaged" || state === "newer") {
+          NodeFS.unlinkSync(source);
+          provision();
+          yield* TestClock.adjust("2 minutes");
+        }
         const recover = state === "missing" || state === "empty" || state === "locked";
         if (recover) {
-          provision();
+          if (state !== "locked") provision();
           yield* TestClock.adjust("1 minute");
           expect(NodeFS.existsSync(marker)).toBe(false);
           yield* store.logger("native").write({ id: "again" }, ThreadId.make("test"));
         }
         yield* store.close();
+        if (state === "damaged" || state === "newer") expect(NodeFS.existsSync(marker)).toBe(true);
         if (recover) {
           using reader = db();
-          expect(
-            reader.prepare("SELECT reason FROM gaps WHERE reason='outage'").get(),
-          ).toBeDefined();
+          expect(reader.prepare("SELECT since FROM gaps WHERE reason='outage'").all()).toEqual([
+            { since: state === "locked" ? 0 : yield* Clock.currentTimeMillis },
+          ]);
           expect(reader.prepare("SELECT sum(hi-lo) AS bytes FROM receipts").get()?.bytes).toBe(
             NodeFS.statSync(log).size,
           );
@@ -82,11 +98,10 @@ it.layer(NodeServices.layer)("archive handoff", (it) => {
     Effect.gen(function* () {
       const { dir, db } = yield* setup;
       const filePath = NodePath.join(dir, "server.trace.ndjson");
+      NodeFS.writeFileSync(filePath + ".3", "overflow");
       const archive = (yield* openLogArchive(filePath, "trace"))!;
       using lock = db();
       lock.exec("BEGIN IMMEDIATE");
-      archive.gap("buffer");
-      NodeFS.writeFileSync(filePath + ".3", "overflow");
       const sink = yield* makeAsyncRotatingFileSink({
         filePath,
         maxBytes: 2,
@@ -96,13 +111,40 @@ it.layer(NodeServices.layer)("archive handoff", (it) => {
       yield* sink.write("ab");
       yield* sink.write("cd");
       expect(NodeFS.existsSync(filePath + ".3")).toBe(true);
-      lock.exec("ROLLBACK");
+      yield* archive.adopt;
       archive.tick();
-      expect(lock.prepare("SELECT reason FROM gaps WHERE reason='buffer'").get()).toBeDefined();
+      lock.exec("ROLLBACK");
+      yield* archive.adopt;
+      expect(lock.prepare("SELECT hi FROM receipts WHERE reason='restart'").get()?.hi).toBe(8);
       yield* sink.write("ef");
       expect(NodeFS.readFileSync(filePath, "utf8")).toBe("ef");
+      expect(lock.prepare("SELECT lo,hi FROM receipts WHERE reason='rotate'").all()).toEqual([
+        { lo: 0, hi: 4 },
+      ]);
+      const idle = (yield* Clock.currentTimeMillis) + 60_000;
       lock.exec("BEGIN IMMEDIATE");
+      archive.tick(idle);
+      lock.exec("ROLLBACK");
+      archive.tick(idle);
+      expect(lock.prepare("SELECT reason FROM gaps").all()).toEqual([]);
+      expect(lock.prepare("SELECT hi FROM receipts WHERE reason='idle'").get()?.hi).toBe(2);
+
+      lock.exec("BEGIN IMMEDIATE");
+      archive.gap("buffer");
+      lock.exec("ROLLBACK");
+      archive.tick();
+      expect(lock.prepare("SELECT reason FROM gaps").all()).toEqual([{ reason: "buffer" }]);
+      lock.exec("BEGIN IMMEDIATE");
+      archive.appendSync(filePath, "gh");
+      lock.exec("ROLLBACK");
       archive.close();
+      expect(lock.prepare("SELECT lo,hi FROM receipts WHERE reason='shutdown'").get()).toEqual({
+        lo: 2,
+        hi: 4,
+      });
+      const again = (yield* openLogArchive(filePath, "trace"))!;
+      lock.exec("BEGIN IMMEDIATE");
+      again.close();
     }),
   );
 
@@ -130,7 +172,7 @@ it.layer(NodeServices.layer)("archive handoff", (it) => {
       archive.tick();
       yield* sink.write("ef");
       archive.close();
-      expect(reader.prepare("SELECT reason FROM gaps WHERE reason='rotate'").get()).toBeDefined();
+      expect(reader.prepare("SELECT reason FROM gaps").all()).toEqual([]);
       expect(reader.prepare("SELECT hi FROM receipts WHERE reason='rotate'").get()?.hi).toBe(4);
       expect(NodeFS.readFileSync(filePath, "utf8")).toBe("ef");
     }),
@@ -199,6 +241,35 @@ it.layer(NodeServices.layer)("archive handoff", (it) => {
       ).toBe("aaaabbbbccccddddeeeeffffgggghhhhiiiijjjjkkkkllllxy");
     }),
   );
+  it.effect("defers busy provider retention without reporting a lost write", () =>
+    Effect.gen(function* () {
+      const { dir, db } = yield* setup;
+      const logs = NodePath.join(dir, "provider");
+      const base = NodePath.join(logs, "events.old.log");
+      yield* TestClock.adjust("30 days");
+      const store = yield* makeEventNdjsonLogStore(NodePath.join(logs, "events.log"), {
+        batchWindowMs: 0,
+      });
+      yield* TestClock.adjust("270 seconds");
+      const logger = store.logger("native");
+      yield* logger.write({ id: "first" }, ThreadId.make("test"));
+      yield* TestClock.adjust("30 seconds");
+      NodeFS.writeFileSync(base, "legacy");
+      NodeFS.utimesSync(base, 1, 1);
+      using reader = db();
+      reader.exec("BEGIN IMMEDIATE");
+      yield* logger.write({ id: "alive" }, ThreadId.make("test"));
+      expect(NodeFS.existsSync(base)).toBe(true);
+      reader.exec("ROLLBACK");
+      yield* logger.write({ id: "again" }, ThreadId.make("test"));
+      yield* TestClock.adjust("5 minutes");
+      yield* store.close();
+      expect(NodeFS.existsSync(base)).toBe(false);
+      expect(reader.prepare("SELECT hi FROM receipts WHERE reason='evict'").get()?.hi).toBe(6);
+      expect(reader.prepare("SELECT reason FROM gaps").all()).toEqual([]);
+    }),
+  );
+
   it.effect(
     "blocks pressure eviction before removing a legacy base then hands it off on restart",
     () =>

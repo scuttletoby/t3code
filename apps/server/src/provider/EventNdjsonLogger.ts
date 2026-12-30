@@ -510,7 +510,7 @@ async function enforceRetention(input: {
     while (file.members.length > 0) {
       const { path: filePath, size } = file.members[0]!;
       try {
-        input.archive?.evict(filePath);
+        if (input.archive && !input.archive.canRemove(filePath)) return false;
         await NodeFS.promises.rm(filePath, { force: true });
       } catch (cause) {
         failures.push({ filePath, cause });
