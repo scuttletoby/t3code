@@ -984,6 +984,7 @@ const makeLaptop = (
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
       relay: Context.get(here, PeerThreadRelay.PeerThreadRelay),
+      settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
@@ -2730,6 +2731,8 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
         model: "gpt-5.4",
       };
 
+      // Fork: with placement off after upgrade, worktrees start from the peer's default branch.
+      yield* a.settings.updateSettings({ placement: { mode: "off" } });
       const shared = yield* a.call("delegate_task", {
         task: "Inspect the repo in place.",
         target,

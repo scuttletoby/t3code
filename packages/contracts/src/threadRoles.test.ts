@@ -146,8 +146,9 @@ describe("threadRoles in a save's patch", () => {
 });
 
 describe("calmSidebarEnabled in a client's settings", () => {
-  it("is off in an old file and reads as written", () => {
-    expect(decodeClient({}).calmSidebarEnabled).toBe(false);
+  it("defaults to on for fresh installs and reads as written", () => {
+    expect(decodeClient({}).calmSidebarEnabled).toBe(true);
+    expect(decodeClient({ calmSidebarEnabled: false }).calmSidebarEnabled).toBe(false);
     expect(decodeClient({ calmSidebarEnabled: true }).calmSidebarEnabled).toBe(true);
   });
 });

@@ -7,12 +7,12 @@ anything, how a test keeps it that way, and the steps for the upstream sync that
 
 Every fork setting, its default, the reason and where it was decided are listed in one place:
 [`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). New installs use the
-[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955).
-Upgrades keep the earlier defaults from [#1556](https://github.com/scuttletoby/t3code/issues/1556).
-Personal and machine-specific settings stay unset. In particular, `automaticUpdates` stays
-`false` unless its owner turned it on (owner decision [#41](https://github.com/scuttletoby/t3code/issues/41);
-upstream's pending updater uses the same setting name with default `true`, and changing it requires a
-separate seam announcement on `packages/contracts/src/settings.ts`).
+chosen defaults from [#3249](https://github.com/scuttletoby/t3code/issues/3249) on top of the
+[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955) and [#3231](https://github.com/scuttletoby/t3code/issues/3231).
+Upgrades preserve every earlier default (through `settings.json.defaults-3249`, `client-settings.json.defaults-3249`, and `t3code:fork:client-defaults-3249:v1`).
+Personal and machine-specific settings stay unset. `automaticUpdates` defaults to `true` on new
+installs, runs only when no agent or terminal command is busy, and never runs when `updateCommand`
+is set.
 
 ### What guards it
 

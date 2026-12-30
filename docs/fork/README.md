@@ -504,13 +504,13 @@ and explicit choices. Check permissions before sending a message in an existing 
 
 ### Updates
 
-The fork publishes many builds a day on one update track. A new install's desktop app
-offers you at most one in 24 hours, downloads it and lets you choose when to install and restart.
-**Settings → About → Check for Updates** always looks at once. To be offered every build, turn off
-[**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md). An app
-that already ran a fork build before this setting existed keeps being offered every build. To disable
-desktop checks, launch with `T3CODE_DISABLE_AUTO_UPDATE=true` in the app's environment.
-**Settings → Fork → Automatic updates** controls a separate background service and starts off.
+New desktop installations offer every new release and let you choose when to restart.
+To limit offers to one in 24 hours, turn on
+[**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md).
+**Settings → About → Check for Updates** always checks immediately. To disable desktop checks,
+launch with `T3CODE_DISABLE_AUTO_UPDATE=true` in the app's environment.
+**Settings → Fork → Automatic updates** controls a separate background service. On new installations
+it updates when idle unless another program handles updates. Existing installations keep their choices.
 To opt out of product analytics, set `T3CODE_TELEMETRY_ENABLED=false` before launch.
 
 ### Command line and services

@@ -1,7 +1,7 @@
 /**
- * Fork (issue 925): the `stopFinishedChildren` settings block. `enabled` stops a finished delegated
- * child's provider session once its thread has been idle for `graceSeconds`; off by default, so a
- * finished child keeps its process until upstream's own idle release. Docs: docs/fork/README.md.
+ * Fork: the `stopFinishedChildren` settings block. `enabled` stops a finished delegated
+ * child's provider session once its thread has been idle for `graceSeconds`; on by default on fresh
+ * installs, while a saved sparse block without `enabled` reads as off. Docs: docs/fork/README.md.
  */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -21,7 +21,7 @@ export const StopFinishedChildrenSettings = Schema.Struct({
 export type StopFinishedChildrenSettings = typeof StopFinishedChildrenSettings.Type;
 
 const DEFAULT_STOP_FINISHED_CHILDREN: StopFinishedChildrenSettings = {
-  enabled: false,
+  enabled: true,
   graceSeconds: DEFAULT_STOP_FINISHED_CHILDREN_GRACE_SECONDS,
 };
 

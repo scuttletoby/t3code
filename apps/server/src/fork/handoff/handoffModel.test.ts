@@ -5,6 +5,7 @@
  */
 import { assert, describe, it } from "@effect/vitest";
 import {
+  DEFAULT_MODEL_POLICY,
   type ModelPolicy,
   type ModelPolicyRow,
   type ModelSelection,
@@ -67,6 +68,17 @@ const sel = (model: string, effort?: string): ModelSelection => ({
 });
 
 describe("handoffModelPlan", () => {
+  it("keeps an inexpensive model without a warning on a new install", () => {
+    const selection = sel("claude-haiku-5-5");
+    assert.deepStrictEqual(
+      handoffModelPlan({ policy: DEFAULT_MODEL_POLICY, providers, selection }),
+      {
+        selection,
+        switched: false,
+      },
+    );
+  });
+
   it("the policy off, or no policy read: the model is kept with no note", () => {
     for (const policy of [undefined, { mode: "off", allow: [] } as ModelPolicy]) {
       const plan = handoffModelPlan({ policy, providers, selection: sel(SONNET) });

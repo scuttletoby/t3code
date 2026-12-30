@@ -547,7 +547,15 @@ describe("__fork-report on old, newer and empty state", () => {
       expect(report.home.exists).toBe(false);
       expect(report.database.state).toBe("missing");
       expect(report.settings.state).toBe("missing");
-      expect(report.fork.featuresOn).toEqual(["agentSlots", "usagePacingGate"]);
+      expect(report.fork.featuresOn).toEqual([
+        "agentSlots",
+        "usagePacingGate",
+        "automaticUpdates",
+        "modelPolicy",
+        "stopFinishedChildren",
+        "childPullRequestWatch",
+        "limitReportOnce",
+      ]);
       expect(report.problems.map((problem: { code: string }) => problem.code)).toEqual([
         "home-missing",
       ]);
@@ -734,16 +742,16 @@ describe("__fork-report on old, newer and empty state", () => {
       waitFor: "off",
       usagePacingGate: "advise",
       accountOrder: "off",
-      automaticUpdates: "off",
+      automaticUpdates: "on",
       reviewRules: "off",
       handoff: "off",
       playtest: "off",
-      modelPolicy: "off",
+      modelPolicy: "advise",
       activityProbe: "off",
-      stopFinishedChildren: "off",
-      childPullRequestWatch: "off",
+      stopFinishedChildren: "on",
+      childPullRequestWatch: "on",
       armedSweep: "off",
-      limitReportOnce: "off",
+      limitReportOnce: "on",
     });
     expect(report.ok).toBe(true);
   });
@@ -1239,6 +1247,8 @@ describe("__fork-report settings", () => {
     assistant:
       "makes and keeps one idle thread (threadRoles.assistant); no turn runs until the person writes to it",
     lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
+    accountFailover:
+      "moves work automatically when a second account of the same provider exists; does nothing alone",
     accountThreadRules:
       "rules per thread; only narrows accountOrder (counted): a pinned or paused thread is not moved",
     hostTools: "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
@@ -1392,6 +1402,16 @@ describe("__fork-report settings", () => {
     expect(report.settings.parseWarning).toBeNull();
   });
 
+  it("previews an older writer's sparse save on an upgraded home without editing it", () => {
+    const home = makeHome({ settings: "{}" });
+    NodeFS.writeFileSync(settingsPathOf(home) + ".defaults-3249", "upgraded\n");
+    const before = snapshot(home);
+    const report = readForkReport(home);
+    expect(report.fork.features.automaticUpdates).toBe("off");
+    expect(report.fork.features.modelPolicy).toBe("off");
+    expect(snapshot(home)).toEqual(before);
+  });
+
   it("warns when a load would ignore the file, and reports what the load would use", () => {
     const report = settingsReport({ agentSlots: { enabled: "yes" } });
 
@@ -1442,7 +1462,8 @@ describe("__fork-report settings", () => {
 
       expect(report.settings.parseWarning).not.toBeNull();
       expect(report.problems.map((problem) => problem.code)).toEqual(["settings-unreadable"]);
-      // As the load's fallback: a file that does not parse may hold a policy, so it fails closed.
+      // As the load's fallback: a file that does not parse may hold a policy, so it fails closed,
+      // and automaticUpdates stays off.
       expect(report.fork.featuresOn).toEqual(["agentSlots", "usagePacingGate", "modelPolicy"]);
       expect(report.ok).toBe(false);
     }
@@ -1584,6 +1605,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
             usagePacingGate: "off",
             reviewRules: { preset: "off" },
             activityProbe: false,
+            automaticUpdates: false,
+            modelPolicy: { mode: "off", allow: [] },
+            stopFinishedChildren: { enabled: false },
+            childPullRequestWatch: false,
+            limitReportOnce: false,
           }),
         );
         const managed = managedOf(document.settings);
@@ -1613,6 +1639,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
             usagePacingGate: "off",
             reviewRules: { preset: "off" },
             activityProbe: false,
+            automaticUpdates: false,
+            modelPolicy: { mode: "off", allow: [] },
+            stopFinishedChildren: { enabled: false },
+            childPullRequestWatch: false,
+            limitReportOnce: false,
           }),
         );
         const viaCli = yield* reportThroughCli(home, policyPath);

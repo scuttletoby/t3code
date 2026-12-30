@@ -459,13 +459,23 @@ export const make = Effect.gen(function* () {
       limitHit?: { readonly resetAt: string | null },
       options?: { readonly failedHandoffRun?: OrchestrationV2Run | undefined },
     ) {
-      const order = AccountOrder.orderThatApplies(current, thread.projectId);
-      if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
+      if (Option.isNone(pacer)) return null;
+      const providers = yield* providerRegistry.getProviders;
+      const resolved = AccountOrder.effectiveOrder(current, thread.projectId, providers);
+      if (resolved === undefined) return null;
+      const { order, automatic } = resolved;
       const ids = [...new Set([thread.modelSelection.instanceId, selection.instanceId, ...order])];
       const states = new Map(
         yield* Effect.forEach(ids, (id) =>
           pacer.value.paceOf(id).pipe(
-            Effect.map(AccountOrder.accountStateOf),
+            Effect.map((pace) =>
+              AccountOrder.accountStateOf(pace, {
+                allowNoLimits:
+                  !automatic ||
+                  id === thread.modelSelection.instanceId ||
+                  id === selection.instanceId,
+              }),
+            ),
             Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
             Effect.map((state) => [id, state] as const),
           ),
@@ -496,7 +506,7 @@ export const make = Effect.gen(function* () {
         order,
         threadInstanceId: thread.modelSelection.instanceId,
         selection,
-        providers: yield* providerRegistry.getProviders,
+        providers,
         stateOf: (id) => states.get(id) ?? AccountOrder.accountStateOf(undefined),
         blocked,
         rule: accountThreadRuleOf(current.accountThreadRules, thread.id),
@@ -614,8 +624,13 @@ export const make = Effect.gen(function* () {
     if (kept === undefined) {
       if (threadHandoffSettings(current, thread.projectId, threadId).mode !== "handoff")
         return null;
-      const order = AccountOrder.orderThatApplies(current, thread.projectId);
-      if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
+      if (Option.isNone(pacer)) return null;
+      const order = AccountOrder.effectiveOrder(
+        current,
+        thread.projectId,
+        yield* providerRegistry.getProviders,
+      );
+      if (order === undefined) return null;
     }
     const runs = yield* readRuns(threadId);
     const run = runUnderWay(runs);

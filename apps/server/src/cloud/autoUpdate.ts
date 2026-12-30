@@ -1,7 +1,7 @@
-// Automatic updates for boot-service installs, while threads work (issue 886). `updateCommand`, when set,
-// does it all. Else the runs pause behind the update barrier until exit, and the next start lifts it.
-// No pause in time: lifted, and tried again when the named calls end. A handoff's barrier comes down
-// here only when the launcher's record says no restart is coming.
+// Automatic updates for boot-service installs when nothing is running (issue 886). Never runs
+// on a machine whose updates another tool runs (`updateCommand`). Waits while any agent or terminal
+// command is busy, then holds new starts behind the update barrier until exit. A handoff's barrier
+// comes down here only when the launcher's record says no restart is coming.
 import {
   ServerSelfUpdateError,
   type ServerSelfUpdateOutcome,
@@ -25,7 +25,6 @@ import { HttpClient } from "effect/http";
 import packageJson from "../../package.json" with { type: "json" };
 import { resolveMirrorVersion, resolveNewestVersion } from "../cli/update.ts";
 import * as ServerConfig from "../config.ts";
-import { throughUpdateCommand } from "../golive/updateCommand.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror } from "../policy/managedUpdates.ts";
@@ -57,7 +56,7 @@ export const AUTO_UPDATE_FIRST_CHECK_DELAY_MS = 5 * MINUTE;
 export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * MINUTE;
 export const AUTO_UPDATE_QUIET_POLL_MS = MINUTE;
 /** How long a raised barrier waits for every run to pause before it comes down again. */
-export const AUTO_UPDATE_PAUSE_WAIT_MS = 10 * MINUTE;
+const AUTO_UPDATE_PAUSE_WAIT_MS = 10 * MINUTE;
 /** How long one found release waits for the hook (and a terminal command) until the next check. */
 export const AUTO_UPDATE_MAX_QUIET_WAIT_MS = 2 * 60 * MINUTE;
 /** After a failed attempt, so a release that cannot install is not fetched every hour. */
@@ -465,8 +464,8 @@ export interface AutoUpdateDeps {
   readonly newestRelease: Effect.Effect<string | undefined, { readonly reason: string }>;
   readonly launcherRecord: Effect.Effect<LauncherRecord>;
   readonly barrier: UpdateBarrierService["Service"];
-  /** Null when no terminal command runs, else why not: a stop ends one, and nothing pauses it. */
-  readonly terminals: Effect.Effect<string | null>;
+  /** Null only when the server can confirm no agent or terminal is working. */
+  readonly activity: Effect.Effect<string | null>;
   /** Null when the quiet hook (if any) allows the update, else why not. */
   readonly askHook: (command: string, targetVersion: string) => Effect.Effect<string | null>;
   readonly update: ServerSelfUpdate["Service"]["update"];
@@ -493,6 +492,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     initialAutoUpdateState(yield* Clock.currentTimeMillis),
   );
   const loggedUnavailable = yield* Ref.make(false);
+  const loggedExternalUpdater = yield* Ref.make(false);
   const loggedUnsettled = yield* Ref.make(false);
   const loggedPastCap = yield* Ref.make(false);
   const lastUnreadable = yield* Ref.make<string | null>(null);
@@ -517,20 +517,20 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
       ),
     );
 
-  /** Null when the update may start now, else why not. Working threads are no reason: they pause. */
+  /** Null when the update may start now, else why not. Only when no agent or terminal command runs. */
   const notNow = Effect.fn("cloud.auto_update.notNow")(function* (targetVersion: string) {
     const preferences = yield* deps.preferences.pipe(Effect.orElseSucceed(() => null));
     if (preferences === null) return "settings could not be read";
     if (!preferences.automaticUpdates) return "automatic server updates were turned off";
+    if (preferences.updateCommand !== "") return "another tool runs updates here (updateCommand)";
     const putOff = yield* deps.barrier.putOff;
     if (putOff !== null) return putOff;
     const hook = yield* deps.askHook(preferences.automaticUpdatesQuietCommand, targetVersion);
     if (hook !== null) return hook;
-    // The update command judges the terminals and the runs itself.
-    return preferences.updateCommand === "" ? yield* deps.terminals : null;
+    return yield* deps.activity;
   });
 
-  /** The last step before the handoff: every run paused behind the barrier, or it is down again. */
+  /** The last step before the handoff: hold new work behind the barrier only while nothing runs. */
   const pauseWork = Effect.fn("cloud.auto_update.pauseWork")(function* (targetVersion: string) {
     const reason = yield* notNow(targetVersion);
     if (reason !== null) return { paused: false, reason } satisfies PauseAnswer;
@@ -541,32 +541,18 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
     });
     if (answer.paused) {
       yield* Ref.set(barrierUp, true);
+      // A turn admitted during staging may be between tool calls and appear paused.
+      const late = yield* deps.activity;
+      if (late !== null) {
+        yield* letGo;
+        return { paused: false, reason: late } satisfies PauseAnswer;
+      }
       yield* Effect.logInfo(
-        "Automatic server update: every run is paused; they go on after the restart.",
+        "Automatic server update: no agent is running; new work waits until after the restart.",
         { targetVersion, maxHoldMinutes: AUTO_UPDATE_MAX_HOLD_MS / MINUTE },
       );
     }
     return answer;
-  });
-
-  /** `updateCommand` installs updates here: it pauses the runs, tries again by itself, and restarts
-   * this server, so nothing is held or followed. */
-  const handOver = Effect.fn("cloud.auto_update.handOver")(function* (targetVersion: string) {
-    yield* deps.update({ targetVersion }).pipe(
-      Effect.andThen(
-        Effect.logInfo("Automatic server update handed to the update command.", { targetVersion }),
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning(
-          "Automatic server update: the update command refused; it retries later.",
-          {
-            targetVersion,
-            reason: error.reason,
-          },
-        ),
-      ),
-    );
-    yield* Ref.set(state, afterFailure(yield* Clock.currentTimeMillis));
   });
 
   const install = Effect.fn("cloud.auto_update.install")(function* (targetVersion: string) {
@@ -813,11 +799,6 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
       currentVersion: deps.currentVersion,
       targetVersion: version,
     });
-    const installer = yield* deps.preferences.pipe(
-      Effect.map((preferences) => preferences.updateCommand),
-      Effect.orElseSucceed(() => ""),
-    );
-    if (installer !== "") return yield* handOver(version);
     const result = yield* install(version);
     const after = yield* Clock.currentTimeMillis;
     switch (result.type) {
@@ -885,6 +866,21 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
       }
       return;
     }
+    if (preferences.updateCommand !== "") {
+      if (current.phase === "waiting") {
+        yield* Effect.logInfo(
+          "Automatic server update stopped waiting; another tool runs updates here (updateCommand).",
+          { targetVersion: current.version },
+        );
+        yield* Ref.set(state, initialAutoUpdateState(nowMs));
+      } else if (!(yield* Ref.getAndSet(loggedExternalUpdater, true))) {
+        yield* Effect.logInfo(
+          "Automatic server updates do not run here; another tool installs updates (updateCommand).",
+        );
+      }
+      return;
+    }
+    yield* Ref.set(loggedExternalUpdater, false);
     if (!deps.bootService) {
       if (!(yield* Ref.getAndSet(loggedUnavailable, true))) {
         yield* Effect.logInfo(
@@ -1005,15 +1001,14 @@ const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const settings = yield* ServerSettings.ServerSettingsService;
-  // Fork: automatic updates too go to `updateCommand` when this home names one.
-  const selfUpdate = yield* ServerSelfUpdate.pipe(
-    Effect.flatMap((inner) => throughUpdateCommand(inner, "automatic")),
-  );
+  const selfUpdate = yield* ServerSelfUpdate;
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const runner = yield* ProcessRunner.ProcessRunner;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const terminalCommands = yield* runningTerminalCommands(yield* TerminalManager.TerminalManager);
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const terminals = yield* TerminalManager.TerminalManager;
+  const breakdown = yield* makeActivityBreakdown({ projections, terminals });
   const barrier = yield* UpdateBarrierService;
   const gate = yield* WorkAdmission;
   const releaseContext = yield* Effect.context<HttpClient.HttpClient>();
@@ -1060,8 +1055,9 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.provideContext(releaseContext)),
     launcherRecord: readLauncherRecord(fs, statePath),
     barrier,
-    terminals: terminalCommands.pipe(
-      Effect.map((running) => activityReason({ ...noActivity, terminalCommands: running })),
+    activity: breakdown.pipe(
+      Effect.map((current) => activityReason(current)),
+      Effect.catchCause(() => Effect.succeed("thread activity could not be read")),
     ),
     askHook,
     update: selfUpdate.update,

@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
   "added": [
     "\"a135458db20815f8\": \"Modèle local\",",
     "\"2ff1149c36eb04b0\": \"Exécuter sur cet ordinateur\",",
@@ -45,6 +45,11 @@
     "\"c0d61b5c2d3c9d8f\": \"L’assistant peut lire les fils de plusieurs projets, envoyer des messages et lancer des tâches. Un nouvel assistant utilise votre mode d’autorisation par défaut. Vous pouvez le modifier dans le fil. Les réponses utilisent votre compte Claude ou Codex. Vos propres serveurs MCP sont désactivés pour ce fil. Désactivez cette option pour masquer le raccourci et pouvoir renommer, archiver ou supprimer le fil.\",",
     "\"6e3bf40d2282b365\": \"Sur cet appareil, affichez d’abord le fil principal de chaque projet et regroupez les autres sous « Autres fils ».\",",
     "\"d2d38ff226712364\": \"Ouvrez les tickets sur cet appareil pour voir les questions, les connexions et les autres étapes qui nécessitent votre attention. Désactivez cette option pour ouvrir la liste complète des tickets.\",",
-    "\"fef9e6c7e62340b5\": \"Une tâche supervisée peut se mettre en pause en attendant votre réponse à une question.\","
+    "\"fef9e6c7e62340b5\": \"Une tâche supervisée peut se mettre en pause en attendant votre réponse à une question.\",",
+    "\"e002baf8aa71bb99\": \"Changer automatiquement de compte\",",
+    "\"4603c6f7308ad3a8\": \"Ne mettre à jour le service en arrière-plan que lorsque les agents et les terminaux sont inactifs. Définir un programme de mise à jour désactive les mises à jour automatiques.\",",
+    "\"32c11c5169b43b3a\": \"Indiquez le chemin complet du programme pour gérer les mises à jour manuelles et désactiver les mises à jour automatiques.\",",
+    "\"0efb4454314fd41a\": \"À la limite d’utilisation, passer à un autre compte du même fournisseur. L’ordre personnalisé des comptes est prioritaire.\",",
+    "\"1815b06d5c649004\": \"Réinitialiser le changement automatique de compte\","
   ]
 }

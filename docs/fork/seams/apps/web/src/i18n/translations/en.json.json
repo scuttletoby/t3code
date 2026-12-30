@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
   "added": [
     "\"a135458db20815f8\": \"Local model\",",
     "\"2ff1149c36eb04b0\": \"Run on this computer\",",
@@ -45,6 +45,11 @@
     "\"c0d61b5c2d3c9d8f\": \"The assistant can read threads across projects, send messages and start work. A new assistant uses your default permission mode. You can change it in the thread. Replies use your Claude or Codex account. Your own MCP servers are off for this thread. Turn this off to hide the shortcut and allow renaming, archiving or deleting the thread.\",",
     "\"6e3bf40d2282b365\": \"Show each project’s main thread first and group the rest under Other threads on this device.\",",
     "\"d2d38ff226712364\": \"Open Issues on this device to see questions, sign-ins and other steps that need your attention. Turn this off to open the full issue list instead.\",",
-    "\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\","
+    "\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\",",
+    "\"e002baf8aa71bb99\": \"Switch accounts automatically\",",
+    "\"4603c6f7308ad3a8\": \"Update the background service only when agents and terminals are idle. Setting an update program disables automatic updates.\",",
+    "\"32c11c5169b43b3a\": \"Enter the full path of a program to handle manual updates and disable automatic updates.\",",
+    "\"0efb4454314fd41a\": \"At the usage limit, switch to another account with the same provider. A custom account order takes priority.\",",
+    "\"1815b06d5c649004\": \"Reset automatic account switching\","
   ]
 }

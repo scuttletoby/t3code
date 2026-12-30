@@ -293,6 +293,9 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
     return refusals.length === 0 ? undefined : yield* keepHere(WHY_REFUSED_BEFORE);
   }
 
+  // With no linked computers at all, placement stays quiet and does nothing (no pick, no note).
+  if (refusals.length === 0 && !(yield* hasAnyLinkedComputer())) return undefined;
+
   // Whether this caller could send work to another machine at all; else upstream runs here.
   const blocker = yield* remoteBlocker(scope);
   if (blocker !== undefined) return yield* keepHere(blocker);
@@ -334,6 +337,8 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
           : `${refusedText(names, refusals)} ${WHY_PICKED_HERE}`,
       );
     }
+    // A link may have expired or been removed while the machines were ranked.
+    if (!(yield* hasFullAccessLink(environmentId))) continue;
     const sent = yield* sendTo(environmentId, placed.target).pipe(Effect.result);
     // Nothing was sent: kept here if "here" can be stored, else refused.
     if (Result.isFailure(sent)) return yield* keepHere(`${WHY_STORE_FAILED} (${sent.failure}).`);
@@ -464,6 +469,7 @@ const spill = Effect.fn("PlacementEnforce.spill")(function* (
   const order =
     result.kind === "picked" ? result.order.filter((id) => id !== scope.environmentId) : [];
   for (const environmentId of order) {
+    if (!(yield* hasFullAccessLink(environmentId))) continue;
     if (key !== undefined && picks !== undefined) {
       const stored = yield* picks.set(key, environmentId).pipe(Effect.result);
       if (Result.isFailure(stored)) {
@@ -525,6 +531,14 @@ const hasFullAccessLink = Effect.fn("PlacementEnforce.hasFullAccessLink")(functi
     link.value.access === "full-access" &&
     DateTime.isGreaterThan(link.value.expiresAt, yield* DateTime.now)
   );
+});
+
+/** Whether the person has linked at least one computer (regardless of access or enabled switch). */
+const hasAnyLinkedComputer = Effect.fn("PlacementEnforce.hasAnyLinkedComputer")(function* () {
+  const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+  if (Option.isNone(links)) return false;
+  const listed = yield* links.value.list.pipe(Effect.orElseSucceed(() => []));
+  return listed.length > 0;
 });
 
 /**

@@ -1,6 +1,6 @@
 // Fork (calm sidebar): the Settings rows, the calm view's switch (this device) and the list of
 // thread roles with its marks and Remove. Each test names the question it answers.
-import { ServerSettings } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, ServerSettings } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -103,29 +103,32 @@ const decode = Schema.decodeUnknownSync(ServerSettings);
 
 function setup(file: object, changes: { calm?: boolean; targets?: number } = {}) {
   state.settings = decode(file);
-  state.calm = changes.calm ?? false;
+  state.calm = changes.calm ?? DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled;
   state.targets = changes.targets ?? 1;
   state.update.mockReset();
   state.updateClient.mockClear();
 }
 
 describe("CalmSidebarSettings", () => {
-  it("the switch is off on a new device and saves this device's setting", async () => {
+  it("starts on for a new device and saves only this device's setting", async () => {
     setup({});
     await using screen = await render(<CalmSidebarSettings />);
     const toggle = screen.getByRole("switch", { name: "Calm sidebar" });
-    await expect.element(toggle).not.toBeChecked();
+    await expect.element(toggle).toBeChecked();
+    await expect
+      .element(screen.getByRole("button", { name: "Reset calm sidebar to default" }))
+      .not.toBeInTheDocument();
     await userEvent.click(toggle);
-    expect(state.updateClient).toHaveBeenCalledWith({ calmSidebarEnabled: true });
+    expect(state.updateClient).toHaveBeenCalledWith({ calmSidebarEnabled: false });
     expect(state.update).not.toHaveBeenCalled();
   });
 
-  it("on, it offers a reset to off", async () => {
-    setup({}, { calm: true });
+  it("keeps a saved off switch and offers a reset to on", async () => {
+    setup({}, { calm: false });
     await using screen = await render(<CalmSidebarSettings />);
-    await expect.element(screen.getByRole("switch", { name: "Calm sidebar" })).toBeChecked();
+    await expect.element(screen.getByRole("switch", { name: "Calm sidebar" })).not.toBeChecked();
     await userEvent.click(screen.getByRole("button", { name: "Reset calm sidebar to default" }));
-    expect(state.updateClient).toHaveBeenCalledWith({ calmSidebarEnabled: false });
+    expect(state.updateClient).toHaveBeenCalledWith({ calmSidebarEnabled: true });
   });
 
   it("an old settings file has no roles: the list says so", async () => {
