@@ -7,7 +7,11 @@ import {
   subjects,
   unknownAnchor,
 } from "./subjects/places";
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ForkClientSettingsFields,
+} from "@t3tools/contracts";
 import { changedDeviceExtras, deviceExtraDefaults, deviceOnlyScope } from "./deviceRestore";
 import { failedTargetsOnly } from "./scopedSaveFailure";
 import { planScopedSettingsPatch } from "../scopedSettings";
@@ -113,13 +117,11 @@ describe("subRowResetValue", () => {
   });
 });
 it("restores device preferences without carrying computer or project values", () => {
-  const changed = {
-    ...DEFAULT_CLIENT_SETTINGS,
-    ownerQuestionsPage: false,
-    calmSidebarEnabled: true,
-    assistantChatView: false,
-    desktopUpdatesOncePerDay: false,
-  };
+  const keys = Object.keys(ForkClientSettingsFields) as Array<
+    keyof typeof ForkClientSettingsFields
+  >;
+  const changed = { ...DEFAULT_CLIENT_SETTINGS };
+  for (const key of keys) changed[key] = !DEFAULT_CLIENT_SETTINGS[key];
   const mixed = {
     language: "en",
     defaultRuntimeMode: "full-access" as const,
@@ -133,14 +135,11 @@ it("restores device preferences without carrying computer or project values", ()
   );
   expect(plan.serverWrites).toEqual([]);
   const patch = plan.clientPatch;
-  expect(changedDeviceExtras(changed)).toHaveLength(4);
+  expect(changedDeviceExtras(changed)).toHaveLength(keys.length);
   expect(changedDeviceExtras({ ...changed, ...patch })).toEqual([]);
   expect(patch).toEqual({
     language: "en",
-    ownerQuestionsPage: true,
-    calmSidebarEnabled: false,
-    assistantChatView: true,
-    desktopUpdatesOncePerDay: true,
+    ...Object.fromEntries(keys.map((key) => [key, DEFAULT_CLIENT_SETTINGS[key]])),
   });
 });
 
