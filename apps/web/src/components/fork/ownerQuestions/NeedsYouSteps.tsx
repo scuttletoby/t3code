@@ -53,6 +53,16 @@ export function useNeedsYouSteps(): {
   const [state, setState] = useState<NeedsYouStepsState>(initialNeedsYouStepsState);
   const [pressing, setPressing] = useState<ReadonlySet<string>>(() => new Set());
   const [doneError, setDoneError] = useState<string | null>(null);
+  // A step ID belongs to one machine. Drop its rows and actions before rendering another
+  // machine, including the same machine after a disconnect.
+  const source = connected ? primaryId : null;
+  const [lastSource, setLastSource] = useState(source);
+  if (lastSource !== source) {
+    setLastSource(source);
+    setState(initialNeedsYouStepsState);
+    setPressing(new Set());
+    setDoneError(null);
+  }
   // Reads and Dones take tickets from one counter (needsYouSteps.logic.ts), so a late read cannot
   // undo a Done; every read stops when the page closes.
   const tickets = useRef(0);
@@ -92,15 +102,15 @@ export function useNeedsYouSteps(): {
     });
 
   const done = async (id: string) => {
+    const signal = reads.current?.signal;
+    if (!source || !signal || signal.aborted) return;
     setDoneError(null);
     setPressing((current) => new Set(current).add(id));
-    const notSaved = await (
-      primaryId === null
-        ? Promise.reject(new Error("No machine is connected."))
-        : markNeedsYouStepDone(primaryId, id)
-    ).then(doneNotSaved, (error: unknown) =>
+    const notSaved = await markNeedsYouStepDone(source, id).then(doneNotSaved, (error: unknown) =>
       error instanceof Error ? error.message : String(error),
     );
+    // The write belongs to the old connection even if this machine is back already.
+    if (signal.aborted) return;
     if (notSaved === null) {
       const ticket = ++tickets.current;
       setState((current) => stepDoneSaved(current, id, ticket));
@@ -116,7 +126,7 @@ export function useNeedsYouSteps(): {
     environmentId: primaryId,
     view: needsYouStepsView(
       // Rows read before the connection dropped may be stale; before the first read, nothing is known.
-      connected || state.load.type === "loading" ? state.load : { type: "loaded", answer: null },
+      connected || primaryId === null ? state.load : { type: "loaded", answer: null },
       machine,
       new Set(state.doneHere.keys()),
     ),
