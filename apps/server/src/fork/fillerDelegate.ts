@@ -1,7 +1,7 @@
 /**
  * Fork: POST/GET /api/fork/delegate start and list a parent's children for the slot filler through delegate_task
  * (docs/fork/README.md). A requestId is looked up before any refusal, so a retry returns its task. A start on a linked
- * machine wakes nobody (fillerParentRun.ts); a local start holds a run until the child is in.
+ * machine can use an ended run (fillerParentRun.ts). A settled delegate reopens through a held wake.
  */
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
@@ -12,7 +12,11 @@ import {
   type RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import { type OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import {
+  isDelegatedAppThread,
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpClientRequestId,
   OrchestratorMcpDelegateTaskInput,
@@ -29,6 +33,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -208,7 +213,27 @@ export type StartAnswer =
     } & ResolvedSelection)
   | { readonly type: "refused"; readonly code: string; readonly message: string };
 
+// A second, explicit settle keeps the same timestamp. Receipts survive event pruning
+// and distinguish the original commands even though both emit thread.settled.
+const parentSettlement = Effect.fn("FillerDelegate.parentSettlement")(function* (
+  sql: SqlClient.SqlClient,
+  shell: OrchestrationV2ThreadShell,
+) {
+  if (shell.settledOverride !== "settled") return null;
+  if (shell.settledAt == null) return "unknown" as const;
+  const [last] = yield* sql<{ commandType: string }>`
+    SELECT command_type AS "commandType" FROM orchestration_command_receipts
+    WHERE aggregate_kind = 'thread' AND aggregate_id = ${shell.id} AND status = 'accepted'
+      AND command_type IN ('thread.settle', 'thread.auto-settle', 'thread.unsettle')
+    ORDER BY result_sequence DESC, rowid DESC LIMIT 1
+  `;
+  if (last?.commandType === "thread.settle") return "explicit" as const;
+  if (last?.commandType !== "thread.auto-settle") return "unknown" as const;
+  return isDelegatedAppThread(shell) ? ("automatic-delegate" as const) : ("automatic" as const);
+});
+
 export interface FillerParent {
+  readonly settlement?: Effect.Success<ReturnType<typeof parentSettlement>>;
   readonly threadId: ThreadId;
   readonly providerInstanceId: ProviderInstanceId;
 }
@@ -317,6 +342,12 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
       `thread ${input.parentThreadId} is gone, deleted or archived; nothing started`,
     );
   }
+  if (parent.settlement != null && parent.settlement !== "automatic-delegate") {
+    return refused(
+      "thread_not_sendable",
+      `parent thread ${parent.threadId} is settled (${parent.settlement}); nothing started`,
+    );
+  }
   // async only (a wait-mode child would hold this request), under the caller's own request id.
   const task: OrchestratorMcpDelegateTaskInput = {
     ...input.task,
@@ -334,7 +365,12 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
             number: issue,
           }),
         );
-  let answer = yield* delegate();
+  // An ended run can accept a child without a message. Reopen through the normal held
+  // wake first so the result has a live parent, including for a linked start.
+  let answer =
+    parent.settlement === "automatic-delegate"
+      ? refused("parent_not_active", "the automatically settled delegate needs a wake")
+      : yield* delegate();
   for (let attempt = 0; attempt < PARENT_RUN_TRIES; attempt += 1) {
     if (answer.type === "started" || answer.code !== "parent_not_active") break;
     if (attempt > 0) {
@@ -689,6 +725,7 @@ const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const isNodeId = Schema.is(NodeId);
 
 const handleList = Effect.fn("FillerDelegate.handleList")(function* (
+  sql: SqlClient.SqlClient,
   auth: Auth,
   threads: Pick<
     ThreadManagement.ThreadManagementService["Service"],
@@ -707,11 +744,12 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
     const shell = yield* threads.getThreadShell(threadId.value);
     if (shell === null) return null;
     const records = yield* threads.getThreadRecords(threadId.value, ["subagents"]);
-    // Settled by hand: a handover moved the work to a new orchestrator; the filler stops on it.
+    const gone =
+      shell.deletedAt !== null ? "deleted" : shell.archivedAt !== null ? "archived" : null;
     return {
       children: childrenOf(records.subagents),
-      settled: shell.settledOverride === "settled",
-      gone: shell.deletedAt !== null || shell.archivedAt !== null,
+      settlement: gone ? null : yield* parentSettlement(sql, shell),
+      gone,
     };
   }).pipe(
     Effect.asSome,
@@ -726,12 +764,16 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
       state: "refused",
       code: "parent_missing",
       children: answer.value?.children ?? [],
+      parentGone: answer.value?.gone ?? "missing",
     });
   }
   return json(200, {
     state: "ok",
     children: answer.value.children,
-    parentSettled: answer.value.settled,
+    // Older kits use this flag alone to decide whether to hold a start.
+    parentSettled:
+      answer.value.settlement !== null && answer.value.settlement !== "automatic-delegate",
+    parentSettlement: answer.value.settlement,
   });
 });
 
@@ -1169,6 +1211,7 @@ interface Notifies {
 
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
 const makeWorld = (
+  sql: SqlClient.SqlClient,
   threads: Threads,
   receipts: Pick<CommandReceiptStore.CommandReceiptStoreV2["Service"], "getByCommandId">,
   gate: Option.Option<SlotGate.SlotGate["Service"]>,
@@ -1214,10 +1257,17 @@ const makeWorld = (
   ),
   parent: (threadId) =>
     threads.getThreadShell(threadId).pipe(
-      Effect.map((shell) =>
+      Effect.flatMap((shell) =>
         shell === null || shell.deletedAt !== null || shell.archivedAt !== null
-          ? null
-          : { threadId, providerInstanceId: ProviderInstanceId.make(shell.providerInstanceId) },
+          ? Effect.succeed(null)
+          : parentSettlement(sql, shell).pipe(
+              Effect.orElseSucceed(() => "unknown" as const),
+              Effect.map((settlement) => ({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make(shell.providerInstanceId),
+                settlement,
+              })),
+            ),
       ),
       Effect.orElseSucceed(() => null),
     ),
@@ -1486,7 +1536,8 @@ export const layerRoutes = Layer.unwrap(
         "held notify messages",
       ),
     });
-    const world = makeWorld(threads, receipts, gate, inUse, notifies);
+    const sql = yield* SqlClient.SqlClient;
+    const world = makeWorld(sql, threads, receipts, gate, inUse, notifies);
     const admission = yield* WorkAdmission;
     const heldFromBoot = admission.heldFromBoot;
     const roomHere = MachineRoom.makeMachineRoom({ gate: admission, projections, threads });
@@ -1526,7 +1577,7 @@ export const layerRoutes = Layer.unwrap(
     }
     return Layer.mergeAll(
       HttpRouter.add("POST", FILLER_DELEGATE_PATH, handleStart(auth, world)),
-      HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
+      HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(sql, auth, threads)),
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
       HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
       HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory(peers))),

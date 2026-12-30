@@ -142,9 +142,12 @@ browser request (one with `Origin`) gets a plain `404`.
   the next server lets it go once it is active (not under `--hold-work`). It answers `200` `{state: "started", taskId,
   childThreadId}`, or `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (any
   other refusal, such as `slots_full`) or `400` (a bad body).
-- `GET /api/fork/delegate?parentThreadId=...` (`orchestration:read`) answers `{children,
-  parentSettled}`: the parent's children (`taskId, title, status, live, environmentId, childThreadId,
-  providerInstanceId, model`) and whether it was settled by hand.
+- `GET /api/fork/delegate?parentThreadId=...` (`orchestration:read`) lists the parent's children
+  (`taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model`). `parentSettled`
+  tells old and new kits whether settlement blocks starts. `parentSettlement` explains the decision.
+  Only a delegate whose last accepted settlement was automatic reopens on its next start. Even a linked
+  start uses a held wake in that case. An explicit settle or missing history keeps the thread closed.
+  A missing, archived or deleted parent returns 404 with `parentGone` and any children still counted.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` (`orchestration:operate`) sends the
   parent one message the way the wake is sent: queued after its active run, through the slot gate, once per
   parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
