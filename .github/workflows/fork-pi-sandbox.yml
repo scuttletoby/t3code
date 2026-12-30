@@ -16,15 +16,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm, ubuntu-24.04, macos-15]
+        # 24.04 refused bwrap's loopback setup. Measure on an image that
+        # supports unprivileged user namespaces without changing host policy.
+        os: [windows-11-arm, ubuntu-22.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
+      - name: Supply GNU timeout for the checkout action
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v timeout && ! command -v gtimeout; then
+            brew install coreutils
+            echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          fi
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           sparse-checkout: fork-kit/pi-sandbox
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        id: runtime
         with:
           node-version: "24.23.0"
           package-manager-cache: false
@@ -32,7 +44,7 @@ jobs:
         shell: bash
         run: node fork-kit/pi-sandbox/copy-check.mjs --benchmark
       - name: Locate bubblewrap on the disposable runner
-        if: "!cancelled() && runner.os == 'Linux'"
+        if: "!cancelled() && steps.runtime.outcome == 'success' && runner.os == 'Linux'"
         run: |
           if ! command -v bwrap; then
             sudo apt-get update -qq
@@ -40,7 +52,7 @@ jobs:
           fi
           bwrap --version
       - name: Compare ordinary and restricted Pi processes
-        if: "!cancelled()"
+        if: "!cancelled() && steps.runtime.outcome == 'success'"
         shell: bash
         run: |
           set -euo pipefail
