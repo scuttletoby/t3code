@@ -43,7 +43,11 @@ import {
   type WebhookFilterDraft,
   cannotInheritWebhookSettings,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
-import { scheduledTaskDefaultModel, scheduledTaskRuntimeMode } from "@t3tools/client-runtime/scheduled-task-model";
+import {
+  scheduledTaskDefaultModel,
+  scheduledTaskRuntimeMode,
+  SUPERVISED_TASK_HINT,
+} from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -799,6 +803,7 @@ function TaskForm({
   // Bound runs use the thread's current model, so the locked row shows that one.
   const shownSelection =
     draft.threadId === null ? draft.modelSelection : (boundThread?.modelSelection ?? null);
+  const effectiveRuntimeMode = scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);
   const modelOptions = buildModelOptions(config, null, undefined, draft.projectId);
   // Existing webhook tasks keep the option so they can still switch to a timer.
   const webhookDenial = managedCapabilityDenial(config?.managedPolicy, "webhookTasks", m);
@@ -1012,7 +1017,14 @@ function TaskForm({
           {promptField}
         </SettingsSection>
 
-        <SettingsSection title={gt({ context: "section heading: project and model" })`Context`}>
+        <SettingsSection
+          footer={
+            draft.threadId === null && effectiveRuntimeMode === "approval-required"
+              ? m(SUPERVISED_TASK_HINT)
+              : undefined
+          }
+          title={gt({ context: "section heading: project and model" })`Context`}
+        >
           <SelectRow
             label={gt`Project`}
             value={

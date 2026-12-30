@@ -13,7 +13,11 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { nextLocalHour } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
-import { scheduledTaskDefaultModel, scheduledTaskRuntimeMode } from "@t3tools/client-runtime/scheduled-task-model";
+import {
+  scheduledTaskDefaultModel,
+  scheduledTaskRuntimeMode,
+  SUPERVISED_TASK_HINT,
+} from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -616,11 +620,9 @@ function ScheduledTaskEditor(props: {
     (modelOptions.length > 0 ? m(msg("Choose model")) : m(msg("No models available")));
 
   const allowedRuntimeModes = RUNTIME_MODE_CHOICES.filter(
-    (choice) =>
-      managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined,
+    (choice) => managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined,
   );
-  const effectiveRuntimeMode =
-    scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);
+  const effectiveRuntimeMode = scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);
   const runtimeModeLabel =
     RUNTIME_MODE_CHOICES.find((choice) => choice.mode === effectiveRuntimeMode)?.label ??
     effectiveRuntimeMode;
@@ -788,8 +790,11 @@ function ScheduledTaskEditor(props: {
                 baseRef: worktreeBaseRef,
                 startFromOrigin: currentDraft.startFromOrigin,
               },
-      runtimeMode:
-        scheduledTaskRuntimeMode(config, currentDraft.projectId, currentDraft.runtimeMode),
+      runtimeMode: scheduledTaskRuntimeMode(
+        appAtomRegistry.get(serverEnvironment.configValueAtom(currentEnvId)),
+        currentDraft.projectId,
+        currentDraft.runtimeMode,
+      ),
       interactionMode: task?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(offersGateScripts ? { gateScript: currentDraft.gateScript.trim() || null } : {}),
       creationSource: task?.creationSource ?? "mobile",
@@ -907,7 +912,14 @@ function ScheduledTaskEditor(props: {
           onChange={(prompt) => updateDraft((current) => ({ ...current, prompt }))}
         />
       </GroupedSection>
-      <GroupedSection title={m(msg({ context: "section heading: project and model" })`Context`)}>
+      <GroupedSection
+        footer={
+          draft.threadId === null && effectiveRuntimeMode === "approval-required"
+            ? m(SUPERVISED_TASK_HINT)
+            : undefined
+        }
+        title={m(msg({ context: "section heading: project and model" })`Context`)}
+      >
         <ValueRow
           label={m(msg("Project"))}
           value={

@@ -10,6 +10,7 @@ import {
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { msg } from "gt-i18n";
 import { normalizeSelectionOptions } from "@t3tools/shared/model";
 import {
   resolveProjectSettings,
@@ -22,6 +23,8 @@ export type ScheduledTaskModelSource = {
   readonly managedPolicy?: ManagedPolicySummary | undefined;
 };
 
+export const SUPERVISED_TASK_HINT = msg("A supervised task may pause until you answer a question.");
+
 /** Only a blank task follows the destination until a permission is picked. */
 export function scheduledTaskRuntimeMode(
   source: Pick<ScheduledTaskModelSource, "settings" | "managedPolicy"> | null,
@@ -29,9 +32,11 @@ export function scheduledTaskRuntimeMode(
   choice: RuntimeMode | null,
 ): RuntimeMode {
   const settings = source?.settings;
-  const mode = choice ?? (settings?.projectSettingsOverrides
-    ? resolveProjectSettings(settings, projectId).settings.defaultRuntimeMode
-    : settings?.defaultRuntimeMode);
+  const mode =
+    choice ??
+    (settings?.projectSettingsOverrides
+      ? resolveProjectSettings(settings, projectId).settings.defaultRuntimeMode
+      : settings?.defaultRuntimeMode);
   if (!mode || !RuntimeMode.literals.includes(mode)) return "approval-required";
   return clampManagedRuntimeMode(source?.managedPolicy, mode) ?? "approval-required";
 }

@@ -51,7 +51,11 @@ import {
   nextLocalHour,
   scheduleTimeZoneLabel,
 } from "@t3tools/client-runtime/scheduled-task-time-zone";
-import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
+import {
+  scheduledTaskDefaultModel,
+  scheduledTaskRuntimeMode,
+  SUPERVISED_TASK_HINT,
+} from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -120,7 +124,12 @@ import { WorktreeBaseBranchPicker } from "../WorktreeBaseBranchPicker";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { PageEmptyState, PageEmptyTile, PageEmptyTiles } from "../PageEmptyState";
 import { ConnectionStatusDot, connectionPhaseDotClassName } from "../ConnectionStatusDot";
-import { AuthOrchestrationOperateScope, clampManagedRuntimeMode } from "@t3tools/contracts";
+import {
+  resolveRuntimeModeOptions,
+  runtimeModeConfig,
+  runtimeModeOptions,
+} from "../chat/runtimeModeConfig";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useManagedPolicy } from "~/state/managedPolicy";
@@ -240,7 +249,7 @@ const EMPTY_DRAFT: DraftState = {
   startFromOrigin: true,
   existingWorktreePath: "",
   modelSelection: null,
-  runtimeMode: "full-access",
+  runtimeMode: null,
   interactionMode: "default",
   gateScript: "",
   signatureEnabled: false,
@@ -864,6 +873,7 @@ function ScheduledTaskTemplates({
             onClick={() =>
               onUseTemplate({
                 ...templateDraft(template),
+                runtimeMode: template.runtimeMode,
                 title: messages(template.title),
                 prompt: template.description,
               })
@@ -1752,6 +1762,21 @@ function ScheduledTaskEditorForm({
       : scheduledTaskDefaultModel({ settings, providers, managedPolicy }, selectedProject ?? null);
   const activeInstanceId =
     activeSelection?.instanceId ?? firstInstance?.instanceId ?? ("" as ProviderInstanceId);
+  const runtimeMode = scheduledTaskRuntimeMode(
+    { settings, managedPolicy },
+    selectedProject?.id ?? null,
+    draft.runtimeMode,
+  );
+  const supportedModes = providers.find(
+    (provider) => provider.instanceId === activeInstanceId,
+  )?.supportedRuntimeModes;
+  const permissionOptions = resolveRuntimeModeOptions(
+    supportedModes?.length
+      ? runtimeModeOptions.filter((mode) => supportedModes.includes(mode))
+      : runtimeModeOptions,
+    managedPolicy,
+    messages,
+  );
   const activeModel = activeSelection?.model ?? "";
   const boundModelSelection = useScheduledTaskThreadModelSelection(
     environmentId,
@@ -1877,10 +1902,7 @@ function ScheduledTaskEditorForm({
       ...(draft.sendMode === (task?.sendMode ?? "queue") ? {} : { sendMode: draft.sendMode }),
       workspaceStrategy,
       modelSelection: selection,
-      // Tasks have no mode picker; a mode above the administrator's ceiling would fail every run.
-      runtimeMode:
-        clampManagedRuntimeMode(environment?.serverConfig?.managedPolicy, draft.runtimeMode) ??
-        draft.runtimeMode,
+      runtimeMode,
       interactionMode: draft.interactionMode,
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: "web",
@@ -2215,6 +2237,38 @@ function ScheduledTaskEditorForm({
               ) : null}
             </div>
           </Field>
+
+          {!draft.threadId ? (
+            <Field label={gt`Permissions`} htmlFor="scheduled-task-permissions">
+              <Select
+                value={runtimeMode}
+                disabled={saving || !connected}
+                onValueChange={(mode) => {
+                  if (mode) setDraft((current) => ({ ...current, runtimeMode: mode }));
+                }}
+              >
+                <SelectTrigger size="sm" id="scheduled-task-permissions">
+                  <SelectValue>{messages(runtimeModeConfig[runtimeMode].label)}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {permissionOptions.map((option) => (
+                    <SelectItem
+                      key={option.mode}
+                      value={option.mode}
+                      label={option.label}
+                      disabled={option.disabledReason !== undefined}
+                      title={option.disabledReason}
+                    >
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+              {runtimeMode === "approval-required" ? (
+                <p className="text-sm text-muted-foreground">{messages(SUPERVISED_TASK_HINT)}</p>
+              ) : null}
+            </Field>
+          ) : null}
 
           <div className="space-y-3">
             {task?.schedule.type === "interval" &&

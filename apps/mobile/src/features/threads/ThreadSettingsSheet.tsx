@@ -111,6 +111,7 @@ import { useBarOverlap, useSearchToolbarInset } from "../../components/ui/useBar
 import type { AppBarSearch } from "../../components/ui/AppBar";
 import { ModelRow } from "./ThreadSettingsRows";
 import {
+  RUNTIME_MODE_CHOICES,
   compatibleRuntimeModeForChoices,
   runtimeModeChoicesForSupportedModes,
   withManagedRuntimeModeLimits,
@@ -306,6 +307,8 @@ type ThreadSettingsSessionProps = {
   readonly onClose: () => void;
   readonly restoreSelection?: (selection: ModelSelection) => ModelSelection;
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
+  /** A scheduled task keeps its own permission until the user explicitly changes it. */
+  readonly preserveRuntimeMode?: boolean;
   readonly runtimeMode: RuntimeMode;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
 };
@@ -514,10 +517,9 @@ function ThreadSettingsSessionProvider(
     appliedRuntimeModeLimits,
     messages,
   );
-  const compatibleRuntimeMode = compatibleRuntimeModeForChoices(
-    props.runtimeMode,
-    runtimeModeChoices,
-  );
+  const compatibleRuntimeMode = props.preserveRuntimeMode
+    ? props.runtimeMode
+    : compatibleRuntimeModeForChoices(props.runtimeMode, runtimeModeChoices);
 
   const applyOptionChange = (id: string, value: string | boolean) => {
     const descriptor = displayedDescriptors.find((entry) => entry.id === id);
@@ -570,7 +572,7 @@ function ThreadSettingsSessionProvider(
         props.runtimeMode,
         runtimeModeChoicesForSupportedModes(selection.supportedRuntimeModes),
       );
-      if (mode !== props.runtimeMode) props.onUpdateRuntimeMode(mode);
+      if (!props.preserveRuntimeMode && mode !== props.runtimeMode) props.onUpdateRuntimeMode(mode);
     }
     props.onClose();
   };
@@ -920,7 +922,7 @@ function ThreadSettingsOptionsItem(props: {
             isLast
             label={gt({ context: "agent permission mode setting" })`Runtime`}
             value={(() => {
-              const label = session.runtimeModeChoices.find(
+              const label = RUNTIME_MODE_CHOICES.find(
                 (choice) => choice.mode === session.runtimeMode,
               )?.label;
               return label === undefined ? undefined : m(label);
