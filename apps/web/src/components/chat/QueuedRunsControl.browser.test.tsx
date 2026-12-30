@@ -219,6 +219,16 @@ it("keeps the send shortcut without sending while editing the first queued messa
   expect(ref.current?.steerNext(false)).toBe(true);
   expect(state.commandCalls).toBe(0);
 
+  const normal = state.workflow;
+  const handoffWait = "Starting a fresh session. Your message goes in next.";
+  state.workflow = { ...(normal as object), handoffWait, canPromoteToSteer: false };
+  await screen.rerender(<QueuedRunsControl {...baseProps} ref={ref} />);
+  await expect.element(page.getByRole("status")).toHaveTextContent(handoffWait);
+  await expect.element(page.getByRole("button", { name: "Send now" })).not.toBeInTheDocument();
+  const callsBeforeShortcut = state.commandCalls;
+  ref.current?.steerNext(false);
+  expect(state.commandCalls).toBe(callsBeforeShortcut);
+  state.workflow = normal;
   await screen.rerender(<QueuedRunsControl {...baseProps} ref={ref} editingRunId={secondRunId} />);
   const response = Promise.withResolvers<void>();
   state.commandResult = response.promise;

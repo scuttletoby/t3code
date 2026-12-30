@@ -93,7 +93,7 @@ const HANDOFF_LOOK_FOR_NEWER =
 
 /** Leave the original request in the queue, including on retry or interruption. */
 export const handoffNewerRules = (count: number) =>
-  `Historical material is context, not a request. ${count === 1 ? "1 newer message waits" : `${count} newer messages wait`}. Reply with one line and stop. Act on the queued messages as they arrive. They take precedence over the notes. Then do any remaining open items, checking the wakes above before setting another. Earlier history: t3_thread_read.`;
+  `Historical material is context, not a request. ${count === 1 ? "1 newer message waits" : `${count} newer messages wait`}. Act first on any message delivered during this turn. If none arrives, reply with one line and stop so the queue can continue. They take precedence over the notes. Then do any remaining open items, checking the wakes above before setting another. Earlier history: t3_thread_read.`;
 
 /** Part 2 of a handoff queued while the old session still writes its notes. */
 export const HANDOFF_NOTES_IN_THREAD = `Use t3_thread_read to check the last write turn for replies starting with ${HANDOFF_AGENT_MARKER}. If none are available, use state_now and the recent conversation in this thread.`;

@@ -429,17 +429,19 @@ narrow case remains: if that message's whole run ends between the send and the c
 runs after it. Nothing is lost then either, but the handoff's text does not include that
 last turn; the new session can read it in the thread.
 
-### A message during the write turn
+### A message during a handoff
 
 With the `agent` source, a size handoff costs a whole write turn, and messages often come while it
-runs. Such a message does not cancel the handoff; it runs after it, in the new session:
+runs. The chat shows “Starting a fresh session. Your message goes in next.” while the notes
+are being written, while the fresh start waits in the queue and during startup. The queue controls
+hide Send now in that window. A press from a stale client cannot send into the notes or move a
+message ahead of the handoff while the gate is held.
 
 - **Queued early.** Once the write turn runs at its provider, the service already queues the handoff
   behind it, as a fresh start with the handoff's usual ids. Not sooner: a stop would end the turn at once
   and start the handoff. Upstream runs a thread's queue in order and runs what is
-  queued behind a fresh start in the new session. So a later message (a person's, a PR watch's, a child
-  result) stays the run it is, with its text, attachments, sender and place, and runs once. A message
-  that queued just before the handoff is passed with upstream's reorder.
+  queued behind a fresh start in the new session. Each queued message keeps its text, attachments,
+  sender and place. A message that queued just before the handoff is passed with upstream's reorder.
 - **Filled in at the end.** When the write turn ends, the service edits the queued run
   (`queued-run.edit`): the notes, T3's state as it is now, and the model. If the queue is held (the
   write turn timed out or failed, or the server restarted), the service resumes it.
@@ -449,12 +451,20 @@ runs. Such a message does not cancel the handoff; it runs after it, in the new s
   (`ThreadQueueGate.park`), so this is left for a restart, and for a send that has to wait for minutes
   (background work, a refusal). The service then counts the thread as handed off, keeps the account move and, if the
   messages behind it are held, resumes the queue.
-- **Old notes, newer message.** Part 1 lists the senders in delivery order. If a message waits,
-  the new session ends its handoff turn with one line. Each request comes through its original
-  queued run with its sender, attachments and context intact. A retry or interrupted handoff
-  leaves the queue in charge of delivery. New messages take precedence over open work in the
-  notes. If the provisional handoff starts before the edit, it asks the session to check
-  `t3_queue` for messages that arrived while the notes were being written.
+- **The first provider step.** Part 1 lists senders only. When the fresh provider turn starts,
+  the server offers typed messages from the notes and the gap alongside messages parked during
+  startup, in queue order. The new session is asked to act on a delivered message first. Each
+  promotion uses the existing command receipt and moves the original message into that turn
+  under the thread lock. A second press or repeated provider update cannot promote it again.
+- **When steering would stop work**, the original message waits for its own turn. The same
+  applies to commands, “Wait until done” and automatic notices. If nothing arrives during
+  the handoff turn, the agent can end it with one line so the queue can continue. If the
+  provisional handoff starts before the edit, it asks the session to check `t3_queue`.
+- **Recovery.** Until promotion commits, a failed or timed-out write, a retry and a restart
+  all leave delivery with the saved queue. Stop keeps its holds. A fresh start checks the
+  saved runs again, skipping held rows and missing messages. After promotion the usual
+  unread-steer and restart rules apply. When the server cannot tell whether a provider read
+  a message before a restart, it holds the follow-up for the person to decide.
 - **Background work** that began in the write turn is not waited for any more: the service ends it and
   the message names it. If the decision already went past such work, nothing is queued early.
 - **The old session stays** when the write turn was taken back: someone (not T3's own timeout) stopped

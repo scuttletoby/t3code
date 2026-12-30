@@ -1,0 +1,7 @@
+{
+  "why": "#3288: Explain the wait and keep Send now out of a session handoff.",
+  "added": [
+    "const handoffWait = workflow?.handoffWait;",
+    "{handoffWait && <Text color={theme.muted}>{handoffWait}</Text>}"
+  ]
+}

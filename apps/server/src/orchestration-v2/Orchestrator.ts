@@ -14310,6 +14310,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return yield* unattendedRefusal;
     }
+    if (TypedQueue.keepForHandoff(projection, target, queuedMessage, modelSelection))
+      return yield* new OrchestratorDispatchError(TypedQueue.handoffWait(command));
     // A compacting turn cannot take steering input, so steering skips the compaction instead.
     if (
       target !== undefined &&
@@ -19287,6 +19289,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
+        // An older client's Send now must not unhold or reorder the queue between sessions.
+        if (selectedRun && forkQueueGate?.isHeld(command.threadId))
+          return yield* new OrchestratorDispatchError(TypedQueue.handoffWait(command));
         const orderedQueued = queuedRunsInDeliveryOrder(projection);
         // Fork: while the queue gate is held, `startNextQueuedRun` will start the gate-passing run
         // rather than `orderedQueued[0]`, so judge usage limits against the run that will start.
@@ -20437,10 +20442,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 candidate.activeAttemptId === turn.runAttemptId && candidate.status === "running",
             );
             if (run === undefined) return;
+            const waiting = yield* TypedQueue.handoffSteers(projectionStore, run, projection.runs);
             const pending = projection.runs
               .filter(
                 (queued) => queued.status === "queued" && queued.steerWhenReadyRunId === run.id,
               )
+              .concat(waiting)
               .toSorted(
                 (left, right) =>
                   (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
@@ -20466,6 +20473,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
               );
             }
+            // A declined handoff steer stays queued. Usage updates must not keep retrying it.
+            if (waiting.length > 0 && turn.runAttemptId !== null)
+              checkedSteers.set(run.threadId, turn.runAttemptId);
           },
           (effect, stored) => threadDispatch.withLock(stored.event.threadId, effect),
           Effect.catchCause((cause) =>
