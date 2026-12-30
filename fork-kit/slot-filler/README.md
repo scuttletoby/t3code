@@ -209,11 +209,17 @@ the queued item starts again under a new run id (`<id>.r<n>`, with `retryOf: <id
 removing the queue file once started; otherwise (live, completed, unknown, or unreadable) it is refused, logged once,
 and told to its parent.
 
-If a queued task fails, the filler asks the child's machine whether a turn ever began. Only a confirmed failure
+If a queued task fails, the filler asks the child's machine whether a turn ever began. Normally only a confirmed failure
 before the first turn puts the original item back automatically. The failed account on that machine waits 15 minutes
 for this item. Other allowed accounts and machines can take it immediately. Three consecutive failures trigger one
 message to the parent. An unavailable machine is asked again later. Starts from before this kit version have no
 saved queue item and still need a manual retry.
+
+An unread tiered second lens of an open nightly audit can also retry after its turn began. The filler checks
+the latest failed child's account for a full meter, usage limit or active quota hold. It requeues the original
+seat on the same tier, preferring a fresh model. The tier's usage checks still apply to every start. The
+read-only `slot-filler audit-reviewers` takes a JSON list of seat IDs on stdin and returns their latest launch
+models and families, or marks a pending replacement as waiting.
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
@@ -1398,7 +1404,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   aliases such as `anthropic`, `chatgpt`/`codex`, and `gemini`/`antigravity`; unrecognized labels are rejected).
   An item's `excludeFamilies` (list) or `otherReviewerFamily` (string) excludes matching families, and second-seat
   critical tiers (`requiresDifferentFamily: true` / `critical-review-second`) require valid family evidence and
-  fail closed when it is missing. A tier's `"soleReviewer": true` requirement is non-overridable (items may tighten
+  fail closed when it is missing. For a nightly second seat without that requirement, `otherReviewerFamily`
+  puts matching families last. Explicit `excludeFamilies` still applies. A tier's `"soleReviewer": true`
+  requirement is non-overridable (items may tighten
   to `true`, never relax to `false`), so an entry with `"soleReviewer": false` never fills a sole-reviewer seat.
 - **Crash recovery & isolation:** an in-flight start stores its complete `target` (`providerInstanceId`,
   `driverKind`, `model`, `options`) and `tierChoice` in `stateDir/inflight/<id>.json` and retries with the same

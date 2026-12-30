@@ -1,0 +1,19 @@
+{
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "added": [
+    "import \"./fork/rows.css\";",
+    "import { ScopeLabel, useRowReset, ResetLabel } from \"./fork/rowDetails\";",
+    "<ScopeLabel />",
+    "const reset = useRowReset(rowProps.id, settingKeys, settingField, source === \"project\");",
+    "resetAction = resetAction ?? (reset.button && <SettingResetButton {...reset.button} />);",
+    "const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);",
+    "const everywhere = rowProps.id === \"assistant-home\";",
+    "const declared = devicePreference || serverScoped || settingKeys.length > 0;",
+    "const differentScope = everywhere || (declared && isDevice !== context?.deviceOnly);",
+    "\"[&_h3]:wrap-anywhere [&_p]:wrap-anywhere\",",
+    "{reset.summary}",
+    "{differentScope && <ScopeLabel device={isDevice} everywhere={everywhere} />}",
+    "<ResetLabel tooltip={tooltip} />",
+    "data-readable={width === \"readable\" || undefined}"
+  ]
+}

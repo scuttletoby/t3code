@@ -6,6 +6,7 @@
  */
 import {
   checkModelPolicyPick,
+  modelPolicyCostWarning,
   type ModelPolicy,
   modelPolicyAliasTargets,
   modelPolicyDriverEffortId,
@@ -139,7 +140,10 @@ export function handoffModelPlan(input: {
       `the model policy cannot be read, so it picks no model; this session stays on ${described(providers, selection)}.`,
     );
   }
-  const verdict = checkModelPolicyPick(stance.allow, pickOfSelection(providers, selection, true));
+  const pick = pickOfSelection(providers, selection, true);
+  if (stance.mode === "advise" && input.policy.costAdviceOnly)
+    return kept(modelPolicyCostWarning(pick));
+  const verdict = checkModelPolicyPick(stance.allow, pick);
   if (verdict.inside) return kept();
   const outside = `${described(providers, selection)} is outside the allowed models (${verdict.why})`;
   if (stance.mode === "advise") {

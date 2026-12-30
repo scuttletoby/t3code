@@ -55,6 +55,7 @@ describe("Fork settings help: the default it names", () => {
       );
     }
     expect(FORK_DEFAULT_TEXT.automaticUpdates).toBe(pinned("automaticUpdates") ? "on" : "off");
+    expect(FORK_DEFAULT_TEXT.accountFailover).toBe(pinned("accountFailover") ? "on" : "off");
   });
 
   it("names the dropdowns' default option by its label", () => {

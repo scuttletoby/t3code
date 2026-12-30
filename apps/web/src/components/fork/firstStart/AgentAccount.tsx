@@ -31,7 +31,7 @@ export function AgentAccount({ provider }: { provider: ServerProvider }) {
 
 export function CompactAgentAccount({ provider }: { provider: ServerProvider }) {
   return (
-    <div className="text-xs text-muted-foreground">
+    <div className="py-1 text-xs text-muted-foreground">
       <AgentAccount provider={provider} />
     </div>
   );

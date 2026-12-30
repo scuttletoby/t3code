@@ -477,14 +477,28 @@ describe("the sweep", () => {
     }),
   );
 
-  it.effect("no order anywhere reads nothing and sends nothing (old settings)", () =>
+  it.effect(
+    "no order anywhere and failover off reads nothing and sends nothing (old settings)",
+    () =>
+      Effect.gen(function* () {
+        const { sent, reads } = yield* runSweeps(
+          { providers: spentMain, settings: { accountOrder: [], accountFailover: false } },
+          1,
+        );
+        assert.strictEqual(sent.length, 0);
+        assert.strictEqual(reads.length, 0);
+      }),
+  );
+
+  it.effect("automatic failover (default) moves with two accounts and stays quiet with one", () =>
     Effect.gen(function* () {
-      const { sent, reads } = yield* runSweeps(
-        { providers: spentMain, settings: { accountOrder: [] } },
+      const two = yield* runSweeps({ providers: spentMain, settings: { accountOrder: [] } }, 1);
+      assert.strictEqual(two.sent.length, 1);
+      const one = yield* runSweeps(
+        { providers: [provider(MAIN, 100)], settings: { accountOrder: [] } },
         1,
       );
-      assert.strictEqual(sent.length, 0);
-      assert.strictEqual(reads.length, 0);
+      assert.strictEqual(one.sent.length, 0);
     }),
   );
 

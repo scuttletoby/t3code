@@ -7,7 +7,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { DEFAULT_PLACEMENT_SETTINGS, ServerSettings } from "@t3tools/contracts";
+import { OFF_PLACEMENT_SETTINGS, ServerSettings } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -68,7 +68,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("placement on thi
         assert.deepEqual((yield* service.getSettings).placement, { ...written, weights: {} });
         const read = yield* placing();
         const { unreadable, problem, ...rules } = read;
-        assert.deepEqual(rules, { ...DEFAULT_PLACEMENT_SETTINGS });
+        assert.deepEqual(rules, { ...OFF_PLACEMENT_SETTINGS });
         assert.deepEqual(unreadable, { ...written, weights: {} });
         assert.include(problem, "is not a full path on this server's OS");
         // Reading it again (an off value) gives the same.

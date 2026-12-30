@@ -7,6 +7,6 @@ export function showSetupHint(
   onClick: () => void,
 ) {
   event?.preventDefault();
-  toastManager.add({ title, actionProps: { children: label, onClick } });
+  toastManager.add({ id: "agent-setup", title, actionProps: { children: label, onClick } });
   return false;
 }

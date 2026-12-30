@@ -229,8 +229,10 @@ export const layerRoutes = Layer.mergeAll(
       yield* SlotGate.SlotGate;
     }).pipe(Effect.withSpan("ForkLayers.mcpGatesPresent")),
   ),
-  // Off unless automaticUpdates is on; shares the Update button's ServerSelfUpdate in server.ts.
-  ServerAutoUpdate.layer.pipe(Layer.provide(layerUpdateBarrier)),
+  // Runs when nothing is busy and no updateCommand is set; shares ServerSelfUpdate in server.ts.
+  ServerAutoUpdate.layer.pipe(
+    Layer.provide(Layer.merge(layerUpdateBarrier, ProjectionStore.layer)),
+  ),
   // GET /api/fork/activity: 404 unless activityProbe is on; local programs on this machine only.
   ActivityProbe.layer,
   // GET /api/fork/update-barrier and POST .../raise, .../lift, .../ended: the update pause barrier (issue 886);

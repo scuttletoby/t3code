@@ -1,4 +1,9 @@
 {
+  "e002baf8aa71bb99": "Byt konto automatiskt",
+  "4603c6f7308ad3a8": "Uppdatera bara bakgrundstjänsten när agenter och terminaler är inaktiva. Om du anger ett uppdateringsprogram stängs automatiska uppdateringar av.",
+  "32c11c5169b43b3a": "Ange den fullständiga sökvägen till ett program som hanterar manuella uppdateringar och stänger av automatiska uppdateringar.",
+  "0efb4454314fd41a": "Byt till ett annat konto hos samma leverantör när användningsgränsen nås. En anpassad kontoordning har företräde.",
+  "1815b06d5c649004": "Återställ automatiskt kontobyte",
   "a412efdadf33bfca": "Den här modellen stöder ljud. Du kan aktivera originalljud i röstinställningarna.",
   "86e2b95d33827ca8": "Röstinställningar",
   "fb3692e31c480e22": "Spela in ljud",

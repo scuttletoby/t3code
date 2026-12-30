@@ -1,6 +1,6 @@
 # `client.desktopUpdatesOncePerDay`
 
-Default: `true`, which differs from upstream's. Decided in [#3009](https://github.com/scuttletoby/t3code/issues/3009).
+Default: `false`, which leaves the machine as upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 This fork publishes many builds a day. On, the desktop app offers at most one of them in 24 hours:
 its checks at startup, every hour and after wake wait until a day has passed since the last offer,
@@ -9,16 +9,10 @@ upstream's app does. The switch is **Settings → Fork → Offer app updates onc
 desktop app only. It says nothing about a server's own updates
 ([`server.automaticUpdates`](server.automaticUpdates.md)).
 
-**An app that already ran a fork build keeps every offer.** On the first start with this setting, the
-app looks for `fork-desktop-backend-port.json` in its state folder, which each fork build writes on its
-first start (since #2316). When it is there, the app saves the setting off. That happens once: after it,
-only the person changes the setting. Someone who moves here from stock T3 Code counts as new.
+Existing installations keep their saved choice. Without a saved choice, only earlier fork runs
+with a saved backend port and no offer history keep every offer. Other existing installations
+keep the daily limit. The migration saves preferences before marking the upgrade complete.
 
-State, in `fork-desktop-update-pace.json` next to it: the last build offered and when.
-
-- **Stopped half-way:** the setting is saved before the pace file, so a start that stops between them
-  does the same again.
-- **Pace file empty or cut off:** read as no offer yet, so the next check runs. The setting stays.
-- **Pace file deleted:** the app counts as one that ran a fork build, and offers every build again.
+- **Missing or incomplete offer history** means the next check runs. The setting stays.
 - **Client settings unreadable:** no check is held back.
 - **Clock set back:** the next check runs.

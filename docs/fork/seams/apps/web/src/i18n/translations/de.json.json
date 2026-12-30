@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
   "added": [
     "\"a135458db20815f8\": \"Lokales Modell\",",
     "\"2ff1149c36eb04b0\": \"Auf diesem Computer ausführen\",",
@@ -45,6 +45,11 @@
     "\"c0d61b5c2d3c9d8f\": \"Der Assistent kann Threads aus allen Projekten lesen, Nachrichten senden und Aufgaben starten. Ein neuer Assistent verwendet deinen Standardmodus für Berechtigungen. Du kannst ihn im Thread ändern. Antworten laufen über dein Claude- oder Codex-Konto. Deine eigenen MCP-Server sind für diesen Thread deaktiviert. Wenn du diese Option ausschaltest, verschwindet die Verknüpfung und du kannst den Thread umbenennen, archivieren oder löschen.\",",
     "\"6e3bf40d2282b365\": \"Zeige auf diesem Gerät den Hauptthread jedes Projekts zuerst an und fasse die übrigen unter „Andere Threads“ zusammen.\",",
     "\"d2d38ff226712364\": \"Öffne Issues auf diesem Gerät, um Fragen, Anmeldungen und andere ausstehende Schritte zu sehen. Schalte diese Option aus, um stattdessen die vollständige Liste der Issues zu öffnen.\",",
-    "\"fef9e6c7e62340b5\": \"Eine beaufsichtigte Aufgabe kann pausieren, bis du eine Frage beantwortest.\","
+    "\"fef9e6c7e62340b5\": \"Eine beaufsichtigte Aufgabe kann pausieren, bis du eine Frage beantwortest.\",",
+    "\"e002baf8aa71bb99\": \"Konten automatisch wechseln\",",
+    "\"4603c6f7308ad3a8\": \"Den Hintergrunddienst nur aktualisieren, wenn keine Agenten oder Terminalbefehle laufen. Ein eigenes Updateprogramm deaktiviert automatische Updates.\",",
+    "\"32c11c5169b43b3a\": \"Gib den vollständigen Pfad eines Programms ein, das manuelle Updates übernimmt und automatische Updates deaktiviert.\",",
+    "\"0efb4454314fd41a\": \"Beim Erreichen des Nutzungslimits zu einem anderen Konto desselben Anbieters wechseln. Eine eigene Kontoreihenfolge hat Vorrang.\",",
+    "\"1815b06d5c649004\": \"Automatischen Kontowechsel zurücksetzen\","
   ]
 }

@@ -1,3 +1,9 @@
+import { DEFAULT_CLIENT_SETTINGS, EnvironmentId } from "@t3tools/contracts";
+import { changedDeviceExtras, deviceExtraDefaults, deviceOnlyScope } from "./deviceRestore";
+import { failedTargetsOnly } from "./scopedSaveFailure";
+import { planScopedSettingsPatch } from "../scopedSettings";
+import { resolveSettingsScope } from "../settingsScope";
+
 import { ServerSettings } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
@@ -96,4 +102,52 @@ describe("subRowResetValue", () => {
     const value = fromFile({ handoff: { sizeTokens: 90_000 } }).handoff;
     expect(subRowResetValue("handoff", value, { ...value }, ["sizeTokens"])).toBeNull();
   });
+});
+it("restores device preferences without carrying computer or project values", () => {
+  const changed = {
+    ...DEFAULT_CLIENT_SETTINGS,
+    ownerQuestionsPage: false,
+    calmSidebarEnabled: true,
+    assistantChatView: false,
+    desktopUpdatesOncePerDay: false,
+  };
+  const mixed = {
+    language: "en",
+    defaultRuntimeMode: "full-access" as const,
+    enableAgentBrowserAccess: true,
+  };
+  const plan = planScopedSettingsPatch(
+    deviceOnlyScope.scope,
+    deviceOnlyScope.environments,
+    { ...mixed, ...deviceExtraDefaults },
+    deviceOnlyScope,
+  );
+  expect(plan.serverWrites).toEqual([]);
+  const patch = plan.clientPatch;
+  expect(changedDeviceExtras(changed)).toHaveLength(4);
+  expect(changedDeviceExtras({ ...changed, ...patch })).toEqual([]);
+  expect(patch).toEqual({
+    language: "en",
+    ownerQuestionsPage: true,
+    calmSidebarEnabled: false,
+    assistantChatView: true,
+    desktopUpdatesOncePerDay: true,
+  });
+});
+
+it("replans just the failed computers and never replays a device change", () => {
+  const machines = ["one", "two"].map((label) => ({
+    environmentId: EnvironmentId.make(label),
+    label,
+    connection: { phase: "connected" as const },
+    serverConfig: { settings: fromFile({}) },
+  }));
+  const scope = resolveSettingsScope({}, [], machines);
+  const retry = failedTargetsOnly(
+    (current) => planScopedSettingsPatch(scope, current, { language: "en", defaultAutoPull: true }),
+    new Set([machines[1]!.environmentId]),
+  );
+  expect(retry(machines).serverWrites.map((entry) => entry.label)).toEqual(["two"]);
+  expect(retry(machines).hasClientWrite).toBe(false);
+  expect(retry([]).serverWrites).toEqual([]);
 });

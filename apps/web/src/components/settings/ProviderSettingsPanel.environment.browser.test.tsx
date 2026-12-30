@@ -454,10 +454,19 @@ describe("EnvironmentProviderSettings instance removal", () => {
   it("lets a provider manager without settings access turn on automatic CLI updates", async () => {
     await setup();
     state.canWriteSettings = false;
+    state.settings = { ...state.settings, autoUpdateProviders: false };
     await using _screen = await render(panel());
+    const toggle = page.getByRole("switch", { name: "Automatically update provider CLIs" });
+    await expect.element(toggle).not.toBeChecked();
     await userEvent.click(page.getByRole("switch", { name: "Automatically update provider CLIs" }));
 
     expect(state.updateSettings).toHaveBeenCalledWith({ autoUpdateProviders: true });
+
+    state.settings = { ...DEFAULT_UNIFIED_SETTINGS };
+    await _screen.rerender(panel());
+    await expect.element(toggle).toBeChecked();
+    await userEvent.click(toggle);
+    expect(state.updateSettings).toHaveBeenCalledWith({ autoUpdateProviders: false });
   });
 
   it("records the latest server checkedAt on refresh completion after a concurrent provider push", async () => {

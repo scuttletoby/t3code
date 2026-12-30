@@ -14,6 +14,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 
 | Setting                                     | Sync            | Safety   | Agent path                          |
 | ------------------------------------------- | --------------- | -------- | ----------------------------------- |
+| `server.accountFailover`                    | fleet           | harmless | none (#2400)                        |
 | `server.accountOrder`                       | fleet           | harmless | none (#2400)                        |
 | `server.accountThreadRules`                 | fleet           | harmless | none (#2400)                        |
 | `server.activityProbe`                      | fleet           | harmless | none (#2400)                        |

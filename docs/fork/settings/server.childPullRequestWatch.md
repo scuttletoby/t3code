@@ -1,6 +1,6 @@
 # `server.childPullRequestWatch`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#851](https://github.com/scuttletoby/t3code/issues/851).
+Default: `true`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 A pull request that a delegated child links is watched for its parent, with no `watch_pull_request`
 call. A child cannot watch (upstream refuses a sub-agent's watch), so without this the parent has

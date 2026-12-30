@@ -1,5 +1,5 @@
 /**
- * Fork (issue 2931): the default was Queue once, and a browser saves its whole settings object, so an
+ * Fork: the default was Queue once, and a browser saves its whole settings object, so an
  * old one still holds it. Switch it to Steer once. The marker has its own key, which an older client
  * that rewrites the settings cannot drop; "started" repeats a reset that stopped half-way.
  */
@@ -7,7 +7,8 @@ import type { ClientSettings, ClientSettingsPatch } from "@t3tools/contracts/set
 
 import { ensureLocalApi } from "~/localApi";
 
-export const FOLLOW_UP_RESET_KEY = "t3code:fork:follow-up-default-reset:v1";
+import { FOLLOW_UP_RESET_KEY } from "./browserDefaults";
+export { FOLLOW_UP_RESET_KEY };
 
 type Marker = "started" | "done";
 

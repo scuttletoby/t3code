@@ -863,6 +863,9 @@ export const FORK_SETTINGS_SEARCH_WORDS: Readonly<Record<string, ForkSettingSear
   "usage-pacing": {
     words: "reserve share plan kept percent usage pacing budget agents burn my plan",
   },
+  "usage-pacing-account-failover": {
+    words: "automatically switch accounts when out of usage quota fallback",
+  },
   "usage-pacing-account-order": {
     primary: true,
     words:
