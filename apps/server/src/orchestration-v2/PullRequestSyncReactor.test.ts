@@ -655,7 +655,7 @@ describe("PullRequestSyncReactor", () => {
           makeLink(7),
         ],
       });
-      const threads = FinishedTests.oldThreads(settledThread, makeThread("empty"));
+      const threads = FinishedTests.oldThreads(settledThread, makeSyncThread("empty"));
       const previous = yield* makeHarness({ threads });
       yield* FinishedTests.verifyBackfill.pipe(Effect.provide(previous.layer));
       const fixture = yield* makeHarness({

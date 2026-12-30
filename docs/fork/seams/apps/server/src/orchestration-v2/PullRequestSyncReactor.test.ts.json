@@ -4,8 +4,8 @@
     "import * as FinishedTests from \"../fork/finishedPullRequests.testkit.ts\";",
     "Layer.provideMerge(FinishedTests.testLayer),",
     "yield* FinishedTests.verifyMerged(fixture.domainEvents, ThreadId.make(\"agent\"));",
-    "const threads = FinishedTests.oldThreads(settledThread, makeThread(\"empty\"));",
     "const previous = yield* makeHarness({ threads });",
-    "yield* FinishedTests.verifyBackfill.pipe(Effect.provide(previous.layer));"
+    "yield* FinishedTests.verifyBackfill.pipe(Effect.provide(previous.layer));",
+    "const threads = FinishedTests.oldThreads(settledThread, makeSyncThread(\"empty\"));"
   ]
 }

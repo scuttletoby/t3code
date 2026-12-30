@@ -668,8 +668,9 @@ export function EnvironmentProviderSettings({
       instance: localInstance,
       providers: serverProviders,
       readOnly: !offerLocal,
-      save: (next) =>
-        updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next),
+      save: async (next) =>
+        (await updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next))
+          .saved,
     });
   const renderRow = (row: ProviderInstanceRowModel) => {
     if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, "list");

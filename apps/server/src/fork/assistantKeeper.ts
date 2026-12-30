@@ -122,9 +122,9 @@ export const layer = Layer.effectDiscard(
           }),
         ).pipe(
           Effect.as("made" as const),
-          Effect.catchTag("OrchestratorThreadAlreadyExistsError", () =>
-            Effect.succeed("used" as const),
-          ),
+          Effect.catchTags({
+            OrchestratorThreadAlreadyExistsError: () => Effect.succeed("used" as const),
+          }),
           failed("create thread"),
         ),
       unarchive: (threadId) =>

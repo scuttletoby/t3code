@@ -14,7 +14,7 @@ export const runsNewestBuildNow = (environmentId: EnvironmentId): boolean =>
   runsNewestBuild(appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId)));
 
 export const showNothingNewer = (
-  result: ServerSelfUpdateResult,
+  result: Pick<ServerSelfUpdateResult, "targetVersion">,
   setNotice: (notice: string) => void,
   checkRelease: (reset: typeof Atom.Reset) => unknown,
 ): boolean => show(result, setNotice, () => void checkRelease(Atom.Reset));

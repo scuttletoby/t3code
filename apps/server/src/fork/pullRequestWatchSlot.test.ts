@@ -629,6 +629,7 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
             Layer.mergeAll(
               NodeServices.layer,
               NodeCrypto.layer,
+              AgentPullRequestEnds.layer,
               Layer.mock(PullRequestService.PullRequestService)({
                 pollsChecks: () => false,
                 withSharedProjectReads: (effect) => effect,

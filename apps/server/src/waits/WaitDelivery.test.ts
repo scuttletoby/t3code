@@ -215,6 +215,7 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
         conflicting: state === "conflict",
       };
       const report: PullRequestWatchReport = {
+        currentFailures: green || state === "conflict" ? [] : [check],
         next,
         exhausted: false,
         changes: green

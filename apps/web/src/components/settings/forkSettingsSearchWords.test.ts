@@ -30,7 +30,6 @@ const FULL_AVAILABILITY = {
   hasAgentFeedbackEnvironment: true,
   hasTextGeneratorsEnvironment: true,
   hasSecretProvidersEnvironment: true,
-  hasMcpGatewayEnvironment: true,
 } as const;
 
 describe("forkSettingsSearchWords", () => {
@@ -134,7 +133,6 @@ describe("forkSettingsSearchWords", () => {
       hasAgentFeedbackEnvironment: false,
       hasTextGeneratorsEnvironment: false,
       hasSecretProvidersEnvironment: false,
-      hasMcpGatewayEnvironment: false,
     });
 
     const idsFor = (query: string) =>

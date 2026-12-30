@@ -8,10 +8,10 @@ import {
   RunId,
   ProjectId,
 } from "@t3tools/contracts/baseSchemas";
+import { RemoteTaskProvider } from "@t3tools/contracts/settings";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   OrchestrationV2DelegatedFrom,
-  RemoteTaskProvider,
   OrchestrationV2WorkflowOrigin,
   OrchestrationV2RunStatus,
 } from "@t3tools/contracts/orchestrationV2";

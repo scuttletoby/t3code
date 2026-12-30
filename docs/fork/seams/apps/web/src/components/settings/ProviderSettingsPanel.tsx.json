@@ -18,9 +18,10 @@
     "target: environmentId,",
     "instance: localInstance,",
     "readOnly: !offerLocal,",
-    "save: (next) =>",
-    "updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next),",
     "if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, \"list\");",
-    "if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, \"editor\");"
+    "if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, \"editor\");",
+    "save: async (next) =>",
+    "(await updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next))",
+    ".saved,"
   ]
 }

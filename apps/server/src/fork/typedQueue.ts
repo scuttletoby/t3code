@@ -115,19 +115,3 @@ export const waitsForTurn = Effect.fn("TypedQueue.waitsForTurn")(function* (
       (command.attachments.length > 0 && turns.activeSteeringAcceptsAttachments === false))
   );
 });
-
-type Promotion = Extract<OrchestrationV2ServerCommand, { type: "queued-message.promote-to-steer" }>;
-
-// The queued and target runs may be far apart. Keep both, along with live work and model anchors.
-export const promotionRecords = (
-  command: Promotion,
-  base: ProjectionRecordFilter,
-): ProjectionRecordFilter => ({
-  ...base,
-  recentCommandRuns: {
-    keepRunIds: [command.queuedRunId, command.targetRunId],
-    omitOlderCompletedRuns: "dispatch",
-  },
-  omitSettledSubagents: true,
-  omitSettledSubagentRecords: true,
-});

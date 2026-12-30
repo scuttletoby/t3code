@@ -355,6 +355,7 @@ function SimpleFontRows() {
 }
 
 export function TypographySection() {
+  const gt = useGT();
   const subsection = useSettingsSubsection();
   const searchableSetting = useSearchableSetting();
   const [advanced, setAdvanced] = useLocalStorage(

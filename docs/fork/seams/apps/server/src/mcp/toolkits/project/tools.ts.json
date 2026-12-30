@@ -3,7 +3,7 @@
   "added": [
     "import * as ForkLaunchInput from \"../../../fork/launchInputFields.ts\"; // Fork: the fork's t3_thread_launch fields",
     "...ForkLaunchInput.ForkThreadLaunchInputFields, // Fork: the fork's t3_thread_launch fields",
-    "RemoteTaskProvider,",
-    "provider: Schema.optional(RemoteTaskProvider),"
+    "provider: Schema.optional(RemoteTaskProvider),",
+    "import { RemoteTaskProvider } from \"@t3tools/contracts/settings\";"
   ]
 }

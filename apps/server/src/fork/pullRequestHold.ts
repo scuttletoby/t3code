@@ -84,6 +84,7 @@ export const withPullRequestHold =
     const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
     return {
       changes,
+      currentFailures: [],
       next: {
         ...report.next,
         failedChecks: [],

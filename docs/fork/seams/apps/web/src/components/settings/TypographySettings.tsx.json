@@ -11,6 +11,7 @@
     "<SeparateFontsRow checked={advanced} onCheckedChange={forkReveal.onSeparateFontsChange} />,",
     "<FontSmoothingRow />,",
     "[searchableSetting(\"separate-fonts\").id, searchableSetting(\"font-smoothing\").id],",
-    "); // Fork"
+    "); // Fork",
+    "const gt = useGT();"
   ]
 }

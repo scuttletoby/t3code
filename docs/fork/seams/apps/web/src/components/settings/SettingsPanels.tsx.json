@@ -4,7 +4,6 @@
     "import { forkDownloadUrl } from \"@t3tools/shared/forkReleases\";",
     "import \"./fork/about.css\";",
     "hidden={forkDownloadUrl !== null}",
-    "hidden={forkDownloadUrl !== null}",
-    "import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from \"../../branding\";"
+    "hidden={forkDownloadUrl !== null}"
   ]
 }

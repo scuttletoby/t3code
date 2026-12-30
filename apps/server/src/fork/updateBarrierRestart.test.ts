@@ -51,6 +51,7 @@ const creation = { createdBy: "user", creationSource: "web" } as const;
 
 const layerSettings = ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true });
 const layerServer = Layer.mergeAll(
+  SqlitePersistence.layerMemory,
   ProjectionStore.layer.pipe(
     Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
   ),

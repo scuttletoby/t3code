@@ -1073,7 +1073,7 @@ let lastIndexCache: IndexCacheEntry | null = null;
 
 function getIndexedItems(
   items: ReadonlyArray<SettingsSearchItem>,
-  sectionLabels: Readonly<Record<SettingsPath, string>>,
+  sectionLabels: Readonly<Record<SettingsPath, string | Msg>>,
   navLabels: Readonly<Record<SettingsPath, string | Msg>>,
   translate: (message: string | Msg) => string,
 ): ReadonlyArray<IndexedItem> {
@@ -1089,8 +1089,9 @@ function getIndexedItems(
     const forkEntry = FORK_SETTINGS_SEARCH_WORDS[item.id];
     const sourceTitle = mSource(item.title);
     const displayedTitle = translate(item.title);
-    const sourceSection = sectionLabels[item.to] ?? "";
-    const displayedSection = sourceSection ? translate(sourceSection) : "";
+    const section = sectionLabels[item.to];
+    const sourceSection = section ? mSource(section) : "";
+    const displayedSection = section ? translate(section) : "";
     const rawNav = navLabels[item.to];
     const displayedNav = rawNav !== undefined ? translate(rawNav) : "";
     const upstreamTerms = item.searchTerms ?? [];
@@ -1169,7 +1170,7 @@ function tokenMatchStrength(queryToken: Token, candidate: Token): number {
 export function searchSettingsWithForkWords(
   query: string,
   items: ReadonlyArray<SettingsSearchItem>,
-  sectionLabels: Readonly<Record<SettingsPath, string>>,
+  sectionLabels: Readonly<Record<SettingsPath, string | Msg>>,
   navLabels: Readonly<Record<SettingsPath, string | Msg>>,
   translate: (message: string | Msg) => string = mSource,
 ): ReadonlyArray<SettingsSearchItem> | null {
@@ -1179,7 +1180,7 @@ export function searchSettingsWithForkWords(
 function runForkSettingsSearch(
   query: string,
   items: ReadonlyArray<SettingsSearchItem>,
-  sectionLabels: Readonly<Record<SettingsPath, string>>,
+  sectionLabels: Readonly<Record<SettingsPath, string | Msg>>,
   navLabels: Readonly<Record<SettingsPath, string | Msg>>,
   translate: (message: string | Msg) => string = mSource,
 ): ReadonlyArray<SettingsSearchItem> {
