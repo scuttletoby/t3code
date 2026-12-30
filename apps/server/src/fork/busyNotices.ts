@@ -83,7 +83,12 @@ function watchWording(
   changes: PullRequestWatchReport["changes"],
   context: { readonly baseBranch: string; readonly headSha: string | null },
 ) {
-  const report = { changes, exhausted: false } as PullRequestWatchReport;
+  const only = changes[0];
+  const report = {
+    changes,
+    currentFailures: only?.kind === "checks-failed" ? only.failed : [],
+    exhausted: false,
+  } as PullRequestWatchReport;
   const lines = pullRequestWatchMessage({ number: 0, url: "", ...context, report }).text.split(
     "\n",
   );
@@ -110,9 +115,9 @@ export function watchSection(
     facts[change.kind] = watchWording([shown], context).changes;
   }
   if (next.failedChecks.length && !facts["checks-finished"]) {
-    const failed = detail.checks.filter(
-      (check) => check.status === "failure" || check.status === "cancelled",
-    );
+    const failed = report.currentFailures.length
+      ? report.currentFailures
+      : detail.checks.filter((check) => check.status === "failure" || check.status === "cancelled");
     facts["checks-failed"] = watchWording([{ kind: "checks-failed", failed }], context).changes;
   }
   if (next.conflicting) facts.conflicting = `Conflicts with ${detail.baseBranch}.`;
@@ -181,8 +186,8 @@ export function queued(notification: Notification | undefined, text: string) {
   const source = notification?.source;
   if (!notification || source?.kind !== "monitor") return {};
   if (source.queuedWaits?.length && !source.pullRequest) return render([], source.queuedWaits);
-  // Upstream combines queued approval-only notices of one head itself (extendQueuedApproval).
-  if (!source.pullRequest || source.approvalBatch) return {};
+  // Upstream combines approvals and failures separately per head (combineQueuedCheckNotice).
+  if (!source.pullRequest || source.approvalBatch || source.failureBatch) return {};
   const { outcome, summary } = notification;
   const requests = stamps(source);
   if (requests.length > 1 && requests.some((stamp) => !stamp.section)) return {};
@@ -215,21 +220,36 @@ export function refresh(
   return { ...message, ...render(current, waits) };
 }
 
+// A standalone failure stays an upstream batch until a wait or another kind of
+// news joins it. A mixed notice must never be replaced wholesale on the next sweep.
+function foldable(message: Message | undefined) {
+  const source = message?.notification?.source;
+  if (source?.kind !== "monitor") return undefined;
+  if (source.queuedWaits !== undefined || (source.failureBatch && source.pullRequest?.section))
+    return source;
+  return undefined;
+}
+
 export const fold = Effect.fn("BusyNotices.fold")(function* (
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
   incoming: Message,
   emit: Emit,
 ) {
-  if (!grouped(incoming)) return false;
+  const source = foldable(incoming);
+  if (!source) return false;
   const queuedIds = new Set(
     projection.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
   );
-  const target = projection.messages.findLast(
-    (message) => queuedIds.has(message.id) && grouped(message),
-  );
-  if (!grouped(target)) return false;
-  const source = incoming.notification.source;
-  const previous = target.notification.source;
+  const target = projection.messages.findLast((message) => {
+    if (!queuedIds.has(message.id)) return false;
+    const earlier = foldable(message);
+    if (!earlier) return false;
+    // Upstream already tried combining failure batches on the same head.
+    if (source.failureBatch && earlier.failureBatch) return false;
+    return true;
+  });
+  const previous = foldable(target);
+  if (!target || !previous) return false;
   const requests = stamps(previous);
   for (const stamp of stamps(source)) {
     const index = requests.findIndex((other) => threadPullRequestKeysEqual(other, stamp));
@@ -252,7 +272,10 @@ export const fold = Effect.fn("BusyNotices.fold")(function* (
       section: { ...section, facts },
     };
   }
-  const updated = render(requests, [...previous.queuedWaits, ...source.queuedWaits]);
+  const updated = render(requests, [
+    ...(previous.queuedWaits ?? []),
+    ...(source.queuedWaits ?? []),
+  ]);
   // Spill into another queued run rather than lose an action at the provider's input limit.
   if (expandAssistantCitationsForProvider(updated.text).length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
     return false;

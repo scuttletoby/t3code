@@ -358,6 +358,7 @@ export function deriveProviderInstanceRows(
       !slotTakenByOtherDriver &&
       !isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork
       (ALWAYS_LISTED_DRIVERS.has(driver) ||
+        driver === "antigravity" ||
         explicitInstance !== undefined ||
         resolveProviderInstanceEnabled({ driver }) ||
         defaultInstanceId === targetInstanceId)

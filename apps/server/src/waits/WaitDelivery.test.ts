@@ -151,7 +151,8 @@ const wake = (threadId: ThreadId, messageId: string, attempt = 0) => ({
   text: `[wait ${messageId.slice(5)}] file /x: exists.`,
 });
 
-it.effect("a busy thread keeps one line for the latest PR state and one for the failed wait", () =>
+const busyWait = it.effect.each(["before", "during", "after"]);
+busyWait("a busy thread groups a wait that fails %s the check failures", (timing) =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("busy-watches");
     yield* createThread(threadId);
@@ -198,6 +199,7 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
       path: null,
       reviewState: null,
     };
+    if (timing === "before") assert.deepEqual(yield* delivery.deliver(wait), { type: "delivered" });
     for (const state of ["lint", "build", "conflict", "green", "merged"]) {
       const green = state === "green";
       const check = {
@@ -249,12 +251,12 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
       const folded = yield* queued();
       yield* orchestrator.dispatch(sync);
       assert.deepEqual(yield* queued(), folded);
-      if (state === "conflict")
+      if ((timing === "during" && state === "lint") || (timing === "after" && state === "conflict"))
         assert.deepEqual(yield* delivery.deliver(wait), { type: "delivered" });
       const messages = yield* queued();
       assert.deepEqual(
         messages.map((m) => m.id),
-        ["watch-lint"],
+        [timing === "before" ? wait.messageId : "watch-lint"],
       );
       assert.include(
         messages[0]!.text,

@@ -152,7 +152,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         );
         for (const prompt of [codex.t3_code_orchestration_01!.value, claude]) {
           assert.strictEqual(prompt.includes("Do the requested task yourself"), !prior);
-          assert.strictEqual(prompt.includes("by default for reviews"), prior);
+          assert.strictEqual(
+            prompt.includes("Reviews and re-checks: a new `delegate_task` by default"),
+            prior,
+          );
         }
         const marker = defaultsMarker(settingsPath);
         assert.isTrue(yield* fs.exists(marker));

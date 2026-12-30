@@ -4,6 +4,8 @@
  * then a small gap. Idle ones stay; the rules are in lineagePins.logic.ts.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
+import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
+import * as Atom from "effect/reactivity/Atom";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
@@ -27,18 +29,43 @@ import { type LineagePin, lineagePins } from "./lineagePins.logic";
 
 type PinnedShell = OrchestrationV2ThreadShell;
 
+// Like the relationship list, subscribe only to quiet shells. Tool ticks and unrelated
+// threads should not redraw the open thread's controls.
+const lineagePinsAtom = Atom.family((key: string) => {
+  const ref = parseThreadKey(key);
+  let previous: ReadonlyArray<LineagePin<PinnedShell>> = [];
+  return Atom.make((get) => {
+    const roles = get(forkThreadRolesAtom).get(ref.environmentId);
+    const shell = (threadId: ThreadId) =>
+      get(
+        environmentThreadShells.quietThreadShellAtom({
+          environmentId: ref.environmentId,
+          threadId,
+        }),
+      )?.source;
+    const next = lineagePins<PinnedShell>({
+      roles,
+      open: roles ? (shell(ref.threadId) ?? null) : null,
+      threads: { get: shell },
+    });
+    if (
+      previous.length === next.length &&
+      next.every(
+        ({ role, thread }, i) => previous[i]?.role === role && previous[i]?.thread === thread,
+      )
+    )
+      return previous;
+    previous = next;
+    return next;
+  }).pipe(Atom.withLabel(`fork-lineage-pins:${key}`));
+});
+
 /** The open thread's pins: none unless it is its project's orchestrator. */
 export function useForkLineagePins(
   environmentId: EnvironmentId,
   threadId: ThreadId,
 ): ReadonlyArray<LineagePin<PinnedShell>> {
-  const roles = useAtomValue(forkThreadRolesAtom);
-  const threads = useAtomValue(environmentThreadShells.environmentThreadIndexAtom(environmentId));
-  return lineagePins({
-    open: threads.get(threadId) ?? null,
-    threads,
-    roles: roles.get(environmentId),
-  });
+  return useAtomValue(lineagePinsAtom(threadKey({ environmentId, threadId })));
 }
 
 const ROLE_LABEL = { gardener: "Gardener", subOrchestrator: "Sub-orchestrator" } as const;

@@ -141,7 +141,8 @@ describe("forkSettingsSearchWords", () => {
     // None of the capability-gated settings should appear even via fork synonyms or typos.
     expect(idsFor("1password")).not.toContain("secret-providers");
     expect(idsFor("1password")).not.toContain("secret-providers-add");
-    expect(idsFor("add a tool")).not.toContain("mcp-servers");
+    // Tools is shared. The panel gates importing servers on the connected host.
+    expect(idsFor("add a tool")).toContain("mcp-servers");
     expect(idsFor("fast worktree checkout")).not.toContain("worktree-fast-checkout");
     expect(idsFor("report bug")).not.toContain("agent-feedback");
     expect(idsFor("auto settle inactive")).not.toContain("auto-settle-inactive-threads");

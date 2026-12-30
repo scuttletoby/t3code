@@ -1,7 +1,8 @@
 {
-  "why": "Upstream's provider settings always show a default row for Codex and Claude. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists built-in defaults the owner removed; one condition leaves a listed id's row out. Since v0.1.19 upstream builds the settings rows here (web, mobile and the providers matrix), so the condition moved here from ProviderSettingsPanel.tsx. An empty list, the default, leaves upstream's behaviour.",
+  "why": "Upstream's provider settings always show a default row for Codex and Claude. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists built-in defaults the owner removed; one condition leaves a listed id's row out. Since v0.1.19 upstream builds the settings rows here (web, mobile and the providers matrix), so the condition moved here from ProviderSettingsPanel.tsx. The fork also lists Antigravity for first-time setup unless the user removed it (#3253).",
   "added": [
     "isRemovedBuiltInProviderInstance,",
-    "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
+    "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork",
+    "driver === \"antigravity\" ||"
   ]
 }

@@ -97,7 +97,7 @@ describe("work held for an automatic update", () => {
             lineage: { relationshipToParent: null, parentThreadId: null },
             forkedFrom: null,
           }
-        : { id: threadId },
+        : { id: threadId, lineage: { relationshipToParent: null, parentThreadId: null } },
       runtimeRequests: [],
       providerSessions: [],
       providerThreads: [],
@@ -211,6 +211,7 @@ describe("work held for an automatic update", () => {
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              endDeletedThreadProviderWork: Effect.void,
               getRecoveryThreadIds: () => Effect.succeed([...projections.keys()]),
               getRuntimeRecoveryProjection: (threadId) =>
                 Effect.succeed(projections.get(threadId)!),

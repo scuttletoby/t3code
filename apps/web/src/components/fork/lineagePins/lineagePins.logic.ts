@@ -26,7 +26,7 @@ export interface LineagePin<Thread extends PinnableThread = PinnableThread> {
  */
 export function lineagePins<Thread extends PinnableThread>(input: {
   readonly open: Thread | null;
-  readonly threads: ReadonlyMap<ThreadId, Thread>;
+  readonly threads: Pick<ReadonlyMap<ThreadId, Thread>, "get">;
   readonly roles: ResolvedThreadRoles | undefined;
 }): ReadonlyArray<LineagePin<Thread>> {
   const { open, roles } = input;

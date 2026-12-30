@@ -539,7 +539,10 @@ describe("pull request detail decoding", () => {
   });
 
   it.each([
-    ["branch protection", { refUpdateRule: { requiredStatusCheckContexts: ["Done"] } }],
+    [
+      "branch protection",
+      { refUpdateRule: { requiresLinearHistory: false, requiredStatusCheckContexts: ["Done"] } },
+    ],
     [
       "a ruleset",
       {
@@ -588,7 +591,7 @@ describe("pull request detail decoding", () => {
       {
         baseRef: {
           compare: null,
-          refUpdateRule: { requiredStatusCheckContexts: ["Done"] },
+          refUpdateRule: { requiresLinearHistory: false, requiredStatusCheckContexts: ["Done"] },
           rules: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "next" } },
         },
       },
