@@ -10332,6 +10332,60 @@ class ModelTiers(Base):
             self.assertEqual(sf.main(['tier-families', '-', '--config', cfg]), 0)
         self.assertEqual(json.loads(out.getvalue())['audit'], ['openai'])
 
+    def second_seat(self, used):
+        self.cfg['modelTiers'] = {'audit-neon': [
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+            {'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}]}
+        self.meter('codex_a', 10)
+        self.meter('antigravity_a', used, windows=self.ag_windows(used))
+        iid = 'na-demo-20261219-pr1-b'
+        self.cfg['nightlyAuditStateDir'] = os.path.join(self.tmp, 'nightly')
+        self.write('nightly/demo/state.json', json.dumps({'current': {'night': '2026-12-19', 'state': 'open',
+                   'groups': [{'items': [iid], 'reports': {}}]}}))
+        self.item(iid, kind='lens', jobKind='audit-neon', otherReviewerFamily='openai')
+        self.write(f'briefs/{iid}.md', f'item: {iid}\n')
+        self.cfg['machines']['local']['inlineBrief'] = True
+        return iid
+
+    def test_audit_prefers_another_family_but_can_use_the_same_family_when_neon_is_full(self):
+        iid = self.second_seat(100)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertEqual(self.w.api.starts[0]['task']['target']['model'], 'gpt-6.3-astra')
+
+    def test_audit_replaces_a_started_quota_failure_even_if_the_old_watch_is_gone(self):
+        iid = self.second_seat(10)
+        self.run_filler()
+        os.unlink(os.path.join(self.state, 'first-turn', iid + '.json'))
+        self.w.api.live[-1].update(status='failed', live=False)
+        self.meter('antigravity_a', 100, windows=self.ag_windows(100))
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid, iid + '.r2'])
+        first, retry = self.w.api.starts
+        self.assertNotEqual(first['requestId'], retry['requestId'])
+        self.assertEqual(retry['task']['target']['model'], 'gpt-6.3-astra')
+        self.assertIn('item: ' + iid + '\n', retry['task']['task'])
+        self.assertIn('reviewer: gpt-6.3-astra', retry['task']['task'])
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdin', io.StringIO(json.dumps([iid]))), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['audit-reviewers', '--config', cfg]), 0)
+        self.assertEqual(json.loads(out.getvalue())[iid], dict(model='gpt-6.3-astra', family='openai', retry=True))
+
+    def test_audit_waits_after_quota_exhaustion_and_resumes_only_when_a_tier_model_has_room(self):
+        iid = self.second_seat(10)
+        self.run_filler()
+        self.w.api.live[-1].update(status='failed', live=False)
+        self.write('state/holds/antigravity_a.json', json.dumps({'until': '2026-11-21T14:00:00Z'}))
+        self.meter('codex_a', 100)
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertTrue(os.path.isfile(os.path.join(self.q, iid + '.json')))
+        self.meter('codex_a', 10)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid, iid + '.r2'])
+
     def test_full_audit_tiers_wait_then_name_the_launch_model_in_the_lens_task(self):
         self.cfg['modelTiers'] = {
             'audit-first': [{'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}],

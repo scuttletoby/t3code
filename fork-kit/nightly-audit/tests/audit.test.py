@@ -4,6 +4,7 @@ one behaviour the state question asks about: run again, stop half-way, old or em
   python3 -I -B fork-kit/nightly-audit/tests/audit.test.py
 """
 import base64, contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+from unittest.mock import patch
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
@@ -25,6 +26,11 @@ installer = load('nightly_audit_install', 'nightly-audit-user-install')
 REPO = 'o/demo'
 FILLER = r'''
 import json, os, sys
+if sys.argv[1:] == ['audit-reviewers']:
+    path = os.path.join(os.environ['NA_TEST_QUEUE'], '..', 'launches')
+    launches = json.load(open(path)) if os.path.isfile(path) else {}
+    print(json.dumps({i: launches[i] for i in json.load(sys.stdin) if i in launches}))
+    sys.exit(0)
 if sys.argv[1:] == ['tier-families', '-']:
     print(json.dumps({'audit-first': ['openai'], 'audit-second': ['google'], 'both': ['openai', 'google'],
                       'audit-write': ['openai'], 'mixed': ['claude', 'google']}))
@@ -345,6 +351,92 @@ class Night(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.queued()), 2)
         self.assertIn('one family (openai)', self.gh.issues[0]['body'])
+
+    def critical_pair(self):
+        self.host_kinds(firstSeatJobKind='audit-first', secondSeatJobKind='both', writerJobKind='audit-write')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = self.queued()
+        return a, b, a[:-1] + 'fix'
+
+    def test_half_reported_open_night_gives_only_the_blocker_before_settlement(self):
+        a, b, fix = self.critical_pair()
+        c = self.report(a, blocker='db/x:1 drops rows', major='db/x:2 slow', minor='db/x:3 typo', decision='rename?')
+        st = self.state()
+        group = st['current']['groups'][0]
+        group['reports'][a] = dict(na.parse_report(c['body'], a, self.gh.head), url=c['html_url'])
+        for key in ('read', 'all', 'jobs', 'given'):
+            group.pop(key, None)
+        na.write_json(self.state_file, st)
+        self.tick()
+        self.assertIn(fix, self.queued())
+        job, brief = self.job(fix)
+        self.assertEqual((job['jobKind'], job['priority']), ('audit-write', 8))
+        self.assertIn('drops rows', brief)
+        self.assertNotIn('slow', brief)
+        self.assertNotIn('typo', brief)
+        cur = self.state()['current']
+        self.assertFalse(cur['groups'][0].get('done'))
+        self.assertEqual((cur['minors'], cur['decisions'], cur['unread']), ([], [], [b]))
+        self.report(b, blocker='db/x:1  DROPS rows')
+        self.tick()
+        later = self.job(fix + '-2')[1]
+        self.assertIn('slow', later)
+        self.assertIn('typo', later)
+        self.assertIn(f'went to {fix} ', later)
+        self.assertNotIn('drops rows', later.lower())
+        self.assertEqual(self.state()['current']['decisions'], [a])
+
+    def test_reworded_blocker_goes_to_a_writer_who_knows_the_first_job(self):
+        a, b, fix = self.critical_pair()
+        self.report(b, blocker='db/x:1 drops rows')
+        self.tick()
+        self.report(a, blocker='db/x:1 deletes data')
+        self.tick()
+        self.assertEqual(self.state()['current']['work'], [fix, fix + '-2'])
+        self.assertIn(f'went to {fix} ', self.job(fix + '-2')[1])
+
+    def test_stopped_after_blocker_add_preserves_the_brief_when_the_other_seat_arrives(self):
+        a, b, fix = self.critical_pair()
+        self.report(a, blocker='db/x:1 drops rows', major='db/x:2 slow')
+        add = na.Audit.add_item
+
+        def stop(audit, project, item):
+            add(audit, project, item)
+            raise InterruptedError()
+
+        with patch.object(na.Audit, 'add_item', stop), self.assertRaises(InterruptedError):
+            self.tick()
+        queued = self.job(fix)
+        self.report(b)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.job(fix), queued)
+        self.assertEqual(self.state()['current']['work'], [fix, fix + '-2'])
+        self.assertIn('slow', self.job(fix + '-2')[1])
+
+    def test_replacement_reports_once_under_the_kept_seat_even_if_the_failed_lens_reports_late(self):
+        a, b, fix = self.critical_pair()
+        self.report(a, blocker='db/x:1 drops rows')
+        self.tick()
+        model = dict(model='gpt-6.3-astra', family='openai')
+        na.write_json(os.path.join(self.queue, '..', 'launches'), {a: model, b: dict(model, retry=True)})
+        self.tick('2026-12-20T01:05:00Z')
+        self.assertIn(f'Unread: `{b}`', self.gh.issues[-1]['body'])
+        self.assertIsNone(self.state()['markers']['lastAudited'])
+        c = self.report(b, issue=1, url='u/replacement')
+        c['body'] = c['body'].replace('opus high', 'gpt-6.3-astra')
+        self.gh.finish_runs('success')
+        self.tick('2026-12-20T01:15:00Z')
+        self.assertEqual(self.state()['markers']['lastAudited'], self.gh.head)
+        body = self.gh.issues[-1]['body']
+        self.assertIn('one family (openai)', body)
+        self.assertEqual(body.count('gpt-6.3-astra'), 2)
+        late = self.report(b, blocker='db/x:9 late', issue=1, read_at=self.gh.head, url='u/failed',
+                           when='2026-12-20T01:20:00Z')
+        late['body'] = late['body'].replace('opus high', 'gemini-4-neon')
+        self.tick('2026-12-20T01:25:00Z')
+        self.assertEqual([i for i in self.queued() if 'fix' in i], [fix])
 
     def test_unreported_seats_stay_visible_after_the_window(self):
         self.host_kinds(firstSeatJobKind='audit-first')
