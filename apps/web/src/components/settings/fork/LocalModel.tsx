@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { useStableCallback } from "../../../hooks/useStableCallback";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -193,18 +194,7 @@ function LocalModelSettings({
   );
 }
 
-function Suggestions({
-  environmentId,
-  mode,
-  save,
-  previous,
-}: {
-  environmentId: EnvironmentId;
-  mode: LocalModelMode;
-  save: (next: ProviderInstanceConfig) => Promise<boolean>;
-  previous: string | undefined;
-}) {
-  const gt = useGT();
+function useLocalReport(environmentId: EnvironmentId, mode: LocalModelMode) {
   const inspect = useStableCallback(useAtomCommand(localModel, { reportFailure: false }));
   const [result, setResult] = useState<LocalModelReport | null>();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Read the selected server's current hardware when setup opens or its memory mode changes.
@@ -219,6 +209,54 @@ function Suggestions({
     });
     return () => controller.abort();
   }, [environmentId, mode, inspect]);
+  return result;
+}
+
+export function LocalModelOffer({ environmentId }: { environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const report = useLocalReport(environmentId, "room");
+  if (!report?.choices.some((choice) => choice.fits)) return null;
+  return (
+    <div className="flex items-center gap-3 py-1">
+      <CpuIcon className="size-4 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <span className="text-sm font-medium">
+          <T>Local model</T>
+        </span>
+        <p className="text-xs text-muted-foreground">
+          <T>Runs on this computer, no account needed.</T>
+        </p>
+      </div>
+      <Button
+        size="xs"
+        variant="outline"
+        aria-label={gt`Set up local model`}
+        render={
+          <Link
+            to="/settings/providers"
+            search={{ environmentId, instanceId: LOCAL_MODEL_INSTANCE }}
+          />
+        }
+      >
+        <T>Set up</T>
+      </Button>
+    </div>
+  );
+}
+
+function Suggestions({
+  environmentId,
+  mode,
+  save,
+  previous,
+}: {
+  environmentId: EnvironmentId;
+  mode: LocalModelMode;
+  save: (next: ProviderInstanceConfig) => Promise<boolean>;
+  previous: string | undefined;
+}) {
+  const gt = useGT();
+  const result = useLocalReport(environmentId, mode);
   if (!result)
     return (
       <SettingsRow
