@@ -1,6 +1,4 @@
 {
   "why": "Apply the same helper wait rule when a live run gets its background work from the transcript. (#3268)",
-  "added": [
-    "backgroundOwner: projection.thread,"
-  ]
+  "added": ["backgroundOwner: projection.thread,"]
 }
