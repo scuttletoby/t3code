@@ -120,9 +120,12 @@ class Archive(unittest.TestCase):
             self.assertIn(b"RED", monitor.stdout)
             state = Path(f"{config}.monitor.json")
 
-            def expire():
+            def age(seconds):
                 prior = json.loads(state.read_bytes())
-                vault.publish(state, dict(prior, since=1))
+                prior["since"] -= seconds
+                if "outage" in prior:
+                    prior["outage"] -= seconds
+                vault.publish(state, prior)
 
             waiting = windows("Monitor", notify=True)
             self.assertEqual((waiting.returncode, waiting.stdout.strip()), (0, b"PENDING"))
@@ -131,11 +134,9 @@ class Archive(unittest.TestCase):
             deferred = windows("Capture")
             self.assertEqual(json.loads(deferred.stdout), {"deferred": 1})
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
-            expire()
-            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            age(5 * 3600)
             config.write_bytes(vault.encode(self.cfg))
-            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
-            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
         else:
             self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
@@ -158,8 +159,12 @@ class Archive(unittest.TestCase):
             stale = dict(receipt, started=receipt["started"] - 86400)
             vault.publish(path, stale)
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
-            prior = json.loads(state.read_bytes())
-            vault.publish(state, dict(prior, since=prior["since"] - 901))
+            config.write_bytes(game)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(5 * 3600)
+            config.write_bytes(vault.encode(self.cfg))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(901)
             with (self.archive / "schedule.lock").open("r+b") as lock:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
@@ -168,8 +173,25 @@ class Archive(unittest.TestCase):
             self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
             with (self.archive / "schedule.lock").open("r+b") as lock:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                expire()
+                age(7201)
                 self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+            vault.publish(path, stale)
+            for _ in range(2):
+                config.write_bytes(game)
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+                age(11 * 3600)
+                config.write_bytes(vault.encode(self.cfg))
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            config.write_bytes(game)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(2 * 3600 + 1)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            config.write_bytes(vault.encode(self.cfg))
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
             vault.publish(path, dict(receipt, retry=2))
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
             os.utime(path, (1, 1))
@@ -243,6 +265,66 @@ class Archive(unittest.TestCase):
                         vault.scheduled("after-drain", self.archive, self.cfg),
                         ({"skipped": 1, "ok": 1}, 0),
                     )
+
+    @unittest.skipUnless(WINDOWS, "Windows capture and check scheduling")
+    def test_windows_items_first_seen_by_check(self):
+        db = self.t3()
+        project = self.root / "claude/one/project"
+        new_id = ID.replace("1", "3")
+        session = project / f"{new_id}.jsonl"
+        sidecar = project / new_id / "subagents" / "agent-abc.jsonl"
+        sidecar.parent.mkdir(parents=True)
+        scan = vault.sources.scan
+        receipt_path = self.archive / "provider-archive-receipt.json"
+
+        def wake():
+            return vault.scheduled("after-drain", self.archive, self.cfg)
+
+        def appear(config, archive):
+            scan(config, archive)
+            if archive.write:
+                session.write_bytes(LINE.replace(ID.encode(), new_id.encode()))
+                sidecar.write_bytes(LINE)
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES('new',?)",
+                    (json.dumps({"threadId": "t", "ordinal": 2}),),
+                )
+                db.commit()
+
+        with patch.object(vault.sources, "scan", appear):
+            receipt, code = wake()
+        self.assertEqual((receipt["check"]["pending"], receipt["retry"], code), (3, 1, 1))
+        self.assertEqual(vault.scheduled("due", receipt_path, self.cfg)[1], 0)
+        recovered, code = wake()
+        self.assertEqual(code, 0)
+        self.assertEqual(recovered["capture"]["verifiedRevisions"], 3)
+        self.assertEqual(wake(), ({"skipped": 1, "ok": 1}, 0))
+
+        def new_session(config, archive):
+            scan(config, archive)
+            if archive.write:
+                late.write_bytes(LINE.replace(ID.encode(), late.stem.encode()))
+
+        with patch("time.time", return_value=recovered["started"] + 3601) as clock:
+            late = project / f"{ID.replace('1', '4')}.jsonl"
+            with patch.object(vault.sources, "scan", new_session):
+                for attempt in (1, 2, 3):
+                    late.unlink(missing_ok=True)
+                    self.assertEqual(wake()[0]["retry"], attempt)
+                    self.assertEqual(
+                        vault.scheduled("status", self.archive, self.cfg), ({"retry": attempt}, 1)
+                    )
+            self.assertEqual(wake()[1], 0)
+
+            clock.return_value += 3601
+            late = project / f"{ID.replace('1', '5')}.jsonl"
+            with patch.object(vault.sources, "scan", new_session):
+                self.assertEqual(wake()[0]["retry"], 1)
+            late.unlink()
+            self.assertEqual(wake()[1], 1)
+            self.assertEqual(
+                vault.scheduled("status", self.archive, self.cfg), ({"incomplete": 1}, 1)
+            )
 
     def test_interrupted_schedule_retains_history_and_retries(self):
         def schedule(action="after-drain"):

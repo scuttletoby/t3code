@@ -173,13 +173,30 @@ class Inventory:
             if all(max(s[3] or 0, s[4]) < (self.started - 2) * 1e9 for s in stamps if s):
                 self.verified[identity] = stamps
 
-    def save_scan(self):
-        # Keep retries across missing roots. Only a verified read clears one.
-        self.failed.update(self.retries.keys() - self.observed.keys() - self.busy)
+    def track_retries(self, seen):
         if self.busy:
             self.counts["busy"] = len(self.busy)
-            if self.write:
+        if seen is not None and self.write:
+            # Let check distinguish loss from an item that appeared after this scan.
+            seen.update(self.observed)
+            seen.update(self.busy)
+            if self.busy:
                 self.counts["attempts"] = max(self.retries[k] for k in self.busy)
+            return
+
+        self.failed.update(self.retries.keys() - self.observed.keys() - self.busy)
+        if seen is None:
+            return
+        pending = {k for k, item in self.observed.items() if self.latest.get(k) != item}
+        self.counts["laterPending"] = len(pending & seen)
+        self.counts["laterBusy"] = len(self.busy & seen)
+        new = (pending | self.busy) - seen
+        if new:
+            for identity in new:
+                self.retries[identity] = self.retries.get(identity, 0) + 1
+            self.counts["attempts"] = max(self.retries[k] for k in new)
+
+    def save_scan(self):
         self.counts["unverified"] += len(self.failed)
         for identity in self.failed:
             self.verified.pop(identity, None)
@@ -328,7 +345,9 @@ class Inventory:
         return not duplicate and not shortened and self.latest.get(identity) == item
 
     def row(self, identity, data):
-        self.add(identity, "", io.BytesIO(encode(data)))
+        matched = self.add(identity, "", io.BytesIO(encode(data)))
+        if os.name == "nt" and self.write and matched:
+            self.retries.pop(identity, None)
 
     def reconcile(self):
         absent = self.latest.keys() - self.observed.keys() - self.busy
@@ -431,17 +450,6 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
             archive.begin_scan(config)
             sources.scan(config, archive)
             archive.reconcile()
-            if seen is not None:
-                if write:
-                    seen.update(archive.observed)
-                    seen.update(archive.busy)
-                else:
-                    # Keep raw check counts. Only identities seen in this capture can move on.
-                    counts["laterPending"] = sum(
-                        k in seen and archive.latest.get(k) != item
-                        for k, item in archive.observed.items()
-                    )
-                    counts["laterBusy"] = len(archive.busy & seen)
         # A first Windows scan with only busy files has no capture timestamp yet.
         waiting = os.name == "nt" and scan and (archive.busy or counts["pending"])
         if not archive.captured and not waiting:
@@ -451,6 +459,7 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
                 counts["stale"] += 1
         archive.verify(output, after)
         if scan:
+            archive.track_retries(seen)
             archive.save_scan()
         if write and shutil.disk_usage(folder).free < config.get(
             "reserveBytes", 8 * 2**30
@@ -467,10 +476,14 @@ def coverage_gap(receipt):
     capture, check = receipt["capture"], receipt["check"]
     if os.name != "nt":
         return incomplete(capture) or incomplete(check)
-    check = Counter(check)
-    check["pending"] -= check["laterPending"]
-    check["busy"] -= check["laterBusy"]
-    return incomplete(check) or any(capture.get(k) for k in FAILURES if k != "busy")
+    if not check.get("attempts"):
+        if check.get("pending", 0) != check.get("laterPending", 0):
+            return True
+        if check.get("busy", 0) != check.get("laterBusy", 0):
+            return True
+    return any(capture.get(k) for k in FAILURES if k != "busy") or any(
+        check.get(k) for k in FAILURES if k not in ("busy", "pending")
+    )
 
 
 def receipt_status(receipt, max_age):
@@ -488,7 +501,7 @@ def receipt_status(receipt, max_age):
             return {"incomplete": 1}
     if os.name == "nt" and receipt.get("retry"):
         return {"retry": receipt["retry"]}
-    if receipt["capture"].get("busy"):
+    if receipt["capture"].get("busy") or receipt["check"].get("attempts"):
         return {"incomplete": 1}
     return {"ok": 1}
 
@@ -518,7 +531,7 @@ def wake(path, config, period, now):
         return None, None
     if sources.new_prune_mark(config, started, now):
         return None, None
-    if os.name == "nt" and last["capture"].get("busy"):
+    if os.name == "nt" and (last["capture"].get("busy") or last["check"].get("attempts")):
         return None, full
     return report, None
 
@@ -565,8 +578,10 @@ def scheduled(action, target, config):
             publish(path, {**receipt, "failed": 1})
             raise
         receipt["finished"] = time.time()
-        if os.name == "nt" and receipt["capture"]["busy"] and not coverage_gap(receipt):
-            receipt["retry"] = receipt["capture"]["attempts"]
+        if os.name == "nt":
+            attempts = max(receipt["capture"]["attempts"], receipt["check"]["attempts"])
+            if attempts and not coverage_gap(receipt):
+                receipt["retry"] = attempts
         publish(path, receipt)
         return receipt, int("ok" not in receipt_status(receipt, max_age))
 

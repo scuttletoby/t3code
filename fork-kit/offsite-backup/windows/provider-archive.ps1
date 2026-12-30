@@ -73,6 +73,8 @@ if ($Action -eq 'Monitor') {
 
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $since = if ($previous.since) { $previous.since } else { $now }
+    $outage = if ($previous.outage) { $previous.outage } else { $since }
+    if ($previous.condition -eq 'Deferred') { $since = $now }
     $limit = switch ($condition) {
         'Running' { 7200 }
         'Deferred' { 86400 }
@@ -85,7 +87,12 @@ if ($Action -eq 'Monitor') {
         $path = Join-Path $Store 'provider-archive-receipt.json'
         ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeSeconds()
     } else { $since }
-    $pending = $now -ge $start -and ($now - $start) -lt $limit
+    if ($condition -eq 'Retry' -and $since -gt $outage -and $start -lt $since) {
+        $start = $since
+        $limit = 900
+    }
+    $pending = $now -ge $start -and ($now - $start) -lt $limit -and
+        $now -ge $outage -and ($now - $outage) -lt 86400
     $problem = if ($condition -in 'Missing', 'Stale', 'Running', 'Deferred') { 'Overdue' } else { $condition }
     $notified = $previous.notified
     if ($Notify) {
@@ -96,7 +103,7 @@ if ($Action -eq 'Monitor') {
             $notified = $problem
         }
         if ($previous.condition -ne $condition -or $previous.notified -ne $notified) {
-            @{ condition=$condition; since=$since; notified=$notified } | ConvertTo-Json |
+            @{ condition=$condition; since=$since; outage=$outage; notified=$notified } | ConvertTo-Json |
                 Set-Content -LiteralPath $state -Encoding ASCII
         }
     }

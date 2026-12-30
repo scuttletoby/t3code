@@ -337,20 +337,22 @@ the script with `Monitor` instead of `Install` for a console check.
 
 Capture checks every 15 minutes using the same daily and prune-mark rules as
 macOS. If capture saves a file and check sees a later append, the receipt
-counts it as pending but coverage holds as of capture. Only a file that
-capture could not read because it changed or was locked forces a retry at
-the next wake. Early retries check the inventory seal and verify newly
-written revisions. The daily scan still verifies every revision on its
-original schedule. A lost pending file is a coverage failure.
+counts it as pending but coverage holds as of capture. A file that changes
+during capture or is locked brings the next wake forward. So does an item
+first seen by check, including a new session, sidecar, media file or T3 row.
+Early retries check the inventory seal and verify newly written revisions.
+The daily scan still verifies every revision on its original schedule.
+A lost pending item is a coverage failure.
 
 Optional `deferWhileRunning` process names (without `.exe`) in the config
 pause capture without refreshing the receipt and silence all popups.
 
 Monitor checks every five minutes. The scheduled monitor gives a missing or
 stale receipt one wake (15 minutes) to recover at logon. It reports PENDING
-for up to two hours with the capture lock held or 24 hours of deferred overdue
-coverage. Switching between these states never restarts the clock. A retry
-turns RED when the same file misses three consecutive captures or a pending
+for up to two hours with the capture lock held. Stale and running share a
+clock. When a deferral ends, capture gets a fresh wake. Repeated deferrals
+cannot extend the outage beyond 24 hours without a RED report. A retry
+turns RED when the same item misses three consecutive captures or a pending
 retry gets no new receipt for an hour. A missing store, failed run or other
 loss is RED immediately. While a listed program runs, RED stays silent. The monitor
 records the current condition and last alert in `<config>.monitor.json` beside
