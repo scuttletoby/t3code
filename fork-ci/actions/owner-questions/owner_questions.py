@@ -1,12 +1,8 @@
 """owner-questions: lists a repository's open owner questions and, in label mode, keeps the rule's label on exactly
 the ones still waiting.
 
-An issue asks the owner when it carries the rule's label or its title starts with one of the rule's prefixes (or
-`<Topic> Q<n>:`); a comment starting with the decision prefix, then an optional ISO date, then `:` or ` (`, answers
-it, when someone who may decide wrote it (the repository's owner, a member or a collaborator) after the question was
-last asked. This is a
-copy of packages/contracts/src/forkOwnerQuestions.ts (T3's pages and tools); rule-cases.json holds the cases both
-copies run.
+An issue asks by label or title. Only an explicit resolution from a decider settles it after a person last
+asked. See packages/contracts/src/forkOwnerQuestions.ts and the shared examples in rule-cases.json.
 Each waiting question is also checked against the owner-question template (docs/fork/owner-questions.md;
 template-cases.json holds its cases): the step reports the parts a question lacks and never fails or writes for it.
 The project's config file (default `.t3code/issues.json`, optional) may name the repositories (`repositories`) and
@@ -24,9 +20,6 @@ DEFAULT_RULE = {
 # A topic of a few words, then ` Q<n>:` (the same bound as the TypeScript rule).
 TOPIC_QUESTION = re.compile(r'^[^\s:][^:\n]{0,80} Q[0-9]{1,3}:')   # ASCII digits, as the page's \d
 NOT_FOUND = re.compile(r'\(HTTP 404\)')   # how `gh api` ends its message for a 404
-# A token with no user (GITHUB_TOKEN, an app's): GET /user is a 403. A rate limit is a 403 too, and fails.
-NO_USER = re.compile(r'\(HTTP 403\)')
-RATE_LIMITED = re.compile(r'rate limit', re.IGNORECASE)
 # The day a decision may carry after its prefix (`Owner decision 2026-11-14: ...`).
 DECISION_DATE = re.compile(r'^ [0-9]{4}-[0-9]{2}-[0-9]{2}')   # ASCII digits, as the page's \d
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
@@ -74,13 +67,33 @@ def _drop_bold(text):
     return text[2:] if text.startswith('**') or text.startswith('__') else text
 
 
-def is_owner_decision(body, rule):
+def resolution(body, rule):
+    """Only explicit records settle a row. A pause must say when to ask again."""
     text = _drop_bold(body.lstrip())
+    if re.match(r'waiting list: no open question[.\s]*$', text, re.I):
+        return 'no open question'
+    if re.match(r'waiting list: no open question\.\s+orchestrator decision:\s*\w', text, re.I):
+        return 'technical choice recorded by the orchestrator'
     prefix = rule['decisionPrefix']
     if text[:len(prefix)].lower() != prefix.lower():
-        return False
+        return None
     rest = _drop_bold(DECISION_DATE.sub('', _drop_bold(text[len(prefix):]), count=1))
-    return rest.startswith(':') or rest.startswith(' (')
+    answer = re.match(r'(?: \([^)\n]+\))?:(?:\*\*|__)?\s*(.+)', rest, re.S)
+    if not answer:
+        return None
+    value = answer[1].strip().strip('*_').strip()
+    if not re.search(r'\w', value) or '?' in value or re.match(
+            r'(?:pending|undecided|unknown|not (?:yet|decided|sure)|no decision|needed|tbd)\b', value, re.I):
+        return None
+    if re.match(r'(?:later|parked)\b', value, re.I):
+        if not re.search(r'\b(?:when|after|until|on|ask again:)\s+#?\w', value, re.I):
+            return None
+        return 'parked by the owner (see the return event in the linked comment)'
+    return 'owner answer recorded'
+
+
+def is_owner_decision(body, rule):
+    return resolution(body, rule) is not None
 
 
 def is_owner_decision_comment(comment, rule):
@@ -154,48 +167,40 @@ def gh_run(*args, input=None):
     return subprocess.run(['gh', *args], input=input, text=True, capture_output=True)
 
 
-def _api_lines(gh, path, jq):
-    r = gh('api', '--paginate', path, '--jq', jq)
+def _pages(gh, path):
+    r = gh('api', '--paginate', path, '--slurp')
     if r.returncode:
         raise RuntimeError(f'gh api {path} failed: {(r.stderr or "").strip()[:300]}')
-    return [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    pages = json.loads(r.stdout)
+    if not pages or not all(isinstance(page, list) for page in pages):
+        raise RuntimeError(f'incomplete pages for {path}')
+    if len(pages[-1]) == 100:
+        # Even with no Link header, a full last page may be the first part of the history.
+        more = gh('api', f'{path}&page={len(pages) + 1}')
+        if more.returncode or json.loads(more.stdout) != []:
+            raise RuntimeError(f'incomplete pages for {path}')
+    return [row for page in pages for row in page]
 
 
-class TokenUser:
-    """The login of the token this run writes with, read once and only when a label event needs it. A personal access
-    token's own label events come from a User, not a Bot: they are this action's writes, not a person asking again.
-    None for a token with no user (GITHUB_TOKEN, an app's), whose label events are a Bot's anyway."""
-
-    def __init__(self, gh):
-        self.gh, self.read, self.login = gh, False, None
-
-    def __call__(self):
-        if not self.read:
-            r = self.gh('api', 'user', '--jq', '.login')
-            err = r.stderr or ''
-            if r.returncode and (not NO_USER.search(err) or RATE_LIMITED.search(err)):
-                raise RuntimeError(f'gh api user failed: {(r.stderr or "").strip()[:300]}')
-            self.read, self.login = True, (r.stdout.strip() or None) if not r.returncode else None
-        return self.login
+def _comments(gh, path, issue):
+    if issue['comments'] == 0:
+        return []
+    rows = _pages(gh, path + '/comments?per_page=100')
+    if len({c['id'] for c in rows}) != issue['comments'] or len(rows) != issue['comments']:
+        raise RuntimeError(f'incomplete comments for {path}')
+    return [{'body': c['body'], 'authorAssociation': c.get('author_association'), 'createdAt': c['created_at'],
+             'id': c['id']} for c in rows]
 
 
-def _answered(gh, repo, number, labelled, rule, token_user):
-    """Whether a decider's decision answers the question as it is asked now (is_answered). The label events are read
-    only for a labelled question a decider answered; a label the action put on (a Bot's, or the token's own login's
-    through a personal access token) does not ask again, so a decision posted while a run labelled the question counts."""
-    comments = _api_lines(
-        gh, f'repos/{repo}/issues/{number}/comments?per_page=100',
-        '.[] | {body, authorAssociation: .author_association, createdAt: .created_at} | @json')
-    if not labelled or not is_answered(False, comments, [], rule):
-        return is_answered(labelled, comments, [], rule)
-    events = _api_lines(
-        gh, f'repos/{repo}/issues/{number}/events?per_page=100',
-        '.[] | select(.event == "labeled") | {label: .label.name, bot: (.actor.type == "Bot"), login: .actor.login,'
-        ' createdAt: .created_at} | @json')
-    own = token_user() if any(not e['bot'] for e in events) else None
-    label_events = [{'label': e['label'], 'createdAt': e['createdAt'],
-                     'byBot': e['bot'] or (own is not None and (e['login'] or '').lower() == own.lower())} for e in events]
-    return is_answered(True, comments, label_events, rule)
+def _events(gh, path, rule):
+    events = [e for e in _pages(gh, path + '/events?per_page=100')
+              if e['event'] in ('labeled', 'unlabeled') and e['label']['name'].lower() == rule['label'].lower()]
+    if not events or events[-1]['event'] != 'labeled':
+        raise RuntimeError(f'incomplete label history for {path}')
+    labels = [{'label': e['label']['name'], 'createdAt': e['created_at'],
+               'byBot': e['actor']['type'] == 'Bot'}
+              for e in events if e['event'] == 'labeled']
+    return labels, events[-1]['id']
 
 
 def _width(line):
@@ -295,22 +300,73 @@ def template_gaps(body):
     return gaps
 
 
-def scan(gh, repo, rule, token_user=None):
-    """Every open owner question of the repository (all pages, pull requests left out), with whether it is answered."""
-    issues = _api_lines(
-        gh, f'repos/{repo}/issues?state=open&per_page=100',
-        '.[] | select(.pull_request | not) | {number, title, url: .html_url, comments, body,'
-        ' labels: [.labels[].name]} | @json')
-    found = []
-    for issue in issues:
-        if not is_owner_question(issue['title'], issue['labels'], rule):
-            continue
-        labelled = any(name.lower() == rule['label'].lower() for name in issue['labels'])
-        answered = issue['comments'] > 0 and _answered(gh, repo, issue['number'], labelled, rule,
-                                                       token_user or TokenUser(gh))
-        found.append({'repo': repo, 'number': issue['number'], 'title': issue['title'], 'url': issue['url'],
-                      'labelled': labelled, 'answered': answered, 'body': issue.get('body')})
-    return found
+def _inspect(gh, repo, issue, rule):
+    number = issue['number']
+    path = f'repos/{repo}/issues/{number}'
+    labelled = any(entry['name'].lower() == rule['label'].lower() for entry in issue['labels'])
+    if issue['state'] not in ('open', 'closed'):
+        raise RuntimeError(f'unknown issue state for {path}')
+    closed = issue['state'] == 'closed'
+    comments = _comments(gh, path, issue)
+    decisions = [c for c in comments if is_owner_decision_comment(c, rule)]
+    answer = decisions[-1] if decisions else None
+    events, epoch = [], None
+    if labelled and (closed or answer):
+        events, epoch = _events(gh, path, rule)
+    answered = closed or (answer is not None and _time(answer['createdAt'], None) is not None
+                          and is_answered(labelled, decisions, events, rule))
+    note = None
+    if answered and labelled:
+        if closed:
+            reason = 'issue closed'
+        else:
+            reason = f"{resolution(answer['body'], rule)} ([record](#issuecomment-{answer['id']}))"
+        undo = 'reopen and restore' if closed else 'restore'
+        note = (f"Off the waiting list — {reason}. To undo, {undo} `{rule['label']}`.\n\n"
+                f"<!-- waiting-list:{epoch} -->")
+    return {'repo': repo, 'number': number, 'title': issue['title'], 'url': issue['html_url'],
+            'labelled': labelled, 'answered': answered, 'body': issue.get('body'), 'comments': comments,
+            'note': note}
+
+
+def scan(gh, repo, rule):
+    """Read positive evidence only, including closed issues still carrying the label."""
+    path = f'repos/{repo}/issues?state='
+    issues = _pages(gh, path + 'open&per_page=100')
+    issues += _pages(gh, path + 'closed&labels=' + urllib.parse.quote(rule['label'], safe='') + '&per_page=100')
+    return [_inspect(gh, repo, i, rule) for i in issues
+            if 'pull_request' not in i and is_owner_question(i['title'], [e['name'] for e in i['labels']], rule)]
+
+
+def _still_settled(gh, question, rule):
+    """Read back after the comment. A new question, a reopen or a re-applied label wins."""
+    repo, number = question['repo'], question['number']
+    path = f'repos/{repo}/issues/{number}'
+    r = gh('api', path)
+    if r.returncode:
+        raise RuntimeError(f'could not verify {path}')
+    current = _inspect(gh, repo, json.loads(r.stdout), rule)
+    before = question['comments']
+    after = current['comments']
+    return (current['note'] == question['note'] and current['body'] == question['body']
+            and current['title'] == question['title'] and any(c['body'] == current['note'] for c in after)
+            and [c for c in after if c['body'] != current['note']] == [c for c in before if c['body'] != current['note']])
+
+
+def flags(q):
+    text = q['title'] + '\n' + (q['body'] or '')
+    if not re.search(r'\w[^?\n]{1,240}\?', text):
+        yield 'missing clear question'
+    if 'recommendation' in q['gaps']:
+        yield 'missing recommendation'
+    if re.search(r'\breversible technical (?:choice|decision)\b|technical choice that can be undone', text, re.I):
+        yield 'orchestrator to decide and record the reversible technical choice'
+    notes = text + '\n' + '\n'.join(c['body'] for c in q['comments'] if c['authorAssociation'] in DECIDERS)
+    if re.search(r'\b(?:approved|decided|owner (?:answered|decision)|parked|later)\b', notes, re.I):
+        yield 'check again for a decision, chat answer or return event'
+    steps = re.findall(r'^[-*] \[ \] (.+)', text, re.M)
+    if steps and all(re.search(r'#\d+', step) for step in steps):
+        yield 'check again for questions tracked separately'
 
 
 def relabel(gh, question, rule):
@@ -321,6 +377,14 @@ def relabel(gh, question, rule):
                input=json.dumps({'labels': [rule['label']]}))
         action = 'labelled'
     elif question['answered'] and question['labelled']:
+        note = question['note']
+        if not any(c['body'] == note for c in question['comments']):
+            result = gh('api', '-X', 'POST', f'repos/{repo}/issues/{number}/comments', '--input', '-',
+                        input=json.dumps({'body': note}))
+            if result.returncode:
+                raise RuntimeError(f'could not record the reason on {repo}#{number}')
+        if not _still_settled(gh, question, rule):
+            raise RuntimeError(f'{repo}#{number} changed during cleanup, leaving its label alone')
         r = gh('api', '-X', 'DELETE', f'repos/{repo}/issues/{number}/labels/{urllib.parse.quote(rule["label"], safe="")}')
         action = 'unlabelled'
     else:
@@ -354,6 +418,7 @@ def summary(waiting, changes, rule, mode, gaps=None):
     if mode == 'label':
         lines += ['', f'Label `{rule["label"]}`: ' + (', '.join(f'{what} {q["repo"]}#{q["number"]}'
                                                        for q, what in changes) or 'no change') + '.']
+    lines += [f'- {q["repo"]}#{q["number"]} — {flag}' for q in waiting for flag in q['flags']]
     return '\n'.join(lines) + '\n'
 
 
@@ -374,24 +439,31 @@ def cli(argv=None, env=None, gh=None, out=print):
     a = p.parse_args(argv)
     try:
         repos, rule = load_config(a.config, a.repo)
-        token_user = TokenUser(gh)
-        questions = [q for repo in repos for q in scan(gh, repo, rule, token_user)]
+        questions = [q for repo in repos for q in scan(gh, repo, rule)]
         waiting = [q for q in questions if not q['answered']]
+        for q in waiting:
+            q['gaps'] = template_gaps(q['body'])
+            q['flags'] = list(flags(q))
         changes = []
         if a.mode == 'label':
             for q in questions:
                 what = relabel(gh, q, rule)
                 if what is not None:
                     changes.append((q, what))
-    except (ConfigError, RuntimeError) as e:
+    except (ConfigError, RuntimeError, KeyError, TypeError, ValueError) as e:
         out(f'::error::owner-questions: {escape(e)}')
         return 1
     # Only the part names (fixed words) and the issue's number leave the body: its text reaches no log or output.
-    gaps = None if a.template == 'off' else {(q['repo'], q['number']): template_gaps(q['body']) for q in waiting}
+    gaps = None if a.template == 'off' else {(q['repo'], q['number']): q['gaps'] for q in waiting}
     incomplete = [{'repo': q['repo'], 'number': q['number'], 'missing': gaps[(q['repo'], q['number'])]}
                   for q in waiting if gaps and gaps[(q['repo'], q['number'])]]
     for q in waiting:
         out(f'waiting: {q["repo"]}#{q["number"]} {escape(q["title"])}')
+        for flag in q['flags']:
+            out(f'check: {q["repo"]}#{q["number"]} {flag}')
+    for q in questions:
+        if q['note'] and a.mode == 'list':
+            out(f'would remove: {q["repo"]}#{q["number"]} {q["note"].split(". To undo")[0]}')
     for q in incomplete:
         out(f'template: {q["repo"]}#{q["number"]} lacks {", ".join(q["missing"])}')
     for q, what in changes:

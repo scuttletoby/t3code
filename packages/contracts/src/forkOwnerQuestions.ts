@@ -71,12 +71,16 @@ export function isOwnerQuestion(issue: OwnerQuestionIssue, rule: OwnerQuestionRu
 const DECISION_DATE = /^ \d{4}-\d{2}-\d{2}/;
 
 /**
- * True when the comment answers an owner question: the prefix, then an optional ISO date, then `:`
- * or ` (`. Markdown bold around the prefix (and its date) is allowed. A status note (`Owner decision
- * needed ...`) is not an answer.
+ * Does this record settle the waiting row? A trusted no-question record can also retire a
+ * title-based row without attributing an answer to the owner. A pause needs a return event.
  */
 export function isOwnerDecision(body: string, rule: OwnerQuestionRule): boolean {
   const text = body.trimStart().replace(/^\*\*|^__/, "");
+  if (
+    /^waiting list: no open question[.\s]*$/i.test(text) ||
+    /^waiting list: no open question\.\s+orchestrator decision:\s*\w/i.test(text)
+  )
+    return true;
   const prefix = rule.decisionPrefix;
   if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return false;
   const rest = text
@@ -84,7 +88,22 @@ export function isOwnerDecision(body: string, rule: OwnerQuestionRule): boolean 
     .replace(/^\*\*|^__/, "")
     .replace(DECISION_DATE, "")
     .replace(/^\*\*|^__/, "");
-  return rest.startsWith(":") || rest.startsWith(" (");
+  const value = /^(?: \([^)\n]+\))?:(?:\*\*|__)?\s*(.+)/s
+    .exec(rest)?.[1]
+    ?.trim()
+    .replace(/^[*_]+|[*_]+$/g, "")
+    .trim();
+  if (
+    !value ||
+    !/[\p{L}\p{N}_]/u.test(value) ||
+    value.includes("?") ||
+    /^(?:pending|undecided|unknown|not (?:yet|decided|sure)|no decision|needed|tbd)\b/i.test(value)
+  )
+    return false;
+  return (
+    !/^(?:later|parked)\b/i.test(value) ||
+    /\b(?:when|after|until|on|ask again:)\s+#?\w/i.test(value)
+  );
 }
 
 /**

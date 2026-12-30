@@ -9,13 +9,13 @@ you" page reads up to 200 per repository, plus every labelled one).
 
 An issue (not a pull request) **asks the owner** when it carries the label, or its title starts with one of the title
 prefixes as a word (`Owner question: ...`, not `Owner questions are ...`), or, with `topicQuestionTitles`, it reads
-`<Topic> Q<n>: ...` (`Issues page Q1: how far?`). Case does not matter. A comment **answers** it when it starts with
-the decision prefix, then an optional ISO date, then `:` or ` (` (`Owner decision: yes`, `Owner decision (in chat):
-yes`, `Owner decision 2026-11-14: yes`, bold allowed); `Owner decision needed ...` does not. Only someone who may decide answers: the comment's GitHub `author_association` is
-`OWNER`, `MEMBER` or `COLLABORATOR`. Anyone can comment on a public repository, and a stranger's `Owner decision:`
-answers nothing. A question asked again (its label put back by a person after the last decision) waits again until a
-newer decision; a label this action put on (a bot's, or, with a personal access token, the token's own login's) does
-not ask again. The defaults:
+`<Topic> Q<n>: ...` (`Issues page Q1: how far?`). A decision needs an answer after the prefix and colon. An ISO day
+and a parenthesized source may come before the colon. Only a GitHub `OWNER`, `MEMBER` or `COLLABORATOR` can record
+a resolution. See the [record formats](../../../docs/fork/owner-questions.md) for chat decisions, pauses, and
+questions resolved by the orchestrator. A person restoring the label asks again, even if the workflow uses that
+person's token. Only a bot's label can be ignored. Use the workflow token for automatic labelling.
+
+The defaults:
 
 | Key                   | Default                       |
 | --------------------- | ----------------------------- |
@@ -31,22 +31,21 @@ so this action's own label does not ask again there either). It applies the auth
 who wrote each decision comment (one REST read more, only for an issue that has one), and a decision whose author it
 could not read decides nothing there, so the question shows.
 
-Known limits (the first two fail toward "waiting": the label stays, the question shows; the third toward "answered"):
+Known limits (the row stays visible):
 
 - **An edited comment.** A decision's time is when its comment was written. An older comment edited into a decision
   counts, but not against a person's label put on after it was written: post a new decision instead.
 - **A private organisation member.** In an organisation's repository, a member whose membership is private may be
   `CONTRIBUTOR` to the workflow's token, and their decisions then count for nothing. Make the membership public, add
   them as a collaborator, or run with a token of a member of the organisation.
-- **A personal access token that is a person's.** The token's own label events are this action's writes, so a label
-  that person puts back by hand does not ask again either. Use `GITHUB_TOKEN`, an app's token or a bot account's.
 
 ## What it does
 
-- Reads every open issue of each repository (all pages) and the comments of each owner question that has any, and the
-  label events of a labelled one that a decider has answered (and once, when a person's label event is found, the
-  token's own login: `GET /user`; a 403 there means a token with no user, read as none, but a rate-limited 403 or a
-  429 fails the step).
+- Reads open issues and closed issues still carrying the label. It checks comment counts and reads the label
+  history before removing a label. A missing issue on a listing proves nothing.
+- Reports missing questions and recommendations, possible answers in prose, checklists pointing elsewhere and
+  reversible technical choices in the log and job summary. The latter go to the orchestrator to decide.
+  These warnings also run when template reporting is off. List mode prints proposed removals.
 - Writes the waiting questions to the job summary (a table) and the log, and sets the outputs.
 - **The template check** (input `template`, default `report`): names the parts of the
   [owner-question template](../../../docs/fork/owner-questions.md) each waiting question's body lacks, in the summary's
@@ -54,7 +53,10 @@ Known limits (the first two fail toward "waiting": the label stays, the question
   fails the step or writes to an issue, and answered questions are not checked. Only the part names leave the body.
   `off` checks nothing. Its cases are in [`template-cases.json`](template-cases.json).
 - **`label` mode:** puts the label on a waiting question that lacks it (a question asked by title), and takes it off an
-  answered one that still has it. Nothing else is written, and a second run changes nothing. GitHub creates the label
+  answered or closed one. Before removal it posts a short reason and undo instructions keyed to the label event.
+  It reads the issue back, including comments and label history. A changed question stops removal. An interrupted
+  run can finish the removal using the existing comment. It never writes an answer or closes an issue.
+  GitHub creates the label
   on its first use if the repository has none. A label someone took off between the read and the write (a 404) is
   already off: no change, no error.
 - **Fails the step** (exit 1, an `::error::` line, no outputs) when the config cannot be read or is not valid, or a
@@ -101,7 +103,7 @@ All four are empty when the step failed.
 
 A project adds one small workflow; its facts (repositories, wording) stay in its config file. Pin a release commit by
 its full SHA ([why](../../README.md#pinning)). The token of a run reaches only its own repository: to label in
-another one, pass a token that may write its issues.
+another one, pass a token that may write its issues and comments.
 
 ```yaml
 name: Owner questions

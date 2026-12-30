@@ -1,0 +1,132 @@
+#!/usr/bin/python3 -IB
+"""Daily, report only. Check the premises of labelled questions and the age of local prompts.
+Issue and comment text, chat text, machine names and pairing details never enter a finding.
+"""
+import datetime, functools, json, os, re, sqlite3, subprocess, sys
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+ctx = read_context()
+options = ctx['options']
+repo = ctx['project']['repo']
+label = options.get('label', 'status:needs-owner-decision')
+prefix = options.get('decisionPrefix', 'Owner decision')
+if set(options) - {'label', 'decisionPrefix', 'stateDir', 'projectId'} or not all(
+        isinstance(value, str) and value.strip() for value in options.values()):
+    sys.exit('waiting-list: unknown or empty option')
+if ('stateDir' in options) != ('projectId' in options):
+    sys.exit('waiting-list: set stateDir and projectId together')
+
+
+@functools.lru_cache(maxsize=128)
+def read(path, pages=False):
+    args = ['--paginate', '--slurp'] if pages else []
+    result = subprocess.run([ctx['gh'], 'api', *args, f'repos/{repo}/{path}'], capture_output=True,
+                            text=True, timeout=90, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        sys.exit('waiting-list: GitHub read failed')
+    data = json.loads(result.stdout)
+    if not pages:
+        return data
+    if not data or not all(isinstance(page, list) for page in data):
+        sys.exit('waiting-list: incomplete GitHub response')
+    return [row for page in data for row in page]
+
+
+def comments(issue):
+    if issue['comments'] == 0:
+        return []
+    rows = read(f"issues/{issue['number']}/comments?per_page=100", True)
+    if len({c['id'] for c in rows}) != issue['comments']:
+        sys.exit('waiting-list: incomplete comment history')
+    return [c for c in rows if c.get('author_association') in ('OWNER', 'MEMBER', 'COLLABORATOR')]
+
+
+def changed(text, since, number):
+    # Only same-repository references. Bound the work on a long roadmap or a pasted log.
+    refs = set(re.findall(r'(?<![\w/])#([1-9][0-9]{0,8})\b', text)) - {str(number)}
+    paths = set(re.findall(r'`([\w./-]{1,200}\.\w{1,12})`', text))
+    if len(refs) + len(paths) > 16:
+        return 'too many references to verify'
+    for ref in sorted(refs):
+        linked = read(f'issues/{ref}')
+        if (linked.get('closed_at') or '') > since:
+            return f'#{ref} closed after the question'
+        if any(c['created_at'] > since and c['body'].lstrip(' *_').lower().startswith(prefix.lower())
+               for c in comments(linked)):
+            return f'#{ref} has a later decision record'
+    for path in sorted(paths):
+        # The default branch only. A change to a named file is a hint, never a resolution.
+        if read(f'commits?path={quote(path, safe="")}&since={quote(since)}&per_page=1'):
+            return 'a named file changed on the default branch'
+    return None
+
+
+def questions():
+    rows = read(f'issues?state=open&labels={quote(label, safe="")}&per_page=100', True)
+    for issue in rows:
+        if 'pull_request' in issue:
+            continue
+        number = issue['number']
+        text, since = issue['title'] + '\n' + (issue['body'] or ''), issue['created_at']
+        for c in comments(issue):
+            if re.search(r'\?|needs the owner|owner question|recommendation:', c['body'], re.I):
+                text, since = c['body'], c['created_at']
+        if re.search(r'\breversible technical (?:choice|decision)\b|technical choice that can be undone', text, re.I):
+            emit('waiting-list.orchestrator', 'warn', 'Reversible technical choice for the orchestrator',
+                 f'#{number}', 'Verify that it is reversible, decide and record it on the issue.')
+        reason = changed(text, since, number)
+        if reason:
+            emit('waiting-list.check-again', 'warn', f'Check again — {reason}', f'#{number}',
+                 'Orchestrator: verify the question before asking the owner. Leave unclear rows in place.')
+
+
+def cards(db, directory):
+    project = options['projectId']
+    try:
+        data = json.loads((directory / 'needs-you-steps.json').read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        data = {'version': 1, 'steps': []}
+    if data['version'] != 1 or not isinstance(data['steps'], list):
+        sys.exit('waiting-list: unreadable step store')
+    active = """SELECT thread_id FROM orchestration_v2_projection_threads
+                WHERE project_id = ? AND deleted_at IS NULL AND archived_at IS NULL"""
+    for step in data['steps']:
+        if step['state'] == 'open' and not step['id'].startswith('step_child_') and db.execute(
+                active + ' AND thread_id = ?', (project, step['threadId'])).fetchone():
+            yield 'step', step['threadId'], step['id'], step['createdAt'] / 1000
+    for thread, key, start in db.execute(f"""
+            SELECT thread_id, turn_item_id, json_extract(payload_json, '$.startedAt')
+            FROM orchestration_v2_projection_turn_items
+            WHERE type = 'link_request' AND status = 'waiting' AND thread_id IN ({active})""", (project,)):
+        yield 'link', thread, key, datetime.datetime.fromisoformat(start.replace('Z', '+00:00')).timestamp()
+
+
+def prompts():
+    directory = Path(options['stateDir']).expanduser().resolve()
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)
+    since = cutoff.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    db = sqlite3.connect((directory / 'statev2.sqlite').as_uri() + '?mode=ro', uri=True)
+    try:
+        db.execute('BEGIN')
+        for kind, thread, key, start in cards(db, directory):
+            if start >= cutoff.timestamp():
+                continue
+            if db.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+                             WHERE thread_id = ? AND created_at >= ? AND run_id IS NOT NULL
+                             AND instr(COALESCE(search_text, json_extract(payload_json, '$.text')), ?) > 0
+                             LIMIT 1""", (thread, since, key)).fetchone():
+                continue
+            emit(f'waiting-list.{kind}', 'warn', f'No run named this {kind} in the last seven days',
+                 f'local prompt: {thread} / {key}', 'Check the asking chat before withdrawing anything.')
+    finally:
+        db.close()
+
+
+if repo:
+    questions()
+if 'stateDir' in options:
+    prompts()
