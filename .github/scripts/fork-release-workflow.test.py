@@ -556,13 +556,36 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="me/app",
                GITHUB_STEP_SUMMARY=os.devnull, REF="abc", UPSTREAM="up/app", BASE_TAG="v1")
     subprocess.run(["bash", "-c", notes["run"]], cwd=tmp, env=env, check=True)
-    page = (assets / "release-notes.md").read_text()
+    release = (assets / "release-notes.md").read_text()
+    page = (root / "docs/fork/download.md").read_text()
+    latest = "https://github.com/scuttletoby/t3code/releases/latest"
+    # A cached page must work across versions. Only the single Latest publication changes.
+    links = re.findall(r"\]\((https://[^)]+)\)", page)
+    check("visitors get one fixed link per system and one link to the update files",
+          sorted(links) == sorted([latest, *(f"{latest}/download/{name}" for name in downloads)])
+          and "../docs/fork/download.md" in (root / ".github/README.md").read_text()
+          and "https://github.com/me/app/blob/main/docs/fork/download.md" in release
+          and "/download/" not in release)
     check("direct links use the verified installers and both aliases have checksums before attestation",
-          all(f"https://github.com/me/app/releases/latest/download/{name})" in page
-              and (assets / name).read_text() == (assets / source).read_text() == source
+          all((assets / name).read_text() == (assets / source).read_text() == source
               for name, source in downloads.items())
           and {line.split()[1] for line in (assets / "SHA256SUMS").read_text().splitlines()} == set(downloads) - {"T3-Code-x86_64.AppImage"}
           and steps(jobs["publish"]).index(direct) < attest)
+
+    # Resolve the publish job's actual globs, including a carried Mac manifest.
+    feeds = {"latest.yml": downloads["T3-Code-Windows.exe"], "latest-mac.yml": "T3-Code-1-arm64.zip",
+             "latest-linux.yml": "T3-Code-x86_64.AppImage"}
+    for manifest, payload in feeds.items():
+        (assets / manifest).write_text(f"path: {payload}")
+        (assets / payload).touch()
+    server = {"t3-2-linux-x64.tar.gz", "t3-2-win32-x64.zip", "runtime.sha256", "SHA256SUMS"}
+    maps = {"T3-Code-2-x64.exe.blockmap", "T3-Code-1-arm64.zip.blockmap"}
+    for name in server | maps:
+        (assets / name).touch()
+    shipped = {f.name for pattern in jobs["publish"]["env"]["RELEASE_FILES"].split()
+               for f in pathlib.Path(tmp).glob(pattern)}
+    check("older clients can still fetch every platform feed, payload, blockmap and server file by name",
+          set(feeds) | set(feeds.values()) | server | maps | set(downloads) | set(downloads.values()) <= shipped)
 
 
 keep = next(st for st in desktop["jobs"]["build"]["steps"] if st.get("name") == "Keep the build for the Mac's own signature check")

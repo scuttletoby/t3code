@@ -1,6 +1,6 @@
 # The fork: settings and install
 
-[Download and install the fork](#install-the-fork-today)
+[Download the fork](download.md) · [Install and set up](#install-the-fork-today)
 
 This fork is T3 Code with a thin set of changes on top; every change is listed in
 [FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
@@ -395,7 +395,7 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
 
 ## Install the fork today
 
-Choose one download for the latest version. You don't need stock T3 Code.
+Choose your computer on the [download page](download.md) or use a direct link below. You don't need stock T3 Code.
 
 - [Windows x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Windows.exe) — Open the installer.
 - [Mac with Apple silicon](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications.

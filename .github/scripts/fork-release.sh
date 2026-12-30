@@ -378,10 +378,16 @@ drop_drafts() { # drop_drafts TAG
   [[ -n "$ids" ]] || echo "No leftover draft for $tag."
 }
 
+# electron-builder writes one files[].url per package and a path for older clients.
+feed_names() {
+  sed -n -e 's/^ *- url: *//p' -e 's/^path: *//p' "$1" | tr -d "'\"" | sort -u
+}
+
 # release_files: the files RELEASE_FILES names, in the array files. Every pattern has to match, and a
 # name is one GitHub keeps as it is.
 release_files() {
-  local pattern matches file
+  local pattern matches file names name
+  local -A shipped=()
   files=()
   while IFS= read -r pattern; do
     [[ -n "$pattern" ]] || continue
@@ -391,6 +397,15 @@ release_files() {
   ((${#files[@]})) || die "RELEASE_FILES names no file; nothing was changed."
   for file in "${files[@]}"; do
     [[ -f "$file" && "${file##*/}" =~ ^[0-9A-Za-z._-]+$ ]] || die "'$file' is not a file with a plain name; nothing was changed."
+    shipped["${file##*/}"]=1
+  done
+  for file in "${files[@]}"; do
+    case "${file##*/}" in latest.yml|latest-linux.yml|latest-mac.yml) ;; *) continue ;; esac
+    names="$(feed_names "$file")"
+    [[ -n "$names" ]] || die "$file names no update files."
+    while IFS= read -r name; do
+      [[ "$name" =~ ^[0-9A-Za-z._-]+$ && -n "${shipped[$name]:-}" ]] || die "$file names an unpublished file: $name"
+    done <<< "$names"
   done
 }
 
@@ -413,10 +428,12 @@ release_changes() {
     git log --left-right --format='%m%s' "$previous...$sha" > "$mac_work/subjects"
   )
   echo
+  echo "<details><summary>What changed in this build</summary>"
+  echo
   echo "[All changes since $previous]($repo/compare/$previous...$sha)"
   # An upstream rebase rewrites the fork's commit IDs. Cancel matching
   # subjects on opposite sides once each, retaining genuinely new repeats.
-  awk '
+  awk -v headline="$mac_work/headline" '
     NR == FNR { if (/^</) old[substr($0,2)]++; next }
     /^>/ {
       title = substr($0,2)
@@ -427,6 +444,7 @@ release_changes() {
       else other[++n] = title
     }
     END {
+      print (u ? user[1] : other[1]) > headline
       print "\n### In the app\n"
       if (!u) print "No app changes listed."
       for (i=1; i<=u && i<=12; i++) print "- " user[i]
@@ -439,6 +457,8 @@ release_changes() {
       }
     }
   ' "$mac_work/subjects" "$mac_work/subjects"
+  echo
+  echo "</details>"
 }
 
 cmd_draft() {
@@ -447,6 +467,14 @@ cmd_draft() {
   mac_temp
   # GitHub refuses notes over 125000 characters: a longer list of changes ends at its last whole line.
   { cat "$notes"; release_changes "$sha"; } > "$mac_work/full"
+  # Distinguish frequent releases by their first app change (else the first other change).
+  # Keep the full tag in the title: installed desktops use it to identify their release notes.
+  local headline="" title="Update files"
+  if [[ -s "$mac_work/headline" ]]; then
+    read -r headline < "$mac_work/headline"
+    if ((${#headline} > 80)); then headline="${headline:0:79}…"; fi
+    if [[ -n "$headline" ]]; then title+=" — $headline"; fi
+  fi
   cp "$mac_work/full" "$mac_work/notes"
   if (($(stat -c %s "$mac_work/full") > 124000)); then
     head -c 124000 "$mac_work/full" | sed '$d' > "$mac_work/notes"
@@ -455,7 +483,7 @@ cmd_draft() {
   while :; do
     code=0
     gh_try -X POST "repos/$REPOSITORY/releases" -f "tag_name=$tag" -f "target_commitish=$sha" \
-      -f "name=T3 Code $tag" -F "body=@$mac_work/notes" -F draft=true -F prerelease=false --jq .id || code=$?
+      -f "name=$title ($tag)" -F "body=@$mac_work/notes" -F draft=true -F prerelease=false --jq .id || code=$?
     ((code)) || break
     if ((code != 1)) || ! gh_pause "$try" "Draft $tag"; then die "Could not create the draft of $tag: $gh_err"; fi
     drop_drafts "$tag" # the failed try may have made one
@@ -633,7 +661,7 @@ feed_version() { sed -n 's/^version: *//p' "$1" | head -n 1 | tr -d "'\""; }
 feed_whole() {
   local name names
   [[ "$(feed_version "$1")" == "$2" ]] || return 1
-  names="$(sed -n -e 's/^ *- url: *//p' -e 's/^path: *//p' "$1" | tr -d "'\"" | sort -u)"
+  names="$(feed_names "$1")"
   [[ -n "$names" ]] || return 1
   while IFS= read -r name; do
     [[ "$name" =~ $mac_file_re && -n "${asset_id[$name]:-}" ]] || return 1
