@@ -20,6 +20,7 @@ import {
   RefreshCwIcon,
   SlidersHorizontalIcon,
   WrenchIcon,
+  XIcon,
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "../../../../lib/utils";
@@ -84,13 +85,15 @@ export function useSubjectTarget(hash: string) {
 
 export function BrowseSubjects({ open }: { open: () => void }) {
   return (
-    <button
-      type="button"
-      className="flex h-9 items-center gap-1 rounded-md px-2 text-sm font-medium hover:bg-accent md:hidden"
-      onClick={open}
-    >
-      Subjects
-    </button>
+    <SidebarMenuItem data-browse-subjects>
+      <button
+        type="button"
+        className="flex h-9 items-center gap-1 rounded-md px-2 text-sm font-medium hover:bg-accent md:hidden"
+        onClick={open}
+      >
+        Subjects
+      </button>
+    </SidebarMenuItem>
   );
 }
 
@@ -104,6 +107,14 @@ export function SubjectList({ active, close }: { active: Subject; close: () => v
         if (event.defaultPrevented) event.stopPropagation();
       }}
     >
+      <button
+        type="button"
+        aria-label="Close subject list"
+        className="absolute end-2 top-2 grid size-8 place-items-center rounded-md bg-sidebar hover:bg-accent md:hidden"
+        onClick={close}
+      >
+        <XIcon className="size-4" />
+      </button>
       {["", "You", "Agents", "Code", "Computers"].map((group) => (
         <div key={group} role="group" aria-label={group || "Settings"}>
           {group && (

@@ -82,3 +82,12 @@ export function useNestedPanel(children: ReactNode, hash: string) {
   });
   return { content };
 }
+
+export function projectScopeOnly(count: number, project: ReactNode, checkout: ReactNode) {
+  return count ? (
+    <div className="flex flex-wrap gap-2 px-4 text-sm">
+      {project}
+      {checkout}
+    </div>
+  ) : null;
+}

@@ -2,19 +2,15 @@
   "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3239: Show the English subject navigation, scope and rows at the original settings addresses.",
   "added": [
     "import { SubjectPage } from \"../components/settings/fork/subjects/SubjectPage\";",
-    "import {",
-    "SubjectLinks,",
-    "useRestoreTarget,",
-    "retainSubjectHash,",
-    "} from \"../components/settings/fork/subjects/navigation\";",
+    "import * as subjects from \"../components/settings/fork/subjects/navigation\";",
     "import { onDevice } from \"../components/settings/fork/deviceRestore\";",
-    "const focusRestore = useRestoreTarget();",
+    "const focusRestore = subjects.useRestoreTarget();",
     "id=\"restore-defaults\"",
     "ref={focusRestore}",
     "children = <SubjectPage pathname={pathname}>{children}</SubjectPage>;",
     "const DeviceReset = onDevice(RestoreDeviceDefaultsButton);",
     "const RestoreDeviceDefaultsButton = DeviceReset;",
-    "<SubjectLinks pathname={pathname} />",
-    "...retainSubjectHash(router.state.location.pathname, router.state.location.hash),"
+    "<subjects.SubjectLinks pathname={pathname} />",
+    "...subjects.retainSubjectHash(router.state.location.pathname, router.state.location.hash),"
   ]
 }

@@ -40,6 +40,19 @@
 }
 
 @media (width < 48rem) {
+  nav[data-subjects] [data-sidebar="menu"]:has([data-browse-subjects]) {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  nav[data-subjects][data-compact-open] [data-sidebar="group"] {
+    position: relative;
+  }
+
+  nav[data-subjects][data-compact-open] div:has(> input[role="combobox"]) {
+    margin-inline-end: 2rem;
+  }
+
   nav[data-subjects]:not([data-compact-open]) {
     position: absolute;
     z-index: 1;

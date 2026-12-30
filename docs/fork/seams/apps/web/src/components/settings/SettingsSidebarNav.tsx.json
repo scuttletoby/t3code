@@ -5,14 +5,12 @@
     "GitForkIcon,",
     "\"/settings/fork\": GitForkIcon, // Fork",
     "const subject = useSubject(pathname);",
+    "const showSubjects = () => setCompactSearchOpen(true);",
+    "const closeSubjects = () => setCompactSearchOpen(false);",
     "data-subjects={subject ?? undefined}",
     "data-compact-open={compactSearchOpen || undefined}",
-    ")}",
-    "</div>",
-    "<div className=\"flex items-center md:hidden\">",
-    "{subject && <BrowseSubjects open={() => setCompactSearchOpen(true)} />}",
-    "{subject && (",
-    "<SubjectList active={subject} close={() => setCompactSearchOpen(false)} />",
+    "{subject && <BrowseSubjects open={showSubjects} />}",
+    "{subject && <SubjectList active={subject} close={closeSubjects} />}",
     "hidden={Boolean(subject)}"
   ]
 }

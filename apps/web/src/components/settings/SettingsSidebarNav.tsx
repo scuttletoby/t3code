@@ -159,6 +159,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [query, setQuery] = useState("");
   // Below md the nav is an icon rail; searching expands it over the page.
   const [compactSearchOpen, setCompactSearchOpen] = useState(false);
+  const showSubjects = () => setCompactSearchOpen(true);
+  const closeSubjects = () => setCompactSearchOpen(false);
   const isNarrow = useMediaQuery("(width < 48rem)");
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [scrollActiveResult, setScrollActiveResult] = useState(true);
@@ -452,20 +454,18 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
             ) : (
               <div className="flex flex-col gap-4">
                 {compactSearchOpen ? null : (
-                  <div className="flex items-center md:hidden">
-                    {subject && <BrowseSubjects open={() => setCompactSearchOpen(true)} />}
-                    <SidebarMenu className="md:hidden">
-                      <SidebarMenuItem>
-                        <SidebarMenuButton
-                          ref={compactSearchButtonRef}
-                          aria-label={gt`Search settings`}
-                          onClick={() => setCompactSearchOpen(true)}
-                        >
-                          <SearchIcon />
-                        </SidebarMenuButton>
-                      </SidebarMenuItem>
-                    </SidebarMenu>
-                  </div>
+                  <SidebarMenu className="md:hidden">
+                    {subject && <BrowseSubjects open={showSubjects} />}
+                    <SidebarMenuItem>
+                      <SidebarMenuButton
+                        ref={compactSearchButtonRef}
+                        aria-label={gt`Search settings`}
+                        onClick={() => setCompactSearchOpen(true)}
+                      >
+                        <SearchIcon />
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  </SidebarMenu>
                 )}
                 <div onKeyDown={handleSettingsSectionKeyDown} className="flex flex-col gap-4">
                   {mcpIssues.map(({ environmentId, label, failures }) => {
@@ -519,9 +519,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       </SidebarMenu>
                     );
                   })}
-                  {subject && (
-                    <SubjectList active={subject} close={() => setCompactSearchOpen(false)} />
-                  )}
+                  {subject && <SubjectList active={subject} close={closeSubjects} />}
                   {navGroups.map((group, index) => (
                     <div
                       key={group.heading}
