@@ -4,7 +4,7 @@
  * delivery state, the wait store, the PR watches, the links) and this maps them, so a test can give
  * it plain data. Nothing here is registered by an agent; everything is read again each tick.
  */
-import type { EffectivePullRequestHold } from "@t3tools/contracts";
+import type { EffectivePullRequestHold } from "@t3tools/contracts/settings";
 
 import { parseTaskLabels } from "../runRecords/runRecord.ts";
 import type { PushedHead } from "../budgets/loopDetector.ts";

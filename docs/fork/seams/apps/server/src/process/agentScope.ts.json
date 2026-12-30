@@ -86,6 +86,9 @@
     "...limits,",
     "parentCap: applied?.cap,",
     "const [limits] = yield* Effect.all(",
-    "{ concurrency: 2 },"
+    "{ concurrency: 2 },",
+    "import { agentProcesses } from \"../fork/agentProcesses.ts\"; // Fork: agent memory",
+    "processes: agentProcesses(), // Fork: agent memory",
+    "processes: agentProcesses(), // Fork: agent memory"
   ]
 }

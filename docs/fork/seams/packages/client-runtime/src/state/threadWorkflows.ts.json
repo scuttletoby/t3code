@@ -29,9 +29,8 @@
     "export * from \"./forkTypedSteer.ts\"; // Fork (typed steer)",
     "/** Fork: a typed message reaches the agent between steps; else it goes in when the turn ends. */",
     "readonly steersWithoutStopping: boolean;",
-    "/** Fork: false where a typed message would stop the agent's work instead of waiting its step. */",
     "readonly withoutStopping?: boolean;",
-    "if (input.withoutStopping && turns && !steersWithoutStopping(turns)) return false; // Fork",
-    "steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork"
+    "steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork",
+    "if (input.withoutStopping && turns && !steersWithoutStopping(turns)) return false;"
   ]
 }

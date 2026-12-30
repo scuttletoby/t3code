@@ -7,10 +7,6 @@
     "const unchanged = output(\"\", false, false, {}, 304);",
     "mockedExecute.mockReturnValueOnce(Effect.succeed(unchanged));",
     "assert.deepStrictEqual(yield* read, []);",
-    "expect(callAt(1)).toMatchObject({ ifNoneMatch: '\"approval-page\"' });",
-    "]);",
-    "null,",
-    "expect(variablesOf(\"PullRequestCheckContexts\").map((v) => v[\"after\"])).toEqual([",
-    "\"c1\","
+    "expect(callAt(1)).toMatchObject({ ifNoneMatch: '\"approval-page\"' });"
   ]
 }

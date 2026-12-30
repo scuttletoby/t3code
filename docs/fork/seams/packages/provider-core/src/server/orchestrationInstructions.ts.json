@@ -13,12 +13,11 @@
     "readonly handsOn?: boolean;",
     "readonly handsOn?: boolean;",
     "input.previousState.handsOn === input.state.handsOn &&",
-    "// prettier-ignore",
-    "input.state.handsOn ? withHandsOnGuidance(T3_CODE_ORCHESTRATION_INSTRUCTIONS).trim() :",
     "if (input.handsOn && !input.orchestrationDelivered)",
     "return withHandsOnGuidance(t3OrchestrationPrompt({ ...input, handsOn: false }));",
     "handsOn = false,",
     "if (hasT3Mcp && handsOn)",
-    "return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));"
+    "return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));",
+    "withHandsOnGuidance(T3_CODE_ORCHESTRATION_INSTRUCTIONS, state.handsOn === true).trim(),"
   ]
 }

@@ -2,7 +2,7 @@
  * Fork (issue 2931): a message a person typed reaches the agent between two steps of a running turn.
  * This note tells the agent so, and to finish a step that is unsafe to leave half done first.
  */
-import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts";
+import type { OrchestrationV2ConversationMessage as Message } from "@t3tools/contracts/orchestrationV2";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
 import { typed } from "./typedQueue.ts";

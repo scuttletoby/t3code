@@ -22,10 +22,7 @@ import { isSettingsConfigPending } from "@t3tools/client-runtime/state/shared-se
 import { environmentWorktreeCleanupPatch } from "@t3tools/client-runtime/worktree-cleanup-settings";
 // Fork: a reset sends the clear value for a kept fork key, which the server keeps when left out.
 import { clearProjectSettingsOverridesWithForkKeys } from "@t3tools/shared/forkSettingsPatch";
-import {
-  resolveProjectSettings,
-  type ProjectSettingSource,
-} from "@t3tools/shared/projectSettings";
+import { resolveProjectSettings, type ProjectSettingSource } from "@t3tools/shared/projectSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";

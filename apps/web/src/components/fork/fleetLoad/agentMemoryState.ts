@@ -2,8 +2,9 @@ import {
   createAgentMemoryQuery,
   summarizeAgentMemory,
 } from "@t3tools/client-runtime/fork/agent-memory";
-import { EnvironmentId } from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { fleetSamplesAtom } from "./ForkFleetMachineLoad";
 

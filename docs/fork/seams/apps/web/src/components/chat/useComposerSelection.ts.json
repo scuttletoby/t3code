@@ -4,8 +4,8 @@
     "import * as ForkMcpPick from \"../fork/mcpProfile/mcpProfilePick\"; // Fork (MCP profiles)",
     "const forkReason = ForkMcpPick.useReason(activeThread, providerStatuses, getModelDisabledReason); // Fork (MCP profiles)",
     "...ForkMcpPick.reasonProps(forkReason), // Fork (MCP profiles): after upstream's own",
-    "LOCAL_MODEL_INSTANCE,",
     "if (instanceId === LOCAL_MODEL_INSTANCE && shownInstanceId !== instanceId)",
-    "handleRuntimeModeChange(\"approval-required\");"
+    "handleRuntimeModeChange(\"approval-required\");",
+    "import { LOCAL_MODEL_INSTANCE } from \"@t3tools/contracts/rpc\";"
   ]
 }

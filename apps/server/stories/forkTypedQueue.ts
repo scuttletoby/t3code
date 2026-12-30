@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { ChatAttachmentId, ChatFileAttachment } from "@t3tools/contracts";
+import { ChatAttachmentId, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 const recording = ChatFileAttachment.make({

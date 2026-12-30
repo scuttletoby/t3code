@@ -1,4 +1,5 @@
-import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { EnvironmentUsageStatus } from "@t3tools/client-runtime/state/usage-selection";
 import { T } from "gt-react";
 import type { UsageAccessPrompt } from "../../usage/UsageAccessDialog";

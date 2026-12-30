@@ -1,0 +1,14 @@
+{
+  "why": "Export the fork release URLs, project resets, waits and shared capacity helpers to their callers.",
+  "added": [
+    "\"./forkReleases\": \"./src/forkReleases.ts\",",
+    "\"./forkSettingsPatch\": \"./src/forkSettingsPatch.ts\",",
+    "\"./waitFor\": \"./src/waitFor.ts\",",
+    "\"./agentSlots\": \"./src/agentSlots.ts\",",
+    "\"./capacityRule\": \"./src/capacityRule.ts\",",
+    "\"./capacityFormat\": \"./src/capacityFormat.ts\",",
+    "\"./capacityVectors\": \"./src/capacityVectors.ts\",",
+    "\"./slotObserve\": \"./src/slotObserve.ts\",",
+    "\"./capacityReadings\": \"./src/capacityReadings.ts\","
+  ]
+}

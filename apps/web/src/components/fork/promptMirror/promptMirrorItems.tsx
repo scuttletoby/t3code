@@ -5,11 +5,7 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type {
-  MirrorEntry,
-  MirrorKind,
-  PromptIndex,
-} from "@t3tools/contracts/settings";
+import type { MirrorEntry, MirrorKind, PromptIndex } from "@t3tools/contracts/settings";
 import {
   CircleHelpIcon,
   HandIcon,

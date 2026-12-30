@@ -13,6 +13,11 @@
     "),",
     "// Fork: settings saves, weekly cost; updates go to updateCommand. One step: the pipe takes 20.",
     "Layer.provide(",
-    "ForkConnectionLayers.layer.pipe(Layer.provideMerge(ForkUpdateCommand.layer)),"
+    "ForkConnectionLayers.layer.pipe(Layer.provideMerge(ForkUpdateCommand.layer)),",
+    "import { localModelCommand } from \"@t3tools/provider-pi/server/driver\";",
+    "\"fork.remoteTaskProviders\": peerThreadRelay.providers,",
+    "\"fork.localModel\": (input) => localModelCommand(config.stateDir, input),",
+    "\"fork.updatePause\": () => ForkOwnerViews.watchUpdatePause, // Fork (update pause)",
+    "\"fork.endUpdatePause\": (input) => ForkOwnerViews.endUpdatePause(input), // Fork (update pause)"
   ]
 }

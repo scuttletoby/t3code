@@ -1,4 +1,4 @@
-import { isProviderNativeSubagentThread } from "@t3tools/contracts";
+import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { endRunlessToolCalls } from "@t3tools/provider-core/server/subagentProjection";
 import * as DateTime from "effect/DateTime";

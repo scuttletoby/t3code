@@ -84,7 +84,10 @@ export function useEnvironmentUpdate(input: {
     if (found?._tag === "Failure") {
       if (!isAtomCommandInterrupted(found)) setCheckError(failureText(found));
     } else if (fromVersion !== undefined && found !== null) {
-      setCheck({ fromVersion, targetVersion: runsNewestBuild(config) ? null : found.value as string | null });
+      setCheck({
+        fromVersion,
+        targetVersion: runsNewestBuild(config) ? null : (found.value as string | null),
+      });
     }
   };
 
@@ -120,10 +123,16 @@ export function useEnvironmentUpdate(input: {
         );
     busy.current = false;
     if (result._tag === "Success") {
-      if (showNothingNewer(result.value, (notice) => alert(input.label, notice), () => setCheck(null))) return;
+      if (
+        showNothingNewer(
+          result.value,
+          (notice) => alert(input.label, notice),
+          () => setCheck(null),
+        )
+      )
+        return;
       setCheck({ fromVersion: targetVersion, targetVersion: null });
-    }
-    else if (!isAtomCommandInterrupted(result)) {
+    } else if (!isAtomCommandInterrupted(result)) {
       void showReason(
         mNow(msg("Not updated")),
         failureText(result),

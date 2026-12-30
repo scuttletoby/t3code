@@ -570,7 +570,14 @@ describe("pull request detail decoding", () => {
     // Another app's namesake that GitHub calls not required does not start the required check.
     expect(detail.checks.filter((entry) => entry.required)).toEqual([
       { name: "lint", status: "success", description: null, url: null, required: true },
-      { name: "Done", status: "pending", description: null, url: null, required: true },
+      {
+        name: "Done",
+        status: "pending",
+        unreported: true,
+        description: "Waiting for this required check to report a status.",
+        url: null,
+        required: true,
+      },
     ]);
     expect(detail.checksState).toBe("pending");
   });
@@ -589,7 +596,13 @@ describe("pull request detail decoding", () => {
 
     expect(detail.checks).toEqual([
       { name: "lint", status: "success", description: null, url: null },
-      { name: "Done", status: "pending", description: null, url: null },
+      {
+        name: "Done",
+        status: "pending",
+        unreported: true,
+        description: "Waiting for this required check to report a status.",
+        url: null,
+      },
     ]);
   });
 

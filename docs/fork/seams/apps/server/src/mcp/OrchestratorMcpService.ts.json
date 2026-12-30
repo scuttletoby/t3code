@@ -41,6 +41,8 @@
     "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child",
     "if (waitTimedOut) return yield* delegateChecks.steerNote(scope, taskId, response); // Fork: a wait a steer ended says so",
     "(effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait",
-    "const resolvedTarget = isRetryOfAcceptedCreation"
+    "const resolvedTarget = isRetryOfAcceptedCreation",
+    "...(scope.client?.linked &&",
+    "provider.accentColor && { accentColor: provider.accentColor }),"
   ]
 }

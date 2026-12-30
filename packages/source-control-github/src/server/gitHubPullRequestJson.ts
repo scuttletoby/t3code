@@ -1432,7 +1432,7 @@ export function toPullRequestCore(
                 targetUrl: `${pr.url}/checks`,
               },
             ]
-          : pr.baseRef?.rules?.pageInfo.hasNextPage
+          : "mergeStateStatus" in pr && pr.baseRef?.rules?.pageInfo.hasNextPage
             ? [...reported, ...missing].map((check) => ({ ...check, isRequired: undefined }))
             : [...reported, ...missing],
     }),

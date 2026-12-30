@@ -1,5 +1,5 @@
 {
-  "why": "#3227: Check missing and broken agents separately.",
+  "why": "#3227 keeps a missing agent distinct from an installed agent that fails.",
   "added": [
     "const setup = { canInstall: true, canAuthenticate: true };",
     "const missing = { ...provider, status: \"error\", installed: false, setup } as const;",

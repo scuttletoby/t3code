@@ -1,4 +1,5 @@
-import { LOCAL_MODEL_INSTANCE, type ServerProvider } from "@t3tools/contracts";
+import { LOCAL_MODEL_INSTANCE } from "@t3tools/contracts/rpc";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import { Button } from "../../ui/button";
 import { T, useGT } from "gt-react";
 

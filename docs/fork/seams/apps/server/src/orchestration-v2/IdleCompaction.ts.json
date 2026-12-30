@@ -3,6 +3,6 @@
   "added": [
     "// Fork (cache keep-warm): the same window for a smaller context.",
     "minContextTokens: number = MIN_CONTEXT_TOKENS,",
-    "if ((usages[0]?.usedTokens ?? 0) < minContextTokens) return null;"
+    "if ((usage?.usedTokens ?? 0) < minContextTokens) return null;"
   ]
 }

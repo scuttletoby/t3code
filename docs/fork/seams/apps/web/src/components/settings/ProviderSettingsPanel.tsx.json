@@ -1,0 +1,26 @@
+{
+  "why": "Offer the managed local model in the environment provider list and open its editor through the same instance route.",
+  "added": [
+    "import * as Local from \"./fork/LocalModel\";",
+    "});",
+    "const rows = [...deriveProviderInstanceRows(settings, serverProviders, openInstanceId)];",
+    "const localInstance = settings.providerInstances?.[Local.localSlot.instanceId];",
+    "const allowed = managedPolicy?.limits?.providers?.allowedDrivers;",
+    "const offerLocal =",
+    "canAddProvider && canManageProviders && (!allowed || allowed.includes(Local.localDriver));",
+    "if (!localInstance && offerLocal) rows.push(Local.localSlot);",
+    "providers: serverProviders,",
+    "const renderLocal = (row: ProviderInstanceRowModel, view: \"list\" | \"editor\") =>",
+    "Local.renderLocalRow({",
+    "view,",
+    "selected: openRow === row,",
+    "select: () => onOpenInstance(row.instanceId),",
+    "target: environmentId,",
+    "instance: localInstance,",
+    "readOnly: !offerLocal,",
+    "save: (next) =>",
+    "updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next),",
+    "if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, \"list\");",
+    "if (Local.isLocalRow(row.instanceId, localInstance)) return renderLocal(row, \"editor\");"
+  ]
+}

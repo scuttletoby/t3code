@@ -1,4 +1,6 @@
-import { AsyncResult } from "effect/reactivity";
+import { LOCAL_MODEL_INSTANCE } from "@t3tools/contracts/rpc";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type { ReactElement } from "react";
 import { expect, type Mock } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -6,9 +8,9 @@ import { render } from "../../../../test/render";
 
 export async function checkLocalSetup(
   setup: () => Promise<void>,
-  panel: () => ReactElement,
+  panel: (options?: { openInstanceId: ProviderInstanceId }) => ReactElement,
   environmentId: string,
-  state: { localModel: Mock; mutateProviderInstance: Mock },
+  state: { openInstance: Mock; localModel: Mock; mutateProviderInstance: Mock },
 ) {
   await setup();
   const summary = "Test graphics card";
@@ -37,8 +39,10 @@ export async function checkLocalSetup(
       ],
     }),
   );
-  await using _screen = await render(panel());
+  await using screen = await render(panel());
   await userEvent.click(page.getByRole("button", { name: "Local model", exact: true }));
+  expect(state.openInstance).toHaveBeenCalledWith(LOCAL_MODEL_INSTANCE);
+  await screen.rerender(panel({ openInstanceId: LOCAL_MODEL_INSTANCE }));
   await expect.element(page.getByText("Suggested for this computer.")).toBeVisible();
   expect(document.body.innerText).toContain(summary);
   expect(state.localModel.mock.calls[0]?.[0]).toEqual({

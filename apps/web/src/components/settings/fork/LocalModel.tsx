@@ -1,16 +1,18 @@
 import { Link } from "@tanstack/react-router";
 import { useStableCallback } from "../../../hooks/useStableCallback";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
+  ProviderDriverKind,
+  type ProviderInstanceConfig,
+} from "@t3tools/contracts/providerInstance";
 import {
   LOCAL_MODEL_INSTANCE,
-  ProviderDriverKind,
-  type EnvironmentId,
   type LocalModelMode,
   type LocalModelReport,
   type LocalModelWish,
-  type ProviderInstanceConfig,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import { type ServerProvider } from "@t3tools/contracts/server";
 
 import { T, useGT } from "gt-react";
 import { CpuIcon } from "lucide-react";

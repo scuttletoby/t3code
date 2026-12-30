@@ -1,13 +1,12 @@
 // Fork: what the update barrier's stop would lose. An unanswered approval is asked again after the
 // restart. An answer given while the barrier is up waits with its provider, which the restart ends,
 // so the continued run gets it as text. What is queued behind such a run stays queued behind it.
+import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ServerCommand,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";

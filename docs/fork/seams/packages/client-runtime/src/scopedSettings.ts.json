@@ -1,0 +1,10 @@
+{
+  "why": "Project wait checks, review rules, handoff and playtest overrides replace the whole value.",
+  "added": [
+    "if (",
+    ") {",
+    "[\"waitChecks\", \"reviewRules\", \"handoff\", \"playtest\"].includes(key) ||",
+    "!isPlainObject(value) ||",
+    "!isPlainObject(base)"
+  ]
+}

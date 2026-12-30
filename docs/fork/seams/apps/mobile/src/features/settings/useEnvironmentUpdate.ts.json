@@ -1,0 +1,11 @@
+{
+  "why": "#2828 lets the user know when no newer build is available and clears the release check.",
+  "added": [
+    "import { showNothingNewer } from \"../../fork/newestBuild/newestBuild\";",
+    "if (result._tag === \"Success\") {",
+    "if (showNothingNewer(result.value, (notice) => Dialog.alert(label, notice), startCheck))",
+    "return;",
+    "setInstalled(targetVersion);",
+    "} else if (!isAtomCommandInterrupted(result)) {"
+  ]
+}

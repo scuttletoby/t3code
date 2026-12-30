@@ -1,9 +1,9 @@
 {
   "why": "#3226: Persist the managed choice without exposing it in ordinary Pi forms.",
   "added": [
-    "LocalModelMode,",
     "managedLocal: Schema.optionalKey(",
     "Schema.Struct({ mode: LocalModelMode, model: Schema.String }),",
-    ").pipe(Schema.annotateKey({ providerSettingsForm: { hidden: true } })),"
+    ").pipe(Schema.annotateKey({ providerSettingsForm: { hidden: true } })),",
+    "import { LocalModelMode } from \"@t3tools/contracts/rpc\";"
   ]
 }

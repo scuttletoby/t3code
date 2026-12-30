@@ -1,4 +1,4 @@
-import type { ProviderReplayTranscript } from "@t3tools/contracts";
+import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 
 import { TYPED_STEER_NOTE } from "../src/fork/typedSteer.ts";
 import { MESSAGE_STEERING_STEER_PROMPT } from "./fixtures/shared.ts";

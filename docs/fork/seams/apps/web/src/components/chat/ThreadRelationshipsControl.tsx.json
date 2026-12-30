@@ -3,7 +3,6 @@
   "added": [
     "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
     "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
-    "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
     "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}",
     "import * as ForkLineagePins from \"../fork/lineagePins/ForkLineagePins\"; // Fork (lineage pins)",
     "const forkPins = ForkLineagePins.useForkLineagePins(props.environmentId, props.threadId); // Fork (lineage pins)",
@@ -17,6 +16,7 @@
     "providerEntries={providerEntries}",
     "onOpen={openThread}",
     "/>",
-    "environmentId={props.environmentId}"
+    "environmentId={props.environmentId}",
+    "{...ForkRemoteChild.relationship(forkLook.account)}"
   ]
 }

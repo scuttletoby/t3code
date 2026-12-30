@@ -2,6 +2,7 @@
   "why": "Enrich the command palette's Settings group with fork search words, synonyms, old names, and typo matches through applyForkPaletteSettingsSearch in forkSettingsSearchWords.ts (#3239 slice 1).",
   "added": [
     "import { applyForkPaletteSettingsSearch } from \"./settings/forkSettingsSearchWords\"; // Fork",
-    "applyForkPaletteSettingsSearch(searchableGroups, searchQuery); // Fork"
+    "applyForkPaletteSettingsSearch(searchableGroups, searchQuery); // Fork",
+    "import { type Project, type SidebarThreadSummary, type Thread } from \"../types\";"
   ]
 }

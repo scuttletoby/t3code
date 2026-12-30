@@ -17,7 +17,7 @@
     "const forkHeight = ForkAssistantLook.cardRowHeight(entry, forkAssistantLook, contentWidth); // Fork (assistant look)",
     "if (forkHeight !== undefined) return forkHeight; // Fork (assistant look)",
     "ForkAssistantLook.useClearSizesOnLookChange(forkAssistantLook, hasHtmlRenders, listRef); // Fork (assistant look)",
-    "import { steerWasRead } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
-    "steerWasRead(message.projectedItem?.item), // Fork (typed steer)"
+    "import { steerWasRead } from \"@t3tools/client-runtime/state/thread-workflows\";",
+    "steerWasRead(message.projectedItem?.item),"
   ]
 }

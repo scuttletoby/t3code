@@ -1,7 +1,7 @@
 {
   "why": "A machine that already runs the newest build there is for its system is not a target of Update all (fork issue 2828): one import and one line in collectServerUpdateTargets. It compares version texts, not the config, so the line in versionSkew.ts does not reach it, and upstream's sidebar capsule calls it directly.",
   "added": [
-    "if (runsNewestBuild(config)) continue; // Fork: nothing newer for this machine",
-    "import { runsNewestBuild } from \"@t3tools/contracts/rpc\"; // Fork: a machine with nothing newer"
+    "import { runsNewestBuild } from \"@t3tools/contracts/rpc\"; // Fork: a machine with nothing newer",
+    "if (runsNewestBuild(config, targetVersion)) continue; // Fork: no update for this target"
   ]
 }

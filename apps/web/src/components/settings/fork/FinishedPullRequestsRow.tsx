@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- The Fork settings page uses English copy. */
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 
 import { Switch } from "../../ui/switch";
 import { useSettingsScope } from "../SettingsScopeContext";

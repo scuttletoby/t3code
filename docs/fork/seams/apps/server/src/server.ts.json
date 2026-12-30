@@ -20,6 +20,9 @@
     "), // Fork: MCP profiles",
     "Layer.provide(ForkLayers.linkedAttachmentForwarding),",
     "import * as Function from \"effect/Function\"; // Fork: see the runtime layer chain",
-    "Function.flow("
+    "Function.flow(",
+    "import * as WorktreesDisk from \"./fork/worktreesDisk.ts\";",
+    "Layer.provide(ForkLayers.finishedPullRequests),",
+    "Layer.provideMerge(WorktreesDisk.layer.pipe(Layer.provide(layerServerSettings))), // Fork: host report"
   ]
 }

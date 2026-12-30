@@ -1,4 +1,4 @@
-import { ServerSettingsError } from "@t3tools/contracts";
+import { ServerSettingsError } from "@t3tools/contracts/settings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";

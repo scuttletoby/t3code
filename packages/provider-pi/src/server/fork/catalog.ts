@@ -1,4 +1,4 @@
-import type { LocalModelMode as Mode, LocalModelWish } from "@t3tools/contracts";
+import type { LocalModelMode as Mode, LocalModelWish } from "@t3tools/contracts/rpc";
 
 export interface Asset {
   url: string;

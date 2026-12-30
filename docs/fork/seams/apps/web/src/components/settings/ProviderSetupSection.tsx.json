@@ -1,8 +1,0 @@
-{
-  "why": "#3227: Identify the installation action and omit the repeated environment row when installing.",
-  "added": [
-    "import { needsInstallation } from \"./providerStatus\";",
-    "hidden={props.enabled && !props.readOnly && needsInstallation(props.provider)}",
-    "{...(provider.setup?.canInstall ? { title: gt`Installation` } : {})}"
-  ]
-}

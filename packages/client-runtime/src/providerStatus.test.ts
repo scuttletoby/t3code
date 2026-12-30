@@ -20,6 +20,9 @@ const provider: ServerProvider = {
 
 describe("getProviderSummary", () => {
   it("does not hide a provider error behind a previous authenticated state", () => {
+    const setup = { canInstall: true, canAuthenticate: true };
+    const missing = { ...provider, status: "error", installed: false, setup } as const;
+    expect(getProviderSummary(missing)).toEqual({ headline: "Not installed yet", detail: null });
     expect(
       getProviderSummary({
         ...provider,

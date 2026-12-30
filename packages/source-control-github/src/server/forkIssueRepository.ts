@@ -1,4 +1,5 @@
-import { isGitHubIssueRepository, IssueTrackerKind } from "@t3tools/contracts";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import { isGitHubIssueRepository } from "@t3tools/contracts/settings";
 import { IssueTrackerError } from "@t3tools/source-control-core/server/IssueTracker";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

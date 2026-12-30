@@ -9,7 +9,11 @@ import * as NodeUtil from "node:util";
 import { recoverRuntimes, inUse } from "./ownership.ts";
 import { archives, models, profile, type Asset, type LocalModel } from "./catalog.ts";
 
-import type { LocalModelMode as Mode, LocalModelWish, LocalModelReport } from "@t3tools/contracts";
+import type {
+  LocalModelMode as Mode,
+  LocalModelWish,
+  LocalModelReport,
+} from "@t3tools/contracts/rpc";
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 const GiB = 1024 ** 3;
 type Progress = (message: string) => void;

@@ -1,10 +1,8 @@
 /** The watch and its wake commit together. A wake still in the queue is
  * validated against the visible link when its turn starts, even after the watch ends. */
-import {
-  type OrchestrationV2DomainEvent,
-  ThreadId,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import { type ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";

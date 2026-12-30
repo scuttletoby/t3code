@@ -5,13 +5,9 @@ import {
   issueTrackerConnectFailure,
 } from "@t3tools/client-runtime/state/issue-trackers";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import {
-  isGitHubIssueRepository,
-  IssueTrackerKind,
-  type EnvironmentId,
-  type IssueTrackerConnectionList,
-  type ProjectId,
-} from "@t3tools/contracts";
+import { type EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind, type IssueTrackerConnectionList } from "@t3tools/contracts/issue";
+import { isGitHubIssueRepository } from "@t3tools/contracts/settings";
 import { useId, useState } from "react";
 
 import { useProjects } from "../../../state/entities";

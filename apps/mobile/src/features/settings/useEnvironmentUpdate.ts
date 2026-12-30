@@ -82,10 +82,10 @@ export function useEnvironmentUpdate(input: {
         })
       : await updateServer({ environmentId, input: { targetVersion } });
     if (result._tag === "Success") {
-      if (showNothingNewer(result.value, (notice) => Dialog.alert(label, notice), startCheck)) return;
+      if (showNothingNewer(result.value, (notice) => Dialog.alert(label, notice), startCheck))
+        return;
       setInstalled(targetVersion);
-    }
-    else if (!isAtomCommandInterrupted(result)) {
+    } else if (!isAtomCommandInterrupted(result)) {
       showReason(
         gt`Not updated`,
         errorDisplayMessage(squashAtomCommandFailure(result), m) ??

@@ -64,9 +64,9 @@
     "const forkUpdatePauseItems = useForkUpdatePauseItems(routeThreadRef); // Fork (update pause)",
     "...forkUpdatePauseItems, // Fork (update pause)",
     "...forkUpdatePauseItems, // Fork (update pause)",
-    "LOCAL_MODEL_INSTANCE,",
     "((composerActiveProvider ?? activeThread?.modelSelection.instanceId) === LOCAL_MODEL_INSTANCE",
     "? \"approval-required\"",
-    ": undefined) ?? // Fork (local model)"
+    ": undefined) ?? // Fork (local model)",
+    "import { LOCAL_MODEL_INSTANCE } from \"@t3tools/contracts/rpc\";"
   ]
 }

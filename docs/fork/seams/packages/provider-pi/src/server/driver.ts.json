@@ -3,12 +3,12 @@
   "added": [
     "import * as LocalPi from \"./fork/provider.ts\";",
     "export { localModelCommand } from \"./fork/provider.ts\";",
-    "import { LOCAL_MODEL_INSTANCE } from \"@t3tools/contracts\";",
     "if (instanceId === LOCAL_MODEL_INSTANCE && config.managedLocal) {",
     "return yield* LocalPi.makeLocalPi(",
     "{ instanceId, displayName, accentColor, enabled, config, environment },",
     "config.managedLocal,",
     "); // Fork (local model)",
-    "}"
+    "}",
+    "import { LOCAL_MODEL_INSTANCE } from \"@t3tools/contracts/rpc\";"
   ]
 }

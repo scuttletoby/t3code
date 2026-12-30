@@ -1,11 +1,13 @@
 import {
   ProviderDriverKind,
-  LOCAL_MODEL_INSTANCE,
   ProviderInstanceEnvironmentVariableName,
+} from "@t3tools/contracts/providerInstance";
+import {
+  LOCAL_MODEL_INSTANCE,
   type LocalModelMode,
   type LocalModelWish,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import { type ServerProvider } from "@t3tools/contracts/server";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriverCreateInput,

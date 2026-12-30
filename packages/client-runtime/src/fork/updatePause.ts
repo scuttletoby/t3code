@@ -3,18 +3,18 @@
  * Fork (issue 886 S14): a machine's update pause for the clients: the live value, the call that ends
  * it, and what a person reads. The machine pushes it, so nothing here asks on a timer.
  */
+import { type OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   type EndUpdatePauseAnswer,
   FORK_END_UPDATE_PAUSE_METHOD,
   FORK_UPDATE_PAUSE_METHOD,
-  type OrchestrationV2Run,
   type UpdatePause,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import type { Atom } from "effect/reactivity";
+import type * as Atom from "effect/reactivity/Atom";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { subscribe } from "../rpc/client.ts";

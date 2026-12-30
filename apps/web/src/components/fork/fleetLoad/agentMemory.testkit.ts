@@ -1,6 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Simulated machine names in the thread panel test. */
 import { summarizeAgentMemory } from "@t3tools/client-runtime/fork/agent-memory";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 const GB = 1024 ** 3;
 const reading = (taken: number, available: number, floor: number) => ({

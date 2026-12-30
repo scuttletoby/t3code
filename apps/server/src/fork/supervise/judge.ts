@@ -3,7 +3,10 @@
  * Episodes come only from records, so the same snapshot always gives the same dedupe keys.
  */
 
-import { isPullRequestHeldOnPurpose, type EffectivePullRequestHold } from "@t3tools/contracts";
+import {
+  isPullRequestHeldOnPurpose,
+  type EffectivePullRequestHold,
+} from "@t3tools/contracts/settings";
 
 import { detectLoop, type PushedHead } from "../budgets/loopDetector.ts";
 

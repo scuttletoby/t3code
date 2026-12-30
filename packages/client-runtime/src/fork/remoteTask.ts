@@ -1,9 +1,9 @@
+import { type OrchestrationV2RemoteTaskChild } from "@t3tools/contracts/orchestrationV2";
 import {
   defaultInstanceIdForDriver,
-  type OrchestrationV2RemoteTaskChild,
   type ProviderInstanceId,
-  type RemoteTaskProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { type RemoteTaskProvider } from "@t3tools/contracts/settings";
 import { getProviderClient } from "../providerClients.ts";
 import {
   normalizeProviderAccentColor,

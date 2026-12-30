@@ -15,7 +15,6 @@
     "\"dispatch-message\": \"starting the message\",",
     "\"release-run\": \"starting the run\",",
     "\"fail-run\": \"recording the failure\",",
-    "const isGitCommandError = Schema.is(GitCommandError);",
     "const isGitManagerError = Schema.is(GitManagerError);",
     "function isMissingRepositoryCause(error: {",
     "readonly detail: string;",

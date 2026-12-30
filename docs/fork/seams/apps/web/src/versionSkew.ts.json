@@ -1,7 +1,7 @@
 {
   "why": "A machine that already runs the newest build there is for its system is not offered an update (fork issue 2828): one import and one early return in resolveServerConfigVersionMismatch, the one check the composer banners, Settings -> Connections and the machine rows share. They are all upstream files and call it directly, so no fork file sits in between.",
   "added": [
-    "if (runsNewestBuild(serverConfig)) return null; // Fork: there is nothing newer to offer",
-    "import { runsNewestBuild } from \"@t3tools/contracts/rpc\"; // Fork: a machine with nothing newer"
+    "import { runsNewestBuild } from \"@t3tools/contracts/rpc\"; // Fork: a machine with nothing newer",
+    "if (runsNewestBuild(serverConfig, APP_VERSION)) return null; // Fork: no update for this target"
   ]
 }

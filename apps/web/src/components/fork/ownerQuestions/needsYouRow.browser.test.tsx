@@ -1,13 +1,11 @@
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_OWNER_QUESTION_RULE,
-  EnvironmentId,
-  IssueTrackerKind,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   waitingOnYou,
   type OwnerQuestionEntry,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

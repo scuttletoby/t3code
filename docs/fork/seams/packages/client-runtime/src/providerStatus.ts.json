@@ -1,0 +1,15 @@
+{
+  "why": "#3227 labels a provider awaiting installation separately from an error.",
+  "added": [
+    "export const needsInstallation = (provider: ServerProvider | undefined) =>",
+    "provider?.setup?.canInstall === true &&",
+    "provider.enabled &&",
+    "provider.status !== \"disabled\" &&",
+    "isProviderAvailable(provider) &&",
+    "!isProviderCheckPending(provider) &&",
+    "!provider.installed;",
+    "if (needsInstallation(provider)) return \"neutral\";",
+    "if (needsInstallation(provider))",
+    "return { headline: resolve(msg(\"Not installed yet\")), detail: null };"
+  ]
+}

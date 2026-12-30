@@ -1,6 +1,7 @@
-import { type EnvironmentId, FORK_OWNER_READ_METHOD } from "@t3tools/contracts";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { FORK_OWNER_READ_METHOD } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
-import type { Atom } from "effect/reactivity";
+import type * as Atom from "effect/reactivity/Atom";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { request } from "../rpc/client.ts";

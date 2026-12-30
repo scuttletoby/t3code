@@ -58,13 +58,8 @@
     "Exit.isSuccess(decoded) && failure === undefined",
     "? decoded.value",
     ": {",
-    "...unreadableSettings(managed),"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "const prepareDefaults = yield* ForkSettingsWrite.prepareDefaults(settingsPath, managed);",
-      "yield* prepareDefaults((raw) => decodeSettingsFile(raw, managed).failure === undefined);"
-    ]
-  }
+    "...unreadableSettings(managed),",
+    "const prepareDefaults = yield* ForkSettingsWrite.prepareDefaults(settingsPath, managed);",
+    "yield* prepareDefaults((raw) => decodeSettingsFile(raw, managed).failure === undefined);"
+  ]
 }

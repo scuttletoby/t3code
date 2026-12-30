@@ -21,7 +21,7 @@ import {
   type ArmedCheck,
   type ArmedPull,
 } from "./armedJudge.ts";
-import { DEFAULT_PULL_REQUEST_SKIP_LABELS } from "@t3tools/contracts";
+import { DEFAULT_PULL_REQUEST_SKIP_LABELS } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 const isPlanError = Schema.is(ReviewPlanError);

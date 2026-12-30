@@ -1,10 +1,7 @@
 import { expect } from "@effect/vitest";
-import {
-  IssueTrackerKind,
-  ProjectId,
-  type IssueDetail,
-  type OrchestrationProjectShell,
-} from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind, type IssueDetail } from "@t3tools/contracts/issue";
+import { type OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type { IssueTrackerApi } from "@t3tools/source-control-core/server/IssueTracker";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

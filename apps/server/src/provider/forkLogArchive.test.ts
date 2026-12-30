@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { it } from "@effect/vitest";
 import { makeAsyncRotatingFileSink, openLogArchive } from "@t3tools/shared/logging";
 import * as Clock from "effect/Clock";

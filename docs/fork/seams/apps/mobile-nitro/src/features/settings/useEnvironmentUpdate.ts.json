@@ -1,0 +1,22 @@
+{
+  "why": "#2828 keeps the current version on screen when the update finds no newer build for this machine.",
+  "added": [
+    "import { runsNewestBuild, showNothingNewer } from \"@t3tools/contracts/rpc\";",
+    "import { alert, confirmAlert } from \"../../ui/uikit.ts\";",
+    "});",
+    "setCheck({",
+    "fromVersion,",
+    "targetVersion: runsNewestBuild(config) ? null : (found.value as string | null),",
+    ")",
+    ")",
+    "if (result._tag === \"Success\") {",
+    "if (",
+    "showNothingNewer(",
+    "result.value,",
+    "(notice) => alert(input.label, notice),",
+    "() => setCheck(null),",
+    "return;",
+    "setCheck({ fromVersion: targetVersion, targetVersion: null });",
+    "} else if (!isAtomCommandInterrupted(result)) {"
+  ]
+}

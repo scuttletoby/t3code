@@ -46,7 +46,11 @@ export function patchProjectOverrides(
       continue;
     }
     const base: unknown = effective[key as keyof ServerSettings];
-    if (["waitChecks", "reviewRules", "handoff", "playtest"].includes(key) || !isPlainObject(value) || !isPlainObject(base)) {
+    if (
+      ["waitChecks", "reviewRules", "handoff", "playtest"].includes(key) ||
+      !isPlainObject(value) ||
+      !isPlainObject(base)
+    ) {
       next[key] = value;
       continue;
     }

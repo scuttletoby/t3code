@@ -4,7 +4,7 @@
  * the read itself fails. A candidate is only a reason to run `awaitsBackground`; nothing is cached
  * between ticks.
  */
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
