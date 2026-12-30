@@ -216,11 +216,35 @@ class Archive(unittest.TestCase):
         self.assertTrue(health['ok'])
         self.assertEqual(health['streams'], {'trace': 'no-rotations', 'provider': 'no-workload'})
         self.assertEqual(len(health['incomplete']), 29)
+
+        midnight = self.now - self.now % archive.DAY + archive.DAY
+        tomorrow = archive.date(midnight)
+        with patch.object(time, 'time', return_value=midnight // 1000 + 6) as clock:
+            with self.db:
+                self.db.execute('UPDATE beats SET at=?', (midnight - 30000,))
+                self.db.execute('UPDATE days SET last=?', (midnight - 30000,))
+            health = self.collect()
+            self.assertTrue(health['ok'])
+            self.assertEqual(health['streams'], dict.fromkeys(archive.KINDS, 'no-workload'))
+            self.assertNotIn(tomorrow, health['incomplete'])
+
+            with self.db:
+                self.db.execute('UPDATE beats SET at=?', (midnight - 180000,))
+            health = self.collect()
+            self.assertFalse(health['ok'])
+            self.assertEqual(health['streams'], dict.fromkeys(archive.KINDS, 'outage'))
+            self.assertIn(tomorrow, health['incomplete'])
+
+            clock.return_value = midnight // 1000 + 181
+            with self.db:
+                self.db.execute('UPDATE beats SET at=?', (midnight + 180000,))
+            self.assertEqual(self.collect()['streams']['trace'], 'outage')
+
         index = self.home / '.local/state/t3-log-archive/archived.sha256'
         index.parent.mkdir(parents=True)
         index.write_text('a'*64)
         with self.db:
-            self.db.execute('UPDATE beats SET running=0')
+            self.db.execute('UPDATE beats SET running=0, at=?', (self.now,))
         health = self.collect()
         self.assertFalse(health['ok'])
         self.assertEqual(health['legacyMissing'], 1)
