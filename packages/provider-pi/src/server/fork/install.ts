@@ -7,9 +7,9 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeUtil from "node:util";
 import { recoverRuntimes, inUse } from "./ownership.ts";
-import { archives, models, type Asset, type LocalModel } from "./catalog.ts";
+import { archives, models, profile, type Asset, type LocalModel } from "./catalog.ts";
 
-import type { LocalModelMode as Mode, LocalModelReport } from "@t3tools/contracts";
+import type { LocalModelMode as Mode, LocalModelWish, LocalModelReport } from "@t3tools/contracts";
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 const GiB = 1024 ** 3;
 type Progress = (message: string) => void;
@@ -39,53 +39,120 @@ interface Hardware {
   remaining: Map<string, number>;
 }
 
-export function suggest(
-  hardware: Hardware,
-  mode: Mode,
-  candidates: LocalModel[] = models,
-): LocalModelReport {
-  const { ram, freeRam, cards, disk, runtimeBytes, remaining } = hardware;
-  const gpu =
-    cards.map((card) => `${card.name} (${card.vram} MB, ${card.freeVram} MB free)`).join(", ") ||
-    "Graphics memory unknown";
-  const summary = `${gpu} · ${Math.round(ram / GiB)} GB RAM (${Math.floor(freeRam / GiB)} GB free) · ${Math.floor(disk / 1e9)} GB disk free`;
-  const unpackBytes = hardware.unpackBytes ?? 2 * GiB;
-  let suggested = false;
-  const choices = candidates
-    .filter((model) => model.mode === mode || model.mode === "both")
-    .map((model) => {
-      const bytes =
-        runtimeBytes +
-        (remaining.get(model.id) ?? model.files.reduce((sum, file) => sum + file.size, 0));
-      const downloadGB = Math.ceil(bytes / 1e8) / 10;
-      const requiredGB = Math.ceil((bytes + unpackBytes) / 1e9);
-      const missing = [];
-      if (!cards.some((card) => card.vram >= model.vramMiB))
-        missing.push(`${Math.round(model.vramMiB / 1024)} GB NVIDIA graphics memory`);
-      if (ram < model.ramGiB * GiB) missing.push(`${model.ramGiB + 1} GB RAM`);
-      if (disk < bytes + unpackBytes) missing.push(`${requiredGB} GB free disk`);
-      const fits = !missing.length;
-      const available = fits && freeRam >= model.freeRamGiB * GiB && !!selectCard(cards, model);
-      const fitMessage = missing.length
-        ? `Needs ${missing.join(", ")}.`
-        : !available
-          ? `Before sending a message, close a game or another large program. Needs ${model.freeRamGiB} GB free RAM and ${model.freeVramMiB} MB free graphics memory.`
-          : mode === "room"
-            ? "Estimated to fit with room for other programs."
-            : "Estimated to fit with the current free memory.";
-      const limits = `${model.freeRamGiB} GB free RAM, ${model.freeVramMiB} MB free graphics memory and ${requiredGB} GB free disk.`;
-      const reason = [model.note, fitMessage, available ? limits : ""].filter(Boolean).join(" ");
-      const pick = available && !suggested;
-      suggested ||= pick;
-      return { id: model.id, name: model.name, reason, downloadGB, fits, suggested: pick };
-    });
-  return { summary, choices };
+function usableCards(cards: Card[]) {
+  return cards.filter((card) => Number.isFinite(card.vram) && card.vram > 0);
+}
+
+function cardCapacity(model: LocalModel) {
+  return Math.max(model.vramMiB, model.freeVramMiB);
+}
+
+function bestCard(cards: Card[], model: LocalModel) {
+  return usableCards(cards)
+    .filter((card) => card.vram >= cardCapacity(model) && Number.isFinite(card.freeVram))
+    .sort((a, b) => b.freeVram - a.freeVram)[0];
 }
 
 export function selectCard(cards: Card[], model: LocalModel) {
-  return cards
-    .filter((card) => card.vram >= model.vramMiB && card.freeVram >= model.freeVramMiB)
-    .sort((a, b) => b.freeVram - a.freeVram)[0];
+  const best = bestCard(cards, model);
+  return best && best.freeVram >= model.freeVramMiB ? best : undefined;
+}
+
+function assess(hardware: Hardware, model: LocalModel) {
+  const { ram, freeRam, cards, disk, runtimeBytes, remaining } = hardware;
+  const bytes =
+    runtimeBytes +
+    (remaining.get(model.id) ?? model.files.reduce((sum, file) => sum + file.size, 0));
+  const required = bytes + (hardware.unpackBytes ?? 2 * GiB);
+  const diskGB = Math.ceil(required / 1e9);
+  const capacity = cardCapacity(model);
+  const largest = Math.max(0, ...usableCards(cards).map((card) => card.vram));
+  const best = bestCard(cards, model);
+  const missing = [];
+  if (!largest) missing.push("Cannot check NVIDIA graphics memory.");
+  else if (largest < capacity) {
+    const why =
+      largest < model.vramMiB
+        ? "Too big for this computer."
+        : "Try turning on “Use all of this computer” when other programs are closed.";
+    missing.push(
+      `${why} This setting needs ${capacity} MB graphics memory on one card, ${largest} MB installed on the largest.`,
+    );
+  }
+  if (ram < model.ramGiB * GiB)
+    missing.push(`Needs ${model.ramGiB} GB of usable RAM, ${Math.floor(ram / GiB)} GB installed.`);
+  if (disk < required)
+    missing.push(`Needs ${diskGB} GB free disk space, ${Math.floor(disk / 1e9)} GB free now.`);
+  const canInstall = missing.length === 0;
+  if (canInstall) {
+    if (!best) missing.push("Cannot check free graphics memory.");
+    else if (best.freeVram < model.freeVramMiB)
+      missing.push(
+        `Needs ${model.freeVramMiB} MB free graphics memory, ${best.freeVram} MB free now.`,
+      );
+    if (freeRam < model.freeRamGiB * GiB)
+      missing.push(
+        `Needs ${model.freeRamGiB} GB free RAM, ${Math.floor(freeRam / GiB)} GB free now.`,
+      );
+    if (best && missing.length) missing.push("Close other programs and check again.");
+  }
+  return {
+    canInstall,
+    fits: missing.length === 0,
+    missing,
+    diskGB,
+    downloadGB: Math.ceil(bytes / 1e8) / 10,
+  };
+}
+
+export function suggest(
+  hardware: Hardware,
+  mode: Mode,
+  wish: LocalModelWish = "Coding",
+  candidates: LocalModel[] = models,
+): LocalModelReport {
+  const { ram, freeRam, cards, disk } = hardware;
+  const gpu =
+    usableCards(cards)
+      .map(
+        (card) =>
+          `${card.name} (${card.vram} MB, ${Number.isFinite(card.freeVram) ? card.freeVram + " MB free" : "free memory unknown"})`,
+      )
+      .join(", ") || "No supported NVIDIA card detected. Check the driver and try again.";
+  const summary = `${gpu} · ${Math.round(ram / GiB)} GB RAM (${Math.floor(freeRam / GiB)} GB free) · ${Math.floor(disk / 1e9)} GB disk free`;
+  let suggested = false;
+  const choices = candidates.map((candidate) => {
+    const model = profile(candidate, mode);
+    const { fits, missing, diskGB, downloadGB } = assess(hardware, model);
+    const pick = fits && !suggested && model.abilities.includes(wish);
+    suggested ||= pick;
+    const limits = `${model.freeRamGiB} GB free RAM, ${model.freeVramMiB} MB free graphics memory and ${diskGB} GB free disk space.`;
+    const reason = [
+      model.note,
+      fits
+        ? mode === "room"
+          ? "Estimated to fit with room for other programs."
+          : "Estimated to fit now."
+        : "Estimated requirements.",
+      fits ? limits : missing.join(" "),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return {
+      id: model.id,
+      name: model.name,
+      abilities: model.abilities,
+      reason,
+      downloadGB,
+      fits,
+      suggested: pick,
+    };
+  });
+  // Keep the suggestion in view even on a small screen.
+  choices.sort(
+    (a, b) => Number(b.suggested) - Number(a.suggested) || Number(b.fits) - Number(a.fits),
+  );
+  return { summary, choices };
 }
 
 async function graphicsCards(signal: AbortSignal) {
@@ -103,10 +170,10 @@ async function graphicsCards(signal: AbortSignal) {
         uuid: uuid.trim(),
         name: name.trim(),
         vram: Number(memory),
-        freeVram: Number(free) || 0,
+        freeVram: Number(free),
       };
     })
-    .filter((row) => row.uuid && Number.isFinite(row.vram) && Number.isFinite(row.freeVram));
+    .filter((row) => row.uuid && Number.isFinite(row.vram));
 }
 
 export async function launchEnv(
@@ -268,7 +335,6 @@ async function complete(runtime: string) {
 
 async function reportHardware(
   machine: Machine,
-  mode: Mode,
   root: string,
   signal: AbortSignal,
   catalog: Catalog,
@@ -290,24 +356,29 @@ async function reportHardware(
     for (const asset of model.files) remaining += await missing(asset);
     required.set(model.id, remaining);
   }
-  return suggest(
-    {
-      cards,
-      ram: machine.totalMemory(),
-      freeRam: machine.availableMemory(),
-      disk: disk.bavail * disk.bsize,
-      runtimeBytes,
-      unpackBytes: unpacked ? 0 : 2 * GiB,
-      remaining: required,
-    },
-    mode,
-    catalog.models,
-  );
+  signal.throwIfAborted();
+  return {
+    cards,
+    ram: machine.totalMemory(),
+    freeRam: machine.availableMemory(),
+    disk: disk.bavail * disk.bsize,
+    runtimeBytes,
+    unpackBytes: unpacked ? 0 : 2 * GiB,
+    remaining: required,
+  };
 }
 
-export async function inspect(machine: Machine, mode: Mode, root: string, signal: AbortSignal) {
-  const runtime = runtimePath(root, programs(machine, defaultCatalog));
-  return reportHardware(machine, mode, root, signal, defaultCatalog, await complete(runtime));
+export async function inspect(
+  machine: Machine,
+  mode: Mode,
+  root: string,
+  signal: AbortSignal,
+  wish?: LocalModelWish,
+  catalog: Catalog = defaultCatalog,
+) {
+  const runtime = runtimePath(root, programs(machine, catalog));
+  const hardware = await reportHardware(machine, root, signal, catalog, await complete(runtime));
+  return suggest(hardware, mode, wish, catalog.models);
 }
 
 export function tarProgram(machine: Machine) {
@@ -428,15 +499,21 @@ async function installFiles(
   progress: Progress,
   catalog: Catalog,
 ) {
+  const candidate = catalog.models.find((item) => item.id === choice.model);
+  if (!candidate)
+    throw new Error(
+      "This model is no longer available. Go back to setup and choose another model.",
+    );
+  const model = profile(candidate, choice.mode);
   const assets = programs(machine, catalog);
   const runtime = runtimePath(root, assets);
   await recoverRuntimes(machine, root, runtime);
   const unpacked = await complete(runtime);
-  const reportNow = await reportHardware(machine, choice.mode, root, signal, catalog, unpacked);
-  const selected = reportNow.choices.find((item) => item.id === choice.model);
-  const model = catalog.models.find((item) => item.id === choice.model);
-  if (!selected?.fits || !model)
-    throw new Error(selected?.reason ?? "Select an available model in Settings → Providers.");
+  // A saved provider can restart while another program is busy. Only a
+  // new selection and a cold launch require free memory right now.
+  const hardware = await reportHardware(machine, root, signal, catalog, unpacked);
+  const { canInstall, missing } = assess(hardware, model);
+  if (!canInstall) throw new Error(missing.join(" "));
   const report: Progress = (message) => progress(`${model.name} · ${message}`);
   for (const archive of assets) await download(archive, root, signal, report);
   if (!unpacked) await unpack(machine, root, runtime, assets, signal, report);
