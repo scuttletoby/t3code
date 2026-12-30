@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, ProjectId, type ServerConfig } from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { scheduledTaskRuntimeMode, taskDefault, defaultDraft } from "./scheduledTaskPermissions.ts";
 
 import { SCHEDULED_TASK_TEMPLATES } from "../scheduledTaskTemplates.ts";

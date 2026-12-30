@@ -2,7 +2,7 @@ import {
   SUPERVISED_TASK_HINT,
   scheduledTaskRuntimeMode,
 } from "@t3tools/client-runtime/fork/task-permissions";
-import type { ProjectId } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScheduledTaskModelSource } from "@t3tools/client-runtime/scheduled-task-model";
 import { useState, type Dispatch, type SetStateAction } from "react";
 import type { DraftState } from "../scheduledTasksSettings.logic";
