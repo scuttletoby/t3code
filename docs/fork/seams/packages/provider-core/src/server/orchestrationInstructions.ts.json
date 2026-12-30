@@ -1,6 +1,24 @@
 {
-  "why": "Fork issue 2269: every ask of the person reaches the top orchestrator; a child reports a need to its parent instead of asking the person in a thread they do not read.",
+  "why": "Fork issue 2269: every ask of the person reaches the top orchestrator; a child reports a need to its parent instead of asking the person in a thread they do not read. Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
   "added": [
-    "- As a subagent or child, never ask the person directly: a step only they can take goes to \\`needs_you_step\\`, a secret to \\`request_secret\\`, anything else to your parent as \\`NEED: ...\\` in your result."
+    "- As a subagent or child, never ask the person directly: a step only they can take goes to \\`needs_you_step\\`, a secret to \\`request_secret\\`, anything else to your parent as \\`NEED: ...\\` in your result.",
+    "// Fork: replace only the delegation section. Keep tool routing and preview instructions shared.",
+    "export const HANDS_ON_INSTRUCTIONS = `## T3 Code orchestration",
+    "Do the requested task yourself in this thread, including reviews and re-checks. Then stop and wait for the person.",
+    "Only when the person explicitly asks, start other agents (including native subagents or \\`delegate_task\\`), launch threads, schedule work, set up waits or watches, merge or update. Keep the chosen provider, account and model unless asked to change them.",
+    "For requested delegation, check \\`orchestrator_capabilities\\` first and follow the task's returned next step. As a child, report needs to your parent.`;",
+    "const delegationSection = t3CodeOrchestrationSections()[0]!;",
+    "export const withHandsOnGuidance = (instructions: string, handsOn = true) =>",
+    "handsOn ? instructions.replace(delegationSection, HANDS_ON_INSTRUCTIONS) : instructions;",
+    "readonly handsOn?: boolean;",
+    "readonly handsOn?: boolean;",
+    "input.previousState.handsOn === input.state.handsOn &&",
+    "// prettier-ignore",
+    "input.state.handsOn ? withHandsOnGuidance(T3_CODE_ORCHESTRATION_INSTRUCTIONS).trim() :",
+    "if (input.handsOn && !input.orchestrationDelivered)",
+    "return withHandsOnGuidance(t3OrchestrationPrompt({ ...input, handsOn: false }));",
+    "handsOn = false,",
+    "if (hasT3Mcp && handsOn)",
+    "return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));"
   ]
 }

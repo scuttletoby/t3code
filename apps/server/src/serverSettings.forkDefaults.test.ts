@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { MODEL_POLICY_FAIL_CLOSED } from "@t3tools/contracts";
+import { MODEL_POLICY_FAIL_CLOSED, ThreadId } from "@t3tools/contracts";
 import {
   FORK_SETTING_DEFAULTS,
   forkSettingAsSaved,
@@ -14,9 +14,15 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  t3CodeOrchestrationInstructions,
+  withHandsOnGuidance,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
+import { buildCodexAdditionalContext } from "./provider/CodexDeveloperInstructions.ts";
+import { handsOnForThread } from "./fork/roleQuestion.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ServerConfig from "./config.ts";
-import { defaultsMarker } from "./fork/installDefaults.ts";
+import { defaultsMarker, skipWelcomeThread, supervisedMarker } from "./fork/installDefaults.ts";
 import {
   SETTINGS_FILE_UNPARSEABLE,
   SETTINGS_FILE_UNPARSEABLE_WARNING,
@@ -57,6 +63,9 @@ const PINNED = Object.fromEntries(SERVER_ROWS.map((row) => [row.key, row.default
 
 const LEGACY = {
   ...PINNED,
+  assistant: { enabled: true },
+  waitFor: { enabled: true },
+  proactiveDelegation: true,
   activityProbe: true,
   reviewRules: { preset: "recommended" },
   handoff: { mode: "off", roles: "handoff", source: "agent" },
@@ -124,9 +133,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         const service = yield* ServerSettingsModule.ServerSettingsService;
         assert.deepStrictEqual(yield* loadedForkSettings(undefined), prior ? LEGACY : PINNED);
         const mode = prior ? "full-access" : "approval-required";
-        assert.strictEqual((yield* service.getSettings).defaultRuntimeMode, mode);
+        const settings = yield* service.getSettings;
+        assert.strictEqual(settings.defaultRuntimeMode, mode);
+        assert.strictEqual(settings.continueThreadsAfterServerUpdate, prior);
+        assert.isFalse(settings.autoResumeLimitedThreads);
+        assert.isFalse(settings.workflowsEnabled);
+        assert.isNull(settings.defaultModelSelection);
+        assert.isNull(settings.fallbackModelSelection);
+        const handsOn = handsOnForThread(settings, ThreadId.make("ordinary"));
+        const codex = buildCodexAdditionalContext(
+          { model: "selected" },
+          { browser: true, device: false, handsOn },
+        );
+        const claude = withHandsOnGuidance(
+          t3CodeOrchestrationInstructions({ widgetRouting: true }),
+          handsOn,
+        );
+        for (const prompt of [codex.t3_code_orchestration_01!.value, claude]) {
+          assert.strictEqual(prompt.includes("Do the requested task yourself"), !prior);
+          assert.strictEqual(prompt.includes("by default for reviews"), prior);
+        }
         const marker = defaultsMarker(settingsPath);
         assert.isTrue(yield* fs.exists(marker));
+        assert.strictEqual(yield* skipWelcomeThread(settingsPath), !prior);
         if (prior) {
           const saved = JSON.parse(yield* fs.readFileString(settingsPath));
           assert.strictEqual(saved.defaultRuntimeMode, mode);
@@ -155,6 +184,41 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
           assert.deepStrictEqual(reloaded.value.reviewRules, { preset: "off", minors: "issue" });
         }
       }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("keeps supervised installs and sparse choices across an interrupted upgrade", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      yield* fs.writeFileString(supervisedMarker(settingsPath), "new\n");
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const before = yield* loadedForkSettings(
+        JSON.stringify({
+          assistant: { enabled: false },
+          waitFor: { maxPerThread: 7 },
+          automaticUpdates: true,
+        }),
+      );
+      assert.deepStrictEqual(before, {
+        ...PINNED,
+        waitFor: { enabled: true },
+        proactiveDelegation: true,
+        automaticUpdates: true,
+      });
+      assert.strictEqual((yield* service.getSettings).defaultRuntimeMode, "approval-required");
+      yield* fs.remove(defaultsMarker(settingsPath));
+      yield* service.updateSettings({ proactiveDelegation: false, waitFor: { enabled: false } });
+      const saved = yield* fs.readFileString(settingsPath);
+      const restarted = ServerSettingsModule.decodeSettingsFileText(saved);
+      assert.isTrue(Exit.isSuccess(restarted));
+      if (Exit.isSuccess(restarted)) {
+        assert.isFalse(restarted.value.waitFor.enabled);
+        assert.strictEqual(restarted.value.waitFor.maxPerThread, 7);
+        assert.isFalse(restarted.value.assistant.enabled);
+        assert.isFalse(restarted.value.proactiveDelegation);
+        assert.isTrue(restarted.value.automaticUpdates);
+      }
+    }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect.each([

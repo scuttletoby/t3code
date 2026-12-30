@@ -6,7 +6,7 @@ This fork is T3 Code with a thin set of changes on top; every change is listed i
 [FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
 its own page in [settings/](settings/README.md)), then how to install the fork today.
 
-New installs ask before agents run commands or edit files. Local activity reporting, GitHub review
+New installs start with one agent working on the task you ask for. Supervised mode asks before commands and file changes. Local activity reporting, GitHub review
 tools and extra model turns for handoff notes start off. Existing installs keep their settings.
 Each [setting](settings/README.md) lists its default and where it was decided.
 
@@ -465,9 +465,16 @@ On the Welcome page, choose **Set up** next to one provider and sign in with you
 To look around first, choose **Start without an agent** and set one up later in **Settings → Providers**.
 Open a local folder. One computer and a provider account are enough. GitHub is optional.
 
-On a new install, threads start in **Supervised** mode. Change it for future threads in
+Choose a provider and model for each thread. Before sending, open **Supervised** under the message
+box to choose what the agent may do. Supervised asks before commands and file changes.
+Full access allows both without prompting. Change the default for future threads in
 **Settings → Threads → New threads → Permissions**. The [permission modes guide](../user/permission-modes.md)
-describes each mode and lists the upstream default. The Assistant
+describes each mode and lists the upstream default.
+
+T3 asks the agent to work alone, including reviews, and stop after your request. You can ask
+for another agent in your message. **Settings → Fork → Let agents delegate without asking**
+restores the earlier guidance. This is an instruction to the model. The tools remain available.
+Agent waits and the permanent Assistant have separate switches and start off. If enabled, the Assistant
 waits for a usable Claude or Codex account and uses the same server permission setting when
 created. It prefers Claude, keeps its model and sends no prompt on creation. Check the model
 before sending your first message. The provider's built-in tools remain available.

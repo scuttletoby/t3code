@@ -1,0 +1,10 @@
+{
+  "why": "Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
+  "added": [
+    "HANDS_ON_INSTRUCTIONS,",
+    "readonly handsOn?: boolean;",
+    "...(availability.handsOn",
+    "? { t3_code_orchestration_01: { kind: \"application\" as const, value: HANDS_ON_INSTRUCTIONS } }",
+    ": {}),"
+  ]
+}
