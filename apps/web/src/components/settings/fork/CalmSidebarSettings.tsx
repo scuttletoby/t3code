@@ -5,6 +5,7 @@
  * save from the person at the screen; agents cannot change `threadRoles`. Docs: docs/fork/README.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { useGT } from "gt-react";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
@@ -24,13 +25,14 @@ import {
 } from "@t3tools/client-runtime/state/thread-roles";
 
 export function CalmSidebarRow() {
+  const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const enabled = useClientSettings((settings) => settings.calmSidebarEnabled);
   return (
     <SettingsRow
       {...searchableSetting("calm-sidebar")}
       devicePreference
-      description="On: each project's orchestrator goes on top of the sidebar; other threads fold into Other threads. Off (default): as usual. This device only."
+      description={gt`Show each project’s main thread first and group the rest under Other threads on this device.`}
       resetAction={
         enabled !== DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled ? (
           <SettingResetButton

@@ -1,7 +1,0 @@
-{
-  "why": "#3023: the fork has one update track. Upstream's switch to Nightly looks up stock T3 Code's Nightly, then searches the fork's releases for it, and the app stops updating. One import of the fork's dialog and one line that shows it when a fork build is asked for Nightly.",
-  "added": [
-    "import { ForkOneTrackDialog, forkHasOneTrack } from \"../fork/updateTrack/ForkOneTrackDialog\"; // Fork",
-    "if (forkHasOneTrack && channel === \"nightly\") return <ForkOneTrackDialog onClose={onClose} />; // Fork"
-  ]
-}

@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
   "added": [
     "\"a135458db20815f8\": \"Modelo local\",",
     "\"2ff1149c36eb04b0\": \"Executar neste computador\",",
@@ -35,6 +35,9 @@
     "\"64e3f6958eb0cef8\": \"Entre no fx com seu provedor de modelos.\",",
     "\"e3655766e6657b7d\": \"A conta necessária depende do modelo que você escolher.\",",
     "\"94e44b4d8e600fd7\": \"Configurar modelo local\",",
-    "\"0af7f2aa07a7e954\": \"Configure um agente para enviar uma mensagem\","
+    "\"0af7f2aa07a7e954\": \"Configure um agente para enviar uma mensagem\",",
+    "\"c0d61b5c2d3c9d8f\": \"O assistente pode ler conversas de vários projetos, enviar mensagens e iniciar tarefas. Um novo assistente usa seu modo de permissão padrão. Você pode alterá-lo na conversa. As respostas usam sua conta do Claude ou do Codex. Seus próprios servidores MCP ficam desativados nesta conversa. Desative esta opção para ocultar o atalho e poder renomear, arquivar ou excluir a conversa.\",",
+    "\"6e3bf40d2282b365\": \"Neste dispositivo, mostre primeiro a conversa principal de cada projeto e agrupe as demais em Outras conversas.\",",
+    "\"d2d38ff226712364\": \"Abra as issues neste dispositivo para ver perguntas, logins e outras etapas que precisam da sua atenção. Desative esta opção para abrir a lista completa de issues.\","
   ]
 }

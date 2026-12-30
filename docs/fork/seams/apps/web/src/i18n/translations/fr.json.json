@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
   "added": [
     "\"a135458db20815f8\": \"Modèle local\",",
     "\"2ff1149c36eb04b0\": \"Exécuter sur cet ordinateur\",",
@@ -35,6 +35,9 @@
     "\"64e3f6958eb0cef8\": \"Connectez-vous à fx via votre fournisseur de modèles.\",",
     "\"e3655766e6657b7d\": \"Le compte requis dépend du modèle choisi.\",",
     "\"94e44b4d8e600fd7\": \"Configurer le modèle local\",",
-    "\"0af7f2aa07a7e954\": \"Configurez un agent pour envoyer un message\","
+    "\"0af7f2aa07a7e954\": \"Configurez un agent pour envoyer un message\",",
+    "\"c0d61b5c2d3c9d8f\": \"L’assistant peut lire les fils de plusieurs projets, envoyer des messages et lancer des tâches. Un nouvel assistant utilise votre mode d’autorisation par défaut. Vous pouvez le modifier dans le fil. Les réponses utilisent votre compte Claude ou Codex. Vos propres serveurs MCP sont désactivés pour ce fil. Désactivez cette option pour masquer le raccourci et pouvoir renommer, archiver ou supprimer le fil.\",",
+    "\"6e3bf40d2282b365\": \"Sur cet appareil, affichez d’abord le fil principal de chaque projet et regroupez les autres sous « Autres fils ».\",",
+    "\"d2d38ff226712364\": \"Ouvrez les tickets sur cet appareil pour voir les questions, les connexions et les autres étapes qui nécessitent votre attention. Désactivez cette option pour ouvrir la liste complète des tickets.\","
   ]
 }
