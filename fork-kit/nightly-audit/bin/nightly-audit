@@ -417,6 +417,9 @@ def parse_report(body, item_id, target):
                 out[key] = [v.strip() for v in value.split('; ') if v.strip()]
     if 'blocker' not in raw or 'major' not in raw:
         return None
+    reviewer = re.search(r'\breviewer:\s*([^\s,·]+)', head, re.I)
+    if reviewer:
+        out['model'] = reviewer[1]
     out['raw'] = raw
     return out
 
@@ -640,6 +643,7 @@ class Audit:
                 group.update(pair)
         cur['units'] = dict(kept['units'], **{u['key']: u for u in units})
         cur['groups'] = kept['groups'] + groups
+        cur['work'] = [job for g in kept['groups'] for job in g.get('jobs', [])]
         cur['suitesNeeded'], cur['lensesNeeded'] = need_suites, need_lenses
         if not need_suites and not cur['groups']:
             cur['state'] = 'done'
@@ -759,10 +763,12 @@ class Audit:
                 self.not_queued(p, e)
         self.queue_lenses(p, st, cur)
         collected = self.collect(p, st, cur)
-        unread = [i for g in cur['groups'] for i in g['items'] if i not in g.get('reports', {})]
-        if not self.dry and unread != cur.get('unread', []):
-            cur['unread'] = unread
-            self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}', 'PATCH', {'body': self.issue_body(p, cur)})
+        cur['unread'] = [i for g in cur['groups'] for i in g['items'] if i not in g.get('reports', {})]
+        body = self.issue_body(p, cur)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        if not self.dry and digest != cur.get('issueDigest'):
+            self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}', 'PATCH', {'body': body})
+            cur['issueDigest'] = digest
             self.save(p, st)
         if not collected:
             return
@@ -809,8 +815,17 @@ class Audit:
         for g in cur['groups']:
             names = ', '.join(f'#{cur["units"][k]["pr"]}' if cur['units'][k]['pr'] else cur['units'][k]['sha'][:7]
                               for k in g['units'])
+            launches = g.get('launches', {})
+            models = [f'{i[-1]} {data(launches.get(i, {}).get("model") or r.get("model"))}'
+                      for i, r in sorted(g.get('reports', {}).items())
+                      if launches.get(i, {}).get('model') or r.get('model')]
+            families = [launches.get(i, {}).get('family') for i in g.get('reports', {})]
+            same = g.get('singleFamily')
+            if len(families) == 2 and all(families):
+                same = families[0] if families[0] == families[1] else None
             lines.append(f'- `{g["key"]}` {"critical" if g["critical"] else "normal"}: {names}'
-                         + (f' — both reviewers from one family ({g["singleFamily"]})' if g.get('singleFamily') else '')
+                         + (' — ' + ', '.join(models) if models else '')
+                         + (f' — both reviewers from one family ({same})' if same else '')
                          + (f' (its lenses report on #{g["issue"]})' if g.get('kept') else ''))
         if cur.get('deferred'):
             lines.append('- deferred to the next night (over `maxGroups`): ' + ', '.join(
@@ -1130,6 +1145,18 @@ class Audit:
         if not groups or not cur['issue']:      # issue 0: a plan, which makes no issue
             return True
         authors, comments, ok = self.report_authors(p), {}, True
+        ids = [i for g in groups for i in g['items'] if i not in g.get('reports', {}) or i not in g.get('launches', {})]
+        if ids:
+            result = subprocess.run(self.filler + ['audit-reviewers'], input=json.dumps(ids),
+                                    capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                raise Problem(f'slot-filler audit-reviewers failed: {result.stderr.strip()[:300]}')
+            try:
+                launches = json.loads(result.stdout)
+            except ValueError:
+                raise Problem('slot-filler audit-reviewers returned invalid JSON') from None
+            for g in groups:
+                g.setdefault('launches', {}).update({i: launches[i] for i in g['items'] if i in launches})
         for g in groups:
             issue = g.get('issue') or cur['issue']
             if issue not in comments:
@@ -1173,6 +1200,11 @@ class Audit:
         for iid in g['items']:
             r = parse_report(body, iid, g.get('target') or rec['target'])
             if r:
+                launch = g.get('launches', {}).get(iid, {})
+                # The failed child can still post, even after the night was archived.
+                if launch.get('waiting') or (launch.get('retry') and (
+                        r.get('model') != launch.get('model') or iid in g['reports'])):
+                    return False
                 r.update(url=url, item=iid)
                 edited = url in g['read']
                 g['reports'].setdefault(iid, r)     # its first report: the seat counts as reported
@@ -1195,10 +1227,12 @@ class Audit:
         return False
 
     def settle(self, p, st, rec, g):
-        """Work from the group's reports. The open night waits until every seat reported, then marks the group done
-        (its units reported); after that, and for an ended night's group, only findings not given yet make work."""
+        """An open group gives blockers immediately. All other work waits for its last seat."""
         is_open = rec is st.get('current') and rec.get('state') == 'open'
+        if g.get('pendingBlockers'):
+            self.work_from(p, st, rec, g, blockers_only=True)
         if is_open and not g.get('done') and not all(i in g['reports'] for i in g['items']):
+            self.work_from(p, st, rec, g, blockers_only=True)
             return
         self.work_from(p, st, rec, g)
         if is_open and not g.get('done') and not g.get('refused'):
@@ -1370,15 +1404,15 @@ class Audit:
             return
         self.log(p['name'], f'night {rec["night"]}: leftovers issue #{issue["number"]}')
 
-    def work_from(self, p, st, rec, g):
+    def work_from(self, p, st, rec, g, blockers_only=False):
         """The findings of every report read for the group become work once; one named again (by the same report or
         another reviewer's) is not new. New blockers or majors: one fix writer for the group (the new minors with
         them) at the fix priority, also when another job already took the earlier findings. New minors alone: the
         night's minors writer while the night is open, else a writer of their own at the writer priority. New
         decision lines: one decision issue per report. Writes nothing when nothing is new (a run again)."""
         given, new = set(g['given']), {k: [] for k in REPORT_KEYS}
-        for r in g['all']:
-            for k in REPORT_KEYS:
+        for r in g.get('pendingBlockers', g['all']):
+            for k in (('blocker',) if blockers_only else REPORT_KEYS):
                 for f in r.get(k) or []:
                     if fold(f) not in given:
                         given.add(fold(f))
@@ -1388,6 +1422,10 @@ class Audit:
         is_open = rec is st.get('current') and rec.get('state') == 'open'
         bad = new['blocker'] or new['major']
         if bad or (new['minor'] and not is_open):
+            if blockers_only and 'pendingBlockers' not in g:
+                # A stop after add may let another report arrive before the queue receipt is saved.
+                g['pendingBlockers'] = [dict(item=r['item'], url=r.get('url'), blocker=[f]) for r, f in new['blocker']]
+                self.save(p, st)
             base = g['items'][0][:-2]               # a kept group keeps the ids of the night that queued it
             wid = f'{base}-fix' + (f'-{len(g["jobs"]) + 1}' if g['jobs'] else '')
             w = rec['config']['writer']
@@ -1406,6 +1444,7 @@ class Audit:
             self.decision_issue(p, rec, g, token, r, [f for y, f in new['decision'] if y is r])
             if token not in rec['decisions']:
                 rec['decisions'].append(token)
+        g.pop('pendingBlockers', None)
         g['given'] = sorted(given)
         self.save(p, st)
 
