@@ -11,9 +11,8 @@ import {
 import { AsyncResult } from "effect/reactivity";
 
 /**
- * What the rule reads of one question from its detail read. `null` while the first read runs. A
- * read that failed counts as no answer (no comments), so the question shows rather than hiding
- * behind the error.
+ * What the rule reads of one question from its detail read. `null` while the first read runs.
+ * Never offer an answer on the strength of missing or stale comments.
  */
 export function readOfDetail(
   result: AsyncResult.AsyncResult<
@@ -23,12 +22,11 @@ export function readOfDetail(
     },
     unknown
   >,
-): OwnerQuestionRead | null {
+): OwnerQuestionRead | "unavailable" | null {
+  if (AsyncResult.isFailure(result)) return result.waiting ? null : "unavailable";
   const detail = selectEnvironmentQueryData(result);
   if (detail != null) {
     return { comments: detail.comments, labelEvents: labelEventsOf(detail.events) };
   }
-  return AsyncResult.isFailure(result) && !result.waiting
-    ? { comments: [], labelEvents: [] }
-    : null;
+  return null;
 }

@@ -14,7 +14,6 @@ import {
   listingGaps,
   OWNER_QUESTION_LIST_LIMIT,
   ownerQuestionCandidates,
-  type OwnerQuestionRead,
   ownerQuestionTargets,
   readInFull,
   waitingOnYou,
@@ -64,7 +63,7 @@ import { readOfDetail } from "./waitingOnYou.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
 
-type ReadsByCandidate = ReadonlyArray<OwnerQuestionRead | null>;
+type ReadsByCandidate = ReadonlyArray<ReturnType<typeof readOfDetail>>;
 type CandidateRef = Pick<
   EnvironmentIssueEntry,
   "environmentId" | "projectId" | "tracker" | "host" | "scope" | "key"
@@ -72,7 +71,7 @@ type CandidateRef = Pick<
 
 // The comments and label events of each candidate, read through the detail query the issue panel
 // shares, in one atom per candidate list: React cannot subscribe to a list of atoms whose length
-// changes. A read that failed counts as no answer (readOfDetail), so the question shows.
+// changes. A failed check must not put an already answered question back on the page.
 const candidateReads = Atom.family((key: string) =>
   Atom.make((get): ReadsByCandidate =>
     (JSON.parse(key) as ReadonlyArray<CandidateRef>).map((candidate) =>
@@ -146,7 +145,11 @@ export function WaitingOnYouPage() {
 
   const targets = ownerQuestionTargets(
     environments
-      .filter((environment) => environment.serverConfig?.environment.capabilities.issues === true)
+      .filter(
+        (environment) =>
+          connectedMachines.includes(environment.environmentId) &&
+          environment.serverConfig?.environment.capabilities.issues === true,
+      )
       .map((environment) => environment.environmentId),
     RULE,
   );
@@ -182,11 +185,20 @@ export function WaitingOnYouPage() {
       error: labelledList.error,
     },
   });
-  const complete = readInFull(gaps);
   const candidates = ownerQuestionCandidates(answers, RULE);
   const reads = useAtomValue(candidateReads(candidatesKey(candidates)));
   const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
-  const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
+  const verified = candidates.filter((candidate) => readOf.get(candidate) !== "unavailable");
+  const missingDetails = verified.length !== candidates.length;
+  const complete = readInFull(gaps) && !missingDetails;
+  const view = waitingOnYou(
+    verified,
+    (candidate) => {
+      const read = readOf.get(candidate);
+      return read && read !== "unavailable" ? read : undefined;
+    },
+    RULE,
+  );
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
   const serverUpdates = useServerUpdatesNeedingYou(environments);
   const showEnvironment = targets.all.length > 1;
@@ -198,6 +210,19 @@ export function WaitingOnYouPage() {
   };
 
   const noneAnswered = answers.length === 0;
+  const checking =
+    guardApprovals.loading ||
+    pairing.loading ||
+    promptRows.loading ||
+    (!machineSteps.view.nothingWaits &&
+      machineSteps.view.rows.length === 0 &&
+      !machineSteps.view.problem);
+  const incomplete =
+    guardApprovals.problem !== null ||
+    promptRows.unavailable ||
+    machineSteps.view.problem !== null ||
+    onMachines.unread.length > 0 ||
+    pairing.unreadHosts.length > 0;
   const body: ReactNode = !issuesSupported ? (
     <PullRequestsUnavailableState
       title="Issues unavailable"
@@ -213,12 +238,10 @@ export function WaitingOnYouPage() {
       complete={complete}
       emptyTitle={waitingEmptyTitle(
         onMachines.signedOut.length +
-          onMachines.unread.length +
-          pairing.unreadHosts.length +
           serverUpdates.rows.length +
           pairing.count +
           promptRows.entries.length +
-          Number(promptRows.unavailable ?? false) +
+          Number(checking || incomplete) +
           guardApprovals.rows.length,
         machineSteps.view,
       )}
@@ -242,12 +265,16 @@ export function WaitingOnYouPage() {
           <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
             <div className="flex items-center gap-2">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                {needsYouCountText(
-                  view.waiting.length,
-                  onMachines.signedOut.length,
-                  machineSteps.view.rows.length,
-                  issuesSupported,
-                )}
+                {checking || view.checking > 0 || (isPending && noneAnswered)
+                  ? "Checking what’s waiting on you…"
+                  : incomplete || (issuesSupported && !complete)
+                    ? "Some requests couldn’t be checked."
+                    : needsYouCountText(
+                        view.waiting.length,
+                        onMachines.signedOut.length,
+                        machineSteps.view.rows.length,
+                        issuesSupported,
+                      )}
                 {view.waiting.length > 0 ? " Select a question to open the issue." : null}
               </p>
               <Button
@@ -279,6 +306,11 @@ export function WaitingOnYouPage() {
                 {cutText(cut)}
               </p>
             ))}
+            {missingDetails ? (
+              <p className="text-xs text-muted-foreground">
+                Some questions are hidden because their answers couldn’t be checked.
+              </p>
+            ) : null}
             {errors.map((error) => (
               <p
                 key={`${error.projectId}\u0000${error.message}`}

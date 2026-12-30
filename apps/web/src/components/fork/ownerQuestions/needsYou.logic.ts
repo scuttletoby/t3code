@@ -31,7 +31,7 @@ export interface SignedOutProvider {
 
 export interface NeedsYouView {
   readonly signedOut: ReadonlyArray<SignedOutProvider>;
-  /** Labels of the machines whose providers were not read because they are not connected. */
+  /** Labels of the machines whose current provider statuses are unknown. */
   readonly unread: ReadonlyArray<string>;
 }
 
@@ -90,11 +90,12 @@ export function needsYou(
   const signedOut: SignedOutProvider[] = [];
   const unread: string[] = [];
   for (const machine of machines) {
-    if (!machine.connected) {
+    const providers = machine.connected ? providersOf(machine.environmentId) : undefined;
+    if (!providers) {
       unread.push(machine.label);
       continue;
     }
-    for (const provider of providersOf(machine.environmentId) ?? []) {
+    for (const provider of providers) {
       if (!isSignedOut(provider)) continue;
       signedOut.push({
         environmentId: machine.environmentId,
@@ -167,8 +168,10 @@ export function combinePrompts(
     for (const { reading, entry } of index?.entries ?? []) {
       if (entry.machine && sources.has(entry.machine.environmentId)) continue;
       const origin = entry.machine?.environmentId ?? id;
-      if (entry.status !== "open" || !sources.has(origin)) unavailable = true;
-      if (entry.status !== "open") continue;
+      if (entry.status !== "open" || !sources.has(origin)) {
+        unavailable = true;
+        continue;
+      }
       const machine = entry.machine ?? (id === primary ? null : { environmentId: id, label });
       rows.set(JSON.stringify([origin, entry.childThreadId, entry.promptId]), {
         reading,

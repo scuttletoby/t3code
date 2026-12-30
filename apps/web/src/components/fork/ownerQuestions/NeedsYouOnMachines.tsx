@@ -45,7 +45,7 @@ export function NeedsYouOnMachines({ view }: { readonly view: NeedsYouView }) {
       ))}
       {view.unread.length > 0 ? (
         <p className="px-3 py-1 text-xs text-muted-foreground">
-          Couldn’t check sign-ins on disconnected machines: {view.unread.join(", ")}.
+          Couldn’t check sign-ins on {view.unread.join(", ")}.
         </p>
       ) : null}
     </section>

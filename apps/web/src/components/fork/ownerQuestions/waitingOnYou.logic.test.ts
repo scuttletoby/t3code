@@ -32,8 +32,12 @@ describe("readOfDetail", () => {
     expect(readOfDetail(AsyncResult.failure(Cause.fail("offline"), { waiting: true }))).toBe(null);
   });
 
-  it("counts a read that failed as no answer, so the question shows rather than hides", () => {
+  it("keeps a failed read distinct from an unanswered question", () => {
     const read = readOfDetail(AsyncResult.failure(Cause.fail("offline")));
-    expect(read).toEqual({ comments: [], labelEvents: [] });
+    expect(read).toBe("unavailable");
+    expect(readOfDetail(AsyncResult.success({ comments: [], events: [] }))).toEqual({
+      comments: [],
+      labelEvents: [],
+    });
   });
 });
