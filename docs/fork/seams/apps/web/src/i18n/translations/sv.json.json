@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
   "added": [
     "\"a135458db20815f8\": \"Lokal modell\",",
     "\"2ff1149c36eb04b0\": \"Kör på den här datorn\",",
@@ -45,6 +45,11 @@
     "\"c0d61b5c2d3c9d8f\": \"Assistenten kan läsa trådar i flera projekt, skicka meddelanden och starta uppgifter. En ny assistent använder ditt förvalda behörighetsläge. Du kan ändra det i tråden. Svaren använder ditt Claude- eller Codex-konto. Dina egna MCP-servrar är avstängda för den här tråden. Stäng av detta för att dölja genvägen och kunna byta namn på, arkivera eller ta bort tråden.\",",
     "\"6e3bf40d2282b365\": \"Visa huvudtråden för varje projekt först och samla resten under Andra trådar på den här enheten.\",",
     "\"d2d38ff226712364\": \"Öppna Ärenden på den här enheten för att se frågor, inloggningar och andra steg som kräver din uppmärksamhet. Stäng av detta för att öppna hela ärendelistan i stället.\",",
-    "\"fef9e6c7e62340b5\": \"En övervakad uppgift kan pausa tills du svarar på en fråga.\","
+    "\"fef9e6c7e62340b5\": \"En övervakad uppgift kan pausa tills du svarar på en fråga.\",",
+    "\"e002baf8aa71bb99\": \"Byt konto automatiskt\",",
+    "\"4603c6f7308ad3a8\": \"Uppdatera bara bakgrundstjänsten när agenter och terminaler är inaktiva. Om du anger ett uppdateringsprogram stängs automatiska uppdateringar av.\",",
+    "\"32c11c5169b43b3a\": \"Ange den fullständiga sökvägen till ett program som hanterar manuella uppdateringar och stänger av automatiska uppdateringar.\",",
+    "\"0efb4454314fd41a\": \"Byt till ett annat konto hos samma leverantör när användningsgränsen nås. En anpassad kontoordning har företräde.\",",
+    "\"1815b06d5c649004\": \"Återställ automatiskt kontobyte\","
   ]
 }

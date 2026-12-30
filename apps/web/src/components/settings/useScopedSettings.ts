@@ -37,7 +37,13 @@ import {
   type ScopedSettingsPatch,
   type SettingField,
 } from "./scopedSettings";
-import { scopedSaveFailureArgs, type OnScopedSaveFailed } from "./fork/scopedSaveFailure";
+import {
+  retryAction,
+  scopedSaveFailureArgs,
+  type OnScopedSaveFailed,
+  type RetryScopedSave,
+  type ScopedSaveOptions,
+} from "./fork/scopedSaveFailure";
 
 const readSettings = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.serverConfig?.settings ?? null;
@@ -68,6 +74,7 @@ function useRunScopedPlan() {
     planner: Parameters<typeof writeScopedSettings>[1],
     onFailed?: OnScopedSaveFailed,
     onSaved?: () => void,
+    retry?: RetryScopedSave,
   ) => {
     const plan = planner(environments);
     if (plan.unavailableReason) {
@@ -132,6 +139,7 @@ function useRunScopedPlan() {
       onFailed?.(...scopedSaveFailureArgs(failedEnvironments, savedEnvironments));
       toastManager.add({
         type: "error",
+        ...retryAction(m, retry, planner, failedEnvironments),
         title:
           savedEnvironmentCount > 0
             ? m(msg("Setting saved on some environments"))
@@ -157,22 +165,14 @@ export function useUpdateScopedSettings() {
   const m = useMessages();
   const { scope, environments, deviceOnly } = useSettingsScope();
   const run = useRunScopedPlan();
-  /**
-   * `onFailed` runs when any target rejects or drops the patch, so a draft can fall back (with
-   * where it failed and saved, unless nothing was sent); `onSaved` runs once every target has saved it, so a form can close only then.
-   */
-  return (
-    patch: ScopedSettingsPatch,
-    options?: {
-      readonly onFailed?: OnScopedSaveFailed;
-      readonly onSaved?: () => void;
-    },
-  ) =>
+  // Reuse the same writer and permission checks when retrying the failed targets.
+  return (patch: ScopedSettingsPatch, options?: ScopedSaveOptions) =>
     run(
       environments,
       (current) => planScopedSettingsPatch(scope, current, patch, { deviceOnly }, m),
       options?.onFailed,
       options?.onSaved,
+      run,
     );
 }
 

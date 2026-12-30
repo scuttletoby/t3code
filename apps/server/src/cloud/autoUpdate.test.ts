@@ -39,7 +39,6 @@ import {
   AUTO_UPDATE_FIRST_CHECK_DELAY_MS,
   AUTO_UPDATE_MAX_HOLD_MS,
   AUTO_UPDATE_MAX_QUIET_WAIT_MS,
-  AUTO_UPDATE_PAUSE_WAIT_MS,
   AUTO_UPDATE_QUIET_POLL_MS,
   decideRelease,
   hookReason,
@@ -610,7 +609,9 @@ const makeWorld = Effect.fn("test.makeWorld")(function* (
     newestRelease: Ref.get(release),
     launcherRecord: Ref.get(record),
     barrier,
-    terminals: Effect.gen(function* () {
+    activity: Effect.gen(function* () {
+      const active = Object.keys(yield* Ref.get(threads)).length;
+      if (active > 0) return active + " running turn";
       yield* note("terminals");
       return yield* Ref.get((yield* Ref.get(installing)) ? terminalsAtInstall : terminals);
     }),
@@ -630,6 +631,7 @@ const makeWorld = Effect.fn("test.makeWorld")(function* (
     barrier,
     threads,
     threadChanged,
+    finish: Ref.set(threads, {}),
     resets: Ref.get(resets),
     terminals,
     terminalsAtInstall,
@@ -663,6 +665,7 @@ describe("auto-update loop", () => {
         `update ${TARGET}`,
         // Asked again right before the barrier goes up.
         "hook",
+        "terminals",
         "terminals",
         "handoff accepted",
       ]);
@@ -721,86 +724,77 @@ describe("auto-update loop", () => {
       }),
   );
 
-  it.effect("updates a busy machine once its last tool call ends, within the barrier's wait", () =>
+  it.effect("waits while any agent runs and installs on the next poll once idle", () =>
     Effect.gen(function* () {
       const world = yield* makeWorld();
       yield* world.threadChanged("thread-a", [toolCall("npm test", DUE)]);
-      yield* world.threadChanged("thread-b", []);
+
       yield* world.at(DUE);
-      const updating = yield* Effect.forkChild(world.at(DUE + 1));
-      yield* settle;
-      yield* TestClock.adjust("3 minutes");
-      expect(yield* world.barrier.status).toMatchObject({ raised: true, paused: false });
+      yield* world.at(DUE + 1);
+      // Never raises the barrier or stages while an agent is running.
+      expect(yield* world.barrier.status).toMatchObject({ raised: false });
       expect(yield* world.calls).not.toContain("handoff accepted");
+      expect(yield* world.state).toMatchObject({
+        phase: "waiting",
+        lastReason: "1 running turn",
+      });
       yield* world.threadChanged("thread-a", []);
-      yield* TestClock.adjust("1 second");
-      yield* Fiber.join(updating);
+      yield* world.at(DUE + 1 + AUTO_UPDATE_QUIET_POLL_MS);
+      expect(yield* world.gate.isHeld).toBe(false);
+      yield* world.finish;
+      yield* world.at(DUE + 1 + 2 * AUTO_UPDATE_QUIET_POLL_MS);
       expect(yield* world.calls).toContain("handoff accepted");
       expect((yield* world.state).phase).toBe("handed-off");
       expect((yield* world.barrier.status).raised).toBe(true);
     }),
   );
 
-  it.effect("lifts at the limit, and tries again when that call ends, not on a timer", () =>
+  it.effect("gives up waiting after 2 hours of busy agents and checks again later", () =>
     Effect.gen(function* () {
       const world = yield* makeWorld();
       yield* world.threadChanged("thread-a", [toolCall("long build", DUE)]);
       yield* world.at(DUE);
-      const updating = yield* Effect.forkChild(world.at(DUE + 1));
-      yield* settle;
-      yield* TestClock.adjust(AUTO_UPDATE_PAUSE_WAIT_MS + 1000);
-      // Nothing cut, everyone goes on, and the log and state name what it waited for.
+      yield* world.at(DUE + 1);
       expect(yield* world.gate.isHeld).toBe(false);
-      expect(yield* world.marker.current).toBeUndefined();
-      expect(yield* world.state).toMatchObject({
-        phase: "waiting",
-        lastReason: expect.stringContaining('"thread-a" (tool call running: long build)'),
-      });
-      const asked = (yield* world.calls).length;
-      yield* TestClock.adjust("5 hours");
-      // Another thread's event, and the named thread's own unrelated one, start nothing.
-      yield* world.threadChanged("thread-b", []);
-      yield* world.threadChanged("thread-a", [toolCall("long build", DUE)]);
-      yield* settle;
-      expect((yield* world.calls).length).toBe(asked);
+      expect((yield* world.state).phase).toBe("waiting");
+      yield* world.at(DUE + 2 * 60 * 60_000 + 1);
+      expect((yield* world.state).phase).toBe("idle");
       expect(yield* world.gate.isHeld).toBe(false);
-      // It ends while the thread already runs its next call: that is the event.
-      yield* world.threadChanged("thread-a", [toolCall("next call", DUE + 6 * 60 * 60_000)]);
-      yield* settle;
-      expect((yield* world.barrier.status).raised).toBe(true);
-      yield* world.threadChanged("thread-a", []);
-      yield* TestClock.adjust("1 second");
-      yield* Fiber.join(updating);
-      expect((yield* world.state).phase).toBe("handed-off");
     }),
   );
 
-  it.effect("a person's Not now stops it, and it does not pause the runs again for an hour", () =>
-    Effect.gen(function* () {
-      const world = yield* makeWorld();
-      yield* world.threadChanged("thread-a", [toolCall("long build", DUE)]);
-      yield* world.at(DUE);
-      const updating = yield* Effect.forkChild(world.at(DUE + 1));
-      yield* settle;
-      const { raisedAt } = (yield* world.gate.barrier)!;
-      expect(yield* world.barrier.endPause(raisedAt)).toMatchObject({ state: "ended" });
-      yield* TestClock.adjust("1 second");
-      yield* Fiber.join(updating);
-      yield* world.threadChanged("thread-a", []);
-      yield* world.clearCalls;
-      for (const minutes of [1, 2, 58]) {
-        yield* world.at(DUE + minutes * 60_000);
-        expect(yield* world.gate.isHeld).toBe(false);
-      }
-      // Not even staged again meanwhile.
-      expect(yield* world.calls).toEqual([]);
-      yield* world.at(DUE + 61 * 60_000);
-      expect((yield* world.state).phase).toBe("handed-off");
-      // Handed over: too late, for as long as the launcher keeps the restart pending.
-      yield* world.at(DUE + 90 * 60_000);
-      const next = (yield* world.gate.barrier)!;
-      expect(yield* world.barrier.endPause(next.raisedAt)).toEqual({ state: "tooLate" });
-    }),
+  it.effect(
+    "respects an active Not now put-off for an hour and rejects Not now after handoff",
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld();
+        // Raise and immediately end a barrier to record a user's Not now put-off.
+        yield* TestClock.setTime(DUE);
+        const raised = yield* world.barrier.raise({
+          by: AUTOMATIC_UPDATE_BY,
+          targetVersion: TARGET,
+        });
+        expect(raised.state).toBe("raised");
+        if (raised.state === "raised") {
+          expect(yield* world.barrier.endPause(raised.barrier.raisedAt)).toMatchObject({
+            state: "ended",
+          });
+        }
+        yield* world.at(DUE);
+        yield* world.clearCalls;
+        for (const minutes of [1, 2, 58]) {
+          yield* world.at(DUE + minutes * 60_000);
+          expect(yield* world.gate.isHeld).toBe(false);
+        }
+        // Not even staged again meanwhile.
+        expect(yield* world.calls).toEqual([]);
+        yield* world.at(DUE + 61 * 60_000);
+        expect((yield* world.state).phase).toBe("handed-off");
+        // Handed over: too late, for as long as the launcher keeps the restart pending.
+        yield* world.at(DUE + 90 * 60_000);
+        const next = (yield* world.gate.barrier)!;
+        expect(yield* world.barrier.endPause(next.raisedAt)).toEqual({ state: "tooLate" });
+      }),
   );
 
   it.effect(
@@ -824,17 +818,17 @@ describe("auto-update loop", () => {
       }),
   );
 
-  it.effect("hands the update to updateCommand at once, holding nothing itself", () =>
-    Effect.gen(function* () {
-      const world = yield* makeWorld({ updateCommand: "/opt/kit/update" });
-      yield* world.threadChanged("thread-a", [toolCall("npm test", DUE)]);
-      yield* Ref.set(world.terminals, "1 running terminal command");
-      yield* world.at(DUE);
-      yield* world.at(DUE + 1);
-      expect(yield* world.calls).toEqual(["hook", `update ${TARGET}`, "handoff accepted"]);
-      expect(yield* world.gate.isHeld).toBe(false);
-      expect(yield* world.state).toEqual(afterFailure(DUE + 1));
-    }),
+  it.effect(
+    "never runs automatic updates when updateCommand is set (another tool updates here)",
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld({ updateCommand: "/opt/kit/update" });
+        yield* world.at(DUE);
+        yield* world.at(DUE + 1);
+        expect(yield* world.calls).toEqual([]);
+        expect(yield* world.gate.isHeld).toBe(false);
+        expect((yield* world.state).phase).toBe("idle");
+      }),
   );
 
   it.effect("waits, holding nothing, when a terminal command started while staging", () =>

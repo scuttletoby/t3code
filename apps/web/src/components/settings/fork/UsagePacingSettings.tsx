@@ -13,6 +13,7 @@ import {
   type UsagePacingGateMode,
   type UsagePacingInstanceSettingsPatch,
 } from "@t3tools/contracts";
+import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { Button } from "../../ui/button";
@@ -84,6 +85,7 @@ export function UsagePacingSettings() {
   return (
     <SettingsSection id="usage-pacing-section" title="Plan usage pacing">
       <GateRow updateSettings={updateSettings} />
+      <AccountFailoverRow updateSettings={updateSettings} />
       <AccountOrderRows updateSettings={updateSettings} isProjectScope={false} />
       <AccountThreadRulesRow />
       <AccountRows updateSettings={updateSettings} />
@@ -154,6 +156,45 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
             ))}
           </SelectPopup>
         </Select>
+      }
+    />
+  );
+}
+
+function AccountFailoverRow({ updateSettings }: { readonly updateSettings: UpdateSettings }) {
+  const gt = useGT();
+  const searchableSetting = useSearchableSetting();
+  const enabled = useScopedSettings((settings) => settings.accountFailover);
+  const { targets } = useSettingsScope();
+  const mixed = targetsDiffer(targets, (settings) => settings.accountFailover);
+  const save = (accountFailover: boolean) => updateSettings({ accountFailover });
+  return (
+    <ForkRow
+      serverScoped
+      {...searchableSetting("usage-pacing-account-failover")}
+      settingKeys={["accountFailover"]}
+      lockPaths={["accountFailover"]}
+      mixed={mixed}
+      description={
+        mixed
+          ? MIXED
+          : gt`At the usage limit, switch to another account with the same provider. A custom account order takes priority.`
+      }
+      resetAction={
+        !mixed && enabled !== DEFAULT_SERVER_SETTINGS.accountFailover ? (
+          <SettingResetButton
+            ariaLabel={gt`Reset automatic account switching`}
+            onClick={() => save(DEFAULT_SERVER_SETTINGS.accountFailover)}
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          mixed={mixed}
+          checked={!mixed && enabled}
+          aria-label={gt`Switch accounts automatically`}
+          onCheckedChange={(checked) => save(Boolean(checked))}
+        />
       }
     />
   );

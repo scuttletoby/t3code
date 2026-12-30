@@ -119,14 +119,22 @@ const STEPS = {
 };
 
 describe("UpdatesSettings", () => {
-  it("writes automatic updates and the quiet check from an empty settings file", async () => {
+  it("writes automatic updates and the quiet check, and can reset a saved opt-out", async () => {
     setup({});
     await using screen = await render(<UpdatesSettings />);
 
     const toggle = screen.getByRole("switch", { name: "Update automatically" });
-    await expect.element(toggle).not.toBeChecked();
+    const reset = screen.getByRole("button", { name: "Reset automatic updates to default" });
+    await expect.element(toggle).toBeChecked();
+    await expect.element(reset).not.toBeInTheDocument();
     await userEvent.click(toggle);
-    expect(state.update.mock.calls[0]![0]).toEqual({ automaticUpdates: true });
+    expect(state.update.mock.calls[0]![0]).toEqual({ automaticUpdates: false });
+
+    state.settings = decodeServerSettings({ automaticUpdates: false });
+    await screen.rerender(<UpdatesSettings key="upgraded" />);
+    await expect.element(toggle).not.toBeChecked();
+    await userEvent.click(reset);
+    expect(state.update.mock.calls[1]![0]).toEqual({ automaticUpdates: true });
 
     // The quiet check is a rarely changed option, folded under Advanced.
     await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
@@ -134,7 +142,7 @@ describe("UpdatesSettings", () => {
       screen.getByRole("textbox", { name: "Quiet check before an update" }),
       " /usr/local/bin/quiet {Enter}",
     );
-    expect(state.update.mock.calls[1]![0]).toEqual({
+    expect(state.update.mock.calls[2]![0]).toEqual({
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet",
     });
   });

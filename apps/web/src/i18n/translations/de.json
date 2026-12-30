@@ -1,4 +1,9 @@
 {
+  "e002baf8aa71bb99": "Konten automatisch wechseln",
+  "4603c6f7308ad3a8": "Den Hintergrunddienst nur aktualisieren, wenn keine Agenten oder Terminalbefehle laufen. Ein eigenes Updateprogramm deaktiviert automatische Updates.",
+  "32c11c5169b43b3a": "Gib den vollständigen Pfad eines Programms ein, das manuelle Updates übernimmt und automatische Updates deaktiviert.",
+  "0efb4454314fd41a": "Beim Erreichen des Nutzungslimits zu einem anderen Konto desselben Anbieters wechseln. Eine eigene Kontoreihenfolge hat Vorrang.",
+  "1815b06d5c649004": "Automatischen Kontowechsel zurücksetzen",
   "a412efdadf33bfca": "Dieses Modell unterstützt Audio. Du kannst Originalaudio in den Spracheinstellungen aktivieren.",
   "86e2b95d33827ca8": "Spracheinstellungen",
   "fb3692e31c480e22": "Audio aufnehmen",

@@ -309,7 +309,7 @@ const namedOptionIds = (requested: OrchestratorMcpTarget): ReadonlySet<string> =
 };
 
 /**
- * The one rule for a child's options on every launch path, applied while a model policy is on: a
+ * The rule for a child's options on every launch path with a custom model policy: a
  * call that names its model keeps only the options it names, as a policy and the model guard check
  * only the call. A call that names no model keeps the parent's options, as upstream does.
  */
@@ -322,9 +322,9 @@ export const ownOptions = (
   return options.filter((option) => named.has(option.id));
 };
 
-/** A model policy is on (`advise` or `enforce`): {@link ownOptions} applies. */
-const policyOn = (settings: { readonly modelPolicy: { readonly mode: string } }) =>
-  settings.modelPolicy.mode !== "off";
+/** Built-in cost advice warns about the resolved pick without changing its options. */
+const requiresOwnOptions = ({ modelPolicy }: ServerSettingsValue) =>
+  modelPolicy.mode === "enforce" || (modelPolicy.mode === "advise" && !modelPolicy.costAdviceOnly);
 
 /** `ownOptions` on a resolved target: the same object back when nothing is dropped. */
 export const withOwnOptions = (
@@ -447,16 +447,12 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
    * (expired, or set before the clock went back) are dropped on each write.
    */
   const failedScans = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
-  /**
-   * Whether {@link ownOptions} applies: a model policy is on. A settings read that fails counts as
-   * on, as a policy that cannot be read is enforced (`modelPolicy.ts`), and a child that starts on
-   * its model's defaults is the safe side.
-   */
+  // Failed settings reads count as enforcement, so a child gets only its own options.
   const ownOptionsOn = serverSettings.getSettings.pipe(
-    Effect.map(policyOn),
+    Effect.map(requiresOwnOptions),
     Effect.orElseSucceed(() => true),
   );
-  /** {@link withOwnOptions} while the policy is on; settings are read only when it could drop one. */
+  /** Read settings only when {@link withOwnOptions} could drop an option. */
   const ownTarget = (target: DelegateTarget, requested: OrchestratorMcpTarget | undefined) =>
     withOwnOptions(target, requested) === target
       ? Effect.succeed(target)
@@ -467,7 +463,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     requested: OrchestratorMcpTarget | undefined,
     settings: Option.Option<ServerSettingsValue>,
   ) =>
-    Option.match(settings, { onNone: () => true, onSome: policyOn })
+    Option.match(settings, { onNone: () => true, onSome: requiresOwnOptions })
       ? withOwnOptions(target, requested)
       : target;
 
@@ -572,7 +568,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
       const modes = yield* Effect.all([modeOn(input.target), modeOn(resolved.success)]);
       return Option.isSome(modes[1]) && Option.getOrNull(modes[0]) === modes[1].value
         ? {
-            target: policyOn(settings)
+            target: requiresOwnOptions(settings)
               ? withOwnOptions(resolved.success, input.requested)
               : resolved.success,
           }
@@ -591,14 +587,29 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     settings: ServerSettingsValue,
   ) {
     const unchanged: BeforeWorkspaceResult = { target: input.target };
-    const accountOrder = orderThatApplies(settings, input.parent.thread.projectId) ?? [];
-    if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
+    if (input.requested?.providerInstanceId !== undefined) {
+      return unchanged;
+    }
+    const explicit = AccountOrder.orderThatApplies(settings, input.parent.thread.projectId);
+    if (explicit !== undefined && explicit.length === 0) {
+      return unchanged;
+    }
+    if (explicit === undefined && !settings.accountFailover) {
       return unchanged;
     }
     const providers = withFolderModels(yield* providerRegistry.getProviders, input.cwd);
+    const resolved = AccountOrder.effectiveOrder(
+      settings,
+      input.parent.thread.projectId,
+      providers,
+    );
+    if (resolved === undefined) {
+      return unchanged;
+    }
     const nowMs = yield* Clock.currentTimeMillis;
     const moved = yield* AccountOrder.moveByOrder({
-      order: accountOrder,
+      order: resolved.order,
+      automatic: resolved.automatic,
       from: input.target.modelSelection.instanceId,
       providers,
       paceOf: (id) =>
@@ -615,8 +626,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   });
 
   /**
-   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting (also one a
-   * candidate's project check reads) or a pace that cannot be read lets the task through as asked. The pacer moves a task only to a target with
+   * An unreadable pace or setting, including a candidate's project settings, lets the task
+   * through as asked. The pacer moves a task only to a target with
    * the same runtime mode, so the mode the caller checked on the requested target still holds, and
    * only within the account order that applies to the task, when one is set.
    */
@@ -731,10 +742,14 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     const plan = new Map<number, PlannedThread>();
     // Nothing moves without an order (or with settings that cannot be read): the check counts
     // each thread where it asks to run, as before.
-    if (
-      Option.isNone(settings) ||
-      (orderThatApplies(settings.value, input.parent.thread.projectId) ?? []).length === 0
-    ) {
+    if (Option.isNone(settings)) {
+      return plan;
+    }
+    const explicit = AccountOrder.orderThatApplies(settings.value, input.parent.thread.projectId);
+    if (explicit !== undefined && explicit.length === 0) {
+      return plan;
+    }
+    if (explicit === undefined && !settings.value.accountFailover) {
       return plan;
     }
     const later = input.child.batch.flatMap((request, index) =>
@@ -746,6 +761,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     );
     if (later.length > 0) {
       const providers = yield* providerRegistry.getProviders;
+      if (
+        AccountOrder.effectiveOrder(settings.value, input.parent.thread.projectId, providers) ===
+        undefined
+      ) {
+        batchPlans.set(input.child.batch, plan);
+        return plan;
+      }
       for (const { request, index } of later) {
         // A target that does not resolve here fails at its own turn; it is counted as it asks.
         const resolved = yield* host

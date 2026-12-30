@@ -51,6 +51,11 @@ describe("browser client settings saved with a removed fork key", () => {
     const settings = readBrowserClientSettings();
     expect(settings).toEqual({
       ...DEFAULT_CLIENT_SETTINGS,
+      notificationMode: "off",
+      inAppNotificationsEnabled: false,
+      notificationsOnlyWhenNeeded: false,
+      calmSidebarEnabled: false,
+      desktopUpdatesOncePerDay: true,
       loadBalancingEnabled: true,
       loadBalancingWeights: weights,
     });

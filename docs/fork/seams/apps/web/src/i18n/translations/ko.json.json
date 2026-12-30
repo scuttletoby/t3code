@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
   "added": [
     "\"a135458db20815f8\": \"로컬 모델\",",
     "\"2ff1149c36eb04b0\": \"이 컴퓨터에서 실행\",",
@@ -45,6 +45,11 @@
     "\"c0d61b5c2d3c9d8f\": \"어시스턴트는 여러 프로젝트의 스레드를 읽고 메시지를 보내고 작업을 시작할 수 있습니다. 새 어시스턴트는 기본 권한 모드를 사용합니다. 스레드에서 이 모드를 변경할 수 있습니다. 답변에는 Claude 또는 Codex 계정을 사용합니다. 이 스레드에서는 직접 설정한 MCP 서버가 꺼져 있습니다. 이 옵션을 끄면 바로 가기가 숨겨지고 스레드 이름을 바꾸거나 스레드를 보관 또는 삭제할 수 있습니다.\",",
     "\"6e3bf40d2282b365\": \"이 기기에서 각 프로젝트의 기본 스레드를 맨 위에 표시하고 나머지는 기타 스레드 아래에 모읍니다.\",",
     "\"d2d38ff226712364\": \"이 기기에서 이슈를 열면 질문, 로그인 등 직접 처리해야 할 항목이 표시됩니다. 이 옵션을 끄면 전체 이슈 목록이 열립니다.\",",
-    "\"fef9e6c7e62340b5\": \"감독 모드의 작업은 질문에 답할 때까지 일시 중지될 수 있습니다.\","
+    "\"fef9e6c7e62340b5\": \"감독 모드의 작업은 질문에 답할 때까지 일시 중지될 수 있습니다.\",",
+    "\"e002baf8aa71bb99\": \"자동으로 계정 전환\",",
+    "\"4603c6f7308ad3a8\": \"에이전트와 터미널이 유휴 상태일 때만 백그라운드 서비스를 업데이트합니다. 업데이트 프로그램을 지정하면 자동 업데이트가 꺼집니다.\",",
+    "\"32c11c5169b43b3a\": \"수동 업데이트를 처리할 프로그램의 전체 경로를 입력하면 자동 업데이트가 꺼집니다.\",",
+    "\"0efb4454314fd41a\": \"사용 한도에 도달하면 같은 제공업체의 다른 계정으로 전환합니다. 직접 지정한 계정 순서가 우선합니다.\",",
+    "\"1815b06d5c649004\": \"자동 계정 전환 초기화\","
   ]
 }

@@ -23,9 +23,16 @@ import { handoffCommandSaveProblem } from "./handoff/handoffCommandSaveCheck.ts"
 import { threadRolePassSaveProblem } from "./threadRolePass.ts";
 import { threadRolesSaveProblem } from "./threadRoleTargets.ts";
 
-export { prepareDefaults } from "./installDefaults.ts";
+export { inactiveAutomation, prepareDefaults } from "./installDefaults.ts";
 
-const SPARSE_DEFAULT_KEYS = ["handoff", "agentSlots", "reviewRules"] as const;
+const SPARSE_DEFAULT_KEYS = [
+  "handoff",
+  "agentSlots",
+  "reviewRules",
+  "modelPolicy",
+  "placement",
+  "stopFinishedChildren",
+] as const;
 type SparseDefaultKey = (typeof SPARSE_DEFAULT_KEYS)[number];
 
 const decodeSparseReviewRules = Schema.decodeUnknownSync(
@@ -37,6 +44,15 @@ const decodeSparseHandoff = Schema.decodeUnknownSync(
 const decodeSparseAgentSlots = Schema.decodeUnknownSync(
   Schema.Struct({ agentSlots: ServerSettings.fields.agentSlots }),
 );
+const decodeSparseModelPolicy = Schema.decodeUnknownSync(
+  Schema.Struct({ modelPolicy: ServerSettings.fields.modelPolicy }),
+);
+const decodeSparsePlacement = Schema.decodeUnknownSync(
+  Schema.Struct({ placement: ServerSettings.fields.placement }),
+);
+const decodeSparseStopFinishedChildren = Schema.decodeUnknownSync(
+  Schema.Struct({ stopFinishedChildren: ServerSettings.fields.stopFinishedChildren }),
+);
 
 const SPARSE_FIELD_DECODERS: {
   readonly [K in SparseDefaultKey]: (input: unknown) => ServerSettings[K];
@@ -44,6 +60,9 @@ const SPARSE_FIELD_DECODERS: {
   reviewRules: (input) => decodeSparseReviewRules(input).reviewRules,
   handoff: (input) => decodeSparseHandoff(input).handoff,
   agentSlots: (input) => decodeSparseAgentSlots(input).agentSlots,
+  modelPolicy: (input) => decodeSparseModelPolicy(input).modelPolicy,
+  placement: (input) => decodeSparsePlacement(input).placement,
+  stopFinishedChildren: (input) => decodeSparseStopFinishedChildren(input).stopFinishedChildren,
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -82,14 +101,26 @@ export const keepSparse = Effect.fn("ForkSettingsWrite.keepSparse")(function* (
   // encodes: every top-level interval that differs from its default is written whole.
   for (const [key, value] of Object.entries(settings))
     if (Duration.isDuration(value) && key in stripped) stripped[key] = value;
+  // An older writer drops this key. Keep it even for an explicit switch back to automatic
+  // so a later upgrade can distinguish a sparse downgrade save from the current writer.
+  const stored = yield* readStored;
+  if (isRecord(stored) && Object.hasOwn(stored, "accountFailover")) {
+    stripped.accountFailover = settings.accountFailover;
+  }
   const effective =
     managed.keepStored === undefined
       ? stripped
-      : managed.keepStored(stripped, settings, yield* readStored, () => false);
+      : managed.keepStored(stripped, settings, stored, () => false);
   if (!isRecord(effective)) return;
 
   for (const key of SPARSE_DEFAULT_KEYS) {
-    if (key === "reviewRules" && "unreadable" in settings.reviewRules) continue;
+    if (
+      (key === "reviewRules" && "unreadable" in settings.reviewRules) ||
+      (key === "modelPolicy" && "unreadable" in settings.modelPolicy) ||
+      (key === "placement" && "unreadable" in settings.placement)
+    ) {
+      continue;
+    }
     const target = settings[key] as unknown as Record<string, unknown>;
     const candidate = effective[key];
     const probe = candidate === undefined ? {} : { [key]: candidate };
@@ -141,10 +172,13 @@ export const check = Effect.fn("ForkSettingsWrite.check")(function* (
 });
 
 /**
- * The top-level Duration values of test settings overrides, kept whole. Upstream's test settings
- * deep-merge overrides into the defaults, and that merge spreads a Duration into a plain object
- * that no longer decodes; upstream lifts its own Duration settings out first, and the fork's come
- * back whole through this. A save's atomic keys take the defaults' Durations through it too.
+ * Test settings deep-merge overrides into the defaults. Keep Durations intact and replace a
+ * policy as a whole, like a real save, so custom rows never inherit built-in cost advice.
  */
-export const wholeDurations = (overrides: object): Record<string, Duration.Duration> =>
-  Object.fromEntries(Object.entries(overrides).filter(([, value]) => Duration.isDuration(value)));
+export const wholeTestOverrides = (overrides: object): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(overrides).filter(
+      ([key, value]) =>
+        Duration.isDuration(value) || (key === "modelPolicy" && value !== undefined),
+    ),
+  );

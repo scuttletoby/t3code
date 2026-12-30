@@ -1,3 +1,5 @@
+import "./fork/rows.css";
+import { ScopeLabel, useRowReset, ResetLabel } from "./fork/rowDetails";
 import { SettingsGroup } from "./SettingsGroup";
 import { textDirection } from "../../textDirection";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
@@ -264,6 +266,7 @@ export function SettingsSection({
               </span>
             </h2>
             {titleAction}
+            <ScopeLabel />
           </div>
           {headerAction ? (
             <div className="flex min-h-7 min-w-7 items-center justify-end">{headerAction}</div>
@@ -424,6 +427,8 @@ export function SettingsRow({
   const overridingProjects = isProjectScope
     ? []
     : projectOverrides(context, scopedKeys, settingField);
+  const reset = useRowReset(rowProps.id, settingKeys, settingField, source === "project");
+  resetAction = resetAction ?? (reset.button && <SettingResetButton {...reset.button} />);
   const renderedReset = !writable ? null : isProjectScope && scopedKeys.length > 0 ? (
     source === "project" || source === "mixed" ? (
       <SettingResetButton
@@ -500,6 +505,10 @@ export function SettingsRow({
       />
     ) : null;
   const renderedStatus = status;
+  const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);
+  const everywhere = rowProps.id === "assistant-home";
+  const declared = devicePreference || serverScoped || settingKeys.length > 0;
+  const differentScope = everywhere || (declared && isDevice !== context?.deviceOnly);
 
   return (
     <div
@@ -510,6 +519,7 @@ export function SettingsRow({
       className={cn(
         "group/settings-row @container/settings-row rounded-xl px-3 sm:px-4 aria-disabled:opacity-64 aria-disabled:[&_*]:text-muted-foreground",
         children ? "pt-3 pb-1" : "py-3",
+        "[&_h3]:wrap-anywhere [&_p]:wrap-anywhere",
         className,
       )}
     >
@@ -521,6 +531,7 @@ export function SettingsRow({
             </h3>
             {renderedReset ? (
               <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                {reset.summary}
                 {renderedReset}
               </span>
             ) : null}
@@ -543,6 +554,7 @@ export function SettingsRow({
               {description}
             </p>
           ) : null}
+          {differentScope && <ScopeLabel device={isDevice} everywhere={everywhere} />}
           {renderedStatus ? (
             <div className="pt-0.5 text-xs text-muted-foreground">{renderedStatus}</div>
           ) : null}
@@ -731,6 +743,7 @@ export function SettingResetButton({
             }}
           >
             <Undo2Icon className="size-3" />
+            <ResetLabel tooltip={tooltip} />
           </Button>
         }
       />
@@ -785,6 +798,7 @@ export function SettingsPageContainer({
       <div
         className="topbar-scroll-fade scrollbar-gutter-both flex-1 overflow-y-auto"
         data-settings-page-scroll
+        data-readable={width === "readable" || undefined}
       >
         <WorkspacePageContainer width={width} className={cn("gap-8", className)}>
           <SettingsScopeSentence />

@@ -27,7 +27,13 @@ import {
   parseSettingsFileText,
   settingsFileLegacyKeysUnreadable,
 } from "../serverSettings.ts";
-import { defaultsMarker, supervisedMarker, withPreviousDefaults } from "../fork/installDefaults.ts";
+import {
+  defaultsMarker,
+  handsOnMarker,
+  inactiveAutomation,
+  supervisedMarker,
+  withPreviousDefaults,
+} from "../fork/installDefaults.ts";
 import { afterLoadFailure } from "../fork/modelPolicyFile.ts";
 import { decodeSettingsFileSilently, readSettingsFile } from "../fork/settingsFileRead.ts";
 import { type ManagedSettings, unmanagedSettings } from "../policy/managedSettings.ts";
@@ -469,8 +475,11 @@ function readSettings(
 ): { settings: ForkReport["settings"]; fork: ForkReport["fork"] } {
   // A file that is there, even empty, goes through the load’s own decode.
   let raw: string | undefined;
+  let recorded: string | undefined;
   let readError: string | null = null;
   try {
+    const marker = defaultsMarker(settingsPath);
+    if (statOf(marker) !== undefined) recorded = NodeFS.readFileSync(marker, "utf8");
     if (statOf(settingsPath) !== undefined) {
       raw = NodeFS.readFileSync(settingsPath, "utf8");
     }
@@ -483,11 +492,14 @@ function readSettings(
       : raw !== undefined && raw.trim() === ""
         ? "empty"
         : "present";
-  const supervised = NodeFS.existsSync(supervisedMarker(settingsPath));
+  const handsOn = NodeFS.existsSync(handsOnMarker(settingsPath));
+  const supervised = handsOn || NodeFS.existsSync(supervisedMarker(settingsPath));
+  const legacyUnreadable = raw !== undefined && settingsFileLegacyKeysUnreadable(raw);
   const upgrade =
     readError === null &&
-    !NodeFS.existsSync(defaultsMarker(settingsPath)) &&
-    (supervised || raw !== undefined || hasSavedWork);
+    !legacyUnreadable &&
+    recorded !== "new\n" &&
+    (recorded !== undefined || supervised || raw !== undefined || hasSavedWork);
   const input = raw ?? (upgrade ? "{}" : undefined);
   const decoded =
     input === undefined
@@ -496,7 +508,9 @@ function readSettings(
           input,
           (parsed) =>
             managed.withDefaults(
-              upgrade ? withPreviousDefaults(parsed, managed, supervised) : parsed,
+              upgrade
+                ? withPreviousDefaults(parsed, managed, supervised, handsOn, recorded)
+                : parsed,
             ),
           decodePersistedSettings,
         );
@@ -505,7 +519,7 @@ function readSettings(
     parseWarning = `settings.json could not be read: ${readError}`;
   } else if (decoded !== undefined && Exit.isFailure(decoded)) {
     parseWarning = Cause.pretty(decoded.cause);
-  } else if (raw !== undefined && settingsFileLegacyKeysUnreadable(raw)) {
+  } else if (legacyUnreadable) {
     parseWarning = "The legacy provider or source control keys do not decode.";
   }
   if (parseWarning !== null) {
@@ -526,16 +540,13 @@ function readSettings(
           ...managed.defaults,
           continueThreadsAfterServerUpdate: false,
           automaticUpdates: false,
+          ...inactiveAutomation,
           usageHistoryRetentionDays: "unlimited",
           requireConnectDeviceApproval: true,
           enablePreviewTunnel: false,
           enableAgentBrowserAccess: false,
           defaultRuntimeMode: "approval-required",
-          modelPolicy: afterLoadFailure(
-            decoded ?? Exit.fail(readError),
-            raw ?? "",
-            managed.defaults,
-          ),
+          modelPolicy: afterLoadFailure(decoded ?? Exit.fail(readError), raw ?? "", managed),
         }
       : decoded !== undefined && Exit.isSuccess(decoded)
         ? decoded.value
