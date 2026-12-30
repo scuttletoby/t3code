@@ -328,7 +328,7 @@ class Daily(Case):
         # The next hourly start goes on, though the disk is not low, and finishes the day.
         code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
         self.assertEqual(code, 0, lines)
-        self.assertIn('the last run today stopped early (1 left): goes on', lines[0])
+        self.assertIn('the last run stopped early (1 left): goes on', lines[0])
         self.assertFalse(os.path.lexists(second))
         self.assertNotIn('stoppedEarly', self.status())
         code, lines = self.daily(cfg, at=self.at_hour(2), hourly=True)
@@ -387,6 +387,22 @@ class Daily(Case):
         self.assertEqual(code, 0, lines)
         self.assertFalse(os.path.lexists(second))
         self.assertNotIn('stoppedEarly', self.status())
+
+        # A refused manual start cannot turn a pending legacy run into a manual one.
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='01:00-05:00')
+        self.old_dir('job-3')
+        fourth = self.old_dir('job-4')
+        self.assertEqual(self.daily(cfg, at=self.at_hour(1) + fx.DAY, hourly=True, budget=self.budget(1))[0], 0)
+        prior = self.status()
+        prior.pop('scheduled')
+        self.c.daily.write_status(cfg, prior)
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        self.assertEqual(self.daily(cfg, at=self.at_hour(2) + fx.DAY)[0], 2)
+        self.set_units(OFF)
+        busy = mock.Mock(return_value=0)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(3) + fx.DAY, hourly=True, queue=busy)[0], 0)
+        busy.assert_called_once()
+        self.assertTrue(os.path.isdir(fourth))
 
     def test_a_slow_plan_still_deletes_something(self):
         """Planning counts in the budget (the unit's limit counts from its start). A run that has deleted nothing
@@ -593,17 +609,66 @@ class Daily(Case):
         self.assertNotIn('doneDay', self.status())
         self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 1})
 
-        code, lines = self.daily(cfg, at=self.at_hour(2), free=1000, hourly=True)
+        # A busy queue must leave both the pending work and the retry count alone, even past the window.
+        pending = self.status()
+        for hour in (2, 5):
+            busy = mock.Mock(return_value=0)
+            code, lines = self.daily(cfg, at=self.at_hour(hour), hourly=True, queue=busy)
+            self.assertEqual(code, 0, lines)
+            busy.assert_called_once()
+            self.assertTrue(os.path.isdir(second))
+            self.assertEqual(self.status(), pending)
+
+        def admitted(say, memory):
+            return self.c.daily.queue_run(say, memory, env={'FORK_CLEANER_QUEUED': '1'},
+                                          heavy_bin=self.systemctl, heavy_config=self.units)
+
+        # An older cleaner stopped again outside the window. Its timestamp only dates the retry.
+        remaining = self.old_dir('job-extra')
+        code, lines = self.daily(cfg, at=self.at_hour(6), hourly=True, queue=admitted, budget=self.budget(1))
+        self.assertEqual(code, 0, lines)
+        pending = self.status()
+        pending.pop('scheduled')
+        self.c.daily.write_status(cfg, pending)
+        busy = mock.Mock(return_value=0)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(7), hourly=True, queue=busy)[0], 0)
+        busy.assert_called_once()
+        self.assertEqual(self.status(), pending)
+        self.assertTrue(os.path.isdir(remaining))
+
+        code, lines = self.daily(cfg, at=self.at_hour(8), hourly=True, queue=admitted)
         self.assertEqual(code, 0, lines)
         self.assertIn('stopped early (1 left): goes on', lines[0])
         self.assertFalse(os.path.lexists(second))
+        self.assertFalse(os.path.lexists(remaining))
         self.assertEqual(self.status()['doneDay'], self.today())
 
         third = self.old_dir('job-3')
-        code, lines = self.daily(cfg, at=self.at_hour(3), free=1000, hourly=True)
+        code, lines = self.daily(cfg, at=self.at_hour(9), hourly=True)
         self.assertEqual(code, 0, lines)
         self.assertTrue(os.path.isdir(third))
         self.assertIn('nothing to do', lines[-1])
+
+        # Emergencies and manual runs still run directly.
+        fourth = self.old_dir('job-4')
+        code, lines = self.daily(cfg, at=self.at_hour(1) + fx.DAY, hourly=True, budget=self.budget(1))
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(os.path.isdir(fourth))
+        queue = mock.Mock(return_value=0)
+        code, lines = self.daily(cfg, at=self.at_hour(2) + fx.DAY, hourly=True, free=1, queue=queue)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(fourth))
+        self.assertEqual(self.daily(cfg, at=self.at_hour(3) + fx.DAY, queue=queue)[0], 0)
+        for day, hourly, free in ((2, False, 1000), (3, True, 1)):
+            self.old_dir('job-5')
+            last = self.old_dir('job-6')
+            at = self.at_hour(1) + day * fx.DAY
+            code, lines = self.daily(cfg, at=at, hourly=hourly, free=free, budget=self.budget(1), queue=queue)
+            self.assertEqual(code, 0, lines)
+            self.assertIs(self.status()['scheduled'], False)
+            self.assertEqual(self.daily(cfg, at=at + fx.HOUR, hourly=True, queue=queue)[0], 0)
+            self.assertFalse(os.path.lexists(last))
+        queue.assert_not_called()
 
     def test_whole_run_window_missing_unreadable_or_old_status_file(self):
         self.set_units(OFF)
@@ -704,23 +769,125 @@ class Daily(Case):
             self.assertTrue(os.path.isdir(second))
             self.assertIn('nothing to do', lines[-1])
 
-        # 23:30 UTC on day 1 is the next window (day 1) -> stops early, then resumes at 00:30 UTC on day 2.
+        # A stop at 23:30 UTC on day 1 can resume after midnight.
         third = self.old_dir('job-night-3')
         code, lines = self.daily(cfg, at=base + (24 + 23.5) * fx.HOUR, free=1000, hourly=True, budget=self.budget(1))
         self.assertEqual(code, 0, lines)
         self.assertEqual(sum(os.path.exists(p) for p in (second, third)), 1)
-        code, lines = self.daily(cfg, at=base + (48 + 0.5) * fx.HOUR, free=1000, hourly=True)
+        # A stop saved before the queue flag was introduced still belongs to this window.
+        prior = self.status()
+        prior.pop('scheduled', None)
+        self.c.daily.write_status(cfg, prior)
+        busy = mock.Mock(return_value=0)
+        code, lines = self.daily(cfg, at=base + (48 + 0.5) * fx.HOUR, hourly=True, queue=busy)
         self.assertEqual(code, 0, lines)
+        busy.assert_called_once()
+        self.assertEqual(self.status(), prior)
+        # A report interrupted after midnight leaves a continuation for the same window, even past its end.
+        with self.assertRaises(KeyboardInterrupt):
+            self.daily(cfg, at=base + (48 + 1.5) * fx.HOUR, hourly=True, budget=self.budget(0),
+                       report=mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertTrue(self.status()['scheduled'])
+        day1 = time.strftime('%Y-%m-%d', time.gmtime(base + fx.DAY))
+        self.assertEqual(self.status()['day'], day1)
+        refused = self.at_hour(48 + 4)
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        self.assertEqual(self.daily(cfg, at=refused)[0], 2)
+        self.assertEqual(self.status()['at'], time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(refused)))
+        self.assertEqual(self.status()['day'], day1)
+        self.set_units(OFF)
+        queue = mock.Mock(return_value=None)
+        code, lines = self.daily(cfg, at=self.at_hour(48 + 5), hourly=True, queue=queue)
+        self.assertEqual(code, 0, lines)
+        queue.assert_called_once()
         self.assertIn('stopped early (1 left): goes on', lines[0])
         self.assertFalse(os.path.lexists(second) or os.path.lexists(third))
-        day1 = time.strftime('%Y-%m-%d', time.gmtime(base + fx.DAY))
         self.assertEqual(self.status()['doneDay'], day1)
 
-        # 01:30 UTC on day 2 is still day 1's window -> does not run again.
+        # Finishing after the window must not consume the next one.
         fourth = self.old_dir('job-night-4')
-        code, lines = self.daily(cfg, at=base + (48 + 1.5) * fx.HOUR, free=1000, hourly=True)
+        queue.reset_mock()
+        code, lines = self.daily(cfg, at=self.at_hour(48 + 23), hourly=True, queue=queue)
         self.assertEqual(code, 0, lines)
-        self.assertTrue(os.path.isdir(fourth))
+        queue.assert_called_once()
+        self.assertFalse(os.path.lexists(fourth))
+
+    def test_legacy_retry_after_midnight_cannot_finish_the_upcoming_window(self):
+        cfg = self.daily_cfg('run', [], window='23:00-03:00')
+        yesterday = time.strftime('%Y-%m-%d', time.gmtime(self.now - fx.DAY))
+        jobs = [self.old_dir(f'job-{i}') for i in range(3)]
+        for hour, left in ((1, 2), (3, 1)):
+            code, lines = self.daily(cfg, at=self.at_hour(hour), hourly=True, budget=self.budget(1))
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(self.status()['day'], yesterday)
+            self.assertEqual(self.status()['stoppedEarly'], {'left': left, 'deleted': 1})
+            # The old writer had no origin and recomputed day at each stop, even outside the window.
+            legacy = self.status()
+            legacy.pop('scheduled')
+            legacy['day'] = yesterday if hour == 1 else self.today()
+            self.c.daily.write_status(cfg, legacy)
+
+        queue = mock.Mock(return_value=None)
+        code, lines = self.daily(cfg, at=self.at_hour(5), hourly=True, queue=queue)
+        self.assertEqual(code, 0, lines)
+        queue.assert_called_once()
+        self.assertFalse(any(map(os.path.exists, jobs)))
+        self.assertEqual(self.status()['doneDay'], yesterday)
+        job = self.old_dir('job-next')
+        queue.reset_mock()
+        self.assertEqual(self.daily(cfg, at=self.at_hour(23), hourly=True, queue=queue)[0], 0)
+        queue.assert_called_once()
+        self.assertFalse(os.path.exists(job))
+        self.assertEqual(self.status()['doneDay'], self.today())
+
+    def test_overnight_deferrals_and_a_refusal_keep_the_pending_window(self):
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'], window='23:00-03:00')
+        jobs = [self.old_dir(f'job-{i}') for i in range(3)]
+        self.assertEqual(self.daily(cfg, at=self.at_hour(-1), hourly=True, budget=self.budget(1))[0], 0)
+        pending = self.status()
+        yesterday = time.strftime('%Y-%m-%d', time.gmtime(self.now - fx.DAY))
+        self.assertEqual(pending['day'], yesterday)
+        self.assertEqual(pending['stoppedEarly'], {'left': 2, 'deleted': 1})
+        for hour in (0, 1, 2, 3):
+            busy = mock.Mock(return_value=0)
+            self.assertEqual(self.daily(cfg, at=self.at_hour(hour), hourly=True, queue=busy)[0], 0)
+            busy.assert_called_once()
+            self.assertEqual(self.status(), pending)
+            self.assertEqual(sum(map(os.path.exists, jobs)), 2)
+
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        queue = mock.Mock(return_value=None)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(3), queue=queue)[0], 2)
+        queue.assert_not_called()
+        refused = self.status()
+        self.assertEqual(refused['day'], yesterday)
+        self.assertIs(refused['scheduled'], True)
+        self.assertEqual(refused['stoppedEarly'], pending['stoppedEarly'])
+        self.assertNotIn('failedTries', refused)
+        self.set_units(OFF)
+        code, lines = self.daily(cfg, at=self.at_hour(4), hourly=True, queue=queue)
+        self.assertEqual(code, 0, lines)
+        queue.assert_called_once()
+        self.assertFalse(any(map(os.path.exists, jobs)))
+        self.assertEqual(self.status()['doneDay'], yesterday)
+
+        # Even if admission never came, the next window starts fresh at exactly 23:00.
+        self.c.daily.write_status(cfg, refused)
+        job = self.old_dir('job-next')
+        queue.reset_mock()
+        start = self.at_hour(23) - fx.HOUR // 2
+        self.assertEqual(self.daily(cfg, at=start, hourly=True, queue=queue)[0], 0)
+        queue.assert_called_once()
+        self.assertFalse(os.path.exists(job))
+        self.assertEqual(self.status()['doneDay'], self.today())
+
+        # A stale stop alone cannot trigger an out-of-window run the following morning.
+        self.c.daily.write_status(cfg, refused)
+        queue.reset_mock()
+        self.assertEqual(self.daily(cfg, at=self.at_hour(24 + 4), hourly=True, queue=queue)[0], 0)
+        queue.assert_not_called()
+        self.assertEqual(self.status(), refused)
 
     def test_whole_run_window_uses_heavy_queue_when_configured(self):
         self.set_units(OFF)
@@ -1240,8 +1407,8 @@ MUTATIONS = {
     'daily: the budget stops new deletes': ('engine', 'if really and budget is not None and (budget.left or budget.over()):',
                                             'if False:', Daily, EARLY),
     'daily: the run gets the budget': ('daily', "say=lines.append, budget=budget)", 'say=lines.append)', Daily, EARLY),
-    'daily: an early stop goes on at the next hourly start': ('daily', '    if hourly and not stopped_early(cfg, today, wday):',
-                                                              '    if hourly:', Daily, EARLY),
+    'daily: an early stop goes on at the next hourly start': (
+        'daily', 'pending or (None, wday or today, False)', '(None, wday or today, False)', Daily, EARLY),
     'daily: the status says it stopped early': ('daily', "    if budget.left:\n        status['stoppedEarly']",
                                                 "    if budget.left:\n        status['stopped']", Daily, EARLY),
     'daily: an early stop writes its status before the report': (
@@ -1262,11 +1429,10 @@ MUTATIONS = {
                                        'test_a_temp_entry_the_budget_left_comes_first_next_time'),
     'daily: an early stop of another day': ('daily', "str(status.get('at', '')).startswith(today + 'T')", 'True', Daily,
                                             'test_an_old_or_missing_status_file_reads_as_before'),
-    'daily: wholeRunWindow runs inside the window': ('daily', 'if cfg.daily_mode == \'run\' and wday is not None:',
-                                                     'if False:', Daily,
-                                                     'test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside'),
-    'daily: wholeRunWindow skips outside the window': ('daily', 'if pos >= length:\n        return None',
-                                                       'if False:\n        return None', Daily,
+    'daily: wholeRunWindow runs inside the window': (
+        'daily', "if not early and cfg.daily_mode == 'run' and wday is not None:", 'if False:', Daily,
+        'test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside'),
+    'daily: wholeRunWindow skips outside the window': ('daily', 'if pos >= length and not', 'if False and not', Daily,
                                                        'test_whole_run_window_runs_once_per_day_on_healthy_disk_and_skips_outside'),
     'daily: wholeRunWindow runs only once per day': ('daily', 'if not done and tries < MAX_WINDOW_TRIES:',
                                                      'if tries < MAX_WINDOW_TRIES:', Daily,
@@ -1277,8 +1443,8 @@ MUTATIONS = {
     'daily: wholeRunWindow bad value refused': ('config', "if len(parts) != 2 or not all(TIME_RE.match(p) for p in parts) or parts[0] == parts[1]:",
                                                 'if False:', Daily,
                                                 'test_the_out_folder_is_never_a_must_keep_path_a_root_or_the_home'),
-    'daily: wholeRunWindow queues through heavy when configured': ('daily', 'if queue is not None:\n                        queued = queue(say, memory)',
-                                                                   'if False:\n                        queued = queue(say, memory)', Daily,
+    'daily: wholeRunWindow queues through heavy when configured': ('daily', 'if scheduled and queue is not None:',
+                                                                   'if False:', Daily,
                                                                    'test_whole_run_window_uses_heavy_queue_when_configured'),
     'compare: new only has its own code': ('compare', 'else NEW_ONLY if new_only else 0', 'else 0', Compare,
                                            'test_new_only_is_a_bug_until_explained'),
