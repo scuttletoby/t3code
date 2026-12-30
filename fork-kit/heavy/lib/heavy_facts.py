@@ -789,6 +789,12 @@ def best(res, uid, cwd):
     return found
 
 
+def process_memory(pid):
+    status = dict(line.split(':', 1) for line in _read(f'/proc/{pid}/status').splitlines() if ':' in line)
+    kb = sum(int(status.get(k, '0 kB').split()[0]) for k in ('RssAnon', 'RssShmem', 'VmSwap'))
+    return status, kb
+
+
 def count_in_reservations(res, owners, debts):
     """Each reservation's useMb (what its user's processes working in it use: RssAnon + RssShmem + VmSwap) and
     owedMb (#923: what counted pieces with a process working in it still owe). Every process counts toward one
@@ -807,8 +813,7 @@ def count_in_reservations(res, owners, debts):
             uid = os.stat(f'{ROOT}/proc/{pid}').st_uid
             if uid not in uids and pid not in owners:
                 continue
-            st = dict(line.split(':', 1) for line in _read(f'/proc/{pid}/status').splitlines() if ':' in line)
-            kb = sum(int(st.get(k, '0 kB').split()[0]) for k in ('RssAnon', 'RssShmem', 'VmSwap'))
+            _, kb = process_memory(pid)
         except (OSError, ValueError, IndexError):
             continue                                # gone meanwhile, or not readable
         try:
@@ -2026,7 +2031,8 @@ def record_sample(path, record, now_s=None, *, make_state=False):
             # Only a job check can initialize state. A periodic facts sample may use an existing folder.
             if make_state:
                 hfold.private_folders(os.path.dirname(path))
-        hist.append(path, record)
+        # Defer the growth sample's process reads until the sample is due.
+        hist.append(path, record() if callable(record) else record)
     except (OSError, ValueError):
         pass
 
@@ -2066,17 +2072,45 @@ def record_decision(state_dir, kind, d):
     return growth.get('on') is True and growth.get('otherAdmit') is False
 
 
-def used_to_charge(rule, facts, learned):
+def top_processes(scope):
+    """#2840: distinguish the provider from its tools without recording arguments, paths or scope names."""
+    pids = scope_pids(scope)
+    largest = []
+    for pid in pids:
+        try:
+            if not pid.isdigit() or os.stat(f'{ROOT}/proc/{pid}').st_uid != os.getuid():
+                continue
+            status, kb = process_memory(pid)
+            name = status['Name'].strip()
+            if kb > 0:
+                largest.append((kb, name if re.fullmatch(r'[\w.+-]{1,32}', name) else '?',
+                                status['PPid'].strip() in pids))
+        except (OSError, KeyError, ValueError, IndexError):
+            continue  # exited or unreadable between the cgroup and process reads
+    return [{'name': name, 'mb': (kb + 1023) // 1024, 'child': child}
+            for kb, name, child in sorted(largest, reverse=True)[:3]]
+
+
+def agent_usage(rule, facts, learned, own_scopes):
     """#2850: the MB all agents of the reading use, each counted up to what it is charged: how far this rises is what
     the rule's one amount for all agents has to cover. Past its charge an agent was never held room."""
     facts, agent_costs, _on = per_project(rule, facts, learned)
     used = 0
-    for p in facts['pieces']:
+    over = []
+    for i, p in enumerate(facts['pieces']):
         kind = cr.capacity_kind(rule, p['kind'])
         if rule['kinds'][kind]['group'] == 'agent' and cr.is_num(p.get('demandMb')):
             learned_cost = None if p.get('unlearned') is True else agent_costs
-            used += min(p['demandMb'], cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb'])
-    return math.ceil(used)
+            charge = cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb']
+            used += min(p['demandMb'], charge)
+            if p['demandMb'] > charge and i in own_scopes:
+                over.append((p['demandMb'] - charge, i, charge))
+    details = []
+    for excess, i, charge in sorted(over, reverse=True)[:AGENT_GROWTH_TOP]:
+        scope, tagged = own_scopes[i]
+        details.append({'tagged': tagged, 'demandMb': math.ceil(excess + charge), 'chargeMb': charge,
+                        'top': top_processes(scope)})
+    return math.ceil(used), details
 
 
 def growth_amounts(rule, rows, now_s):
@@ -2310,11 +2344,12 @@ def asker(kind, mb):
     return named if JOB_ID_RE.match(named) else f'ask:{caller_id()}:{kind or ""}:{mb}'
 
 
-def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level, waiting, used_mb):
+def growth_sample(rule, host, scopes, complete, now_s, readings, own_scopes):
     """#1816, #2841: record the growth of every user's live scopes counted by capacity. Only this user's
     agents enter learn_agents. Never store another user's scope name or project in the log."""
+    available_mb = readings['facts'].get('availableMb')
     row = {'atS': math.floor(now_s), 'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
-           'level': level, 'waiting': waiting}
+           'level': readings['pressure']['job']['level'], 'waiting': readings['queue']['waiting']}
     units = agent_units()
     if not complete or units.get('problem') or any(mb is None for _, mb, _ in scopes.values()):
         row.update(agents=len(scopes) if complete else None, tagged=None, untagged=None, growMb=None,
@@ -2336,9 +2371,12 @@ def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level
         def largest(values):
             return sorted((v for v in values if v > 0), reverse=True)[:AGENT_GROWTH_TOP]
 
+        used_mb, over = agent_usage(rule, readings['facts'], readings['learned'], own_scopes)
+        if over:
+            row['overshoots'] = over
         row.update(agents=len(scopes), tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
                    otherGrowMb=largest(untagged), agentsMb=math.ceil(total), usedMb=used_mb)
-    record_sample(path, row, now_s)
+    return row
 
 
 def owes_of(where, ticket, demand, now, heavy_box, scope):
@@ -2448,7 +2486,7 @@ def read_machine(rule, where, carry, now):
                 running += 1
     own_jobs = running
     agent_box, seen, seen_other, untagged = None, {}, {}, []
-    growth, errors = {}, []
+    growth, own_scopes, errors = {}, {}, []
     if mine:
         scopes, agent_box, more = agent_scopes(manager, errors)
         notes += more
@@ -2463,6 +2501,8 @@ def read_machine(rule, where, carry, now):
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
                 growth[s] = (unit, demand, agent_box)
+                if unit and unit[0] in agent_units()['agents']:
+                    own_scopes[len(pieces)] = (s, bool(unit[1]))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 project = agent_project(s)
                 pieces.append(dict({'kind': kind, 'demandMb': demand, 'agentScope': s},
@@ -2605,9 +2645,9 @@ def read_machine(rule, where, carry, now):
             record_sample(os.path.join(where['stateDir'], 'pressure.jsonl'),
                           {'atMs': at_ms, 'group': group, 'from': old, 'to': level, 'signal': signal}, make_state=True)
     if write_history:
-        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), host, growth,
-                      full and not unreadable, now.timestamp(), m.get('availableMb'),
-                      readings['pressure']['job']['level'], waiting, used_to_charge(rule, readings['facts'], learned))
+        record_sample(os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE),
+                      lambda: growth_sample(rule, host, growth, full and not unreadable, now.timestamp(), readings,
+                                            own_scopes), now.timestamp())
     return readings
 
 

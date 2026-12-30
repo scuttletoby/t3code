@@ -3231,6 +3231,32 @@ class AgentCosts(Case):
             self.assertEqual(x['usedMb'], self.cost(WRITER) + 3 * usual + 140)
             self.assertIsInstance(x['availableMb'], int)
 
+    def test_overshoot_shows_only_the_largest_processes_in_each_over_budget_agent(self):
+        cost = self.cost(WRITER)
+        self.m.agent(None, cost, pids=(10,), unit=self.unit(1))
+        self.m.agent(None, cost + 100, pids=(20, 21, 22, 23, 24), unit=self.unit(2))
+        self.m.agent(None, cost + 200, pids=(30,), unit='t3code-codex-00000003.scope')
+        other = AGENTS.replace(MANAGER, OTHER) + '/' + self.unit(4)
+        self.m.write(other + '/memory.stat', f'anon {(cost + 300) * MB}\nshmem 0\n')
+        self.m.write(other + '/cgroup.procs', '40\n')
+        # 24 and 30 exited before the process read. A file-backed mapping should not win.
+        for pid, parent, name, anon, swap in ((10, 1, 'at-cost', cost, 0), (40, 1, 'private', cost + 300, 0),
+                                              (20, 1, 'provider', 80, 0), (21, 20, 'shell', 1, 0),
+                                              (22, 21, 'compiler', cost - 10, 20), (23, 21, 'worker', 9, 0)):
+            self.m.write(f'/proc/{pid}/status', f'Name:\t{name}\nPPid:\t{parent}\nRssAnon:\t{anon * 1024} kB\n'
+                         f'VmSwap:\t{swap * 1024} kB\nRssFile:\t9999999 kB\n')
+        self.facts('--kind', WRITER, '--fresh')
+        row = read_json(os.path.join(os.path.dirname(self.state()), hf.AGENT_GROWTH_FILE))
+        self.assertEqual(row['usedMb'], 4 * cost)
+        self.assertEqual(row['overshoots'], [
+            {'tagged': False, 'demandMb': cost + 200, 'chargeMb': cost, 'top': []},
+            {'tagged': True, 'demandMb': cost + 100, 'chargeMb': cost, 'top': [
+                {'name': 'compiler', 'mb': cost + 10, 'child': True},
+                {'name': 'provider', 'mb': 80, 'child': False},
+                {'name': 'worker', 'mb': 9, 'child': True},
+            ]},
+        ])
+
     def test_growth_sees_the_same_other_users_agents_as_capacity_without_learning_their_costs(self):
         folder = AGENTS.replace(MANAGER, OTHER)
         usual = RULE['kinds'][WRITER]['usualMb']
