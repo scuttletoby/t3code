@@ -1,10 +1,20 @@
 {
-  "why": "#2931: Exercise Send now feedback before the server replies and suppress double presses.",
+  "why": "#2931: Exercise Send now feedback before the server replies and suppress double presses. #3288: Explain the wait and keep Send now out of a session handoff.",
   "added": [
     "const response = Promise.withResolvers<void>();",
     "state.commandResult = response.promise;",
     "await page.getByRole(\"button\", { name: \"Send now\" }).click();",
     "expect(page.getByRole(\"status\").element().textContent).toContain(\"Waiting for the server\");",
-    "response.resolve();"
+    "response.resolve();",
+    "const normal = state.workflow;",
+    "const handoffWait = \"Starting a fresh session. Your message goes in next.\";",
+    "state.workflow = { ...(normal as object), handoffWait, canPromoteToSteer: false };",
+    "await screen.rerender(<QueuedRunsControl {...baseProps} ref={ref} />);",
+    "await expect.element(page.getByRole(\"status\")).toHaveTextContent(handoffWait);",
+    "await expect.element(page.getByRole(\"button\", { name: \"Send now\" })).not.toBeInTheDocument();",
+    "const callsBeforeShortcut = state.commandCalls;",
+    "ref.current?.steerNext(false);",
+    "expect(state.commandCalls).toBe(callsBeforeShortcut);",
+    "state.workflow = normal;"
   ]
 }

@@ -155,6 +155,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const gt = useGT();
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
+  const handoffWait = workflow?.handoffWait;
   const threadShell = useQuietThreadShell(target);
   const workspaceMissing = useMissingWorkspace(threadShell) !== null;
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
@@ -322,6 +323,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="px-5 py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
       ) : null}
+      {handoffWait && <Text className="px-5 text-sm text-foreground-muted">{handoffWait}</Text>}
       {queuedRuns.length === 0 ? (
         <Text className="px-5 pt-6 text-center text-sm text-foreground-muted">
           <T>No messages waiting in this queue.</T>

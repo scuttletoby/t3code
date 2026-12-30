@@ -4,15 +4,24 @@ import type {
   OrchestrationV2ServerCommand,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import * as Effect from "effect/Effect";
 import {
   handoffWriteChain,
   isHandoffSend,
+  parseHandoffMessageId,
   parseHandoffWriteMessageId,
 } from "./handoff/handoffFacts.ts";
 import type { ProviderAdapterRegistryV2Shape } from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
-import { isActiveRun, providerTurnCapabilities } from "../orchestration-v2/CommandPolicy.ts";
+import type {
+  ProjectionRecordFilter,
+  ProjectionStoreV2Shape,
+} from "../orchestration-v2/ProjectionStore.ts";
+import {
+  isActiveRun,
+  providerTurnCapabilities,
+  unattendedSteerAllowed,
+} from "../orchestration-v2/CommandPolicy.ts";
 
 type Send = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
 
@@ -116,6 +125,61 @@ export const waitsForTurn = Effect.fn("TypedQueue.waitsForTurn")(function* (
       (command.attachments.length > 0 && turns.activeSteeringAcceptsAttachments === false))
   );
 });
+
+// Only the new session takes these. Its first running turn drains the original runs under
+// the same lock, in the same order and with the same receipts as its own parked steers.
+export const handoffSteers = Effect.fn("TypedQueue.handoffSteers")(function* (
+  store: ProjectionStoreV2Shape,
+  target: Run,
+  runs: readonly Run[],
+) {
+  if (parseHandoffMessageId(target.threadId, target.userMessageId) === null) return [];
+  const waiting = runs.filter(
+    (run) =>
+      run.status === "queued" &&
+      run.steerWhenReadyRunId !== target.id &&
+      !run.queueHeld &&
+      !run.explicitQueue &&
+      !run.freshContext &&
+      run.outputSchema === undefined &&
+      run.restartContinuationOfRunId === undefined &&
+      run.manualContinuationOfRunId === undefined &&
+      run.usageLimitContinuationOfRunId === undefined &&
+      run.sourcePlanRef === undefined,
+  );
+  if (waiting.length === 0) return [];
+  const messages = yield* store.getMessagesById(
+    target.threadId,
+    waiting.map((run) => run.userMessageId),
+  );
+  return waiting.filter((run) => {
+    const message = messages.get(run.userMessageId);
+    return message !== undefined && typed(message) && !isSlashCommand(message);
+  });
+});
+
+export const handoffWait = (command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">) => ({
+  commandId: command.commandId,
+  commandType: command.type,
+  cause: "Starting a fresh session. Your message stays in the queue.",
+});
+
+// "Send now" can race the notes, startup, or Stop. It must never take back the write
+// turn or restart the fresh session. Leave the original row for the next safe delivery.
+export function keepForHandoff(
+  projection: Parameters<typeof unattendedSteerAllowed>[0],
+  target: Run | undefined,
+  message: Message,
+  model: Run["modelSelection"],
+) {
+  if (!target || !isHandoffSend(target.threadId, target, projection.runs)) return false;
+  return (
+    parseHandoffMessageId(target.threadId, target.userMessageId) === null ||
+    !typed(message) ||
+    isSlashCommand(message) ||
+    !unattendedSteerAllowed(projection, target.id, model, message.attachments.length > 0)
+  );
+}
 
 type Promotion = Extract<OrchestrationV2ServerCommand, { type: "queued-message.promote-to-steer" }>;
 
