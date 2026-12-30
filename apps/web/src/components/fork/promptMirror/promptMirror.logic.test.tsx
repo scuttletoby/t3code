@@ -12,7 +12,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 const env = vi.hoisted(() => ({ primary: "env-a" as string | null }));
-const rpc = vi.hoisted(() => ({ readOwnerView: vi.fn(), actOwnerView: vi.fn() }));
+const rpc = vi.hoisted(() => ({
+  readOwnerView: vi.fn(),
+  actOwnerView: vi.fn(),
+  watchOwnerMachines: vi.fn(),
+}));
 
 vi.mock("../../../state/environments", () => ({
   readPrimaryEnvironmentId: () => env.primary,
