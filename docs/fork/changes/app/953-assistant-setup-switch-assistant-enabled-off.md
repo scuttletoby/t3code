@@ -1,5 +1,5 @@
 - Change: T3 keeps a single Assistant thread in Scratch. It waits for a usable Claude or Codex account before creation, applies the assistant profile first and adopts an existing thread after a restart. Outside MCP servers are excluded. The provider's built-in tools remain available and T3 tools are limited to read, start and message. Each turn of it and of the threads it started carries the owner rule, on Claude and on Codex.
 - Why: Keep one thread across projects without choosing a missing provider during setup.
 - Setting: `server.assistant`, `server.mcpProfiles`
-- Default: on
+- Default: off on new installations (#3231)
 - PR: [#953](https://github.com/scuttletoby/t3code/pull/953), [#1528](https://github.com/scuttletoby/t3code/issues/1528), [#1597](https://github.com/scuttletoby/t3code/issues/1597), [#3048](https://github.com/scuttletoby/t3code/pull/3048)

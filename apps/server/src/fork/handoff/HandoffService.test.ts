@@ -282,7 +282,7 @@ const harness = (state: {
    * before the start. None: the list is empty.
    */
   restart?: { readonly touchedAgoMs: number; readonly settled?: boolean };
-  /** `continueThreadsAfterServerUpdate` (default: the default, on). */
+  /** `continueThreadsAfterServerUpdate` (default: the default, off). */
   continueAfterRestart?: boolean;
   /** The runs restart recovery cancelled (`recoveryCancels.ts`); none: a server without the read. */
   recoveryCut?: ReadonlyArray<string>;

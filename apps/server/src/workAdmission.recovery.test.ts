@@ -206,7 +206,7 @@ describe("work held for an automatic update", () => {
         }),
       );
       const layer = ProviderRuntimeRecovery.layer.pipe(
-        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
         Layer.provide(SqlitePersistence.layerMemory),
         Layer.provide(
           Layer.mergeAll(

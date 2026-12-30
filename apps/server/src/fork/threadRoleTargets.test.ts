@@ -338,7 +338,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       }).pipe(Effect.provide(Layer.merge(layerServerSettings(), targets()))),
     );
 
-    // The assistant is on by default, and while it is on only its keeper moves its pointer
+    // While the assistant is on only its keeper moves its pointer
     // (assistantKeep.ts). A person picks the assistant's thread with the assistant switched off.
     const ASSISTANT_OFF = { assistant: { enabled: false } };
 

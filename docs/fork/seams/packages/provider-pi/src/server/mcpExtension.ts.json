@@ -1,9 +1,12 @@
 {
-  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: the extension puts piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS (added in mcpExtensionSource.ts) in its own system prompt section, or before T3's instructions when a full prompt override bypasses Pi's sections. #3226: Use deferred discovery for the managed llama.cpp completion endpoint when Pi has tool search.",
+  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: the extension puts piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS (added in mcpExtensionSource.ts) in its own system prompt section, or before T3's instructions when a full prompt override bypasses Pi's sections. #3226: Use deferred discovery for the managed llama.cpp completion endpoint when Pi has tool search. Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
   "added": [
     "const AGENT_WORKFLOW_INSTRUCTIONS = piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS; // Fork",
     "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
     "event = { ...event, systemPrompt: event.systemPrompt + \"\\n\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };",
-    "if (hasToolSearch && env(\"T3_PI_MANAGED_LOCAL\") === \"1\") ctx = undefined;"
+    "if (hasToolSearch && env(\"T3_PI_MANAGED_LOCAL\") === \"1\") ctx = undefined;",
+    "// prettier-ignore",
+    "(env(\"T3_MCP_HANDS_ON\") === \"1\" ? piMcpConfig.HANDS_ON_INSTRUCTIONS :",
+    "\"\") +"
   ]
 }

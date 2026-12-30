@@ -85,6 +85,7 @@ export const withBackgroundAgentGuidance = (
   plan: ClaudeMcpProfilePlan,
   thread: Pick<LineageThread, "lineage" | "delegatedFrom">,
   overrides: { readonly mcpServers?: Readonly<Record<string, unknown>> | undefined },
+  handsOn = false,
 ): ClaudeMcpProfilePlan => {
   if (plan.builtinTools === "none") return plan;
   if (isDelegatedAppThread(thread)) {
@@ -98,7 +99,7 @@ export const withBackgroundAgentGuidance = (
       },
     };
   }
-  if (overrides.mcpServers === undefined) return plan;
+  if (handsOn || overrides.mcpServers === undefined) return plan;
   const { onPrompt, onCompact } = firstPromptContextHooks(CLAUDE_BACKGROUND_AGENT_GUIDANCE);
   const hooks = plan.options.hooks;
   return {

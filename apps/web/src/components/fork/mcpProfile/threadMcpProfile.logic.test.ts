@@ -457,7 +457,10 @@ describe("what only the server knows of a thread's profile (fork.mcpProfileFacts
 
 describe("the model pickers' providers for a thread's profile (#879)", () => {
   it("shows a provider that cannot run the assistant's profile as not available, with why", () => {
-    const settings = fromFile({ threadRoles: { assistant: "assistant" } });
+    const settings = fromFile({
+      assistant: { enabled: true },
+      threadRoles: { assistant: "assistant" },
+    });
     const profile = threadMcpProfile(settings, "assistant", [shell("assistant")], NO_FACTS);
     if (profile._tag !== "Resolved") throw new Error(`not resolved: ${profile._tag}`);
     expect(profile.name).toBe("assistant");

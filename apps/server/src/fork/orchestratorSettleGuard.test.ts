@@ -335,6 +335,8 @@ const INSTANCE = ProviderInstanceId.make("codex");
 const MODEL = { instanceId: INSTANCE, model: "gpt-5.4" };
 const BUILD = { taskId: "build", kind: "command", description: "vp run build" } as const;
 
+const restartSettings = { continueThreadsAfterServerUpdate: true };
+
 /** Upstream's orchestrator and store; a detach shows as an event, as no worker closes a process. */
 const layerRealOrchestrator = ProviderReplayHarness.layerWithRegistry(
   { name: "own-command-settle-hold" },
@@ -347,8 +349,15 @@ const layerRealOrchestrator = ProviderReplayHarness.layerWithRegistry(
       openSession: () => Effect.die("No provider process needed"),
     } as ProviderAdapter.ProviderAdapter["Service"],
   ]),
-  { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
-).pipe(Layer.provideMerge(ServerSettings.layerTest({})), Layer.provideMerge(NodeCrypto.layer));
+  {
+    databaseLayer: SqlitePersistence.layerMemory,
+    runEffectWorker: false,
+    settings: restartSettings,
+  },
+).pipe(
+  Layer.provideMerge(ServerSettings.layerTest(restartSettings)),
+  Layer.provideMerge(NodeCrypto.layer),
+);
 
 /** A thread whose turn is over while its live session still runs `tasks`. */
 const finishedTurn = Effect.fn(function* (

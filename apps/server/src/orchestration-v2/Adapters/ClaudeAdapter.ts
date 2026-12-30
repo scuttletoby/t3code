@@ -289,6 +289,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  withHandsOnGuidance,
   t3CodeOrchestrationInstructions,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -3146,6 +3147,7 @@ export function makeClaudeQueryOptions(input: {
   readonly mcpProfileOptions?: ClaudeMcpProfile.ClaudeMcpProfilePlan["options"];
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
+  readonly handsOn?: boolean;
   readonly homeWidgetsAvailable?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
@@ -3316,6 +3318,8 @@ export function makeClaudeQueryOptions(input: {
       type: "preset" as const,
       preset: "claude_code" as const,
       append: [
+        // prettier-ignore
+        withHandsOnGuidance(
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
@@ -3333,6 +3337,7 @@ export function makeClaudeQueryOptions(input: {
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
                 : "")),
+        input.handsOn === true),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
@@ -17230,7 +17235,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             turnInput.runtimePolicy,
           );
           // Fork: a profile that cannot apply refuses here, before the live process is replaced.
-          const mcpProfile = yield* mcpProfiles(turnInput.appThread, mcpOverrides);
+          const handsOn = mcpSession?.handsOn === true;
+          const mcpProfile = yield* mcpProfiles(turnInput.appThread, mcpOverrides, handsOn);
           const checkMcpProfile = ClaudeMcpProfile.checkClaudeSession(mcpProfile, mcpOverrides);
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
@@ -17548,6 +17554,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : { mcpServers: mcpOverrides.mcpServers }),
             browserToolsAvailable: mcpSession?.capabilities?.has("preview") === true,
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+            handsOn,
             homeWidgetsAvailable: Option.exists(
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,

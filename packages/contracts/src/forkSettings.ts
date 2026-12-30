@@ -189,7 +189,9 @@ export const ForkServerSettingsFields = {
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
   accountThreadRules: AccountThreadRulesFromSettingsFile,
-  /** Waits (`wait_for`); on by default. */
+  /** Tell agents they may delegate without an explicit request. */
+  proactiveDelegation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Waits (`wait_for`); off by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
   ),
@@ -244,7 +246,7 @@ export const ForkServerSettingsFields = {
   ),
   /** Which thread is the assistant and each project's orchestrator; none. A bad entry drops alone. */
   threadRoles: ThreadRolesFromSettingsFile,
-  /** T3 makes and keeps the assistant's thread; on by default. A bad value reads as off. */
+  /** T3 makes and keeps the assistant's thread; off by default. A bad value reads as off. */
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
@@ -315,6 +317,7 @@ export const ForkServerSettingsPatchFields = {
   accountOrder: Schema.optionalKey(AccountOrder),
   /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
   accountThreadRules: Schema.optionalKey(AccountThreadRulesPatch),
+  proactiveDelegation: Schema.optionalKey(Schema.Boolean),
   waitFor: Schema.optionalKey(WaitForSettingsPatch),
   /** Strict: a save refuses a bad check (reading the file drops it with a warning). */
   waitChecks: Schema.optionalKey(WaitChecks),
@@ -401,6 +404,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   accountOrder: "replace",
   // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
   accountThreadRules: { replaceEntries: { maxEntries: ACCOUNT_THREAD_RULES_MAX } },
+  proactiveDelegation: "replace",
   waitFor: "merge-fields",
   // A check left out of the patch is removed.
   waitChecks: "replace",

@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Statement from "effect/sql/Statement";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as Restart from "../fork/restart.testkit.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -68,6 +69,7 @@ const layerRecoveryTest = ProviderRuntimeRecovery.layer.pipe(
       ),
     ),
   ),
+  Layer.provide(Layer.effectDiscard(Restart.enableContinuation)),
   Layer.provide(ServerSettings.layerTest()),
   Layer.provide(NodeCrypto.layerSecureRandom),
 );

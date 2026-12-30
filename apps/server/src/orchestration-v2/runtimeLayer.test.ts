@@ -1,3 +1,4 @@
+import * as Restart from "../fork/restart.testkit.ts";
 import * as ReplaySlots from "../slots/replaySlots.testkit.ts"; // Fork
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -4926,6 +4927,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     Effect.gen(function* () {
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* Restart.enableContinuation;
       const threadId = ThreadId.make("restart-first-send");
       const thread = yield* queueTestThread(threadId);
       yield* thread.send("first", "user", true);
@@ -4953,6 +4955,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   it.effect.each([
     "crash",
     "crash-after-restart",
+    "new-install",
     "stale-quit",
     "disabled",
     "stop",
@@ -4962,6 +4965,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     Effect.gen(function* () {
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
+      if (scenario !== "new-install") yield* Restart.enableContinuation;
       const threadId = ThreadId.make(`restart-hold-${scenario}`);
       const thread = yield* queueTestThread(threadId);
       if (scenario === "follow-up") {
@@ -5042,6 +5046,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         resends.filter((effect) => effect.status === "pending"),
         [],
       );
+      if (scenario === "new-install") {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const held = yield* orchestrator.getThreadProjection(threadId);
+        assert.include(held.messages[0], { id: run.userMessageId, text: "prompt" });
+        yield* orchestrator.dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make(`${threadId}:send-now`),
+          threadId,
+          runId: run.id,
+        });
+        const start = Option.getOrThrow(
+          yield* outbox.claimNext({ workerId: "worker", lane: "turns" }),
+        );
+        assert.deepEqual(start.request, { type: "provider-turn.start", runId: run.id });
+      }
     }),
   );
 
@@ -5052,6 +5071,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
+        yield* Restart.enableContinuation;
         const parentThreadId = ThreadId.make(`delegate-resend-${trigger}`);
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -7207,6 +7227,7 @@ it.effect.each([
     yield* Effect.gen(function* () {
       // Recovery reads the server's gate (the outbox and thread launches register in their own
       // tests).
+      if (!marker) yield* Restart.enableContinuation;
       assert.notInclude(yield* gate.missingConsumers, "recovery");
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
@@ -7221,40 +7242,17 @@ it.effect.each([
         });
       }
       yield* TestClock.adjust("1 seconds");
-      const arrive = (name: string, createdBy: "user" | "agent", creationSource: "web" | "mcp") =>
-        Effect.gen(function* () {
-          const threadId = ThreadId.make(`update-hold-${name}-${marker}`);
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: CommandId.make(`${threadId}:create`),
-            threadId,
-            projectId: ProjectId.make(`${threadId}:project`),
-            title: "Arrives during the update window",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: process.cwd(),
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            createdBy,
-            creationSource,
-            commandId: CommandId.make(`${threadId}:message`),
-            threadId,
-            messageId: MessageId.make(`${threadId}:message`),
-            text: `Sent by ${name} while the server waits for its update`,
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-          });
-          return threadId;
-        });
+      const arrive = (name: "user" | "agent") =>
+        Restart.sendDuringUpdate(
+          ThreadId.make(`update-hold-${name}-${marker}`),
+          modelSelection,
+          name,
+          `Sent by ${name} while the server waits for its update`,
+        );
       const threads = [
-        yield* arrive("user", "user", "web"),
+        yield* arrive("user"),
         // What t3_thread_send dispatches.
-        yield* arrive("agent", "agent", "mcp"),
+        yield* arrive("agent"),
       ];
       // The server stops (SIGTERM) and the new one starts: the gate is open again, the marker
       // and the database are what the old process left.
@@ -7386,32 +7384,12 @@ it.effect.each([
         yield* gate.hold;
         const send = (name: string) =>
           Effect.gen(function* () {
-            const threadId = ThreadId.make(`update-rollback-${name}-${trial}`);
-            yield* orchestrator.dispatch({
-              type: "thread.create",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: CommandId.make(`${threadId}:create`),
-              threadId,
-              projectId: ProjectId.make(`${threadId}:project`),
-              title: "Arrives during the update window",
+            const threadId = yield* Restart.sendDuringUpdate(
+              ThreadId.make(`update-rollback-${name}-${trial}`),
               modelSelection,
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              branch: null,
-              worktreePath: process.cwd(),
-            });
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: CommandId.make(`${threadId}:message`),
-              threadId,
-              messageId: MessageId.make(`${threadId}:message`),
-              text: `Sent as ${name} while the server waits for its update`,
-              attachments: [],
-              dispatchMode: { type: "start_immediately" },
-            });
+              "user",
+              `Sent as ${name} while the server waits for its update`,
+            );
             return (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
           });
         const early = yield* send("early");

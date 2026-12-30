@@ -60,6 +60,7 @@ export interface McpCommandHost {
 }
 
 export interface McpProviderSessionConfig {
+  readonly handsOn?: boolean; // Fork: delegate only on request
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagent?: boolean;

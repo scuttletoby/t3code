@@ -27,7 +27,7 @@ import {
   parseSettingsFileText,
   settingsFileLegacyKeysUnreadable,
 } from "../serverSettings.ts";
-import { defaultsMarker, withPreviousDefaults } from "../fork/installDefaults.ts";
+import { defaultsMarker, supervisedMarker, withPreviousDefaults } from "../fork/installDefaults.ts";
 import { afterLoadFailure } from "../fork/modelPolicyFile.ts";
 import { decodeSettingsFileSilently, readSettingsFile } from "../fork/settingsFileRead.ts";
 import { type ManagedSettings, unmanagedSettings } from "../policy/managedSettings.ts";
@@ -483,10 +483,11 @@ function readSettings(
       : raw !== undefined && raw.trim() === ""
         ? "empty"
         : "present";
+  const supervised = NodeFS.existsSync(supervisedMarker(settingsPath));
   const upgrade =
     readError === null &&
     !NodeFS.existsSync(defaultsMarker(settingsPath)) &&
-    (raw !== undefined || hasSavedWork);
+    (supervised || raw !== undefined || hasSavedWork);
   const input = raw ?? (upgrade ? "{}" : undefined);
   const decoded =
     input === undefined
@@ -494,7 +495,9 @@ function readSettings(
       : decodeSettingsFileSilently(
           input,
           (parsed) =>
-            managed.withDefaults(upgrade ? withPreviousDefaults(parsed, managed) : parsed),
+            managed.withDefaults(
+              upgrade ? withPreviousDefaults(parsed, managed, supervised) : parsed,
+            ),
           decodePersistedSettings,
         );
   let parseWarning: string | null = null;

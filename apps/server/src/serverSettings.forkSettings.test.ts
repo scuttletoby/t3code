@@ -125,6 +125,10 @@ const without = (file: Record<string, unknown>, ...keys: ReadonlyArray<string>) 
   Object.fromEntries(Object.entries(file).filter(([key]) => !keys.includes(key)));
 
 const UPGRADED = {
+  assistant: { enabled: true },
+  waitFor: { enabled: true },
+  proactiveDelegation: true,
+  continueThreadsAfterServerUpdate: true,
   defaultRuntimeMode: "full-access",
   activityProbe: true,
   reviewRules: { preset: "recommended" },
@@ -142,7 +146,7 @@ const SAVED_FULL_FILE: Record<string, unknown> = {
     "codex-b": { reservePercent: 5, burnFirst: false, noLimits: true },
   },
   usagePacingLowerEffort: { high: "medium", xhigh: "high" },
-  waitFor: { maxPerThread: 7, prSweepSeconds: 60 },
+  waitFor: { enabled: true, maxPerThread: 7, prSweepSeconds: 60 },
   waitChecks: {
     "ci-green": savedCheck(["/bin/true"], { maxArgs: 1 }),
     "build-done": savedCheck(["/bin/true"], { intervalSeconds: 60 }),
@@ -180,9 +184,8 @@ const CASES: ReadonlyArray<{
     start: {},
     patch: { waitFor: { enabled: false }, usagePacing: { "claude-a": { reservePercent: 10 } } },
     file: {
-      ...UPGRADED,
+      ...without(UPGRADED, "waitFor"),
       usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
-      waitFor: { enabled: false },
       idleCompaction: "onReturn",
       providerDisplayNamesMigrated: true,
     },
@@ -223,7 +226,7 @@ const CASES: ReadonlyArray<{
     patch: { waitFor: { maxPerThread: 9 }, agentSlots: { maxPerAccount: { "claude-a": 3 } } },
     file: {
       ...SAVED_FULL_FILE,
-      waitFor: { maxPerThread: 9, prSweepSeconds: 60 },
+      waitFor: { enabled: true, maxPerThread: 9, prSweepSeconds: 60 },
       agentSlots: {
         enabled: true,
         maxPerMachine: 4,

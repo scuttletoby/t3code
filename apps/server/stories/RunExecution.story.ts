@@ -291,6 +291,7 @@ describe("Spec: Run Execution", () => {
     "records lost background work on idle session exit and wakes only when awaited (%s)",
     (awaited) => {
       const idleExitStory = Story.make({
+        continueThreadsAfterServerUpdate: true,
         name: `idle-exit-bg-${String(awaited)}`,
         providers: {
           claudeAgent: { driver: "claudeAgent", backgroundTasksEndWithProcess: true },

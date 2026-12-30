@@ -10,9 +10,35 @@ import { type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
 import { type ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { threadRoleProblem, type ThreadRoleSubject } from "@t3tools/contracts/rpc";
-import { type ThreadRoles } from "@t3tools/contracts/settings";
+import { type ServerSettings, type ThreadRoles } from "@t3tools/contracts/settings";
 
 export type RoleQuestionRole = "assistant" | "orchestrator";
+
+/**
+ * The role `threadId` holds by the pointers in `roles`, or `null`. Read by the pointer alone: the
+ * file and the MCP check have only the thread id. A pointer to an archived or deleted thread names
+ * a thread that runs no session, so it changes nothing.
+ */
+export function roleByPointer(
+  roles: ThreadRoles | null | undefined,
+  threadId: ThreadId,
+  assistantEnabled: boolean,
+): RoleQuestionRole | null {
+  if (roles == null) return null;
+  if (assistantEnabled && roles.assistant === threadId) return "assistant";
+  return Object.values(roles.orchestrators ?? {}).includes(threadId) ? "orchestrator" : null;
+}
+
+/** An explicit role opts only that thread into the overseer instructions. */
+export function handsOnForThread(
+  settings: Pick<ServerSettings, "assistant" | "threadRoles" | "proactiveDelegation">,
+  threadId: ThreadId,
+) {
+  return (
+    !settings.proactiveDelegation &&
+    roleByPointer(settings.threadRoles, threadId, settings.assistant.enabled) === null
+  );
+}
 
 /** The thread asking, as the role rule reads it. */
 export type RoleQuestionThread = ThreadRoleSubject & { readonly id: ThreadId };

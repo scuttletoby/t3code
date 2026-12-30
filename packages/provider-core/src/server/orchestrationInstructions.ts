@@ -69,6 +69,17 @@ ${t3CodeOrchestrationSections(true, options).join("\n\n")}
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions();
 
+// Fork: replace only the delegation section. Keep tool routing and preview instructions shared.
+export const HANDS_ON_INSTRUCTIONS = `## T3 Code orchestration
+
+Do the requested task yourself in this thread, including reviews and re-checks. Then stop and wait for the person.
+Only when the person explicitly asks, start other agents (including native subagents or \`delegate_task\`), launch threads, schedule work, set up waits or watches, merge or update. Keep the chosen provider, account and model unless asked to change them.
+For requested delegation, check \`orchestrator_capabilities\` first and follow the task's returned next step. As a child, report needs to your parent.`;
+
+const delegationSection = t3CodeOrchestrationSections()[0]!;
+export const withHandsOnGuidance = (instructions: string, handsOn = true) =>
+  handsOn ? instructions.replace(delegationSection, HANDS_ON_INSTRUCTIONS) : instructions;
+
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
 ## T3 Code browser
@@ -111,6 +122,7 @@ const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
 export interface T3AcpInstructionState {
+  readonly handsOn?: boolean;
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
@@ -127,7 +139,7 @@ export function t3AcpInstructions(state: T3AcpInstructionState): string {
       ? [
           ...(state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          withHandsOnGuidance(T3_CODE_ORCHESTRATION_INSTRUCTIONS, state.handsOn === true).trim(),
           ...(state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),
@@ -159,6 +171,7 @@ export function t3AcpPromptWithInstructions(input: {
 }): string {
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
+    input.previousState.handsOn === input.state.handsOn &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
@@ -258,6 +271,7 @@ export function t3OrchestrationPrompt(input: {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
+  readonly handsOn?: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly browserInstructionsDelivered: boolean;
@@ -266,6 +280,8 @@ export function t3OrchestrationPrompt(input: {
   readonly providerInstructionsDelivered?: boolean;
 }): string {
   if (!input.hasT3Mcp) return input.prompt;
+  if (input.handsOn && !input.orchestrationDelivered)
+    return withHandsOnGuidance(t3OrchestrationPrompt({ ...input, handsOn: false }));
   const instructions = [
     ...(input.orchestrationDelivered
       ? [
@@ -288,6 +304,9 @@ export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
+  handsOn = false,
 ): string | undefined {
+  if (hasT3Mcp && handsOn)
+    return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));
   return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, hasBrowserTools) : undefined;
 }
