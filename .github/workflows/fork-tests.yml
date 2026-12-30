@@ -925,7 +925,8 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/${archive}"
           echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -color .github/workflows/fork-*.yml
+          # GitHub supports concurrency.queue, but actionlint 1.7.12 does not recognize it yet.
+          "$RUNNER_TEMP/actionlint" -color -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/fork-*.yml
 
       # The fleet launcher runs as root on each fleet host: every shellcheck finding is fixed or
       # disabled with its reason there (#667). Pinned release, verified by checksum (retries as above), as a fleet
