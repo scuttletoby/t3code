@@ -2681,6 +2681,7 @@ export function threadShellFromProjection(
   }
   const latestUserMessage = userMessages[0] ?? null;
   const pendingBackgroundTasks = derivePendingBackgroundWork({
+    backgroundOwner: projection.thread,
     latestRun,
     providerThreads: projection.providerThreads,
     turnItems: projection.turnItems,
@@ -14149,6 +14150,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   pendingRuntimeRequest: null,
                   pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
                   pendingBackgroundTasks: derivePendingBackgroundWork({
+                    backgroundOwner: thread,
                     latestRun:
                       latestRunId === null || status === "idle"
                         ? null
@@ -14412,6 +14414,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               };
         const pendingBackgroundTasks = [
           ...derivePendingBackgroundWork({
+            backgroundOwner: thread,
             latestRun: latestRunForBackground,
             providerThreads,
             turnItems: pendingTurnItems,

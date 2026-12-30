@@ -1,4 +1,5 @@
 import {
+  normalizeHelperWaits,
   backgroundWorkHoldsCompletion,
   backgroundWorkNeedsUserAction,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -361,6 +362,7 @@ export function presentThreadShell(
   thread: OrchestrationV2ThreadShell,
   pendingSubagentRequest: PendingSubagentRequest | null = null,
 ): EnvironmentThreadShell {
+  thread = normalizeHelperWaits(thread);
   const updatedAt = iso(thread.updatedAt);
   const latestRun =
     thread.latestRunId === null

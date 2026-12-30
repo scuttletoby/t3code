@@ -3,8 +3,15 @@
  * under `ended` instead of refusing it as unmatched: the Claude adapter drops ended tasks from its
  * roster, so `remember` keeps a bounded memory of them.
  */
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+
+export function helperRefusal(thread: OrchestrationV2AppThread) {
+  if (thread.lineage?.relationshipToParent !== "subagent" && thread.delegatedFrom == null)
+    return null;
+  return { threadId: thread.id, reason: "user_action_unsupported", delegated: true } as const;
+}
 
 /** Ended tasks kept across all threads; the oldest goes first. */
 const MAX_REMEMBERED = 256;

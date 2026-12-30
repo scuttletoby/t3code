@@ -972,6 +972,7 @@ export function deriveThreadPendingBackgroundTasks(
     usageLimitRunPresentedAsLatest(projection.runs, projection.turnItems, sessionError) ??
     latestUnheldRun(projection.runs.filter((run) => !liveRunIds.has(run.id)));
   return derivePendingBackgroundWork({
+    backgroundOwner: projection.thread,
     latestRun,
     providerThreads: projection.providerThreads.map((thread) => ({
       ...thread,
