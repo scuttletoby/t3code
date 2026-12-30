@@ -1,7 +1,15 @@
 {
-  "why": "A project's .t3code/issues.json narrows the repositories guessed from git remotes to the ones it names, for its Issues page and its issue tools' writes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830); a name git does not guess is ignored, so the file never adds a repository. One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess.",
+  "why": "A project's .t3code/issues.json narrows the repositories guessed from git remotes to the ones it names, for its Issues page and its issue tools' writes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830); a name git does not guess is ignored, so the file never adds a repository. One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess. #2616: Apply the Settings repository only without a git identity. Check the current name before using it and explain a missing binding.",
   "added": [
     "import * as ForkIssueRepos from \"../fork/issueRepos.ts\"; // Fork (.t3code/issues.json)",
-    "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)"
+    "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)",
+    "readonly fromSettings?: boolean;",
+    "...(repositoryIdentity === null ? ForkIssueRepos.configuredRepository(binding) : []),",
+    "Effect.tap(ForkIssueRepos.checkRepository(toIssueError(operation))),",
+    "Effect.tap(() => ForkIssueRepos.verifyRepository(project)),",
+    "Effect.tap(ForkIssueRepos.checkLink(project, input.key)),",
+    "yield* ForkIssueRepos.explainMissingBinding(projects, projectId);",
+    "if (preferredProjectId && link.host === \"github.com\")",
+    "return yield* ForkIssueRepos.missingRepository(\"resolveUrl\", link.scope);"
   ]
 }

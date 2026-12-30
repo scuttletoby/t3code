@@ -11,6 +11,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import { guardIssueTarget } from "../../../fork/issueRepos.ts";
 import * as IssueService from "../../../issue/IssueService.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
@@ -128,6 +129,8 @@ const make = Effect.gen(function* () {
       writable: true,
     } satisfies ResolvedTarget;
   });
+
+  const requireNamedRepository = guardIssueTarget(callerThread);
 
   /** Without a URL when the issue was named by key and never read: an empty one is not reusable. */
   const identityOf = (target: ResolvedTarget) => ({
@@ -255,6 +258,7 @@ const make = Effect.gen(function* () {
     comment_on_issue: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const target = yield* resolveTarget(input);
+        yield* requireNamedRepository(target, input.projectId, "comment");
         yield* issues.comment({ ...refOf(target), body: input.body, audience: input.audience });
         return identityOf(target);
       }),
@@ -262,6 +266,7 @@ const make = Effect.gen(function* () {
     set_issue_state: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const target = yield* resolveTarget(input);
+        yield* requireNamedRepository(target, input.projectId, "setState");
         yield* issues.setState({
           ...refOf(target),
           state: input.state,
@@ -274,6 +279,7 @@ const make = Effect.gen(function* () {
         const thread = yield* requireThread(input.threadId);
         const projectId = input.projectId ?? thread.projectId;
         const target: ResolvedTarget = yield* resolveTarget({ ...input, projectId });
+        yield* requireNamedRepository(target, projectId, "link");
         // A project that only lent its tracker to read the issue does not own the link: the
         // asked-for project's issues would never show it.
         if (!target.writable && target.projectId !== projectId) {

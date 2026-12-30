@@ -1,0 +1,10 @@
+{
+  "why": "#2616: For agent links and edits, reject GitHub URLs resolved by borrowing another project or repository.",
+  "added": [
+    "import { guardIssueTarget } from \"../../../fork/issueRepos.ts\";",
+    "const requireNamedRepository = guardIssueTarget(callerThread);",
+    "yield* requireNamedRepository(target, input.projectId, \"comment\");",
+    "yield* requireNamedRepository(target, input.projectId, \"setState\");",
+    "yield* requireNamedRepository(target, projectId, \"link\");"
+  ]
+}

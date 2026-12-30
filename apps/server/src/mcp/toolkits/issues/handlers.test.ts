@@ -538,6 +538,7 @@ describe("issue toolkit handlers", () => {
           expect(yield* harness.call("link_issue", params).pipe(Effect.flip)).toMatchObject({
             _tag: "IssueOperationError",
             operation: "link",
+            detail: expect.stringContaining("Retrying"),
           });
         }
         expect(yield* Ref.get(harness.links)).toEqual([]);

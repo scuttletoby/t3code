@@ -1,0 +1,4 @@
+{
+  "why": "#2616: Check that a failed link explains why repeating it does not help.",
+  "added": ["detail: expect.stringContaining(\"Retrying\"),"]
+}
