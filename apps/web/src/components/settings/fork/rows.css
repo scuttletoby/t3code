@@ -1,0 +1,36 @@
+[data-settings-page-scroll][data-readable] > div {
+  max-width: 47rem;
+}
+
+[data-slot="settings-row"] h3:has(+ span > [data-reset-summary]) {
+  overflow-wrap: anywhere;
+}
+
+[data-slot="settings-row"] div:has(> h3 + span > [data-reset-summary]) {
+  flex-wrap: wrap;
+}
+
+[data-slot="settings-row"] span:has(> [data-reset-summary]) {
+  order: 1;
+  width: 100%;
+  height: auto;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+[data-reset-summary] + button {
+  width: auto;
+  height: auto;
+  padding: 0.125rem 0.25rem;
+  color: var(--primary);
+  font-size: 0.75rem;
+}
+
+[data-reset-summary] + button > svg {
+  display: none;
+}
+
+[data-reset-summary] + button > [data-reset-label] {
+  display: inline;
+}

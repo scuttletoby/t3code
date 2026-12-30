@@ -1,3 +1,4 @@
+import { onDevice } from "../components/settings/fork/deviceRestore";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { Outlet, createFileRoute, useLocation, useRouter } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
@@ -152,7 +153,10 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   return children;
 }
 
+const DeviceReset = onDevice(RestoreDeviceDefaultsButton);
+
 function SettingsContentLayout() {
+  const RestoreDeviceDefaultsButton = DeviceReset;
   const gt = useGT();
   const contentArea = workspaceAreaProps("settings", 1, gt`Settings content`);
   const navPathname = useLocation({ select: (location) => location.pathname });

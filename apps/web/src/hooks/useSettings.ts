@@ -1,3 +1,4 @@
+import { deviceSaveFailed } from "../components/settings/fork/scopedSaveFailure";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useRef, useSyncExternalStore, use } from "react";
 import { useSyncExternalStoreWithSelector } from "use-sync-external-store/with-selector";
@@ -230,6 +231,7 @@ export function persistClientSettingsPatch(
     }
     await persist(getClientSettingsSnapshot());
   }).catch((error) => {
+    void deviceSaveFailed(() => void persistClientSettingsPatch({}));
     console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} persist failed`, {
       operation: "persist",
       ...safeErrorLogAttributes(error),
