@@ -73,6 +73,8 @@ export function UsagePacingAdvancedRows() {
       <AccountRows updateSettings={updateSettings} />
       <AccountThreadRulesRow />
       <LowerEffortRow updateSettings={updateSettings} />
+      <ExemptLensesRow updateSettings={updateSettings} />
+      <ExemptLabelsRow updateSettings={updateSettings} />
     </>
   );
 }

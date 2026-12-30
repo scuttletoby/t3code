@@ -1,13 +1,23 @@
 {
-  "why": "The fork's Settings page \"Fork\" (/settings/fork) is one more SettingsPath, so it needs its label, its place in the nav (the Agents group) and its search scope here; its rows are the fork's own search items (forkSettingsSearchItems.ts), spread in at one place. The import and the spread predate the list (they were \"pending\"). #3227: omit the update track from search when the build has only one track.",
+  "why": "The fork's Settings page \"Fork\" (/settings/fork) is one more SettingsPath, so it needs its label, its place in the nav (the Agents group) and its search scope here; its rows are the fork's own search items (forkSettingsSearchItems.ts), spread in at one place. The import and the spread predate the list (they were \"pending\"). #3227: omit the update track from search when the build has only one track. #3239 slice 1 adds one small seam into forkSettingsSearchWords.ts so Settings search supports synonyms, small typing mistakes, and old names without mutating saved settings on reveal.",
   "added": [
     "import { FORK_SETTINGS_LABEL, FORK_SETTINGS_SEARCH_ITEMS } from \"./forkSettingsSearchItems\"; // Fork",
+    "import * as ForkSettingsSearch from \"./forkSettingsSearchWords\"; // Fork",
     "| \"/settings/fork\" // Fork",
     "\"/settings/fork\": FORK_SETTINGS_LABEL, // Fork",
     "\"/settings/fork\", // Fork",
     "\"/settings/fork\": null, // Fork",
     "...FORK_SETTINGS_SEARCH_ITEMS, // Fork: the rows of the Fork page.",
     "import { forkDownloadUrl } from \"@t3tools/shared/forkReleases\";",
-    "(!item.releaseChannelOnly || forkDownloadUrl === null) &&"
+    "(!item.releaseChannelOnly || forkDownloadUrl === null) &&",
+    "const forkMatches = ForkSettingsSearch.searchSettingsWithForkWords(",
+    "query,",
+    "settingsForThisPlatform(items),",
+    "SETTINGS_SECTION_LABELS,",
+    "SETTINGS_NAV_LABELS,",
+    "translate,",
+    "); // Fork",
+    "if (forkMatches !== null) return forkMatches; // Fork",
+    "if (!ForkSettingsSearch.shouldPersistSearchTargetReveal(targetId)) return; // Fork"
   ]
 }

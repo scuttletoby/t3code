@@ -543,4 +543,10 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     environmentOnly: true,
     scope: "environment-defaults",
   },
+  {
+    id: "restore-defaults",
+    title: "Restore device defaults",
+    to: "/settings/general" as const,
+    searchTerms: ["restore defaults reset settings factory undo changes original"],
+  },
 ] as const;
