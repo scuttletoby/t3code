@@ -818,9 +818,18 @@ def run_command(argv, *, timeout, capture_output, input=None, **options):
 
 def _run(argv, what, cwd=None, env=None, stdin=None):
     try:
-        return run_command(argv, cwd=cwd, env=env, input=stdin, capture_output=True, text=True,
-                              errors='surrogateescape', timeout=COMMAND_SECONDS,
-                              stdin=subprocess.DEVNULL if stdin is None else None)
+        # Text mode would translate CR and CRLF even in Git's NUL-delimited paths.
+        data = os.fsencode(stdin) if stdin is not None else None
+        done = run_command(
+            argv,
+            cwd=cwd,
+            env=env,
+            input=data,
+            capture_output=True,
+            timeout=COMMAND_SECONDS,
+            stdin=subprocess.DEVNULL if stdin is None else None,
+        )
+        return subprocess.CompletedProcess(done.args, done.returncode, os.fsdecode(done.stdout), os.fsdecode(done.stderr))
     except FileNotFoundError:
         raise Unreadable(f'{what} is not installed or its folder is gone') from None
     except subprocess.TimeoutExpired:

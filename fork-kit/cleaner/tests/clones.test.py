@@ -244,33 +244,57 @@ class Clones(Case):
                 self.assertKept(self.plan(self.clones_cfg(regenerable=['build'])), clone, 'ignored files', 'build')
 
     def test_ignored_cache_contents_are_checked_before_removal(self):
-        for pattern in ('.pytest_cache/', '.pytest_cache/pkg/*'):
-            for name in ('.netrc', 'unreadable'):
-                with self.subTest(pattern=pattern, name=name):
-                    listing = 'whole' if pattern.endswith('/') else 'files'
-                    self.work = self.mkdir(name, listing)
-                    clone = self.loose(listing + '-' + name)
-                    cfg = self.clones_cfg()
-                    self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
-                    self.file(os.path.join(clone, '.pytest_cache', 'pkg', 'output.pyc'))
-                    self.idle(clone)
-                    item = self.assertDeletes(self.plan(cfg), clone)
-                    path = self.file(os.path.join(clone, '.pytest_cache', 'pkg', name), 'fixture')
-                    if name == 'unreadable':
-                        os.chmod(path, 0)
-                    entry = '.pytest_cache/' if pattern.endswith('/') else '.pytest_cache/pkg/' + name
-                    self.assertIn(
-                        '!! ' + entry, self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines()
-                    )
-                    self.idle(clone)
-                    plan = self.plan(cfg)
+        cases = (
+            ('.pytest_cache/', 'pkg/output.pyc', 'pkg/.netrc', False),
+            ('.pytest_cache/', 'pkg/output.pyc', 'pkg/unreadable', True),
+            ('.pytest_cache/pkg/*', 'pkg/output.pyc', 'pkg/.netrc', False),
+            ('.pytest_cache/pkg/*', 'pkg/output.pyc', 'pkg/unreadable', True),
+            ('build/*', 'one\ntwo/entry', 'one\rtwo/.netrc', False),
+            ('build/*/*', 'one\ntwo/entry', 'one\rtwo/entry', True),
+        )
+        for index, (pattern, output, name, unreadable) in enumerate(cases):
+            with self.subTest(pattern=pattern, name=name):
+                self.work = self.mkdir('case', str(index))
+                clone = self.loose(f'cache-{index}')
+                cfg = self.clones_cfg(regenerable=['build'])
+                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                folder = pattern.split('/')[0]
+                generated = os.path.join(clone, folder, output)
+                if folder != 'build':
+                    self.file(generated, 'output')
+                self.idle(clone)
+                item = self.assertDeletes(self.plan(cfg), clone)
+                if folder == 'build':
+                    self.file(generated, 'output')
+                path = self.file(os.path.join(clone, folder, name), 'fixture')
+                if unreadable:
+                    os.chmod(path, 0)
+                self.idle(clone)
+                with self.subTest(stage='plan'):
+                    self.assertKept(self.plan(cfg), clone, 'ignored files', folder)
+                with self.subTest(stage='recheck'):
                     self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
                     self.assertEqual(item.done, 'refused')
-                    self.assertKept(plan, clone, 'ignored files', '.pytest_cache')
-                    self.assertEqual(self.c.engine.read_journal(cfg), [])
-                    os.chmod(path, 0o600)
-                    with open(path, 'rb') as saved:
-                        self.assertEqual(saved.read(), b'fixture')
+                self.assertEqual(self.c.engine.read_journal(cfg), [])
+                os.chmod(path, 0o600)
+                for saved, expected in ((path, b'fixture'), (generated, b'output')):
+                    with open(saved, 'rb') as f:
+                        self.assertEqual(f.read(), expected)
+                status = self.c.facts.git(clone, 'status', '--porcelain', '-z', '--ignored=matching')
+                entry = folder + '/' + name
+                if pattern.endswith('/'):
+                    entry = folder + '/'
+                elif pattern == 'build/*':
+                    entry = os.path.dirname(entry) + '/'
+                self.assertIn('!! ' + entry, status.split('\0'))
+
+    def test_command_reader_preserves_path_bytes(self):
+        data = b'one\rtwo\r\nthree\nfour\xff\0'
+        echo = 'import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.buffer.write(data)'
+        done = self.c.facts._run([sys.executable, '-I', '-c', echo], 'echo', stdin=os.fsdecode(data))
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, os.fsdecode(data))
+        self.assertEqual(done.stderr, os.fsdecode(data))
 
     def test_what_is_no_clone_is_kept_and_named(self):
         clone = self.loose()
@@ -831,13 +855,15 @@ class WorkFolders(Case):
         self.file(os.path.join(clean, 'out', 'generated'))
         self.commit(local)
         self.worktree(linked, 'another')
-        self.file(os.path.join(ignored, 'node_modules', 'only-here'))
+        self.file(os.path.join(ignored, 'node_modules', 'only\rhere'))
         os.symlink(self.home, os.path.join(external, 'out'))
         self.commit(history)
         self.git(history, 'reset', '--hard', 'HEAD~')
         for path in (clean, local, linked, ignored, external, history):
             self.age(path, 8)
-        items = self.plan(cfg).items
+        plan = self.plan(cfg)
+        self.assertKept(plan, ignored, 'local files', 'node_modules/only\rhere')
+        items = plan.items
         self.assertEqual([item.path for item in items], [clean])
         self.file(os.path.join(clean, '.git', 'local-notes'))
         self.age(clean, 8)

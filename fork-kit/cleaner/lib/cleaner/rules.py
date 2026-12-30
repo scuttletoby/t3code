@@ -1498,7 +1498,7 @@ def only_here(facts, repo, path, kind, github, *, ignored_dirs=None, checked_oth
     if rows.pop():
         raise Unreadable('ls-files: incomplete index')
     for row in rows:
-        # The command reader normalizes line endings, so a newline may no longer name the original file.
+        # Keep refusing tracked names containing LF even though the reader preserves every byte.
         meta, _, name = row.partition('\t')
         info = meta.split()
         if not name or '\n' in name or len(info) != 4 or info[3] != '0' or not OID.fullmatch(info[2]):
