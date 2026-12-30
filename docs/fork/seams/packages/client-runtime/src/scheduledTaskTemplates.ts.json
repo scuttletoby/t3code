@@ -1,0 +1,10 @@
+{
+  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
+  "added": [
+    "import type { RuntimeMode, ScheduledTask } from \"@t3tools/contracts\";",
+    "readonly runtimeMode: RuntimeMode;",
+    "runtimeMode: \"full-access\",",
+    "runtimeMode: \"full-access\",",
+    "runtimeMode: \"full-access\","
+  ]
+}

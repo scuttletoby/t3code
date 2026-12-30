@@ -1,0 +1,8 @@
+{
+  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
+  "added": [
+    "import { scheduledTaskRuntimeMode } from \"@t3tools/client-runtime/scheduled-task-model\";",
+    "preserveRuntimeMode",
+    "runtimeMode={scheduledTaskRuntimeMode(config, projectId, editor.draft.runtimeMode)}"
+  ]
+}

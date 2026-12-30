@@ -1,0 +1,25 @@
+{
+  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
+  "added": [
+    "import {",
+    "scheduledTaskDefaultModel,",
+    "scheduledTaskRuntimeMode,",
+    "SUPERVISED_TASK_HINT,",
+    "} from \"@t3tools/client-runtime/scheduled-task-model\";",
+    "}",
+    ">",
+    ": undefined",
+    "runtimeMode: template.runtimeMode,",
+    "),",
+    "(choice) => managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined,",
+    "const effectiveRuntimeMode = scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);",
+    "runtimeMode: scheduledTaskRuntimeMode(",
+    "appAtomRegistry.get(serverEnvironment.configValueAtom(currentEnvId)),",
+    "currentDraft.projectId,",
+    "<GroupedSection",
+    "footer={",
+    "draft.threadId === null && effectiveRuntimeMode === \"approval-required\"",
+    "? m(SUPERVISED_TASK_HINT)",
+    "title={m(msg({ context: \"section heading: project and model\" })`Context`)}"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "added": [
+    "\"fef9e6c7e62340b5\": \"受监督的任务可能会暂停，等待你回答问题。\","
+  ]
+}

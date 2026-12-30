@@ -1,0 +1,24 @@
+{
+  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
+  "added": [
+    "clampManagedRuntimeMode,",
+    "RuntimeMode,",
+    "import { msg } from \"gt-i18n\";",
+    "export const SUPERVISED_TASK_HINT = msg(\"A supervised task may pause until you answer a question.\");",
+    "/** Only a blank task follows the destination until a permission is picked. */",
+    "export function scheduledTaskRuntimeMode(",
+    "source: Pick<ScheduledTaskModelSource, \"settings\" | \"managedPolicy\"> | null,",
+    "projectId: ProjectId | null,",
+    "choice: RuntimeMode | null,",
+    "): RuntimeMode {",
+    "const settings = source?.settings;",
+    "const mode =",
+    "choice ??",
+    "(settings?.projectSettingsOverrides",
+    "? resolveProjectSettings(settings, projectId).settings.defaultRuntimeMode",
+    ": settings?.defaultRuntimeMode);",
+    "if (!mode || !RuntimeMode.literals.includes(mode)) return \"approval-required\";",
+    "return clampManagedRuntimeMode(source?.managedPolicy, mode) ?? \"approval-required\";",
+    "}"
+  ]
+}
