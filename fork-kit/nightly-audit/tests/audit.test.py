@@ -403,9 +403,9 @@ class Night(unittest.TestCase):
 
         def stop(audit, project, item):
             add(audit, project, item)
-            raise InterruptedError()
+            raise RuntimeError("stopped after add")
 
-        with patch.object(na.Audit, 'add_item', stop), self.assertRaises(InterruptedError):
+        with patch.object(na.Audit, 'add_item', stop), self.assertRaisesRegex(RuntimeError, "stopped after add"):
             self.tick()
         queued = self.job(fix)
         self.report(b)
