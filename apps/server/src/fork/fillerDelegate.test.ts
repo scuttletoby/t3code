@@ -1840,6 +1840,7 @@ describe("a slot filler start on the real orchestrator", () => {
         gate,
         Layer.succeed(SqlClient.SqlClient, yield* SqlClient.SqlClient),
         Layer.mock(ThreadManagement.ThreadManagementService)({
+          readShellSnapshot: orchestrator.readShellSnapshot,
           getThreadShell: orchestrator.getThreadShell,
           getThreadRecords: orchestrator.getThreadRecords,
           dispatch: (command) => {
@@ -1863,6 +1864,7 @@ describe("a slot filler start on the real orchestrator", () => {
     id: NodeId,
     threadId = parentId,
     origin: "app_owned" | "provider_native" = "app_owned",
+    linked?: EnvironmentId,
   ) {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const now = yield* DateTime.now;
@@ -1890,14 +1892,56 @@ describe("a slot filler start on the real orchestrator", () => {
         prompt: "Read the brief.",
         title: null,
         model: modelSelection.model,
-        status: "cancelled",
+        status: linked ? "running" : "cancelled",
+        ...(linked
+          ? {
+              remoteChild: {
+                environmentId: linked,
+                threadId: ThreadId.make("thread:linked"),
+                label: "linked",
+              },
+            }
+          : {}),
         result: null,
         startedAt: null,
-        completedAt: now,
+        completedAt: linked ? null : now,
         updatedAt: now,
       },
     });
   });
+
+  it.effect("counts local runs and linked children of other parents only on request", () =>
+    provided(
+      Effect.gen(function* () {
+        yield* idleThread(parentId);
+        const other = ThreadId.make("thread:other");
+        yield* recordTask(
+          NodeId.make("node:linked"),
+          other,
+          "app_owned",
+          EnvironmentId.make("env:other"),
+        );
+        yield* recordTask(NodeId.make("node:ended"), other);
+        const server = yield* serveReal([], fakeMcp({ shell: null, dispatched: [], calls: [] }));
+        expect(JSON.parse((yield* server.get(operate)).text)).not.toHaveProperty("accountAgents");
+        const read = server
+          .get(operate, `?parentThreadId=${parentId}&accountAgents=1`)
+          .pipe(Effect.orDie);
+        const remote = { providerInstanceId: instanceId, environmentId: "env:other" };
+        yield* idleThread(other, () =>
+          Effect.gen(function* () {
+            const answer = JSON.parse((yield* read).text);
+            expect(answer.children).toEqual([]);
+            expect(answer.accountAgents).toEqual([
+              remote,
+              { providerInstanceId: instanceId, environmentId: null },
+            ]);
+          }),
+        );
+        expect(JSON.parse((yield* read).text).accountAgents).toEqual([remote]);
+      }).pipe(Effect.provide(Layer.merge(layerReal, SqlitePersistence.layerMemory))),
+    ),
+  );
 
   it.effect("replays a cancelled remote start without a receipt despite a damaged sibling", () =>
     provided(
