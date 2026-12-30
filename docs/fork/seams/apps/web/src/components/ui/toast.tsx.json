@@ -1,0 +1,7 @@
+{
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "added": [
+    "visibleToasts[0]?.id === \"agent-setup\" &&",
+    "\"max-sm:data-[position*=top]:top-auto! max-sm:bottom-[calc(env(safe-area-inset-bottom)+5rem)]\","
+  ]
+}

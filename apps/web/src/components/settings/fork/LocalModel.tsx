@@ -1,3 +1,4 @@
+import { RowIcon } from "../../onboarding/WelcomeAgentSetup";
 import { Link } from "@tanstack/react-router";
 import { useStableCallback } from "../../../hooks/useStableCallback";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
@@ -267,7 +268,9 @@ export function LocalModelOffer({ environmentId }: { environmentId: EnvironmentI
   if (!report?.choices.some((choice) => choice.fits)) return null;
   return (
     <div className="flex items-center gap-3 py-1">
-      <CpuIcon className="size-4 shrink-0" />
+      <RowIcon>
+        <CpuIcon className="size-4" />
+      </RowIcon>
       <div className="min-w-0 flex-1">
         <span className="text-sm font-medium">
           <T>Local model</T>

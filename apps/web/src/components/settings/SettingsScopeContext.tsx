@@ -146,3 +146,5 @@ export function useSettingsScope() {
   if (scope === null) throw new Error("Settings scope must be read inside SettingsScopeProvider.");
   return scope;
 }
+
+export { SettingsScopeContext };

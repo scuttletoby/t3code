@@ -1,0 +1,4 @@
+{
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "added": ["export { SettingsScopeContext };"]
+}
