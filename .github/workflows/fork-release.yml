@@ -1129,23 +1129,10 @@ jobs:
         run: |
           set -euo pipefail
           repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          download="$repo/releases/latest/download"
           {
-            echo "## Install this fork"
+            echo "**[Download T3 Fleet for Windows, Mac or Linux]($repo/blob/main/docs/fork/download.md)**"
             echo
-            echo "Choose one download for the latest version. You don't need stock T3 Code."
-            echo
-            echo "- [Windows x64]($download/T3-Code-Windows.exe) — Open the installer."
-            echo "- [Mac with Apple silicon]($download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications."
-            echo "- [Linux x64]($download/T3-Code-x86_64.AppImage) — Make the file executable and open it."
-            echo
-            echo "**Before opening**, check [SHA256SUMS]($download/SHA256SUMS) and read the [install guide]($repo/blob/main/docs/fork/README.md#install-the-fork-today) for security warnings. Already use T3 Code? Quit it and back up your data first. Windows can replace your app."
-            echo
-            echo "For this specific build, use **Assets** and the [guide for this version]($repo/blob/$REF/docs/fork/README.md#install-the-fork-today)."
-            echo
-            echo "## What's new"
-            echo
-            echo "[Upstream $BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) · [All fork changes]($repo/blob/$REF/FORK_CHANGES.md)"
+            echo "Assets below are for updates and servers. [Install guide]($repo/blob/$REF/docs/fork/README.md#install-the-fork-today) · [Upstream $BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) · [All fork changes]($repo/blob/$REF/FORK_CHANGES.md)"
           } > release-assets/release-notes.md
           cat release-assets/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 

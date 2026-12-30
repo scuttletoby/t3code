@@ -14,11 +14,14 @@ const UPSTREAM_RELEASES_PAGE_URL = "https://github.com/pingdotgg/t3code/releases
 
 const isForkBuild = CLI_RELEASES_PAGE_URL !== UPSTREAM_RELEASES_PAGE_URL;
 
-/** Opens this fork's releases page; `false`, and nothing opened, in a build with upstream's releases. */
+const downloadPage =
+  CLI_RELEASES_PAGE_URL.toLowerCase() === "https://github.com/scuttletoby/t3code/releases"
+    ? "https://github.com/scuttletoby/t3code/blob/main/docs/fork/download.md"
+    : CLI_RELEASES_PAGE_URL;
+
+/** Opens this fork's download page; `false`, and nothing opened, in a build with upstream's releases. */
 export const openReleases = (shell: Pick<ElectronShell.ElectronShell["Service"], "openExternal">) =>
-  isForkBuild
-    ? shell.openExternal(CLI_RELEASES_PAGE_URL).pipe(Effect.as(true))
-    : Effect.succeed(false);
+  isForkBuild ? shell.openExternal(downloadPage).pipe(Effect.as(true)) : Effect.succeed(false);
 
 /** Upstream's settings service, read with this build's own update track on a fork build. */
 export const layer = Layer.effect(

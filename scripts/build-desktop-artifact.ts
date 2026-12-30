@@ -3166,6 +3166,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.afterPack = path.join(repoRoot, "scripts/linux-after-pack.ts");
     buildConfig.linux = {
       target: target === "AppImage" ? [target, "deb"] : [target],
+      // Fork releases publish only the AppImage. Building a deb adds a dead link to the feed.
+      ...(target === "AppImage" && /[.-]fork\.\d+$/.test(version) ? { target: [target] } : {}),
       executableName: "t3code",
       icon: "icons",
       category: "Development",
