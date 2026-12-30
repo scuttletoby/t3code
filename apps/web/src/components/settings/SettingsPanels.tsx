@@ -43,6 +43,8 @@ import { createModelSelection, pickModelSelection } from "@t3tools/shared/model"
 import { resolvePastedPath } from "@t3tools/shared/path";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
+import { forkDownloadUrl } from "@t3tools/shared/forkReleases";
+import "./fork/about.css";
 import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
 import { AboutVersionTitle } from "./AboutVersionTitle";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
@@ -357,6 +359,7 @@ function AboutVersionSection() {
       {hasDesktopBridge ? (
         <SettingsRow
           {...setting("update-track")}
+          hidden={forkDownloadUrl !== null}
           description={
             nightlyDeniedBy !== undefined ? (
               selectedUpdateChannel === "nightly" ? (
@@ -433,6 +436,7 @@ function AboutVersionSection() {
       ) : selectedHostedAppChannel ? (
         <SettingsRow
           {...setting("update-track")}
+          hidden={forkDownloadUrl !== null}
           description={gt`Switches the hosted app release channel.`}
           control={
             <Select

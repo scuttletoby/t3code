@@ -1,10 +1,80 @@
 # The fork: settings and install
 
-[Download the fork](download.md) · [Install and set up](#install-the-fork-today)
+## Install the fork today
 
-This fork is T3 Code with a thin set of changes on top; every change is listed in
-[FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
-its own page in [settings/](settings/README.md)), then how to install the fork today.
+Choose your computer on the [download page](download.md) or use a direct link below. You don't need stock T3 Code.
+
+- [Windows x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Windows.exe) — Open the installer.
+- [Mac with Apple silicon](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications.
+- [Linux x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-x86_64.AppImage) — Make the file executable and open it.
+
+Before opening, [check the download and read about security warnings](#choose-a-desktop-app).
+If a link is unavailable, expand **Assets** on the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest)
+and use the versioned files below. The download site, package managers, `npx t3` and the installers
+in the upstream [installation guide](../user/install.md) give you stock T3 Code.
+
+**Already using T3 Code?** Quit it and stop any background service first. Both use the same data
+folder (`~/.t3` by default, including `userdata`). Make a private backup of the whole folder while
+T3 is stopped. Opening it can upgrade the database and resume unfinished work. To keep server data
+separate, set `T3CODE_HOME` to a new absolute folder before every launch. To go back,
+quit the fork and use the original folder with the original build. If you shared the folder, keep
+the newer data aside and restore the backup first. Work since the backup won't be in that copy.
+
+**On Windows, the installer can replace your existing app.** Both builds use the same install
+folder and uninstall entry. Even with a separate `T3CODE_HOME`, they share the desktop profile,
+single-instance lock and `t3code://` links. First launch can also add `t3` to your PATH.
+To keep your installed app, try the [standalone ZIP](#command-line-and-services) with a separate
+data folder.
+
+### Choose a desktop app
+
+Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
+release. This checks the download, not the publisher. Only proceed if you trust the source and the
+hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
+
+- **Windows x64** — Use `T3-Code-Windows.exe` or the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
+  in PowerShell, using the downloaded filename. `Get-AuthenticodeSignature .\filename.exe`
+  reports `NotSigned`. When you run the installer,
+  [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
+  may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
+- **Mac with Apple silicon** — Use `T3-Code-Mac.dmg` or the file ending in `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
+  by a space, drag the downloaded disk image into Terminal and press Return. After checking the
+  hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
+  and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
+  The disk image is unsigned and the app uses a self-signed certificate.
+  macOS may say **“T3 Code (Beta)” Not Opened**
+  because Apple could not verify the app is free of malware. For that warning only, if you
+  trust the download, choose **Done**. Within about an hour, go to
+  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
+  for **T3 Code (Beta)** and confirm when prompted.
+- **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
+  then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
+  for updates.
+
+There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
+blockmaps, YAML files and Mac updater ZIP.
+
+### Trying the fork on a Mac
+
+Both desktop builds share a profile and allow only one running copy per macOS account,
+even with separate `T3CODE_HOME` folders. Opening a second copy can bring the first window
+forward. For an isolated trial, use a separate macOS account and copy the app to a folder
+in that account's home. Open the copy from there.
+
+The Mac app includes its own server. You can open it and
+[connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
+Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
+the Mac's Welcome page.
+
+## Next steps
+
+- [Start your first thread](#first-start) and check what agents can do.
+- [Check for updates](#updates) or [run the standalone server](#command-line-and-services).
+- [Connect another device](#reach-a-server-from-other-devices) or [pair a phone](#pair-a-phone).
+
+## Fork settings and reference
+
+See [all fork changes](../../FORK_CHANGES.md) or [browse settings](settings/README.md).
 
 New installs start with one agent working on the task you ask for. Supervised mode asks before commands and file changes. Local activity reporting, GitHub review
 tools and extra model turns for handoff notes start off. Existing installs keep their settings.
@@ -239,8 +309,8 @@ machine's guard hooks), so their turns pause only once they end.
 
 Drain this machine before it goes away ([#884](https://github.com/scuttletoby/t3code/issues/884) S3).
 Callers and answers follow the update barrier's rules above, with its own token,
-`secrets/machine-drain-token.bin`. The app's **Settings → Fork → Drain this machine** row drains and
-undrains the selected machine over `fork.ownerAct` (an owner's drain; its Undrain ends a sleep's
+`secrets/machine-drain-token.bin`. **Settings → Fork → Drain this machine** appears when the selected
+computer has a linked computer or an active drain. It drains and undrains the selected machine over `fork.ownerAct` (an owner's drain; its Undrain ends a sleep's
 too). The desktop sends its own machine's sleep (`start {trigger: "sleep"}`) and wake
 (`end {onlyTrigger: "sleep"}`) in order, and its start counts as a wake, so a sleep's drain whose
 wake never came (the app quit or crashed asleep) ends then. A desktop with a WSL backend sends
@@ -393,71 +463,7 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
   every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the
   last answers live in memory until the server stops.
 
-## Install the fork today
-
-Choose your computer on the [download page](download.md) or use a direct link below. You don't need stock T3 Code.
-
-- [Windows x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Windows.exe) — Open the installer.
-- [Mac with Apple silicon](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications.
-- [Linux x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-x86_64.AppImage) — Make the file executable and open it.
-
-Before opening, [check the download and read about security warnings](#choose-a-desktop-app).
-If a link is unavailable, expand **Assets** on the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest)
-and use the versioned files below. The download site, package managers, `npx t3` and the installers
-in the upstream [installation guide](../user/install.md) give you stock T3 Code.
-
-**Already using T3 Code?** Quit it and stop any background service first. Both use the same data
-folder (`~/.t3` by default, including `userdata`). Make a private backup of the whole folder while
-T3 is stopped. Opening it can upgrade the database and resume unfinished work. To keep server data
-separate, set `T3CODE_HOME` to a new absolute folder before every launch. To go back,
-quit the fork and use the original folder with the original build. If you shared the folder, keep
-the newer data aside and restore the backup first. Work since the backup won't be in that copy.
-
-**On Windows, the installer can replace your existing app.** Both builds use the same install
-folder and uninstall entry. Even with a separate `T3CODE_HOME`, they share the desktop profile,
-single-instance lock and `t3code://` links. First launch can also add `t3` to your PATH.
-To keep your installed app, try the [standalone ZIP](#command-line-and-services) with a separate
-data folder.
-
-### Choose a desktop app
-
-Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
-release. This checks the download, not the publisher. Only proceed if you trust the source and the
-hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
-
-- **Windows x64** — Use `T3-Code-Windows.exe` or the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
-  in PowerShell, using the downloaded filename. `Get-AuthenticodeSignature .\filename.exe`
-  reports `NotSigned`. When you run the installer,
-  [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
-  may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
-- **Mac with Apple silicon** — Use `T3-Code-Mac.dmg` or the file ending in `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
-  by a space, drag the downloaded disk image into Terminal and press Return. After checking the
-  hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
-  and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
-  The disk image is unsigned and the app uses a self-signed certificate.
-  macOS may say **“T3 Code (Beta)” Not Opened**
-  because Apple could not verify the app is free of malware. For that warning only, if you
-  trust the download, choose **Done**. Within about an hour, go to
-  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
-  for **T3 Code (Beta)** and confirm when prompted.
-- **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
-  then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
-  for updates.
-
-There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
-blockmaps, YAML files and Mac updater ZIP.
-
-### Trying the fork on a Mac
-
-Both desktop builds share a profile and allow only one running copy per macOS account,
-even with separate `T3CODE_HOME` folders. Opening a second copy can bring the first window
-forward. For an isolated trial, use a separate macOS account and copy the app to a folder
-in that account's home. Open the copy from there.
-
-The Mac app includes its own server. You can open it and
-[connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
-Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
-the Mac's Welcome page.
+## Using the fork
 
 ### First start
 
@@ -495,8 +501,7 @@ and explicit choices. Check permissions before sending a message in an existing 
 
 ### Updates
 
-This fork has one update track, shown as Stable in **Settings → About**. Nightly belongs to stock
-T3 Code. The fork publishes many builds a day. A new install's desktop app
+The fork publishes many builds a day on one update track. A new install's desktop app
 offers you at most one in 24 hours, downloads it and lets you choose when to install and restart.
 **Settings → About → Check for Updates** always looks at once. To be offered every build, turn off
 [**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md). An app
