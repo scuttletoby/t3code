@@ -124,6 +124,7 @@ class Inventory:
         self.retries = {tuple(k): v for k, v in self.state.get("retries", [])}
         self.verified = {}
         self.failed = set()
+        self.busy = set()
         self.counts.update(
             filesRead=0, filesUnchanged=0, changedWhileRead=0, sourceBytes=0
         )
@@ -143,12 +144,19 @@ class Inventory:
         self.counts["filesUnchanged"] += 1
         return True
 
+    def retry_file(self, identity):
+        self.busy.add(identity)
+        self.retries.setdefault(identity, 0)
+        self.verified.pop(identity, None)
+
     def file_read(self, identity, stamps, after, valid):
         self.counts["filesRead"] += 1
         if stamps != after:
             self.counts["changedWhileRead"] += 1
             self.retries[identity] = self.retries.get(identity, 0) + 1
-            if os.name == "nt" or self.retries[identity] >= 3 or not after[0]:
+            if os.name == "nt" and after[0]:
+                self.retry_file(identity)
+            elif self.retries[identity] >= 3 or not after[0]:
                 self.failed.add(identity)
         elif not valid:
             # Even a pending file first seen by check can disappear before capture.
@@ -156,14 +164,14 @@ class Inventory:
         else:
             self.retries.pop(identity, None)
             # A coarse filesystem clock can hide another write in the same tick.
-            if os.name != "nt" and all(
-                max(s[3:]) < (self.started - 2) * 1e9 for s in stamps if s
-            ):
+            if all(max(s[3] or 0, s[4]) < (self.started - 2) * 1e9 for s in stamps if s):
                 self.verified[identity] = stamps
 
     def save_scan(self):
         # Keep retries across missing roots. Only a verified read clears one.
-        self.failed.update(self.retries.keys() - self.observed.keys())
+        self.failed.update(self.retries.keys() - self.observed.keys() - self.busy)
+        if self.busy:
+            self.counts["busy"] = len(self.busy)
         self.counts["unverified"] += len(self.failed)
         for identity in self.failed:
             self.verified.pop(identity, None)
@@ -311,7 +319,7 @@ class Inventory:
         self.add(identity, "", io.BytesIO(encode(data)))
 
     def reconcile(self):
-        absent = self.latest.keys() - self.observed.keys()
+        absent = self.latest.keys() - self.observed.keys() - self.busy
         pruned = absent & self.pruned
         archived = {
             k
@@ -343,6 +351,7 @@ class Inventory:
 
 
 FAILURES = (
+    "busy",
     "missing",
     "missingNative",
     "missingHistory",
@@ -409,9 +418,11 @@ def run(action, folder, config=None, output=None):
             archive.begin_scan(config)
             sources.scan(config, archive)
             archive.reconcile()
-            if not 0 <= time.time() - archive.captured <= config["maxAgeSeconds"]:
+            if (archive.captured or not archive.busy) and not (
+                0 <= time.time() - archive.captured <= config["maxAgeSeconds"]
+            ):
                 counts["stale"] += 1
-        if not archive.captured:
+        if not archive.captured and not (scan and archive.busy):
             counts["empty"] += 1
         archive.verify(output)
         if scan:
@@ -433,6 +444,8 @@ def receipt_status(receipt, max_age):
         return {"failed": 1}
     if not 0 < started <= receipt["finished"] <= time.time() <= started + max_age:
         return {"stale": 1}
+    if os.name == "nt" and receipt.get("retry"):
+        return {"retry": receipt["retry"]}
     # A completed scan with gaps waits for its next due time. A partial
     # receipt missing either phase cannot establish that the job finished.
     for counts in (receipt["capture"], receipt["check"]):
@@ -454,10 +467,10 @@ def skip_report(path, config, period, now):
         last = json.loads(path.read_bytes())
         report = receipt_status(last, config["maxAgeSeconds"])
         started = last["started"]
-        retry = os.name == "nt" and any(
+        retry = os.name == "nt" and (last.get("retry") or any(
             last[phase].get("changedWhileRead") or last[phase].get("locked")
             for phase in ("capture", "check")
-        )
+        ))
         if (
             "failed" in report
             or "stale" in report
@@ -472,6 +485,20 @@ def skip_report(path, config, period, now):
     if sources.new_prune_mark(config, started, now):
         return None
     return report
+
+
+def windows_retry(path, receipt):
+    phases = (receipt["capture"], receipt["check"])
+    if not any(c["busy"] or c["pending"] for c in phases):
+        return
+    if any(c[k] for c in phases for k in FAILURES if k not in ("busy", "pending")):
+        return
+    try:
+        previous = json.loads(path.read_bytes())
+        attempts = int(previous.get("retry", 0))
+    except (FileNotFoundError, ValueError, TypeError, AttributeError):
+        attempts = 0
+    receipt["retry"] = attempts + 1
 
 
 def scheduled(action, target, config):
@@ -513,6 +540,8 @@ def scheduled(action, target, config):
             publish(path, {**receipt, "failed": 1})
             raise
         receipt["finished"] = time.time()
+        if os.name == "nt":
+            windows_retry(path, receipt)
         publish(path, receipt)
         return receipt, int("ok" not in receipt_status(receipt, max_age))
 

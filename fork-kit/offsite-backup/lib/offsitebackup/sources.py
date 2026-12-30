@@ -236,7 +236,7 @@ def collect_file(directory, name, identity, path, archive):
     before = [stamp(directory, n) for n in names]
     if not before[0] or (database and before[2]):
         raise ValueError("unavailable")
-    if os.name != "nt" and archive.unchanged(identity, path, before):
+    if archive.unchanged(identity, path, before):
         return
 
     def read_stamps(stream):
@@ -261,7 +261,7 @@ def collect_file(directory, name, identity, path, archive):
                 after = read_stamps(stream)
                 if before != after:
                     archive.file_read(identity, before, after, False)
-                    raise ValueError("changed")
+                    return
             matched = archive.add(identity, path, ready)
         archive.file_read(identity, before, read_stamps(stream), valid and matched)
 
@@ -309,13 +309,15 @@ def collect(root, sub, scope, archive):
         identity = (*scope, category, key)
         try:
             collect_file(directory, name, identity, path, archive)
-            if category == "session":
-                sessions += 1
-                archive.native.add((kind, origin, owner, account, key))
         except ERRORS as exc:
-            if getattr(exc, "winerror", None) in (32, 33):
-                counts["locked"] += 1
-            archive.failed.add(identity)
+            if getattr(exc, "winerror", None) not in (32, 33):
+                archive.failed.add(identity)
+                continue
+            counts["locked"] += 1
+            archive.retry_file(identity)
+        if category == "session":
+            sessions += 1
+            archive.native.add((kind, origin, owner, account, key))
     return sessions
 
 

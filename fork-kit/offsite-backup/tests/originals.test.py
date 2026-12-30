@@ -285,7 +285,10 @@ class Archive(unittest.TestCase):
         mtime = file.stat().st_mtime_ns
         file.write_bytes(changed)
         os.utime(file, ns=(mtime, mtime))
-        if not WINDOWS:
+        if WINDOWS:
+            # A same-size edit with restored mtime requires the periodic full scan.
+            self.cfg["fullReadSeconds"] = 0
+        else:
             self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
         with (
             patch.object(vault.Inventory, "verify", side_effect=OSError),
@@ -323,11 +326,6 @@ class Archive(unittest.TestCase):
             # The first capture was too close to the last write.
             self.assertEqual(self.capture()["filesRead"], 1)
             self.assertEqual(opened.call_count, 2)
-            if WINDOWS:
-                for scan in (self.capture, self.check):
-                    result = scan()
-                    self.assertEqual((result["filesRead"], result["revisions"]), (1, 2))
-                return
             opened.reset_mock()
             for scan in (self.capture, self.check):
                 result = scan()
@@ -358,6 +356,8 @@ class Archive(unittest.TestCase):
         if WINDOWS:
             import _winapi
 
+            stable = self.claude("stable")
+            os.utime(stable, (1, 1))
             with vault.sources.opened(file.parent, file.name):
                 rotated = file.rename(file.with_suffix(".old"))
                 rotated.rename(file)
@@ -367,7 +367,9 @@ class Archive(unittest.TestCase):
             try:
                 locked, code = vault.scheduled("after-drain", self.archive, self.cfg)
                 self.assertEqual(code, 1)
-                self.assertEqual(locked["capture"]["unverified"], 1)
+                self.assertEqual(locked["capture"]["unverified"], 0)
+                self.assertEqual(locked["check"]["filesUnchanged"], 1)
+                self.assertEqual(vault.scheduled("status", self.archive, self.cfg), ({"retry": 1}, 1))
                 self.assertEqual(locked["capture"]["locked"], 1)
             finally:
                 _winapi.CloseHandle(lock)
@@ -384,10 +386,13 @@ class Archive(unittest.TestCase):
                 receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
             self.assertEqual(code, 1)
             changed = receipt["capture"]
-            self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 1))
-            self.assertEqual(changed["destinationItems"], 0)
-            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
-            self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE * 2])
+            self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 0))
+            self.assertEqual(changed["destinationItems"], 1)
+            retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 0)
+            self.assertEqual(retry["capture"]["filesUnchanged"], 1)
+            self.assertEqual(retry["capture"]["sourceBytes"], len(LINE * 2))
+            self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
             return
         add = vault.Inventory.add
 
@@ -456,7 +461,7 @@ class Archive(unittest.TestCase):
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             result = self.capture()
             self.assertEqual((result["filesRead"], result["revisions"]), (1, 3))
-            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 1)
+            self.assertEqual(self.check()["filesUnchanged"], 1)
         self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
         self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
         with db:
@@ -497,12 +502,12 @@ class Archive(unittest.TestCase):
         (file.parent / ID / "tool-results" / "credentials.txt").write_bytes(b"excluded")
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             self.assertEqual(self.capture()["skipped"], 3)
-            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 4)
+            self.assertEqual(self.check()["filesUnchanged"], 4)
             db.execute("INSERT INTO steps VALUES(8)")
             db.commit()
             changed = self.check()
             self.assertEqual(
-                (changed["filesRead"], changed["pending"]), (4 if WINDOWS else 1, 1)
+                (changed["filesRead"], changed["pending"]), (1, 1)
             )
         media.rename(root / "old-media")
         self.assertEqual(self.check()["missing"], 1)
