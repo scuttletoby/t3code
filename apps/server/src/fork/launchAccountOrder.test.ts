@@ -96,7 +96,10 @@ const SPENT = 100;
 const ROOM = 10;
 
 type Settings = Partial<
-  Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides" | "modelPolicy">
+  Pick<
+    ServerSettingsValue,
+    "accountOrder" | "accountFailover" | "projectSettingsOverrides" | "modelPolicy"
+  >
 >;
 
 interface World {
@@ -329,7 +332,14 @@ describe("t3_thread_launch: the account order (#881)", () => {
       name: "the account is not spent",
       world: { providers: [provider(MAIN, ROOM), provider(SECOND, 1)] },
     },
-    { name: "the order is empty (the default)", world: { settings: { accountOrder: [] } } },
+    {
+      name: "the order is empty and automatic failover is off",
+      world: { settings: { accountOrder: [], accountFailover: false } },
+    },
+    {
+      name: "automatic failover is on with only one account",
+      world: { settings: { accountOrder: [] }, providers: [provider(MAIN, SPENT)] },
+    },
     {
       name: "the project's own order is empty",
       world: {
@@ -355,6 +365,17 @@ describe("t3_thread_launch: the account order (#881)", () => {
         assert.strictEqual(started?.instanceId, MAIN);
         assert.strictEqual(asks[0]!.targetInstanceId, MAIN);
         assert.deepStrictEqual(orderLogs(logs), []);
+      }),
+  );
+
+  it.effect(
+    "automatic failover (default) moves to a second account without a hand-written order",
+    () =>
+      Effect.gen(function* () {
+        const { failure, started, asks } = yield* launch({ settings: { accountOrder: [] } });
+        assert.isUndefined(failure);
+        assert.strictEqual(started?.instanceId, SECOND);
+        assert.strictEqual(asks[0]!.targetInstanceId, SECOND);
       }),
   );
 

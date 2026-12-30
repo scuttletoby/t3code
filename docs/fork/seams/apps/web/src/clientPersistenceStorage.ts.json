@@ -1,0 +1,7 @@
+{
+  "why": "Preserve missing client settings before the first browser read so upgrading never enables notifications or changes the sidebar.",
+  "added": [
+    "import { preserveBrowserDefaults } from \"./components/fork/typedSteer/browserDefaults\";",
+    "preserveBrowserDefaults(CLIENT_SETTINGS_STORAGE_KEY);"
+  ]
+}

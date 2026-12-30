@@ -106,12 +106,13 @@ export const orderLaunch = Effect.fn("LaunchAccountOrder.orderLaunch")(function*
   }
   const settings = yield* settingsService.value.getSettings.pipe(Effect.option);
   if (Option.isNone(settings)) return undefined;
-  const order = AccountOrder.orderThatApplies(settings.value, launch.projectId) ?? [];
-  if (order.length === 0) return undefined;
-  const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const providers = yield* registry.value.getProviders;
+  const resolved = AccountOrder.effectiveOrder(settings.value, launch.projectId, providers);
+  if (resolved === undefined) return undefined;
+  const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const moved = yield* AccountOrder.moveByOrder({
-    order,
+    order: resolved.order,
+    automatic: resolved.automatic,
     from: selection.instanceId,
     providers,
     paceOf: (id) =>

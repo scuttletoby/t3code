@@ -262,7 +262,10 @@ export function ModelPolicySettings() {
     options?: { onSaved?: () => void; onFailed?: () => void },
   ) => updateSettings({ modelPolicy: next }, options);
   const isDefault =
-    unreadableText === null && shown.mode === DEFAULT_MODEL_POLICY.mode && shown.allow.length === 0;
+    unreadableText === null &&
+    shown.mode === DEFAULT_MODEL_POLICY.mode &&
+    shown.costAdviceOnly === true &&
+    JSON.stringify(shown.allow) === JSON.stringify(DEFAULT_MODEL_POLICY.allow);
 
   if (mixed) {
     return (
@@ -310,7 +313,7 @@ export function ModelPolicySettings() {
           isDefault ? null : (
             <SettingResetButton
               ariaLabel="Reset model policy to default"
-              onClick={() => save({ mode: DEFAULT_MODEL_POLICY.mode, allow: [] })}
+              onClick={() => save(DEFAULT_MODEL_POLICY)}
             />
           )
         }
@@ -319,7 +322,11 @@ export function ModelPolicySettings() {
             value={shown.mode}
             onValueChange={(next) => {
               if (next === null || next === shown.mode) return;
-              save({ mode: next as ModelPolicyMode, allow: shown.allow });
+              save({
+                mode: next as ModelPolicyMode,
+                allow: shown.allow,
+                ...(shown.costAdviceOnly ? { costAdviceOnly: true } : {}),
+              });
             }}
           >
             <SelectTrigger
@@ -363,9 +370,11 @@ export function ModelPolicySettings() {
         {...searchableSetting("model-policy-allow")}
         lockPaths={["modelPolicy"]}
         description={
-          shown.allow.length === 0
-            ? "No model is allowed yet. With Enforce, every agent pick is refused. Edit allowed models starts from an example list."
-            : "The models agents may pick, per provider driver."
+          isDefault
+            ? "Examples for routine work. Other models can run too."
+            : shown.allow.length === 0
+              ? "No model is allowed yet. With Enforce, every agent pick is refused. Edit allowed models starts from an example list."
+              : "The models agents may pick, per provider driver."
         }
         control={
           <Button size="xs" variant="outline" onClick={() => setEditing(true)}>
@@ -379,7 +388,7 @@ export function ModelPolicySettings() {
               <div key={driver} className="grid gap-0.5 sm:grid-cols-[8rem_1fr]">
                 <dt className="text-muted-foreground">{driver}</dt>
                 <dd className="grid gap-0.5 break-all">
-                  {unknownDrivers.has(driver) ? (
+                  {!isDefault && unknownDrivers.has(driver) ? (
                     <span role="note" className="text-destructive-foreground">
                       No provider here uses the driver {driver}; check the name. With Enforce, its
                       picks are refused.
@@ -399,7 +408,7 @@ export function ModelPolicySettings() {
                             moves it to a new model, and does not allow a pick of the full id.
                           </span>
                         )}
-                        {staleRows.has(row) ? (
+                        {!isDefault && staleRows.has(row) ? (
                           <span role="note" className="text-destructive-foreground">
                             No {row.driver} model list on a selected machine holds {row.model}; it
                             may be retired or misspelled, so this row may allow nothing there.
@@ -419,7 +428,11 @@ export function ModelPolicySettings() {
           {...searchableSetting("model-policy-picks")}
           // Nothing to change here: the picks are set where they are made.
           lockPaths={[]}
-          description="Your own model picks. They are never refused; the mark shows a pick an agent could not make."
+          description={
+            isDefault
+              ? "Your own model picks. Costly choices are marked."
+              : "Your own model picks. They are never refused; the mark shows a pick an agent could not make."
+          }
         >
           <ul className="grid gap-1 pb-2 text-xs">
             {marks.map((mark) => (
@@ -429,7 +442,7 @@ export function ModelPolicySettings() {
                   <code>{mark.pick}</code>
                   {mark.outside === null ? null : (
                     <span className="ms-2 text-warning-foreground">
-                      outside policy ({mark.outside})
+                      {isDefault ? mark.outside : `outside policy (${mark.outside})`}
                     </span>
                   )}
                 </span>

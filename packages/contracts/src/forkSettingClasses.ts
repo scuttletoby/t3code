@@ -82,6 +82,7 @@ export const SERVER_SETTING_CLASSES = {
   usagePacingGate: fleet(),
   usagePacingLowerEffort: fleet(),
   usagePacingExempt: fleet(),
+  accountFailover: fleet(),
   accountOrder: fleet(),
   accountThreadRules: fleet(),
   proactiveDelegation: fleet("person"),

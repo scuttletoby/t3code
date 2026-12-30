@@ -1,6 +1,6 @@
-// Fork: the fork publishes many builds a day, so a new install is offered at most one a day
-// (`desktopUpdatesOncePerDay`, a client setting). A person's own "Check for updates" always checks.
-// An app that already ran a fork build before this setting existed keeps being offered every build.
+// Fork: desktop update offer pacing (`desktopUpdatesOncePerDay`, a client setting). A person's own
+// "Check for updates" always checks. Off by default on new installs; when on, automatic
+// checks offer at most one update in 24 hours.
 import {
   ClientSettingsSchema,
   type ClientSettings,
@@ -18,8 +18,6 @@ import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 
 const PACE_FILE = "fork-desktop-update-pace.json";
-// forkDesktopBackendPort.ts writes it on every fork build's first start, after this file is read.
-const EARLIER_FORK_RUN_FILE = "fork-desktop-backend-port.json";
 const ONE_DAY = Duration.toMillis("24 hours");
 
 const Pace = Schema.Struct({
@@ -32,7 +30,7 @@ const decodePace = Schema.decodeUnknownOption(PaceJson);
 const encodePace = Schema.encodeEffect(PaceJson);
 const defaultClientSettings: ClientSettings = Schema.decodeSync(ClientSettingsSchema)({});
 
-const { logInfo, logWarning } = DesktopObservability.makeComponentLogger("desktop-updater");
+const { logWarning } = DesktopObservability.makeComponentLogger("desktop-updater");
 
 const offeredVersion = (state: DesktopUpdateState) =>
   state.status === "available" || state.status === "manual" || state.status === "downloaded"
@@ -65,26 +63,7 @@ export const make = Effect.gen(function* () {
     if (Option.isSome(text)) {
       pace = Option.getOrElse(decodePace(text.value), () => pace);
     } else {
-      // The setting is saved before the pace file, so a start that stops between them repeats this.
-      const ranBefore = yield* fileSystem
-        .exists(environment.path.join(environment.stateDir, EARLIER_FORK_RUN_FILE))
-        .pipe(Effect.orElseSucceed(() => true));
-      const saved = ranBefore
-        ? yield* clientSettings.value.get.pipe(
-            Effect.map(Option.getOrElse(() => defaultClientSettings)),
-            Effect.flatMap((settings) =>
-              clientSettings.value.set({ ...settings, desktopUpdatesOncePerDay: false }),
-            ),
-            Effect.andThen(logInfo("this app ran a fork build before; it keeps every update")),
-            Effect.as(true),
-            Effect.catch((error) =>
-              logWarning("could not keep every update on for this app", {
-                errorTag: error._tag,
-              }).pipe(Effect.as(false)),
-            ),
-          )
-        : true;
-      if (saved) yield* write(pace);
+      yield* write(pace);
     }
   }
 
@@ -92,7 +71,12 @@ export const make = Effect.gen(function* () {
     onNone: () => Effect.succeed(false),
     onSome: (settings) =>
       settings.get.pipe(
-        Effect.map(Option.match({ onNone: () => true, onSome: (s) => s.desktopUpdatesOncePerDay })),
+        Effect.map(
+          Option.match({
+            onNone: () => defaultClientSettings.desktopUpdatesOncePerDay,
+            onSome: (s) => s.desktopUpdatesOncePerDay,
+          }),
+        ),
         // Settings that cannot be read never hold an update back.
         Effect.orElseSucceed(() => false),
       ),

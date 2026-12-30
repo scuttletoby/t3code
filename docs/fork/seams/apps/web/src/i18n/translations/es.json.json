@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
   "added": [
     "\"a135458db20815f8\": \"Modelo local\",",
     "\"2ff1149c36eb04b0\": \"Ejecutar en este equipo\",",
@@ -45,6 +45,11 @@
     "\"c0d61b5c2d3c9d8f\": \"El asistente puede leer hilos de varios proyectos, enviar mensajes e iniciar tareas. Un asistente nuevo usa tu modo de permisos predeterminado. Puedes cambiarlo en el hilo. Las respuestas usan tu cuenta de Claude o Codex. Tus propios servidores MCP están desactivados en este hilo. Desactiva esta opción para ocultar el acceso directo y poder cambiar el nombre del hilo, archivarlo o eliminarlo.\",",
     "\"6e3bf40d2282b365\": \"Muestra primero el hilo principal de cada proyecto y agrupa los demás en Otros hilos en este dispositivo.\",",
     "\"d2d38ff226712364\": \"Abre Incidencias en este dispositivo para ver preguntas, inicios de sesión y otros pasos que requieren tu atención. Desactiva esta opción para abrir la lista completa de incidencias.\",",
-    "\"fef9e6c7e62340b5\": \"Una tarea supervisada puede quedar en pausa hasta que respondas a una pregunta.\","
+    "\"fef9e6c7e62340b5\": \"Una tarea supervisada puede quedar en pausa hasta que respondas a una pregunta.\",",
+    "\"e002baf8aa71bb99\": \"Cambiar de cuenta automáticamente\",",
+    "\"4603c6f7308ad3a8\": \"Actualizar el servicio en segundo plano solo cuando los agentes y terminales estén inactivos. Configurar un programa de actualización desactiva las actualizaciones automáticas.\",",
+    "\"32c11c5169b43b3a\": \"Introduce la ruta completa de un programa para gestionar las actualizaciones manuales y desactivar las automáticas.\",",
+    "\"0efb4454314fd41a\": \"Al alcanzar el límite de uso, cambia a otra cuenta del mismo proveedor. El orden de cuentas personalizado tiene prioridad.\",",
+    "\"1815b06d5c649004\": \"Restablecer el cambio automático de cuenta\","
   ]
 }

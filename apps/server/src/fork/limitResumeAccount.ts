@@ -226,8 +226,12 @@ export function limitMoveCommand(
 }
 
 const anyOrder = (
-  current: Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides">,
+  current: Pick<
+    ServerSettingsValue,
+    "accountFailover" | "accountOrder" | "projectSettingsOverrides"
+  >,
 ) =>
+  current.accountFailover ||
   current.accountOrder.length > 0 ||
   Object.values(current.projectSettingsOverrides).some(
     (override) => (override?.accountOrder?.length ?? 0) > 0,
@@ -286,14 +290,16 @@ export const make = Effect.gen(function* () {
     const handoff = yield* threadHandoff(current, thread, profileFor);
     // The handoff service moves a handoff thread that stopped at the limit (docs/fork/handoff.md).
     if (handoff.mode === "handoff" && handoff.blocked === null) return;
-    const order = AccountOrder.orderThatApplies(current, thread.projectId);
-    if (order === undefined || order.length === 0) return;
+    const providers = yield* providerRegistry.getProviders;
+    const resolved = AccountOrder.effectiveOrder(current, thread.projectId, providers);
+    if (resolved === undefined) return;
+    const { order, automatic } = resolved;
     // The run that stopped, on the account that stopped it (a pick made since is not spent).
     const selection: ModelSelection = { ...run.modelSelection, instanceId: run.providerInstanceId };
     const states = new Map(
       yield* Effect.forEach(order, (id) =>
         pacer.value.paceOf(id).pipe(
-          Effect.map(AccountOrder.accountStateOf),
+          Effect.map((pace) => AccountOrder.accountStateOf(pace, { allowNoLimits: !automatic })),
           Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
           Effect.map((state) => [id, state] as const),
         ),
@@ -308,7 +314,7 @@ export const make = Effect.gen(function* () {
       order,
       selection,
       resetAt: due.resetAt,
-      providers: yield* providerRegistry.getProviders,
+      providers,
       // The thread's own account stopped at its limit, whatever its reading says.
       stateOf: (id) =>
         id === selection.instanceId

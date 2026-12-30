@@ -225,6 +225,8 @@ const harness = (state: {
   storedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
   /** The server's account order (none: no order, the default). */
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
+  /** Automatic account failover when accountOrder is empty (none: the default, on). */
+  accountFailover?: boolean;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
   accountThreadRules?: ServerSettingsValue["accountThreadRules"];
   /** The server's model policy (none: the default, off). */
@@ -584,6 +586,7 @@ const harness = (state: {
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
           assistant: state.assistant ?? DEFAULT_SERVER_SETTINGS.assistant,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
+          accountFailover: state.accountFailover ?? DEFAULT_SERVER_SETTINGS.accountFailover,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
           modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
@@ -1131,20 +1134,20 @@ describe("HandoffService", () => {
     );
 
     it.effect.each([
-      ["off (the default)", undefined],
+      ["off", { mode: "off", allow: [] }],
       ["advise", { mode: "advise", allow }],
     ] as const)("%s: the model stays as it was", ([, modelPolicy]) =>
       Effect.gen(function* () {
         const { sent, emit } = yield* harness({
           ...due,
-          ...(modelPolicy === undefined ? {} : { modelPolicy }),
+          modelPolicy,
         });
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
         yield* emit(null, "handOffWhenDue", 1);
         const [message] = messages(sent);
         expect(message?.modelSelection).toEqual(modelSelection);
-        if (modelPolicy === undefined) expect(message?.text).not.toContain("Model policy:");
+        if (modelPolicy.mode === "off") expect(message?.text).not.toContain("Model policy:");
         else
           expect(message?.text).toContain("the policy only advises, so this session stays on it.");
       }),
@@ -1733,7 +1736,10 @@ describe("HandoffService", () => {
           name: "the thread has an active goal",
           patch: { data: withProviderThread({ goal: { status: "active" } }) },
         },
-        { name: "no account order", patch: { accountOrder: [] } },
+        {
+          name: "no account order and automatic switching off",
+          patch: { accountOrder: [], accountFailover: false },
+        },
         { name: "handoff is off for the thread", patch: { settings: {} } },
         {
           name: "the thread is pinned to its account",
@@ -2333,7 +2339,7 @@ describe("HandoffService", () => {
     );
 
     it.effect.each([
-      ["no order (the default)", { accountOrder: [] }],
+      ["no order and failover off", { accountOrder: [], accountFailover: false }],
       ["no usage pacer", { accounts: undefined }],
       [
         "the other account at its limit too",
@@ -2434,11 +2440,22 @@ describe("HandoffService", () => {
             expect(message?.text).toContain(
               "The old session's handoff did not count (the old session's account is at its usage limit, so it wrote none)",
             );
-            // Auto-resume off (upstream's default): the new session says so and waits.
-            expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+            // Auto-resume on by default: the new session carries the request on.
+            expect(message?.text.endsWith(HANDOFF_LIMIT_RESUME_RULES)).toBe(true);
             // A write turn would run on the spent account and fail too.
             expect(writes(sent)).toEqual([]);
           }),
+      );
+
+      it.effect("with auto-resume off, the new session says so and waits", () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({ ...stoppedThread, autoResume: false });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message] = messages(sent);
+          expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+        }),
       );
 
       it.effect("the move it keeps holds until the limit error's reset time", () =>
@@ -2508,7 +2525,7 @@ describe("HandoffService", () => {
           "another failure (not the usage limit)",
           { data: failedAt(projection({ usedTokens: 60_000 }), "provider_error") },
         ],
-        ["no order (the default)", { accountOrder: [] }],
+        ["no order and failover off", { accountOrder: [], accountFailover: false }],
         ["no usage pacer", { accounts: undefined }],
         [
           "the other account at its limit too",

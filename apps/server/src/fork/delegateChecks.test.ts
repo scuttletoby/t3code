@@ -174,10 +174,17 @@ const untouched = Layer.merge(
   untouchedButSettings,
   Layer.mock(ServerSettings.ServerSettingsService)({ getSettings: Effect.die("settings read") }),
 );
+/** Settings with model policy and automatic failover off (so no provider lookup runs). */
+const NO_POLICY_SETTINGS = {
+  ...DEFAULT_SERVER_SETTINGS,
+  accountFailover: false,
+  modelPolicy: { mode: "off" as const, allow: [] },
+};
+
 /**
- * As {@link untouched}, but settings read the defaults (every thread on MCP profile `all`), and
- * each read counts: a new `create_threads` thread reads them for its MCP profile check. Saves go
- * to `saved`.
+ * As {@link untouched}, but settings read with model policy and failover off (every thread on MCP
+ * profile `all`), and each read counts: a new `create_threads` thread reads them for its MCP
+ * profile check. Saves go to `saved`.
  */
 const settingsCounted = (reads: { count: number }, saved: Array<unknown> = []) =>
   Layer.merge(
@@ -185,12 +192,12 @@ const settingsCounted = (reads: { count: number }, saved: Array<unknown> = []) =
     Layer.mock(ServerSettings.ServerSettingsService)({
       getSettings: Effect.sync(() => {
         reads.count += 1;
-        return DEFAULT_SERVER_SETTINGS;
+        return NO_POLICY_SETTINGS;
       }),
       updateSettings: (patch) =>
         Effect.sync(() => {
           saved.push(patch);
-          return DEFAULT_SERVER_SETTINGS;
+          return NO_POLICY_SETTINGS;
         }),
     }),
   );
@@ -305,7 +312,7 @@ const placementIn = (mode: "off" | "advise") =>
   Layer.mergeAll(
     Layer.mock(ServerSettings.ServerSettingsService)({
       getSettings: Effect.succeed({
-        ...DEFAULT_SERVER_SETTINGS,
+        ...NO_POLICY_SETTINGS,
         usagePacingGate: "off",
         agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, enabled: false },
         placement: { ...DEFAULT_PLACEMENT_SETTINGS, mode },

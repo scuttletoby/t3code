@@ -1,0 +1,5 @@
+- Change: New installations resume after usage limits, release finished helpers, watch their pull requests and group repeated limit alerts. The web and desktop apps start with a calm sidebar and notifications only when needed. The desktop app offers each new release. The Assistant stays off.
+- Why: Agents can use another account with room or a linked computer without a custom order. Model advice warns without blocking. Provider updates are automatic. The background service updates only when idle and no external updater is configured.
+- Setting: `server.accountFailover`, `server.automaticUpdates`, `server.stopFinishedChildren`, `server.childPullRequestWatch`, `server.limitReportOnce`, `server.modelPolicy`, `server.placement`, `client.calmSidebarEnabled`, `client.desktopUpdatesOncePerDay`
+- Default: Existing installations keep their previous settings.
+- PR: [#3249](https://github.com/scuttletoby/t3code/issues/3249)

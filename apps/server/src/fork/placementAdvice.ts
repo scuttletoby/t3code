@@ -471,6 +471,11 @@ export const make = Effect.fnUntraced(function* () {
       if (placement.mode === "enforce" && Option.isSome(scope)) {
         const handed = yield* takeNote(scope.value);
         if (handed !== undefined) return handed;
+        // Enforce with no linked computers at all stays quiet and adds no note.
+        const anyLinked = Option.isSome(links)
+          ? (yield* links.value.list.pipe(Effect.orElseSucceed(() => []))).length > 0
+          : false;
+        if (!anyLinked) return undefined;
       }
       const { result, names, asked, slow } = yield* rank(input);
       return adviceText(result, names, asked, slow);

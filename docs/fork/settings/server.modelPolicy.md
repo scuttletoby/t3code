@@ -1,8 +1,14 @@
 # `server.modelPolicy`
 
-Default: `{"mode":"off","allow":[]}`, which leaves the machine as upstream's. Decided in [#268](https://github.com/scuttletoby/t3code/issues/268).
+Default: `{"mode":"advise"}`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
-Which models (and efforts) agents may pick, per provider driver. `mode` is `off` (agents pick any
+New installations give cost advice only. Claude Fable gets a warning, as do `xhigh`, `max`
+and `ultracode` on the listed models. Other picks run quietly, including Claude Haiku, Cursor,
+OpenCode and picks with no effort specified. The examples are suggestions. Saving a custom list
+removes the built-in `costAdviceOnly` flag and checks every pick against your rows, even if you
+save the same examples. Reset restores the built-in advice.
+
+For a custom policy, the rows say which models and efforts agents may pick per driver. `mode` is `off` (agents pick any
 model, as upstream's do), `advise` (agents are only told) or `enforce` (a pick off the list is
 refused). Each `allow` row names a `driver` and a `model`; `efforts` (non-empty) limits the efforts
 for that model, and a row without it checks only the model. `defaultEffort` must be one of the
@@ -52,13 +58,9 @@ text, which a `$name` mention becomes) runs it without a Skill call, so its expa
 find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
 Local commands (`/compact`, `/context`) do not expand and are not read, nor is an MCP server's prompt.
 `enforce` refuses with the rows, `advise` runs it with a note to the agent, an inside pick gets its row's `useFor`, and each call is logged as "model policy
-pick" with route `Agent` or `Skill`. A check that fails refuses the call; while a policy is on when
-the process opens, so does a hook that times out (`onFailure: "block"`). So while a policy is on,
-in `advise` too, Claude Code 2.1.295 or newer is required: an older one refuses to open every new
-query, with an error that asks to remove `onFailure: "block"` from the hooks (a person cannot; turn
-the policy off or update Claude Code). Settings (Models agents may use) names each enabled Claude
-instance on the selected machines whose Claude Code, as its provider check read it, is older than
-that while a policy is on. With the policy off it is left out. The hook is fixed
+pick" with route `Agent` or `Skill`. In Advise mode a failed or timed-out hook lets the call run.
+Enforce uses `onFailure: "block"` and requires Claude Code 2.1.295 or newer. Settings flags older versions.
+The hook is fixed
 when the Claude process opens: a process started before this version runs without it until T3
 opens a new one (a new profile, a restart). Workflow `agent()` calls are not read here (the script
 is code); the model guard reads them. On the MCP routes, a pick is inside when it
@@ -139,7 +141,7 @@ included, reads as `enforce` with nothing allowed (with a warning in the server 
 is refused, unless the value's own text names the mode `advise`, which only warns. Settings that
 cannot be read at all refuse every agent pick too, also with the mode `off` (the mode cannot be
 seen). A settings.json that does not parse fails closed the same way (upstream then runs on its
-defaults, where the policy would be off; the server log says the model policy cannot be read), and a
+defaults, where the policy would only advise; the server log says the model policy cannot be read), and a
 file that parses but fails on another key keeps its own policy. The value is kept as written, and
 saves of other settings write it back unchanged until the person saves this setting.
 
@@ -152,10 +154,8 @@ a row whose model is an alias in its driver's model lists on a selected machine 
 machine is read on its own lists, as its server reads only its own, so a model's id on one machine
 does not hide an alias on another), or a name Claude Code resolves by itself (`opus`, `sonnet`,
 `haiku`, `fable`) that no list there holds as a model's id: the driver resolves an alias, so the row would follow it when a provider moves it to a new model (#127). With no
-rows saved, **Edit allowed models** starts from the fork's start rows (#126: `claude-opus-5-5`,
-`claude-opus-5-6` and `claude-fable-5-2`, each `high` or `xhigh` (never `medium`), default `high`, plus `gemini-4-neon` on
-`antigravity`, `high`, default `high`), saved only when the person
-saves them; they are not the setting's default, so a file without rows keeps meaning none.
+rows saved, **Edit allowed models** offers editable examples with explicit effort levels. New installs advise on routine coding choices across Claude, Codex and Antigravity. Lower effort levels are allowed, and more expensive choices only trigger a warning.
+A saved policy without rows still means an empty list. Reset restores the suggested rows and Advise mode.
 
 ```json
 {

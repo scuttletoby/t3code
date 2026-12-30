@@ -1,6 +1,7 @@
 // Fork: the label of the fork's Settings page and its rows in the settings search. settingsSearch.ts
 // spreads them into upstream's list at one place.
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
+import { msg } from "gt-react";
 import { AGENT_SLOTS_NUMBER_FIELDS, WAIT_FOR_NUMBER_FIELDS } from "./waitsAndSlotsSettings.logic";
 
 export const FORK_SETTINGS_LABEL = "Fork";
@@ -84,6 +85,16 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     title: "Exempt issue labels",
     to: FORK_PAGE,
     searchTerms: ["usagePacingExempt issueLabels label speed-first exempt pacing slot filler"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
+    id: "usage-pacing-account-failover",
+    title: msg("Switch accounts automatically"),
+    to: FORK_PAGE,
+    searchTerms: [
+      "accountFailover automatic account failover fallback next account limit spent second account",
+    ],
     environmentOnly: true,
     scope: "environment-defaults",
   },

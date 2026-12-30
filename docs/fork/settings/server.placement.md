@@ -1,6 +1,6 @@
 # `server.placement`
 
-Default: `{"mode":"off"}`, which leaves the machine as upstream's. Decided in [#134](https://github.com/scuttletoby/t3code/issues/134).
+Default: `{"mode":"enforce"}`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 What this machine has, and how it places delegated work on linked machines. Settings: the Fork page,
 "Where delegated work runs"; a guide to setting it up: [placement.md](../placement.md). This machine's facts
@@ -8,7 +8,7 @@ read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `adv
 are read too (below). Fields, each with its
 default:
 
-- `mode`: `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
+- `mode`: `enforce` on new installations. Choose `off` (an agent picks a machine as upstream's do), `advise` (the `delegate_task` reply
   says where the child would run; nothing is moved) or `enforce` (a worktree child is sent to the
   machine the rules pick; below). Either of the last two also lets a worktree child run on a
   linked machine the caller names, from the parent's pushed commit (below).

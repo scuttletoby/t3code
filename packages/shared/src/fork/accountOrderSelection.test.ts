@@ -98,7 +98,35 @@ describe("new thread drafts follow the account order", () => {
     ["the default pick is spent: first account with room", [spentWork, openHome], {}, "home"],
     ["an explicit pick is never moved", [spentWork, openHome], { explicit: true }, null],
     ["no settings: no order", [spentWork, openHome], { settings: undefined }, null],
-    ["no order", [spentWork, openHome], { settings: settingsWith({ accountOrder: [] }) }, null],
+    [
+      "no order and failover off",
+      [spentWork, openHome],
+      { settings: settingsWith({ accountOrder: [], accountFailover: false }) },
+      null,
+    ],
+    [
+      "automatic failover (default) moves with two accounts and no hand-written order",
+      [spentWork, openHome],
+      { settings: settingsWith({ accountOrder: [] }) },
+      "home",
+    ],
+    [
+      "automatic failover skips noLimits (API key) accounts unless listed in accountOrder",
+      [spentWork, account("home", null)],
+      {
+        settings: settingsWith({
+          accountOrder: [],
+          usagePacing: { [id("home")]: { reservePercent: 0, burnFirst: false, noLimits: true } },
+        }),
+      },
+      null,
+    ],
+    [
+      "automatic failover does nothing with only one account",
+      [spentWork],
+      { settings: settingsWith({ accountOrder: [] }) },
+      null,
+    ],
     [
       "the project's own empty order moves nothing",
       [spentWork, openHome],

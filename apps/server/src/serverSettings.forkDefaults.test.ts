@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { MODEL_POLICY_FAIL_CLOSED, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, MODEL_POLICY_FAIL_CLOSED, ThreadId } from "@t3tools/contracts";
 import {
   FORK_SETTING_DEFAULTS,
   forkSettingAsSaved,
@@ -22,7 +22,12 @@ import { buildCodexAdditionalContext } from "./provider/CodexDeveloperInstructio
 import { handsOnForThread } from "./fork/roleQuestion.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ServerConfig from "./config.ts";
-import { defaultsMarker, skipWelcomeThread, supervisedMarker } from "./fork/installDefaults.ts";
+import {
+  defaultsMarker,
+  handsOnMarker,
+  skipWelcomeThread,
+  supervisedMarker,
+} from "./fork/installDefaults.ts";
 import {
   SETTINGS_FILE_UNPARSEABLE,
   SETTINGS_FILE_UNPARSEABLE_WARNING,
@@ -63,6 +68,13 @@ const PINNED = Object.fromEntries(SERVER_ROWS.map((row) => [row.key, row.default
 
 const LEGACY = {
   ...PINNED,
+  automaticUpdates: false,
+  accountFailover: false,
+  modelPolicy: { mode: "off" },
+  placement: { mode: "off" },
+  stopFinishedChildren: { enabled: false },
+  childPullRequestWatch: false,
+  limitReportOnce: false,
   assistant: { enabled: true },
   waitFor: { enabled: true },
   proactiveDelegation: true,
@@ -71,19 +83,31 @@ const LEGACY = {
   handoff: { mode: "off", roles: "handoff", source: "agent" },
 };
 
-/** As PINNED, but the model policy fails closed (fork/modelPolicyFile.ts). */
+/** As PINNED, but automaticUpdates stays off and modelPolicy fails closed on an unparseable file. */
+const INACTIVE = {
+  ...PINNED,
+  modelPolicy: { mode: "off" },
+  automaticUpdates: false,
+  accountFailover: false,
+  placement: { mode: "off" },
+  stopFinishedChildren: { enabled: false },
+  childPullRequestWatch: false,
+  limitReportOnce: false,
+};
 const UNPARSEABLE = Object.fromEntries(
   SERVER_ROWS.map((row) => [
     row.key,
-    row.key === "modelPolicy"
-      ? pinnedPart(
-          row,
-          forkSettingAsSaved(row, {
-            ...MODEL_POLICY_FAIL_CLOSED,
-            unreadable: SETTINGS_FILE_UNPARSEABLE,
-          }),
-        )
-      : row.default,
+    row.key === "automaticUpdates"
+      ? false
+      : row.key === "modelPolicy"
+        ? pinnedPart(
+            row,
+            forkSettingAsSaved(row, {
+              ...MODEL_POLICY_FAIL_CLOSED,
+              unreadable: SETTINGS_FILE_UNPARSEABLE,
+            }),
+          )
+        : INACTIVE[row.key as keyof typeof INACTIVE],
   ]),
 );
 
@@ -105,6 +129,7 @@ const STATES: ReadonlyArray<{
   {
     state: "a file with a value of the wrong type",
     contents: JSON.stringify({ automaticUpdates: "yes" }),
+    expected: INACTIVE,
   },
 ];
 
@@ -136,7 +161,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         const settings = yield* service.getSettings;
         assert.strictEqual(settings.defaultRuntimeMode, mode);
         assert.strictEqual(settings.continueThreadsAfterServerUpdate, prior);
-        assert.isFalse(settings.autoResumeLimitedThreads);
+        assert.strictEqual(settings.autoResumeLimitedThreads, !prior);
+        assert.strictEqual(settings.autoUpdateProviders, !prior);
+        assert.strictEqual(settings.automaticUpdates, !prior);
+        assert.strictEqual(settings.accountFailover, !prior);
         assert.isFalse(settings.workflowsEnabled);
         assert.isNull(settings.defaultModelSelection);
         assert.isNull(settings.fallbackModelSelection);
@@ -155,6 +183,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         }
         const marker = defaultsMarker(settingsPath);
         assert.isTrue(yield* fs.exists(marker));
+        assert.isTrue(yield* fs.exists(handsOnMarker(settingsPath)));
+        assert.isTrue(yield* fs.exists(supervisedMarker(settingsPath)));
         assert.strictEqual(yield* skipWelcomeThread(settingsPath), !prior);
         if (prior) {
           const saved = JSON.parse(yield* fs.readFileString(settingsPath));
@@ -196,6 +226,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         JSON.stringify({
           assistant: { enabled: false },
           waitFor: { maxPerThread: 7 },
+          stopFinishedChildren: { graceSeconds: 30 },
           automaticUpdates: true,
         }),
       );
@@ -204,6 +235,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         waitFor: { enabled: true },
         proactiveDelegation: true,
         automaticUpdates: true,
+        accountFailover: false,
+        modelPolicy: { mode: "off" },
+        placement: { mode: "off" },
+        stopFinishedChildren: { enabled: false },
+        childPullRequestWatch: false,
+        limitReportOnce: false,
       });
       assert.strictEqual((yield* service.getSettings).defaultRuntimeMode, "approval-required");
       yield* fs.remove(defaultsMarker(settingsPath));
@@ -217,8 +254,90 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         assert.isFalse(restarted.value.assistant.enabled);
         assert.isFalse(restarted.value.proactiveDelegation);
         assert.isTrue(restarted.value.automaticUpdates);
+        assert.isFalse(restarted.value.stopFinishedChildren.enabled);
+        assert.strictEqual(restarted.value.stopFinishedChildren.graceSeconds, 30);
       }
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "proves an existing #3231 install does not change in any server key across upgrade, restart, stop half-way, and saved choices",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        yield* fs.writeFileString(handsOnMarker(settingsPath), "new\n");
+        yield* fs.writeFileString(settingsPath, "{}");
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const settings = yield* service.getSettings;
+        // One check proves every single ServerSettings key stays at its exact previous value
+        // (aside from upstream's own startup migrations for idleCompaction / display names).
+        assert.deepStrictEqual(settings, {
+          ...DEFAULT_SERVER_SETTINGS,
+          idleCompaction: "onReturn",
+          providerDisplayNamesMigrated: true,
+          autoResumeLimitedThreads: false,
+          autoUpdateProviders: false,
+          automaticUpdates: false,
+          accountFailover: false,
+          modelPolicy: { mode: "off", allow: [] },
+          placement: { ...DEFAULT_SERVER_SETTINGS.placement, mode: "off" },
+          stopFinishedChildren: {
+            ...DEFAULT_SERVER_SETTINGS.stopFinishedChildren,
+            enabled: false,
+          },
+          childPullRequestWatch: false,
+          limitReportOnce: false,
+        });
+        assert.isTrue(yield* skipWelcomeThread(settingsPath));
+        // A downgraded writer drops unknown keys and all old defaults. Re-read from disk.
+        yield* fs.writeFileString(settingsPath, "{}");
+        yield* service.updateSettings({});
+        assert.deepStrictEqual(yield* service.getSettings, settings);
+        // Stop half-way (marker lost before second start) stays identical across all keys.
+        yield* fs.remove(defaultsMarker(settingsPath));
+        yield* service.updateSettings({});
+        const afterInterrupt = yield* service.getSettings;
+        assert.deepStrictEqual(afterInterrupt, settings);
+        // Changing a setting to the new default sticks after the marker is present.
+        yield* service.updateSettings({
+          accountFailover: true,
+          autoResumeLimitedThreads: true,
+          placement: { mode: "enforce" },
+        });
+        const saved = yield* fs.readFileString(settingsPath);
+        const reloaded = ServerSettingsModule.decodeSettingsFileText(saved);
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.isTrue(reloaded.value.accountFailover);
+          assert.isTrue(reloaded.value.autoResumeLimitedThreads);
+          assert.strictEqual(reloaded.value.placement.mode, "enforce");
+          assert.isFalse(reloaded.value.childPullRequestWatch);
+          assert.isFalse(reloaded.value.stopFinishedChildren.enabled);
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "preserves explicit retired autoUpdateServer and sparse stopFinishedChildren on an existing #3231 install",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        yield* fs.writeFileString(handsOnMarker(settingsPath), "new\n");
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            autoUpdateServer: true,
+            stopFinishedChildren: { graceSeconds: 45 },
+          }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const settings = yield* service.getSettings;
+        assert.isTrue(settings.automaticUpdates);
+        assert.isFalse(settings.stopFinishedChildren.enabled);
+        assert.strictEqual(settings.stopFinishedChildren.graceSeconds, 45);
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect.each([

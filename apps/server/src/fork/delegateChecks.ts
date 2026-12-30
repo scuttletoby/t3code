@@ -591,14 +591,29 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     settings: ServerSettingsValue,
   ) {
     const unchanged: BeforeWorkspaceResult = { target: input.target };
-    const accountOrder = orderThatApplies(settings, input.parent.thread.projectId) ?? [];
-    if (accountOrder.length === 0 || input.requested?.providerInstanceId !== undefined) {
+    if (input.requested?.providerInstanceId !== undefined) {
+      return unchanged;
+    }
+    const explicit = AccountOrder.orderThatApplies(settings, input.parent.thread.projectId);
+    if (explicit !== undefined && explicit.length === 0) {
+      return unchanged;
+    }
+    if (explicit === undefined && !settings.accountFailover) {
       return unchanged;
     }
     const providers = withFolderModels(yield* providerRegistry.getProviders, input.cwd);
+    const resolved = AccountOrder.effectiveOrder(
+      settings,
+      input.parent.thread.projectId,
+      providers,
+    );
+    if (resolved === undefined) {
+      return unchanged;
+    }
     const nowMs = yield* Clock.currentTimeMillis;
     const moved = yield* AccountOrder.moveByOrder({
-      order: accountOrder,
+      order: resolved.order,
+      automatic: resolved.automatic,
       from: input.target.modelSelection.instanceId,
       providers,
       paceOf: (id) =>
@@ -731,10 +746,14 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     const plan = new Map<number, PlannedThread>();
     // Nothing moves without an order (or with settings that cannot be read): the check counts
     // each thread where it asks to run, as before.
-    if (
-      Option.isNone(settings) ||
-      (orderThatApplies(settings.value, input.parent.thread.projectId) ?? []).length === 0
-    ) {
+    if (Option.isNone(settings)) {
+      return plan;
+    }
+    const explicit = AccountOrder.orderThatApplies(settings.value, input.parent.thread.projectId);
+    if (explicit !== undefined && explicit.length === 0) {
+      return plan;
+    }
+    if (explicit === undefined && !settings.value.accountFailover) {
       return plan;
     }
     const later = input.child.batch.flatMap((request, index) =>
@@ -746,6 +765,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     );
     if (later.length > 0) {
       const providers = yield* providerRegistry.getProviders;
+      if (
+        AccountOrder.effectiveOrder(settings.value, input.parent.thread.projectId, providers) ===
+        undefined
+      ) {
+        batchPlans.set(input.child.batch, plan);
+        return plan;
+      }
       for (const { request, index } of later) {
         // A target that does not resolve here fails at its own turn; it is counted as it asks.
         const resolved = yield* host
