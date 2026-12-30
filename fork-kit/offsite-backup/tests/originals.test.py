@@ -815,8 +815,9 @@ class Archive(unittest.TestCase):
         receipt.write_bytes(vault.encode(dict(run, started=int(run["started"]))))
         original = receipt.read_bytes()
         due(False)
+        command = [sys.executable, "-IB", tool] if WINDOWS else [tool]
         result = subprocess.run(
-            [tool, "due", receipt, config], capture_output=True, check=False
+            [*command, "due", receipt, config], capture_output=True, check=False
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"due": 0})
