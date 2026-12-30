@@ -456,6 +456,28 @@ def base_item_id(iid, item=None):
     return RETRY_RUN_SUFFIX_RE.sub('', s) or s
 
 
+def audit_second(it):
+    root = it.get('retryOf') or it.get('id', '')
+    return (it.get('kind') == 'lens' and root.endswith('-b') and daytime_review
+            and daytime_review.NIGHT_ID.fullmatch(root) and job_kind_of(it))
+
+
+def latest_audit_runs(records):
+    """Latest dispatch per seat. A retry has a fresh run id, but reports under the original item id."""
+    latest = {}
+    for rec in records:
+        if rec.get('kind') != 'lens' or not rec.get('chosenModel'):
+            continue
+        root = rec.get('retryOf') or rec.get('id')
+        if not root or not daytime_review.NIGHT_ID.fullmatch(root):
+            continue
+        number = re.search(r'\.r(\d+)$', rec['id'])
+        attempt = int(number[1]) if number else 1
+        if root not in latest or latest[root][0] < attempt:
+            latest[root] = (attempt, rec)
+    return {root: rec for root, (_, rec) in latest.items()}
+
+
 def item_id_variants(iid, item=None):
     """Canonical base id(s) for PR/id matching: `base_item_id(iid, item)` plus `base_item_id(iid)` if different."""
     a = base_item_id(iid, item)
@@ -3614,11 +3636,11 @@ class Filler:
         shape = daytime_review.review_shape(title, '', role=role, kind=kind)
         if not shape:
             return None
-        texts = [it.get('id'), title, self.brief_of(it.get('brief'), {})]
+        texts = [it.get('retryOf') or it.get('id'), title, self.brief_of(it.get('brief'), {})]
         ok, how = daytime_review.decide(shape, texts, self.w.now(), self.night_dir())
         if ok:
             return None
-        gone = daytime_review.replaced(it.get('id'), self.night_dir()) if shape == 'review' else None
+        gone = daytime_review.replaced(it.get('retryOf') or it.get('id'), self.night_dir()) if shape == 'review' else None
         if gone and gone[2]:      # covered, replaced_night moves it aside (a backlog item: the general refusal)
             how = (f'night {gone[0]} was replaced by {gone[1]}, which does not cover {", ".join(gone[2])}: this lens '
                    'never starts, and deleting it leaves those changes unreviewed')
@@ -3635,7 +3657,7 @@ class Filler:
         if daytime_review is None or daytime_review.review_shape(
                 it.get('title'), '', role=it.get('role'), kind=it.get('kind')) != 'review':
             return None
-        gone = daytime_review.replaced(it.get('id'), self.night_dir())
+        gone = daytime_review.replaced(it.get('retryOf') or it.get('id'), self.night_dir())
         if not gone or gone[2]:
             return None
         return f'night {gone[0]} was replaced by {gone[1]}, which covers its changes'
@@ -6754,13 +6776,17 @@ class Filler:
                 if fam is None:
                     return [], [f'unknown model family in excludeFamilies ({str(x)[:40]})']
                 excluded.add(fam)
+        needs_diff = bool(tier.get('requiresDifferentFamily')) or jk == 'critical-review-second'
+        prefer_other = None
         orf = it.get('otherReviewerFamily')
         if orf is not None:
             fam = canonical_family(orf)
             if fam is None:
                 return [], [f'unknown otherReviewerFamily ({str(orf)[:40]})']
-            excluded.add(fam)
-        needs_diff = bool(tier.get('requiresDifferentFamily')) or jk == 'critical-review-second'
+            if audit_second(it) and not needs_diff:
+                prefer_other = fam
+            else:
+                excluded.add(fam)
         if needs_diff and not excluded:
             return [], [f'{jk} requires valid otherReviewerFamily or excludeFamilies']
         # A tier's soleReviewer=True is non-overridable: an item may tighten to True, never relax to False.
@@ -6770,11 +6796,11 @@ class Filler:
             label = tier_entry_label(entry)
             entry_fam, fam_err = resolve_entry_family(
                 entry.get('provider'), entry.get('model'), explicit_family=entry.get('family'),
-                require_verified=(needs_diff or bool(excluded)))
+                require_verified=(needs_diff or bool(excluded) or bool(prefer_other)))
             if fam_err:
                 skipped.append(f'{label} {fam_err}')
                 continue
-            if (needs_diff or excluded) and entry_fam is None:
+            if (needs_diff or excluded or prefer_other) and entry_fam is None:
                 skipped.append(f'{label} has undetermined model family')
                 continue
             if entry_fam in excluded:
@@ -6784,6 +6810,8 @@ class Filler:
                 skipped.append(f'{label} may not review alone')
                 continue
             allowed.append(entry)
+        if prefer_other:
+            allowed.sort(key=lambda entry: entry['family'] == prefer_other)
         return allowed, skipped
 
     def target_for_entry(self, entry, name, instance, it):
@@ -7575,6 +7603,41 @@ class Filler:
                     write_json(queue, watch['item'], exclusive=True)
             self.log(f'{why}; queued again (failure {count})')
             os.remove(path)
+
+    def retry_audit_seats(self, children):
+        """A failed turn normally ends the watch. Recover unread second seats from started/ too, including
+        failures the previous kit already retired. The queue's normal retry checks still gate every start."""
+        if not daytime_review:
+            return
+        failed = {c['taskId'] for c in children if c.get('status') == 'failed' and not c.get('live')}
+        if not any(audit_second(self.recs.get(tid, {})) for tid in failed):
+            return
+        unread = {}
+        for root, rec in latest_audit_runs(self.recs.values()).items():
+            if rec['taskId'] not in failed or not audit_second(rec):
+                continue
+            path = os.path.join(self.q, root + '.json')
+            if os.path.exists(path) or os.path.exists(os.path.join(self.held_dir, root + '.json')):
+                continue
+            project = daytime_review.NIGHT_ID.fullmatch(root)[1]
+            if project not in unread:
+                state = daytime_review._state(self.night_dir(), project)
+                cur = daytime_review._open(state)
+                unread[project] = {i for g in daytime_review._groups(cur) for i in g.get('items') or []
+                                   if i not in (g.get('reports') or {}) and not g.get('done')}
+            if root not in unread[project] or self.dropped_by_hand(root):
+                continue
+            chosen, machine = rec['chosenModel'], rec['machine']
+            if machine not in self.cfg['machines']:
+                continue
+            why = self.usage(machine, chosen['instance'], chosen.get('model'), provider=chosen['provider'])
+            if not why or not any(msg in why for msg in (' is full (', ' out of usage until ', ' hit a usage limit until ')):
+                continue
+            item = {k: rec[k] for k in ADD_FIELDS + ADD_QUEUE_FIELDS if k in rec and k not in START_PICKS}
+            item.update(rec.get(ITEM_ASKED, {}), id=root)
+            with contextlib.suppress(FileExistsError):
+                write_json(path, item, exclusive=True)
+                self.log(f'{root} failed with no usage ({why}); queued again on its tier')
 
     def prune_runs(self, bid):
         """Keeps the newest KEEP_RUNS records of a repeating item's runs: the newest is its last run (the live and
@@ -8802,6 +8865,7 @@ class Filler:
         except Exception as e:  # noqa: BLE001 - a bug there never stops the filling
             self.note('recovery/error', f'recovery branches: stopped this check: {type(e).__name__}: {str(e)[:200]}')
         counts = self.count(children)
+        self.retry_audit_seats(children)
         self.read_pending(children)
         pinned = self.pinned()
         self.stopped = self.pinned(stopped=True)
@@ -9983,7 +10047,7 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'tier-families', 'record-finding', 'add', 'probe-workflows', 'restore',
+                    choices=('run', 'status', 'tier-families', 'audit-reviewers', 'record-finding', 'add', 'probe-workflows', 'restore',
                              'make-room', 'give-back'))
     ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id; make-room '
                                             'and give-back: the host')
@@ -10046,6 +10110,19 @@ def main(argv=None):
     except ConfigError as e:
         receipt(sys.stdout, sys.stderr, a.json, 'refused', None, f'slot-filler: {e}', why=str(e))
         return 2
+    if a.command == 'audit-reviewers':
+        try:
+            ids = json.load(sys.stdin)
+        except ValueError as e:
+            ap.error(f'invalid seat ids: {e}')
+        if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.fullmatch(i) for i in ids):
+            ap.error('expected a list of seat ids')
+        f = Filler(cfg, World(cfg), preview=True)
+        requested = set(ids)
+        runs = latest_audit_runs(r for r in f.started_records().values() if (r.get('retryOf') or r.get('id')) in requested)
+        print(json.dumps({i: dict(model=r['chosenModel'].get('model'), family=r['chosenModel'].get('family'),
+                                  retry=bool(r.get('retryOf'))) for i, r in runs.items()}))
+        return 0
     if a.command == 'tier-families':
         f = Filler(cfg, World(cfg), preview=True)
         if f.model_tiers_error:
