@@ -346,6 +346,7 @@ change during reading leaves coverage red and triggers a retry at the next
 wake. SQLite serializes a read-only transaction with committed WAL pages,
 preserving the database header. Allow memory for one conversation database.
 The POSIX backup command and its mount jobs remain separate.
+
 ### Short and full scans
 
 - On POSIX a short scan walks the roots again. It reuses a verified revision only at the
