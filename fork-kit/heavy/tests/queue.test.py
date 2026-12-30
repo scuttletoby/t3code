@@ -449,14 +449,14 @@ class QueueTests(unittest.TestCase):
         return self.other('big', 3072, since=self.clock.now() - 601)
 
     def test_tiny_pass_is_spent_once_even_after_restart_and_a_long_overrun(self):
-        big = self.tiny_queue()
+        big = self.tiny_queue(capacityCheck=False)
         os.makedirs(self.host.state, exist_ok=True)
         with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
             f.write('{')
         self.assertFalse(self.decide(257, keep=False, look=True)[0])
         small = self.q.enter('small', 128, 'heavy-small.scope', 'job', 0)
         self.clock.sleep(1000)
-        self.q = self.queue(tinyPass='on')
+        self.q = self.queue(tinyPass='on', capacityCheck=False)
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         self.hq().release(self.q, small)
         self.assertFalse(self.decide(128, keep=False, look=True)[0], 'no new pass after the first one ends')
@@ -465,7 +465,7 @@ class QueueTests(unittest.TestCase):
 
     def test_tiny_pass_requires_a_known_ticket_and_intact_credit(self):
         old = self.other('old', 64, 'admitted')
-        big = self.tiny_queue()
+        big = self.tiny_queue(capacityCheck=False)
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         self.hq().release(self.q, old)
         with open(self.q.credit(big.name), 'w') as f:
@@ -475,7 +475,7 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
 
     def test_tiny_pass_never_takes_the_first_or_run_alone_place(self):
-        self.q = self.queue(tinyPass='on')
+        self.q = self.queue(tinyPass='on', capacityCheck=False)
         self.other('running', 2048, 'admitted')
         for origin, size in (('first', 3072), ('next', 3072), (None, 4609), (None, 3600)):
             big = self.other('big', size, since=self.clock.now() - 601, origin=origin)
@@ -483,7 +483,7 @@ class QueueTests(unittest.TestCase):
             self.hq().release(self.q, big)
 
     def test_tiny_pass_keeps_shares_class_places_and_pressure_checks(self):
-        self.tiny_queue()
+        self.tiny_queue(capacityCheck=False)
         earlier = self.other('earlier', 2500)
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         self.hq().release(self.q, earlier)
@@ -521,6 +521,41 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         cost = 768
         self.assertTrue(self.decide(128, look=True)[0])
+
+    def test_tiny_pass_proves_each_waiters_price_before_spending_credit(self):
+        big = self.tiny_queue()
+        self.assertFalse(self.decide(128, keep=False, look=True)[0], 'default capacity check is unavailable')
+        free = 40000
+
+        def check(kind, mb, step):
+            if kind == 'firstjob':
+                return False, 'budget', 'ok', 512, False, True, {'freeMb': 1024, 'costMb': 1536}
+            self.assertEqual(kind, 'me')
+            return True, 'free', 'ok', None, False, False, {'freeMb': free, 'costMb': 768}
+
+        check.price = mock.Mock(return_value=3072)
+        self.q.capacity = check
+        with self.subTest(queue='slice only'):
+            self.assertTrue(self.decide(128, keep=False, look=True)[0])
+        self.hq().release(self.q, big)
+        first = self.other('firstjob', 1536, since=self.clock.now() - 602)
+        with self.q:
+            self.q.look(first)
+        later = self.other('later', 3072, since=self.clock.now() - 601)
+        later.data['step'] = 'lint'
+        with self.q:
+            self.q.write(later)
+        for free, price, allowed in ((1024, 3072, False), (2048, None, False), (2048, 3200, False), (2048, 3072, True)):
+            with self.subTest(free=free, price=price):
+                check.price.return_value = price
+                self.assertEqual(self.decide(128, keep=False, look=True)[0], allowed)
+        check.price.assert_called_with('later', 3072, 'lint', timeout=mock.ANY)
+
+    def test_tiny_log_never_probes_an_unpriced_waiter(self):
+        self.tiny_queue('log')
+        self.q.capacity = mock.Mock()
+        self.assertFalse(self.decide(128, look=True)[0])
+        self.assertEqual(self.q.capacity.mock_calls, [])
 
     def test_tiny_log_leaves_decisions_alone_and_joins_real_ends_by_ticket(self):
         self.q = self.queue(tinyPass='log')
@@ -760,6 +795,28 @@ class QueueTests(unittest.TestCase):
             self.q.write(t)
         self.host.set_scope(t.scope, used)
         return t
+
+    def test_a_job_keeps_its_booking_until_its_scope_can_be_measured(self):
+        self.measured('test', [(300, 100)] * 5)
+        t = self.other('test', 3072, 'admitted')
+        t.data['admittedAt'] = self.clock.now()
+        me = self.other('build', 2048)
+        real = self.queue(modeReal=True)
+        facts = dict(self.host.box.facts(real.cfg), budget=4096 * MB)
+        self.assertFalse(real.decide(me, [t, me], facts)[0])
+        self.assertEqual(real.owed([t]), 3072 * MB)
+        self.assertEqual(real.release_of([t]), 0)
+        self.host.set_scope(t.scope, 0)
+        self.assertEqual(real.owed([t]), 128 * MB)
+        self.assertTrue(real.decide(me, [t, me], facts)[0])
+        self.assertEqual(self.q.owed([t]), 3072 * MB)
+        self.host.drop_scope(t.scope)
+        self.host._cg(self.host.cg_root + '/docker/box', 100)
+        self.hq().note_containers(self.host.box, t.scope, ['/docker/box'])
+        t.data['admittedAt'] -= 1200
+        for queue in (self.q, real):
+            self.assertEqual(queue.owed([t]), 2972 * MB)
+        self.assertEqual(real.release_of([t]), 0)
 
     def test_mode_real_gives_back_what_a_running_job_no_longer_grows(self):
         # Four runs peaked by 60 s at 1000 MB, one at 300 s at 2000: at 100 s the job can still reach 2000 x 1.15,
@@ -1651,7 +1708,7 @@ class QueueTests(unittest.TestCase):
         me = self.other('small', 512)
         self.host.set_scope(first.scope, 1000)
         self.assertIsNotNone(real.held_across(0, me=me), 'a namesake in the wrong slice cannot supply credit')
-        self.host._cg(self.host.cg_root + ci_cg + '/' + first.scope, 1000)
+        self.host._cg(self.host.cg_root + ci_cg + '/' + first.scope, 100)
         self.assertIsNone(real.held_across(0, me=me))
         hq.close(first)
         for seq in (1, 21):
@@ -1661,6 +1718,11 @@ class QueueTests(unittest.TestCase):
                     running.data['sinceMono'] = arrival
                     held = real.held_across(0, [running], me=me)
                     self.assertEqual(held is None, arrival is not None and arrival < x.sinceMono)
+        self.host.set_scope(running.scope, 100)
+        self.assertIsNotNone(real.held_across(0, [running], me=me), 'the sibling never charged the unused 900 MB')
+        self.host._cg(self.host.cg_root + '/docker/pass', 712)
+        hq.note_containers(self.host.box, running.scope, ['/docker/pass'])
+        self.assertIsNone(real.held_across(0, [running], me=me), 'the measured container also ends')
         self.hq().close(me)
         with self.assertRaises(hq.GaveUp) as e:     # a job without --kind: the capacity rule is not even asked
             hq.capacity_wait(lambda: self.fail('asked'), 3, 2, out=self.lines.append, monotonic=self.clock.monotonic,

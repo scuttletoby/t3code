@@ -1039,7 +1039,7 @@ class Queue:
             # passers admitted after t's last figure (or with no time to tell) are not in it yet: their charge too
             late = sum(o.mb * MB for o in passers if not (type(at) in (int, float) and type(
                 o.data.get('admittedAt')) in (int, float) and o.data['admittedAt'] < at))
-            return self.release_of(before) >= short * MB + late + mine
+            return self.release_of(before, t.slice_name) >= short * MB + late + mine
         return t.data.get('hookNo') is not True and spare is not None
 
     def short_covered(self, t, back):
@@ -1153,13 +1153,13 @@ class Queue:
             _replace(os.path.join(self.box.queue_dir, 'stops.json'), raw)
             self.out(f'{me.kind} requests a restart of ' + ', '.join(t.kind for t in chosen))
 
-    def release_of(self, admitted):
+    def release_of(self, admitted, waiter_slice=None):
         """Credit only measured use and debt still charged. A passer still costs its full reservation."""
         if not self.cfg.get('modeReal'):
             return self.given_back(admitted)
-        return sum(self.use_of(admitted, verified=True))
+        return sum(self.use_of(admitted, verified=True, waiter_slice=waiter_slice))
 
-    def use_of(self, admitted, readings=None, verified=False):
+    def use_of(self, admitted, readings=None, verified=False, waiter_slice=None):
         """(owed, used, outside): for the admitted jobs, the part of their reservations not used yet, what their
         scopes use now, and what their labelled containers use now (outside the slice: #2698)."""
         owed = used_now = outside_now = 0
@@ -1168,14 +1168,17 @@ class Queue:
             box = self.box.for_slice(t.slice_name) if verified else self.box
             if verified and (box is None or not isinstance(scope, str) or not SCOPE_NAME_RE.match(scope)):
                 continue
-            used = box.scope_used(scope)
-            if verified and used is None:
+            measured = box.scope_used(scope)
+            if verified and measured is None:
                 continue
-            used = used or 0
+            used = measured or 0
             outside = box.containers_used(scope)
             if readings is not None:
                 readings.append((t, used, used + outside))
-            owed += self.still_owed(t, used, outside)
+            # Facts charges this user's unused bookings only in the asking slice. Across slices
+            # the measured bytes still come back, but the waiter never paid the debt.
+            if not verified or t.slice_name == (waiter_slice or self.box.slice_name):
+                owed += self.still_owed(t, measured, outside)
             used_now += used
             outside_now += outside
         return owed, used_now, outside_now
@@ -1212,6 +1215,8 @@ class Queue:
     def still_owed(self, t, used, outside):
         """The bytes admitted job t still holds of its reservation: what it has not used yet; in mode real (modeReal,
         #2850) at most what it can still grow by its measured history (job_owes), as in the capacity rule."""
+        if used is None:       # admitted before scope creation: no basis for a growth prediction
+            return max(0, t.mb * MB - outside)
         debt = max(0, t.mb * MB - used - outside)
         if not debt or not self.cfg.get('modeReal'):
             return debt
@@ -1489,11 +1494,42 @@ class Queue:
             return False
         if any(queue_note(self.credit(t.name)).get('id') != t.ticketId for t in held):
             return False
+        if self.cfg.get('capacityCheck', True) and self.capacity is None:
+            return False
         if self.capacity is not None:
-            # No extra machine checks in log mode: they can set the shared NOT OK hold. Use the
-            # refusing job's latest budget quote, charge the full ceiling and check actual cost at start.
-            if not any(t.data.get('tinyRoom') is True for t in held):
-                return False
+            # A slice-blocked job may never have asked the capacity rule. Only on mode may
+            # fetch its price. A log proposal needs a real budget quote for every waiter.
+            prices, quoted = [], {}
+            end = self.monotonic() + LEVEL_SECONDS  # one facts timeout across all speculative prices
+            for t in held:
+                if t.data.get('hookNo') is True:
+                    if t.data.get('tinyRoom') is not True:
+                        return False
+                    price = t.data.get('tinyCost')
+                elif self.tiny == 'on':
+                    try:
+                        key = (t.kind, t.mb, t.data.get('step'))
+                        if key not in quoted:
+                            remaining = end - self.monotonic()
+                            if remaining <= 0:
+                                return False
+                            quoted[key] = self.capacity.price(*key, timeout=remaining)
+                        price = quoted[key]
+                    except (
+                        AttributeError,
+                        ImportError,
+                        KeyError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ):  # no read-only price available
+                        return False
+                else:
+                    return False
+                if type(price) is not int or price <= 0:
+                    return False
+                prices.append(max(price, t.mb))
             if self.tiny == 'on':
                 ok, _, level = self.ask_capacity(me.kind, me.mb, me.data.get('step'))
                 cost, free = self.memory.get('costMb'), self.memory.get('freeMb')
@@ -1501,8 +1537,7 @@ class Queue:
                         or type(free) is not int or free < TINY_CHARGE_MB):
                     return False
                 back = self.release_of([t for t in live if t.state != 'waiting']) // MB
-                if any(type(t.data.get('tinyCost', 0)) is not int
-                       or t.data.get('tinyCost', 0) + TINY_CHARGE_MB > free + back for t in held):
+                if max(prices) + TINY_CHARGE_MB > free + back:
                     return False
         # Under the normal queue lock, before admission. A crash or partial write can only lose a pass.
         try:

@@ -743,7 +743,8 @@ class Heavy(unittest.TestCase):
         r = self.heavy('sh', '-c', f'"{HEAVY}" docker-label >/dev/null; exit 3')   # labelled, the daemon then went
         self.assertEqual(r.returncode, 3)
         lines = self.heavy_lines(r.stderr)
-        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertEqual(len(lines), 2, r.stderr)
+        self.assertIn('guard: could not', lines[1])
         self.assertRegex(lines[0], r'^heavy: could not remove the containers of heavy-sh-[0-9a-f]{8}\.scope '
                                    r'\(Cannot connect to the Docker daemon')
 
@@ -756,7 +757,8 @@ class Heavy(unittest.TestCase):
         r = self.heavy('sh', '-c', f'{self.sleeper} & exit 0', env=dict(self.env, HEAVY_SYSTEMCTL=fake))
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = self.heavy_lines(r.stderr)
-        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertEqual(len(lines), 2, r.stderr)
+        self.assertIn('guard: could not', lines[1])
         self.assertRegex(lines[0], r'^heavy: could not check heavy-sh-[0-9a-f]{8}\.scope for leftovers ')
 
     def test_leftovers_are_stopped_by_hand_when_systemd_cannot_stop_the_scope(self):
@@ -1617,6 +1619,29 @@ class Parts(unittest.TestCase):
                 ok, why, got = self.mod.capacity_check()('build', 100)[:3]
                 self.assertEqual((ok, got), want, why)
 
+    def test_an_unquoted_waiter_uses_its_learned_price_without_recording_a_start(self):
+        from unittest import mock
+
+        hf = self.mod.facts_module()
+        answer = {'kind': 'job-test', 'memory': {'costMb': 1800}}
+        with (
+            mock.patch.object(hf, 'test_env', return_value='fake'),
+            mock.patch.object(hf, 'checked') as checked,
+            mock.patch.object(hf, 'record_decision') as record,
+            mock.patch.object(hf, 'ask', return_value=('busy', '', answer)) as ask,
+        ):
+            price = self.mod.capacity_check().price
+            self.assertEqual(price('test', 1024, 'lint', 3), 1800)
+            ask.assert_called_once_with('fake', 'test', step='lint', timeout=3)
+            self.assertEqual(price('test', 3072, None, 3), 3072)
+            answer['kind'] = 'job-server'
+            rule = hf.cr.shipped_rule()
+            self.assertEqual(price('server', 3072, None, 3), rule['kinds']['job-server']['startMb'] + 3072)
+            answer['memory'].clear()
+            self.assertIsNone(price('server', 3072, None, 3))
+            checked.assert_not_called()
+            record.assert_not_called()
+
     def test_a_stop_by_hand_never_signals_a_pid_that_is_no_longer_in_the_scope(self):
         # cgroup.procs named the pid, then the process ended and the pid went to another process (here: a child of
         # this test in another cgroup): neither TERM nor KILL reaches it; the KILL goes to cgroup.kill
@@ -1678,35 +1703,78 @@ class Parts(unittest.TestCase):
         from unittest import mock
         h = self.mod
         unit = 'heavy-test-0a1b2c3d.scope'
-        active = {'ActiveState': 'active', 'ControlGroup': '/' + unit}
-        gone = {'ActiveState': 'inactive'}
+        gone, active, unknown = ('', []), ('/' + unit, [43]), ('', None)
         listed = mock.Mock(returncode=0, stdout='a' * 64)
         failed = mock.Mock(returncode=1, stdout='', stderr='failed')
         empty = mock.Mock(returncode=0, stdout='')
-        # A partial inspect can mean a container disappeared or that Docker lost track of it.
-        for grace, code, after, docker, restart in (
-                (5, 1, active, [], False), (0, 1, active, [], False), (5, 1, {}, [], False),
-                (5, 0, gone, [], True), (5, 0, gone, [failed], False),
-                (5, 0, gone, [listed, failed, listed], False), (5, 0, gone, [listed, failed, failed], False),
-                (5, 0, gone, [listed, failed, empty], True)):
-            with self.subTest(grace=grace, code=code, after=after, docker=docker):
+        unlabelled = mock.Mock(stdout=json.dumps([{'Id': 'a' * 64, 'Config': {}}]))
+        # The launcher can start a scope between the last look and its death. Nothing
+        # before waitpid is evidence, even when the scope appeared inactive.
+        for grace, after, docker, restart in (
+                (0, active, [], False), (0, unknown, [], False), (0, gone, [], True),
+                (5, active, [empty, empty], False), (5, unknown, [], False),
+                (5, gone, [], True), (5, gone, None, False), (5, gone, [failed], False),
+                (5, gone, [listed, failed, listed], False), (5, gone, [listed, failed, failed], False),
+                (5, gone, [listed, unlabelled, listed], False), (5, gone, [listed, failed, empty], True)):
+            with self.subTest(grace=grace, after=after, docker=docker):
                 queue, guard = mock.Mock(), mock.Mock()
                 ticket = mock.Mock(data={'restartable': True})
                 exited = (42, 0, mock.Mock(ru_utime=0, ru_stime=0))
                 waited = [(0, 0, None), exited if grace else (0, 0, None)]
+                marks = (self.dir,)
+                marker = os.path.join(self.dir, unit)
+                h.forget(marks, unit)
+                if docker is None or docker:
+                    self.assertTrue(h.note_own(marks, unit))
+
+                def show(*_, state=after, exited=bool(grace)):
+                    cg, pids = state if exited or reap.called else gone
+                    if cg:
+                        return {'ActiveState': 'active', 'ControlGroup': cg}
+                    return {'ActiveState': 'inactive'} if pids == [] else {}
+
                 with mock.patch.object(os, 'wait4', side_effect=waited), mock.patch.object(os, 'kill'), \
-                        mock.patch.object(os, 'waitpid', return_value=(42, 0)), \
+                        mock.patch.object(os, 'waitpid', return_value=(42, 0)) as reap, \
                         mock.patch.object(h, 'wait_signal', return_value=None), mock.patch.object(h, 'say'), \
                         mock.patch.object(h, 'describe', return_value='leftover'), \
-                        mock.patch.object(h, 'show', side_effect=[active] + [after] * 3), \
-                        mock.patch.object(h, 'cgroup_pids', side_effect=[[43]] + [None] * 4), \
-                        mock.patch.object(subprocess, 'run', side_effect=[mock.Mock(returncode=code)] + docker):
+                        mock.patch.object(h, 'show', side_effect=show), \
+                        mock.patch.object(h, 'cgroup_pids', return_value=after[1]), \
+                        mock.patch.object(h, 'stop_scope', return_value=after[1]), \
+                        mock.patch.object(subprocess, 'run', side_effect=docker or []) as run:
                     result = h.wait_and_clean(mock.Mock(pid=42), None, 'manager', unit, False, grace, [], [],
-                                              docker='docker' if docker else None, guard=guard, queued=(queue, ticket))
+                                              docker='docker' if docker else None, guard=guard, marks=marks,
+                                              queued=(queue, ticket))
                 self.assertEqual(result is h.REQUEUE, restart)
                 self.assertEqual(guard.done.called, restart)
+                self.assertEqual(os.path.exists(marker), not restart and (docker is None or bool(docker)))
+                self.assertFalse(any('rm' in call.args[0] for call in run.call_args_list))
+
+    def test_unconfirmed_cleanup_keeps_the_guard_and_its_notes(self):
+        from unittest import mock
+        h, unit = self.mod, 'heavy-test-0a1b2c3d.scope'
+        guard = mock.Mock()
+        marks = (self.dir,)
+        for state in (('', None), ('/' + unit, None), ('/' + unit, [43])):
+            with self.subTest(state=state), mock.patch.object(h, 'scope_state', return_value=state), \
+                    mock.patch.object(h, 'stop_scope', return_value=None), mock.patch.object(h, 'say') as say, \
+                    mock.patch.object(h, 'describe', return_value='leftover'), \
+                    mock.patch.object(os, 'wait4', return_value=(42, 0, mock.Mock(ru_utime=0, ru_stime=0))):
+                expected = 'still running' if state[1] else 'could not check'
+                self.assertTrue(h.note_own(marks, unit))
+                result = h.wait_and_clean(mock.Mock(pid=42), None, 'manager', unit, False, 0, [], [],
+                                          guard=guard, marks=marks)
+                self.assertEqual(result, 0)
+                guard.done.assert_not_called()
+                self.assertTrue(h.labelled(marks, unit))
+                self.assertIn(expected, str(say.call_args_list))
+                say.reset_mock()
+                h.ScopeGuard.clean('manager', None, unit, 0, marks)
+                self.assertIn(expected, str(say.call_args_list))
+                self.assertNotIn('stopped', str(say.call_args_list))
+                self.assertTrue(h.labelled(marks, unit))
 
     def test_partial_scope_reads_cannot_prove_cleanup(self):
+        from unittest import mock
         h = self.mod
         h.CGROUP_ROOTS = (self.dir,)
         os.makedirs(self.dir + '/scope/child')
@@ -1715,6 +1783,53 @@ class Parts(unittest.TestCase):
         with open(self.dir + '/scope/child/cgroup.procs', 'w') as f:
             f.write('invalid\n')
         self.assertIsNone(h.cgroup_pids('/scope'))
+        self.assertEqual(h.cgroup_pids('/scope', partial=True), [43])
+        with mock.patch.object(h, 'signal_in', return_value=1) as send, \
+                mock.patch.object(subprocess, 'run'), \
+                mock.patch.object(time, 'monotonic', side_effect=range(0, 100, 10)):
+            self.assertIsNone(h.stop_scope('manager', 'scope', '/scope', 1))
+            signals = (signal.SIGTERM, signal.SIGKILL)
+            self.assertEqual(send.call_args_list, [mock.call([43], '/scope', s) for s in signals])
+
+    def test_a_partial_walk_still_stops_the_owned_scope(self):
+        from pathlib import Path
+        from unittest import mock
+        h, unit = self.mod, 'heavy-test-0a1b2c3d.scope'
+        h.CGROUP_ROOTS = (self.dir,)
+        service = h.delegation.Service('/test', 'heavy.slice')
+        service.folder = Path(self.dir + service.group)
+        cg = service.group + '/' + unit
+        folder = service.folder / unit
+        folder.mkdir(parents=True)
+        for manager in ('manager', service):
+            for initial in (None, [43]):
+                readings = [None, [], None, []] if initial is None else [initial, None, []]
+                with self.subTest(manager=manager, initial=initial), mock.patch.object(subprocess, 'run'), \
+                        mock.patch.object(h, 'cgroup_pids', side_effect=readings), \
+                        mock.patch.object(h, 'signal_in', return_value=1), \
+                        mock.patch.object(time, 'monotonic', side_effect=range(0, 100, 10)):
+                    (folder / 'cgroup.kill').write_text('')
+                    self.assertEqual(h.stop_scope(manager, unit, cg, 1), [])
+                    self.assertEqual((folder / 'cgroup.kill').read_text(), '1')
+        with mock.patch.object(subprocess, 'run') as manager, mock.patch.object(h, 'signal_in') as send, \
+                mock.patch.object(h, 'cgroup_pids', side_effect=[[43], []]), \
+                mock.patch.object(time, 'monotonic', return_value=10):
+            (folder / 'cgroup.kill').write_text('')
+            self.assertEqual(h.stop_scope('manager', unit, cg, 30, deadline=10), [])
+            self.assertEqual((folder / 'cgroup.kill').read_text(), '1')
+            send.assert_not_called()
+            manager.assert_not_called()
+        (folder / 'cgroup.kill').unlink()
+        with mock.patch.object(h, 'cgroup_pids', return_value=[]):
+            h.ScopeGuard.clean(service, None, unit, 0, (self.dir,))
+            self.assertFalse(folder.exists())
+        with mock.patch.object(h, 'kill_cgroup') as kill:
+            self.assertEqual(h.stop_scope(service, unit, cg, 0), [])
+            kill.assert_not_called()
+        with mock.patch.object(h, 'show', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(subprocess, 'run'), mock.patch.object(h, 'kill_cgroup') as kill:
+            self.assertEqual(h.stop_scope('manager', unit, cg, 0), [])
+            kill.assert_not_called()
 
     def test_processes_that_end_a_moment_later_are_not_named_still_running(self):
         # #767 nit: without pidfds and cgroup.kill heavy sends nothing itself, but systemd's failed stop may already
@@ -1883,6 +1998,70 @@ class Parts(unittest.TestCase):
             why = sweep.note_label(f'uid={os.getuid()},scope=heavy-sh-0a1b2c3d.scope', '1:1')
         self.assertIn('no home folder this user owns', why)
         self.assertEqual(os.listdir(work), ['rel'])
+
+    def test_the_guard_allows_one_shutdown_signal_and_time_after_the_caller_exits(self):
+        # A fake scope launcher execs in place. The command can finish its handler only
+        # after the test has reaped heavy and released it. A crash must still kill it.
+        import select
+        h = self.mod
+        launcher = os.path.join(self.dir, 'launcher')
+        with open(launcher, 'w') as f:
+            f.write('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        os.chmod(launcher, 0o700)
+        h.caller_stopping = lambda: True
+        h.docker_tool = lambda: None
+        h.marks_dirs = lambda: (self.dir,)
+        h.guard_exec = lambda cmd, env, r, w, args: h.guard_wait(r, w, args, ready=True)
+        h.ScopeGuard.clean = staticmethod(lambda *args, **kw: None)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(sig=sig):
+                read, write = os.pipe()
+                gate, release = os.pipe()
+                for fd in (write, gate):
+                    os.set_inheritable(fd, True)
+                script = f"""
+import os, signal
+def stop(sig, frame):
+    os.write({write}, b't')
+    os.read({gate}, 1)
+    os.write({write}, b'd')
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.alarm(10)
+os.write({write}, b'r')
+signal.pause()
+"""
+                pid = os.fork()
+                if not pid:
+                    try:
+                        os.close(read)
+                        os.close(release)
+                        h.run_scope([sys.executable, '-I', '-c', script], {'slice': 'test.slice'}, dict(os.environb),
+                                    'fake', launcher, False, 'heavy-test-0a1b2c3d.scope', 4, None)
+                    finally:
+                        os._exit(1)
+                os.close(write)
+                os.close(gate)
+                try:
+                    self.assertTrue(select.select([read], [], [], 5)[0])
+                    self.assertEqual(os.read(read, 1), b'r')
+                    os.kill(pid, sig)
+                    self.assertEqual(wait_pid(pid, timeout=2), -sig)
+                    os.close(release)
+                    release = None
+                    events = b''
+                    while select.select([read], [], [], 2)[0]:
+                        event = os.read(read, 1)
+                        if not event:
+                            break
+                        events += event
+                    else:
+                        self.fail('the command outlived its caller without stopping')
+                    self.assertEqual(events, b'td' if sig == signal.SIGTERM else b'')
+                finally:
+                    os.close(read)
+                    if release is not None:
+                        os.close(release)
 
     def test_the_command_never_starts_when_heavy_died_before_it_could(self):
         # child_setup runs in the forked command before exec: its parent must still be the heavy that forked it.
