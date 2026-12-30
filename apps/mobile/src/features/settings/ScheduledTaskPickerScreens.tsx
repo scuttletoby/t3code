@@ -2,6 +2,7 @@ import { msg, T, useGT, useMessages } from "gt-react-native";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation } from "@react-navigation/native";
+import { scheduledTaskRuntimeMode } from "@t3tools/client-runtime/scheduled-task-model";
 import { scheduledTaskDestinationRows } from "@t3tools/client-runtime/scheduled-task-destination";
 import {
   scheduledTaskBaseBranches,
@@ -95,7 +96,7 @@ export function ScheduledTaskModelPickerRouteScreen() {
             : current,
         )
       }
-      runtimeMode={editor.draft.runtimeMode}
+      runtimeMode={scheduledTaskRuntimeMode(config, projectId, editor.draft.runtimeMode)}
       onUpdateRuntimeMode={(runtimeMode) =>
         setEditor((current) =>
           current

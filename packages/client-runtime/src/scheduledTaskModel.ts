@@ -1,4 +1,6 @@
 import {
+  clampManagedRuntimeMode,
+  RuntimeMode,
   isManagedDriverAllowed,
   isProviderDriverKind,
   resolveReportedProviderEnabled,
@@ -19,6 +21,20 @@ export type ScheduledTaskModelSource = {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly managedPolicy?: ManagedPolicySummary | undefined;
 };
+
+/** Only a blank task follows the destination until a permission is picked. */
+export function scheduledTaskRuntimeMode(
+  source: Pick<ScheduledTaskModelSource, "settings" | "managedPolicy"> | null,
+  projectId: ProjectId | null,
+  choice: RuntimeMode | null,
+): RuntimeMode {
+  const settings = source?.settings;
+  const mode = choice ?? (settings?.projectSettingsOverrides
+    ? resolveProjectSettings(settings, projectId).settings.defaultRuntimeMode
+    : settings?.defaultRuntimeMode);
+  if (!mode || !RuntimeMode.literals.includes(mode)) return "approval-required";
+  return clampManagedRuntimeMode(source?.managedPolicy, mode) ?? "approval-required";
+}
 
 /** A saved selection can name a model by an alias, such as Antigravity's default. */
 function findModel(provider: ServerProvider, model: string) {

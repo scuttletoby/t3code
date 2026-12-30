@@ -13,7 +13,7 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { nextLocalHour } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
-import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
+import { scheduledTaskDefaultModel, scheduledTaskRuntimeMode } from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -33,7 +33,6 @@ import {
 import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
 import {
   AuthOrchestrationOperateScope,
-  clampManagedRuntimeMode,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   managedRuntimeModeDenial,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
@@ -500,6 +499,7 @@ function newTaskDraft(
     ? draft
     : {
         ...draft,
+        runtimeMode: template.runtimeMode,
         title: resolve(template.title),
         // English on purpose: the prompt is sent to the agent.
         prompt: template.description,
@@ -617,11 +617,10 @@ function ScheduledTaskEditor(props: {
 
   const allowedRuntimeModes = RUNTIME_MODE_CHOICES.filter(
     (choice) =>
-      managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined ||
-      choice.mode === draft.runtimeMode,
+      managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined,
   );
   const effectiveRuntimeMode =
-    clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode;
+    scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);
   const runtimeModeLabel =
     RUNTIME_MODE_CHOICES.find((choice) => choice.mode === effectiveRuntimeMode)?.label ??
     effectiveRuntimeMode;
@@ -790,8 +789,7 @@ function ScheduledTaskEditor(props: {
                 startFromOrigin: currentDraft.startFromOrigin,
               },
       runtimeMode:
-        clampManagedRuntimeMode(config?.managedPolicy, currentDraft.runtimeMode) ??
-        currentDraft.runtimeMode,
+        scheduledTaskRuntimeMode(config, currentDraft.projectId, currentDraft.runtimeMode),
       interactionMode: task?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(offersGateScripts ? { gateScript: currentDraft.gateScript.trim() || null } : {}),
       creationSource: task?.creationSource ?? "mobile",

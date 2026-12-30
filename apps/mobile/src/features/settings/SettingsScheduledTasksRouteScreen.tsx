@@ -5,7 +5,6 @@ import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
-  clampManagedRuntimeMode,
   resolveProjectProviderInstanceEnabled,
   resolveReportedProviderEnabled,
 } from "@t3tools/contracts";
@@ -44,7 +43,7 @@ import {
   type WebhookFilterDraft,
   cannotInheritWebhookSettings,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
-import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
+import { scheduledTaskDefaultModel, scheduledTaskRuntimeMode } from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -532,6 +531,7 @@ export function SettingsScheduledTasksRouteScreen() {
                   environmentLabel: environment.label,
                   draft: {
                     ...draftForEnvironment(environment.environmentId),
+                    runtimeMode: template.runtimeMode,
                     title: m(template.title),
                     // English on purpose: the prompt is sent to the agent.
                     prompt: template.description,
@@ -711,6 +711,7 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
                       environmentLabel: target.label,
                       draft: {
                         ...draftForEnvironment(target.environmentId),
+                        runtimeMode: current.draft.runtimeMode,
                         title: current.draft.title,
                         prompt: current.draft.prompt,
                         schedule: current.draft.schedule,
@@ -934,9 +935,7 @@ function TaskForm({
                 baseRef: worktreeBaseRef,
                 startFromOrigin: draft.startFromOrigin,
               },
-      // Tasks have no mode picker; a mode above the administrator's ceiling is refused.
-      runtimeMode:
-        clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode,
+      runtimeMode: scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode),
       interactionMode: draft.task?.interactionMode ?? "default",
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: draft.task?.creationSource ?? "mobile",
