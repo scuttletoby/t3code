@@ -40,6 +40,11 @@ type Pending = Card & {
 
 const normalize = (label: string | undefined) => label?.trim().toLowerCase() ?? "";
 
+const httpOrigin = (url: string) => {
+  const parsed = URL.parse(url);
+  return parsed?.protocol === "http:" || parsed?.protocol === "https:" ? parsed.origin : undefined;
+};
+
 export const covers = (link: Pick<PeerLink, "access">, target: Target) => {
   const requested = target.requestedAccess ?? "approval-required";
   return (
@@ -79,8 +84,8 @@ export const makeLinkCards = <Row extends { readonly secret_name: string }>(
   );
   const find = Effect.fn("LinkCards.find")(function* (target: Target) {
     const hint = normalize(target.hint);
-    // An address can change hands. A hint must never override an explicit destination.
-    if (target.url !== undefined || (target.environmentId === undefined && !hint)) return;
+    // Legacy cards that combine an ID with an address do not establish identity.
+    if (target.environmentId !== undefined ? target.url !== undefined : !hint) return;
     const rows = yield* stored;
     const links = yield* Effect.forEach(rows, toLink);
     const now = yield* DateTime.now;
@@ -94,6 +99,11 @@ export const makeLinkCards = <Row extends { readonly secret_name: string }>(
     // Count names before checking access. A stronger grant cannot disambiguate a name.
     const link = matches[0];
     if (matches.length !== 1 || !link || !covers(link, target) || link.urls.length === 0) return;
+    // An address can confirm a unique label but cannot disambiguate one.
+    if (target.url !== undefined) {
+      const origin = httpOrigin(target.url);
+      if (!origin || !link.urls.some((url) => httpOrigin(url) === origin)) return;
+    }
     const row = rows[links.indexOf(link)]!;
     const credential = yield* secrets.get(row.secret_name).pipe(Effect.catch(failStorage));
     if (Option.isSome(credential)) return link;

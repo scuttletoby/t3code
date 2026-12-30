@@ -434,6 +434,11 @@ it.live("a revoked link's card refuses use-existing; a hint-only card links agai
     Effect.gen(function* () {
       yield* seedThread(a);
       yield* linkTo(a.links, b);
+      const byAddress = { hint: "Box", url: b.url };
+      expect((yield* a.call(byAddress)).structuredContent).toMatchObject({
+        status: "linked",
+        environmentId: box.environmentId,
+      });
       yield* revokeThere(a, b);
 
       const named = yield* a.call({ environmentId: box.environmentId });
@@ -470,6 +475,7 @@ it.live("a link outside the card settles only proven matches and never wakes an 
       yield* a.call({ environmentId: box.environmentId, requestedAccess: "auto" });
       yield* a.call({ hint: "Box", requestedAccess: "full-access" });
       yield* a.call({ hint: "Box", environmentId: laptop.environmentId });
+      yield* a.call({ url: b.url });
       yield* a.call({ hint: "Box", url: b.url });
       const run = (yield* a.orchestrator.getThreadProjection(threadId)).runs[0]!;
       const now = yield* DateTime.now;
@@ -495,6 +501,7 @@ it.live("a link outside the card settles only proven matches and never wakes an 
         "pending",
         "pending",
         "pending",
+        "linked",
       ]);
       const projection = yield* a.orchestrator.getThreadProjection(threadId);
       expect(projection.messages.filter((message) => message.notification)).toHaveLength(0);
@@ -513,8 +520,13 @@ it.live(
         const a = yield* makeLaptopWith(({ linkCards: _, ...links }) => links);
         yield* a.restart;
         yield* seedThread(a);
-        for (const hint of ["Box", "Box", "Desk"]) {
-          yield* a.call({ hint, requestedAccess: "full-access" });
+        for (const target of [
+          { hint: "Box" },
+          { hint: "Box", url: `${b.url}/` },
+          { hint: "Desk" },
+          { hint: "Box", url: "https://other.invalid" },
+        ]) {
+          yield* a.call({ ...target, requestedAccess: "full-access" });
         }
         // Simulate a stop between saving the links and recording the outcomes.
         yield* linkTo(a.links, b, "full-access");
@@ -526,6 +538,7 @@ it.live(
           "pending",
           "pending",
           "pending",
+          "pending",
         ]);
         yield* a.linksSql`UPDATE peer_environment_links SET label = 'Desk' WHERE environment_id = 'environment-desk'`;
         yield* a.linksSql`UPDATE peer_environment_links SET expires_at = linked_at`;
@@ -534,11 +547,13 @@ it.live(
           "pending",
           "pending",
           "pending",
+          "pending",
         ]);
         yield* a.linksSql`UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(link.expiresAt)}`;
         yield* a.restart;
         const repaired = yield* linkCards(a);
-        expect(repaired.map((card) => card.linkedLabel)).toEqual(["Box", "Box", "Desk"]);
+        expect(repaired.map((card) => card.linkedLabel)).toEqual(["Box", "Box", "Desk", undefined]);
+        expect(repaired[3]?.linkStatus).toBe("pending");
         yield* a.restart;
         expect(yield* linkCards(a)).toEqual(repaired);
       }),
