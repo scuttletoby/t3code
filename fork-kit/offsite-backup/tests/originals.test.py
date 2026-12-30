@@ -1,5 +1,6 @@
 """Focused synthetic tests. Run directly with python3 -IB."""
 
+# fork-ci: may skip Archive.test_windows_items_first_seen_by_check
 import hmac
 import json
 import os
@@ -77,15 +78,23 @@ class Archive(unittest.TestCase):
         kit = Path(__file__).resolve().parents[1]
         job = kit / "macos/drain-and-capture"
 
-        def windows(action):
+        def windows(action, notify=False):
+            script = kit / "windows/provider-archive.ps1"
+            if notify:
+                wrapper = self.root / "notify.ps1"
+                wrapper.write_text(
+                    "function New-Object { [pscustomobject]@{} | Add-Member "
+                    "ScriptMethod Popup { Write-Host POPUP } -PassThru }\n"
+                    "& $args[0] Monitor $args[1] $args[2] $args[3] -Notify\n"
+                    "exit $LASTEXITCODE"
+                )
             return subprocess.run(
                 [
                     "powershell.exe",
                     "-NoProfile",
                     "-NonInteractive",
                     "-File",
-                    kit / "windows/provider-archive.ps1",
-                    action,
+                    *([wrapper, script] if notify else [script, action]),
                     self.archive,
                     config,
                     sys.executable,
@@ -110,10 +119,27 @@ class Archive(unittest.TestCase):
             monitor = windows("Monitor")
             self.assertEqual(monitor.returncode, 1)
             self.assertIn(b"RED", monitor.stdout)
-            config.write_bytes(vault.encode(dict(self.cfg, deferWhileRunning=["powershell"])))
+            state = Path(f"{config}.monitor.json")
+
+            def age(seconds, *, asleep=False):
+                prior = json.loads(state.read_bytes())
+                for key in ("since", "outage", "resume"):
+                    if prior.get(key):
+                        prior[key] -= seconds
+                if asleep:
+                    prior["lastMonitor"] -= seconds
+                vault.publish(state, prior)
+
+            waiting = windows("Monitor", notify=True)
+            self.assertEqual((waiting.returncode, waiting.stdout.strip()), (0, b"PENDING"))
+            game = vault.encode(dict(self.cfg, deferWhileRunning=["powershell"]))
+            config.write_bytes(game)
             deferred = windows("Capture")
             self.assertEqual(json.loads(deferred.stdout), {"deferred": 1})
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(5 * 3600)
             config.write_bytes(vault.encode(self.cfg))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
         else:
             self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
@@ -129,6 +155,82 @@ class Archive(unittest.TestCase):
             monitor = windows("Monitor")
             self.assertEqual(monitor.returncode, 0)
             self.assertIn(b"GREEN", monitor.stdout)
+            import msvcrt
+
+            path = self.archive / "provider-archive-receipt.json"
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+            stale = dict(receipt, started=receipt["started"] - 86400)
+            vault.publish(path, stale)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            config.write_bytes(game)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(5 * 3600)
+            config.write_bytes(vault.encode(self.cfg))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(901)
+            with (self.archive / "schedule.lock").open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+                self.assertEqual(json.loads(state.read_bytes())["condition"], "Running")
+                self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 1)
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            with (self.archive / "schedule.lock").open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                age(7201)
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+            vault.publish(path, stale)
+            for _ in range(2):
+                config.write_bytes(game)
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+                age(11 * 3600)
+                config.write_bytes(vault.encode(self.cfg))
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            config.write_bytes(game)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(2 * 3600 + 1)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            config.write_bytes(vault.encode(self.cfg))
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+            vault.publish(path, dict(receipt, retry=1))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(30 * 3600, asleep=True)
+            written = path.stat().st_mtime - 30 * 3600
+            os.utime(path, (written, written))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(901)
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+
+            vault.publish(path, dict(receipt, retry=1))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            for _ in range(3):
+                age(13 * 3600)
+                vault.publish(path, dict(receipt, retry=1))
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            os.utime(path, (1, 1))
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            vault.publish(path, dict(receipt, retry=3))
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            for problem in ({"failed": 1}, {"check": {"missing": 1}}):
+                vault.publish(path, dict(receipt, **problem))
+                config.write_bytes(game)
+                red = windows("Monitor", notify=True)
+                self.assertEqual((red.returncode, red.stdout.strip()), (1, b"RED"))
+                config.write_bytes(vault.encode(self.cfg))
+                self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+            self.assertFalse(state.exists())
+            key = self.archive / "inventory.key"
+            moved = key.rename(self.root / "key")
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            moved.rename(key)
         again = drain('printf "{}\\n" >> "$1"')
         self.assertEqual(json.loads(again.stdout), {"skipped": 1, "ok": 1})
 
@@ -163,6 +265,84 @@ class Archive(unittest.TestCase):
         )
         self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
         self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
+        if WINDOWS:
+
+            def append_after_capture(config, archive):
+                scan(config, archive)
+                if archive.write:
+                    with file.open("ab") as writer:
+                        writer.write(LINE)
+
+            with patch.object(vault.sources, "scan", append_after_capture):
+                for _ in range(4):
+                    clock.return_value += self.cfg["maxAgeSeconds"]
+                    result, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                    self.assertEqual((result["check"]["pending"], code), (1, 0))
+                    self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+                    self.assertEqual(
+                        vault.scheduled("after-drain", self.archive, self.cfg),
+                        ({"skipped": 1, "ok": 1}, 0),
+                    )
+
+    @unittest.skipUnless(WINDOWS, "Windows capture and check scheduling")
+    def test_windows_items_first_seen_by_check(self):
+        db = self.t3()
+        project = self.root / "claude/one/project"
+        new_id = ID.replace("1", "3")
+        session = project / f"{new_id}.jsonl"
+        sidecar = project / new_id / "subagents" / "agent-abc.jsonl"
+        sidecar.parent.mkdir(parents=True)
+        scan = vault.sources.scan
+        receipt_path = self.archive / "provider-archive-receipt.json"
+
+        def wake():
+            return vault.scheduled("after-drain", self.archive, self.cfg)
+
+        def appear(config, archive):
+            scan(config, archive)
+            if archive.write:
+                session.write_bytes(LINE.replace(ID.encode(), new_id.encode()))
+                sidecar.write_bytes(LINE)
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES('new',?)",
+                    (json.dumps({"threadId": "t", "ordinal": 2}),),
+                )
+                db.commit()
+
+        with patch.object(vault.sources, "scan", appear):
+            receipt, code = wake()
+        self.assertEqual((receipt["check"]["pending"], receipt["retry"], code), (3, 1, 1))
+        self.assertEqual(vault.scheduled("due", receipt_path, self.cfg)[1], 0)
+        recovered, code = wake()
+        self.assertEqual(code, 0)
+        self.assertEqual(recovered["capture"]["verifiedRevisions"], 3)
+        self.assertEqual(wake(), ({"skipped": 1, "ok": 1}, 0))
+
+        def new_session(config, archive):
+            scan(config, archive)
+            if archive.write:
+                late.write_bytes(LINE.replace(ID.encode(), late.stem.encode()))
+
+        with patch("time.time", return_value=recovered["started"] + 3601) as clock:
+            late = project / f"{ID.replace('1', '4')}.jsonl"
+            with patch.object(vault.sources, "scan", new_session):
+                for attempt in (1, 2, 3):
+                    late.unlink(missing_ok=True)
+                    self.assertEqual(wake()[0]["retry"], attempt)
+                    self.assertEqual(
+                        vault.scheduled("status", self.archive, self.cfg), ({"retry": attempt}, 1)
+                    )
+            self.assertEqual(wake()[1], 0)
+
+            clock.return_value += 3601
+            late = project / f"{ID.replace('1', '5')}.jsonl"
+            with patch.object(vault.sources, "scan", new_session):
+                self.assertEqual(wake()[0]["retry"], 1)
+            late.unlink()
+            self.assertEqual(wake()[1], 1)
+            self.assertEqual(
+                vault.scheduled("status", self.archive, self.cfg), ({"incomplete": 1}, 1)
+            )
 
     def test_interrupted_schedule_retains_history_and_retries(self):
         def schedule(action="after-drain"):
@@ -285,7 +465,10 @@ class Archive(unittest.TestCase):
         mtime = file.stat().st_mtime_ns
         file.write_bytes(changed)
         os.utime(file, ns=(mtime, mtime))
-        if not WINDOWS:
+        if WINDOWS:
+            # A same-size edit with restored mtime requires the periodic full scan.
+            self.cfg["fullReadSeconds"] = 0
+        else:
             self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
         with (
             patch.object(vault.Inventory, "verify", side_effect=OSError),
@@ -323,11 +506,6 @@ class Archive(unittest.TestCase):
             # The first capture was too close to the last write.
             self.assertEqual(self.capture()["filesRead"], 1)
             self.assertEqual(opened.call_count, 2)
-            if WINDOWS:
-                for scan in (self.capture, self.check):
-                    result = scan()
-                    self.assertEqual((result["filesRead"], result["revisions"]), (1, 2))
-                return
             opened.reset_mock()
             for scan in (self.capture, self.check):
                 result = scan()
@@ -367,8 +545,16 @@ class Archive(unittest.TestCase):
             try:
                 locked, code = vault.scheduled("after-drain", self.archive, self.cfg)
                 self.assertEqual(code, 1)
-                self.assertEqual(locked["capture"]["unverified"], 1)
+                self.assertEqual(locked["capture"]["unverified"], 0)
+                self.assertEqual(
+                    vault.scheduled("status", self.archive, self.cfg), ({"retry": 1}, 1)
+                )
                 self.assertEqual(locked["capture"]["locked"], 1)
+                for attempt in (2, 3):
+                    retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                    self.assertEqual((retry["retry"], code), (attempt, 1))
+                    for phase in ("capture", "check"):
+                        self.assertEqual(retry[phase]["verifiedRevisions"], 0)
             finally:
                 _winapi.CloseHandle(lock)
             read = vault.sources.session_valid
@@ -383,11 +569,44 @@ class Archive(unittest.TestCase):
             with patch.object(vault.sources, "session_valid", append):
                 receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
             self.assertEqual(code, 1)
+            self.assertEqual(receipt["retry"], 4)
             changed = receipt["capture"]
-            self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 1))
+            self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 0))
             self.assertEqual(changed["destinationItems"], 0)
-            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
-            self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE * 2])
+            stable = self.claude("stable")
+            os.utime(stable, (1, 1))
+            lock = _winapi.CreateFile(
+                str(stable), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0
+            )
+            try:
+                other, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                self.assertEqual((other["retry"], code), (1, 1))
+            finally:
+                _winapi.CloseHandle(lock)
+            clock = self.enterContext(patch("time.time", return_value=locked["started"] + 900))
+            retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 0)
+            self.assertEqual(retry["check"]["filesUnchanged"], 2)
+            self.assertEqual(retry["capture"]["verifiedRevisions"], 1)
+            self.assertEqual(retry["lastFullVerify"], locked["started"])
+            self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+            file.write_bytes(LINE * 3)
+            self.assertEqual(self.check()["pending"], 1)
+            clock.return_value = locked["started"] + self.cfg["maxAgeSeconds"]
+            retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 0)
+            self.assertEqual(retry["capture"]["verifiedRevisions"], 5)
+            self.assertEqual(retry["capture"]["filesUnchanged"], 1)
+            self.assertEqual(retry["capture"]["sourceBytes"], len(LINE * 3))
+            self.assertEqual(
+                [p.read_bytes() for _, p in self.restored()], [LINE * 2, LINE, LINE * 3]
+            )
+            file.write_bytes(LINE)
+            with patch.object(vault.sources, "session_valid", append):
+                self.assertEqual(self.capture()["busy"], 1)
+            file.unlink()
+            lost = self.check()
+            self.assertEqual((lost["missing"], lost["unverified"]), (1, 1))
             return
         add = vault.Inventory.add
 
@@ -456,7 +675,7 @@ class Archive(unittest.TestCase):
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             result = self.capture()
             self.assertEqual((result["filesRead"], result["revisions"]), (1, 3))
-            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 1)
+            self.assertEqual(self.check()["filesUnchanged"], 1)
         self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
         self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
         with db:
@@ -497,13 +716,11 @@ class Archive(unittest.TestCase):
         (file.parent / ID / "tool-results" / "credentials.txt").write_bytes(b"excluded")
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             self.assertEqual(self.capture()["skipped"], 3)
-            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 4)
+            self.assertEqual(self.check()["filesUnchanged"], 4)
             db.execute("INSERT INTO steps VALUES(8)")
             db.commit()
             changed = self.check()
-            self.assertEqual(
-                (changed["filesRead"], changed["pending"]), (4 if WINDOWS else 1, 1)
-            )
+            self.assertEqual((changed["filesRead"], changed["pending"]), (1, 1))
         media.rename(root / "old-media")
         self.assertEqual(self.check()["missing"], 1)
         result = self.restored()
@@ -737,8 +954,9 @@ class Archive(unittest.TestCase):
         receipt.write_bytes(vault.encode(dict(run, started=int(run["started"]))))
         original = receipt.read_bytes()
         due(False)
+        command = [sys.executable, "-IB", tool] if WINDOWS else [tool]
         result = subprocess.run(
-            [tool, "due", receipt, config], capture_output=True, check=False
+            [*command, "due", receipt, config], capture_output=True, check=False
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"due": 0})
