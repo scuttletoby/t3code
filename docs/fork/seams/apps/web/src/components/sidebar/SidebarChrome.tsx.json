@@ -1,0 +1,7 @@
+{
+  "why": "Keep Waiting on you reachable independently of Issues when a request is waiting (#3256).",
+  "added": [
+    "import { WaitingOnYouMenu } from \"../fork/ownerQuestions/WaitingOnYouMenu\";",
+    "<WaitingOnYouMenu />"
+  ]
+}

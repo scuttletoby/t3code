@@ -23,7 +23,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
 import { makeNeedsYouStore, type NeedsYouStore } from "./needsYouStore.ts";
-import { openStepsForPage, settleStep } from "./needsYouSteps.ts";
+import { inactiveThread, openStepsForPage, settleStep } from "./needsYouSteps.ts";
 
 const noStore = { headers: { "cache-control": "no-store" } };
 const decodeDoneBody = Schema.decodeUnknownOption(
@@ -53,7 +53,7 @@ const authorize = Effect.fn("fork.needsYou.authorize")(function* (
  */
 const titleOf = (threads: Threads, threadId: string) =>
   threads.getThreadShell(ThreadId.make(threadId)).pipe(
-    Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell.title)),
+    Effect.map((shell) => (shell === null || inactiveThread(shell) ? undefined : shell.title)),
     Effect.orElseSucceed(() => null),
     Effect.catchDefect(() => Effect.succeed(null)),
   );
@@ -78,7 +78,10 @@ export const listSteps = Effect.fn("fork.needsYou.listSteps")(function* (
   );
   return {
     state: "read",
-    steps: openStepsForPage(open, (id) => titles.get(id) ?? null),
+    steps: openStepsForPage(
+      open.filter((record) => titles.get(record.threadId) !== undefined),
+      (id) => titles.get(id) ?? null,
+    ),
   } satisfies NeedsYouSteps;
 });
 

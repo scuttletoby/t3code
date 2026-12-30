@@ -96,7 +96,7 @@ const serve = (initial: StepsRead) =>
   });
 
 describe("needs-you step routes (#808 row 7)", () => {
-  it.effect("the list: read scope, open steps oldest first with titles, gone threads as null", () =>
+  it.effect("the list: read scope, open steps oldest first with titles, gone threads removed", () =>
     Effect.gen(function* () {
       const { client } = yield* serve({
         ok: true,
@@ -123,7 +123,6 @@ describe("needs-you step routes (#808 row 7)", () => {
       expect(body.state).toBe("read");
       expect(body.steps.map((s) => [s.id, s.threadTitle])).toEqual([
         ["early", null],
-        ["gone", null],
         ["late", "Build"],
       ]);
     }),
