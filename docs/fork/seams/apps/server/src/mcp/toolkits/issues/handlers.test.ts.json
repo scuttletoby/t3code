@@ -1,4 +1,13 @@
 {
-  "why": "#2616: Check that a failed link explains why repeating it does not help.",
-  "added": ["detail: expect.stringContaining(\"Retrying\"),"]
+  "why": "#2616: Exercise cross-project GitHub URLs and explain when retrying cannot fix a missing tracker.",
+  "added": [
+    "detail: expect.stringContaining(\"Retrying\"),",
+    "import { testGitHubUrls, type GitHubProjects } from \"./forkIssueUrls.testkit.ts\";",
+    "readonly github?: GitHubProjects;",
+    "if (options.github) yield* options.github.seed;",
+    "...options.github?.queries,",
+    "Layer.provide(options.github?.registry ?? Layer.empty),",
+    "export type MakeIssueHarness = typeof makeHarness;",
+    "it.effect(\"checks cross-project GitHub URLs\", testGitHubUrls(makeHarness, project, detail));"
+  ]
 }

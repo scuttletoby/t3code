@@ -427,23 +427,17 @@ export const checkLink =
           }),
         );
 
-// Reading a URL may borrow another project's tracker. It cannot authorize links or edits.
-export const guardIssueTarget = <E, R>(
-  callerThread: () => Effect.Effect<{ readonly projectId: ProjectId } | undefined, E, R>,
+// A Settings binding grants only its own project access. Another project may already
+// track the same repository through Git, regardless of the order the projects were listed.
+export const externalTarget = <T extends { readonly writable: boolean }>(
+  settings: T,
+  remote: T | undefined,
+) => (remote?.writable ? remote : { ...settings, writable: false });
+
+export const guardIssueTarget = (
+  target: { readonly host: string; readonly writable: boolean; readonly scope: string },
+  operation: string,
 ) =>
-  Effect.fn("IssueRepos.guardIssueTarget")(function* (
-    target: {
-      readonly host: string;
-      readonly url: string | null;
-      readonly projectId: ProjectId;
-      readonly writable: boolean;
-      readonly scope: string;
-    },
-    requested: ProjectId | undefined,
-    operation: string,
-  ) {
-    if (target.host !== "github.com" || target.url === null) return;
-    const projectId = requested ?? (yield* callerThread())?.projectId;
-    if (!target.writable || (projectId !== undefined && target.projectId !== projectId))
-      return yield* missingRepository(operation, target.scope);
-  });
+  target.host === "github.com" && !target.writable
+    ? Effect.fail(missingRepository(operation, target.scope))
+    : Effect.void;

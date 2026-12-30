@@ -40,6 +40,7 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { testGitHubUrls, type GitHubProjects } from "./forkIssueUrls.testkit.ts";
 import * as IssuesHandlers from "./handlers.ts";
 import { IssuesToolkit } from "./tools.ts";
 
@@ -149,6 +150,7 @@ const defaultIssueOverrides: Partial<IssueService.IssueService["Service"]> = {
 };
 
 interface HarnessOptions {
+  readonly github?: GitHubProjects;
   readonly issues?: ReadonlyArray<ThreadIssueLink>;
   readonly trackers?: ReadonlyArray<StandaloneIssueTrackerApi>;
   readonly binding?: IssueTrackerProjectBinding;
@@ -248,6 +250,7 @@ const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (options: Ha
           source: issue.source,
         });
       }
+      if (options.github) yield* options.github.seed;
       if (options.binding !== undefined) {
         const bindings = yield* IssueTrackerBindings.IssueTrackerBindingsRepository;
         yield* bindings.set({
@@ -271,11 +274,13 @@ const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (options: Ha
           getShell: (id) =>
             Effect.succeed(id === PROJECT_ID ? Option.some(project) : Option.none()),
           listShells: () => Effect.succeed([project]),
+          ...options.github?.queries,
         }),
       ),
     ).pipe(Layer.provide(layerSupport)),
   );
   const layerRealIssueService = IssueService.layer.pipe(
+    Layer.provide(options.github?.registry ?? Layer.empty),
     Layer.provide(
       Layer.succeed(
         IssueTrackerRegistry.IssueTrackerRegistry,
@@ -337,6 +342,8 @@ const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (options: Ha
   return { links, call, threadIssues };
 });
 
+export type MakeIssueHarness = typeof makeHarness;
+
 const LINEAR = IssueTrackerKind.make("linear");
 
 const makeLinearTracker = (
@@ -361,6 +368,8 @@ const makeLinearTracker = (
 });
 
 describe("issue toolkit handlers", () => {
+  it.effect("checks cross-project GitHub URLs", testGitHubUrls(makeHarness, project, detail));
+
   it.effect("returns a Linear issue by URL with one issue read left before the rate limit", () =>
     Effect.scoped(
       Effect.gen(function* () {

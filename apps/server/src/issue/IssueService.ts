@@ -1001,6 +1001,9 @@ const make = Effect.gen(function* () {
             detail: `No project in T3 Code is on ${link.host}. Add any ${link.host} project to read its issues.`,
           });
         }
+        const gitTarget = () => serve(onTracker.filter((p) => !p.fromSettings))?.resolved;
+        if (found.lender.fromSettings && found.lender.project.id !== preferredProjectId)
+          return ForkIssueRepos.externalTarget(found.resolved, gitTarget());
         return found.resolved;
       }
       // Team keys repeat across workspaces, and each account reaches one: try the accounts in
