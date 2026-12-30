@@ -4,6 +4,7 @@
  * this device may change so all name the same one. Docs: docs/fork/assistant.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -106,6 +107,7 @@ export function AssistantRows() {
 }
 
 function AssistantServerRows() {
+  const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();
@@ -137,7 +139,10 @@ function AssistantServerRows() {
         {...searchableSetting("assistant")}
         settingKeys={["assistant"]}
         lockPaths={["assistant"]}
-        description={`One thread you can ask about all your projects: it can read your threads, start work and send messages in them. It uses your Claude or Codex account when it answers; making the thread costs nothing. It starts with Full access, so it can change files and run commands without asking; you can change that in its thread. Your own MCP servers are off for it. Off: its shortcut is hidden, and you can archive, rename or delete the thread. ${defaultIs("assistant")}`}
+        description={[
+          gt`The assistant can read threads across projects, send messages and start work. A new assistant uses your default permission mode. You can change it in the thread. Replies use your Claude or Codex account. Your own MCP servers are off for this thread. Turn this off to hide the shortcut and allow renaming, archiving or deleting the thread.`,
+          defaultIs("assistant"),
+        ].join(" ")}
         control={
           <Switch
             checked={enabled}

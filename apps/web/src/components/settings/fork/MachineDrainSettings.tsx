@@ -7,6 +7,7 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useEffect, useEffectEvent, useState } from "react";
 
+import { useLinkedEnvironments } from "../../../state/peerLinks";
 import { pressMachineDrain, readMachineDrain } from "../../fork/machineDrain/machineDrainApi";
 import {
   type MachineDrainRead,
@@ -40,6 +41,7 @@ export function MachineDrainRow() {
 
 function MachineDrainControls({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const searchableSetting = useSearchableSetting();
+  const linked = useLinkedEnvironments(environmentId);
   const [read, setRead] = useState<MachineDrainRead>(undefined);
   const [pressing, setPressing] = useState(false);
   const readNow = useEffectEvent((signal: AbortSignal) => {
@@ -59,7 +61,8 @@ function MachineDrainControls({ environmentId }: { readonly environmentId: Envir
     };
   }, []);
 
-  const view = machineDrainRowView(read);
+  const view = machineDrainRowView(read, linked.size);
+  if (view === null) return null;
   const press = async (act: "drain" | "undrain") => {
     setPressing(true);
     const notice = await pressMachineDrain(environmentId, act).then(

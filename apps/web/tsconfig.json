@@ -15,6 +15,7 @@
       "DOM.Iterable"
     ],
     "paths": {
+      "~/branding": ["./src/forkBranding.ts"],
       "~/*": ["./src/*"],
       // Words' entry compiles its WebAssembly on import; these reach its parts without doing so.
       "@pierre/words/core": ["./node_modules/@pierre/words/dist/core"],
@@ -33,7 +34,6 @@
     "scripts/warm-dep-cache.ts",
     "../../scripts/lib/cli-test-files.ts",
     "../../scripts/lib/public-config.ts",
-    "../../scripts/lib/release-repository.ts",
     "../../scripts/lib/tagged-source-version.ts",
     "../../scripts/lib/third-party-licenses.ts"
   ]

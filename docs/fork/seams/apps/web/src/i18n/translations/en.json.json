@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
   "added": [
     "\"a135458db20815f8\": \"Local model\",",
     "\"2ff1149c36eb04b0\": \"Run on this computer\",",
@@ -35,6 +35,9 @@
     "\"64e3f6958eb0cef8\": \"Sign in to fx with your model provider.\",",
     "\"e3655766e6657b7d\": \"Account requirements depend on the model you choose.\",",
     "\"94e44b4d8e600fd7\": \"Set up local model\",",
-    "\"0af7f2aa07a7e954\": \"Set up an agent to send a message\","
+    "\"0af7f2aa07a7e954\": \"Set up an agent to send a message\",",
+    "\"c0d61b5c2d3c9d8f\": \"The assistant can read threads across projects, send messages and start work. A new assistant uses your default permission mode. You can change it in the thread. Replies use your Claude or Codex account. Your own MCP servers are off for this thread. Turn this off to hide the shortcut and allow renaming, archiving or deleting the thread.\",",
+    "\"6e3bf40d2282b365\": \"Show each project’s main thread first and group the rest under Other threads on this device.\",",
+    "\"d2d38ff226712364\": \"Open Issues on this device to see questions, sign-ins and other steps that need your attention. Turn this off to open the full issue list instead.\","
   ]
 }

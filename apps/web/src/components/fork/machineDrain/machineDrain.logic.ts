@@ -18,7 +18,11 @@ export interface MachineDrainRowView {
 
 const MAX_NAMED = 3;
 
-export function machineDrainRowView(read: MachineDrainRead): MachineDrainRowView {
+export function machineDrainRowView(
+  read: MachineDrainRead,
+  linkedCount: number,
+): MachineDrainRowView | null {
+  if (linkedCount === 0 && !(read && read !== "not_run" && read.drain)) return null;
   if (read === undefined) return { text: "Reading…", press: null };
   if (read === null) {
     return {
