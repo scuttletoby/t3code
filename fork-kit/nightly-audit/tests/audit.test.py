@@ -415,6 +415,15 @@ class Night(unittest.TestCase):
         self.assertEqual(self.state()['current']['work'], [fix, fix + '-2'])
         self.assertIn('slow', self.job(fix + '-2')[1])
 
+    def test_a_failed_report_cannot_fill_a_seat_while_its_replacement_waits(self):
+        a, b, _ = self.critical_pair()
+        self.report(a)
+        self.report(b, blocker='db/x:9 late')
+        na.write_json(os.path.join(self.queue, '..', 'launches'), {b: dict(waiting=True)})
+        self.tick()
+        self.assertEqual(self.state()['current']['unread'], [b])
+        self.assertEqual(self.state()['current']['work'], [])
+
     def test_replacement_reports_once_under_the_kept_seat_even_if_the_failed_lens_reports_late(self):
         a, b, fix = self.critical_pair()
         self.report(a, blocker='db/x:1 drops rows')

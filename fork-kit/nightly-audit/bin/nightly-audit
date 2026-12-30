@@ -1201,10 +1201,10 @@ class Audit:
             r = parse_report(body, iid, g.get('target') or rec['target'])
             if r:
                 launch = g.get('launches', {}).get(iid, {})
-                if launch.get('retry'):
-                    # The failed child can still post, even after the night was archived.
-                    if r.get('model') != launch.get('model') or iid in g['reports']:
-                        return False
+                # The failed child can still post, even after the night was archived.
+                if launch.get('waiting') or (launch.get('retry') and (
+                        r.get('model') != launch.get('model') or iid in g['reports'])):
+                    return False
                 r.update(url=url, item=iid)
                 edited = url in g['read']
                 g['reports'].setdefault(iid, r)     # its first report: the seat counts as reported

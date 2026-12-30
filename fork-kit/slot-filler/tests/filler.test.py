@@ -10372,6 +10372,16 @@ class ModelTiers(Base):
             self.assertEqual(sf.main(['audit-reviewers', '--config', cfg]), 0)
         self.assertEqual(json.loads(out.getvalue())[iid], dict(model='gpt-6.3-astra', family='openai', retry=True))
 
+    def test_audit_tries_the_next_model_before_another_account_of_the_failed_model(self):
+        iid = self.second_seat(10)
+        self.meter('antigravity_b', 10, windows=self.ag_windows(10))
+        self.run_filler()
+        self.w.api.live[-1].update(status='failed', live=False)
+        self.meter('antigravity_a', 100, windows=self.ag_windows(100))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid, iid + '.r2'])
+        self.assertEqual(self.w.api.starts[-1]['task']['target']['model'], 'gpt-6.3-astra')
+
     def test_audit_waits_after_quota_exhaustion_and_resumes_only_when_a_tier_model_has_room(self):
         iid = self.second_seat(10)
         self.run_filler()
@@ -10382,6 +10392,10 @@ class ModelTiers(Base):
             self.run_filler()
         self.assertEqual(self.started_ids(), [iid])
         self.assertTrue(os.path.isfile(os.path.join(self.q, iid + '.json')))
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdin', io.StringIO(json.dumps([iid]))), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['audit-reviewers', '--config', cfg]), 0)
+        self.assertTrue(json.loads(out.getvalue())[iid]['waiting'])
         self.meter('codex_a', 10)
         self.run_filler()
         self.assertEqual(self.started_ids(), [iid, iid + '.r2'])

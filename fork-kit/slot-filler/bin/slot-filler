@@ -458,18 +458,19 @@ def base_item_id(iid, item=None):
 
 def audit_second(it):
     root = it.get('retryOf') or it.get('id', '')
-    return (it.get('kind') == 'lens' and root.endswith('-b') and daytime_review
-            and daytime_review.NIGHT_ID.fullmatch(root) and job_kind_of(it))
+    return bool(it.get('kind') == 'lens' and isinstance(root, str) and root.endswith('-b') and daytime_review
+                and daytime_review.NIGHT_ID.fullmatch(root) and job_kind_of(it))
 
 
 def latest_audit_runs(records):
     """Latest dispatch per seat. A retry has a fresh run id, but reports under the original item id."""
     latest = {}
     for rec in records:
-        if rec.get('kind') != 'lens' or not rec.get('chosenModel'):
+        if rec.get('kind') != 'lens' or not isinstance(rec.get('chosenModel'), dict):
             continue
         root = rec.get('retryOf') or rec.get('id')
-        if not root or not daytime_review.NIGHT_ID.fullmatch(root):
+        if not (isinstance(root, str) and isinstance(rec.get('id'), str) and daytime_review
+                and daytime_review.NIGHT_ID.fullmatch(root)):
             continue
         number = re.search(r'\.r(\d+)$', rec['id'])
         attempt = int(number[1]) if number else 1
@@ -5308,10 +5309,12 @@ class Filler:
                 return name
         return None
 
-    def started_records(self):
+    def started_records(self, seats=None):
         out = {}
         if os.path.isdir(self.started_dir):
             for n in os.listdir(self.started_dir):
+                if seats is not None and base_item_id(n[:-5]) not in seats:
+                    continue
                 if n.endswith('.json'):
                     try:
                         r = read_json(os.path.join(self.started_dir, n))
@@ -7609,12 +7612,12 @@ class Filler:
         failures the previous kit already retired. The queue's normal retry checks still gate every start."""
         if not daytime_review:
             return
-        failed = {c['taskId'] for c in children if c.get('status') == 'failed' and not c.get('live')}
+        failed = {c['taskId'] for c in children if c.get('taskId') and c.get('status') == 'failed' and not c.get('live')}
         if not any(audit_second(self.recs.get(tid, {})) for tid in failed):
             return
         unread = {}
         for root, rec in latest_audit_runs(self.recs.values()).items():
-            if rec['taskId'] not in failed or not audit_second(rec):
+            if rec.get('taskId') not in failed or not audit_second(rec):
                 continue
             path = os.path.join(self.q, root + '.json')
             if os.path.exists(path) or os.path.exists(os.path.join(self.held_dir, root + '.json')):
@@ -7627,14 +7630,16 @@ class Filler:
                                    if i not in (g.get('reports') or {}) and not g.get('done')}
             if root not in unread[project] or self.dropped_by_hand(root):
                 continue
-            chosen, machine = rec['chosenModel'], rec['machine']
-            if machine not in self.cfg['machines']:
+            chosen, machine = rec['chosenModel'], rec.get('machine')
+            if (not isinstance(machine, str) or machine not in self.cfg['machines']
+                    or not t3_codex_usage.valid_instance_id(chosen.get('instance'))
+                    or chosen.get('provider') not in SUPPORTED_PROVIDERS or not isinstance(rec.get(ITEM_ASKED), dict)):
                 continue
             why = self.usage(machine, chosen['instance'], chosen.get('model'), provider=chosen['provider'])
             if not why or not any(msg in why for msg in (' is full (', ' out of usage until ', ' hit a usage limit until ')):
                 continue
             item = {k: rec[k] for k in ADD_FIELDS + ADD_QUEUE_FIELDS if k in rec and k not in START_PICKS}
-            item.update(rec.get(ITEM_ASKED, {}), id=root)
+            item.update(rec[ITEM_ASKED], id=root)
             with contextlib.suppress(FileExistsError):
                 write_json(path, item, exclusive=True)
                 self.log(f'{root} failed with no usage ({why}); queued again on its tier')
@@ -8308,6 +8313,10 @@ class Filler:
         unallowed model; waits and logs why once when no allowed model has usage on a fitting machine."""
         jk = job_kind_of(it)
         candidates, filtered = self.tier_candidates(it)
+        if it.get('retryOf') and audit_second(it):
+            tried = {r['chosenModel'].get('model') for r in self.recs.values()
+                     if (r.get('retryOf') or r.get('id')) == it['retryOf'] and isinstance(r.get('chosenModel'), dict)}
+            candidates.sort(key=lambda entry: entry.get('model') in tried)
         if not candidates:
             self.note(key, f'waiting {it["id"]}: no allowed model for {jk} ({"; ".join(filtered) or "empty tier"})')
             return
@@ -10118,10 +10127,14 @@ def main(argv=None):
         if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.fullmatch(i) for i in ids):
             ap.error('expected a list of seat ids')
         f = Filler(cfg, World(cfg), preview=True)
-        requested = set(ids)
-        runs = latest_audit_runs(r for r in f.started_records().values() if (r.get('retryOf') or r.get('id')) in requested)
-        print(json.dumps({i: dict(model=r['chosenModel'].get('model'), family=r['chosenModel'].get('family'),
-                                  retry=bool(r.get('retryOf'))) for i, r in runs.items()}))
+        launches = {}
+        for iid, rec in latest_audit_runs(f.started_records(set(ids)).values()).items():
+            if any(os.path.exists(os.path.join(d, iid + '.json')) for d in (f.q, f.held_dir)):
+                launches[iid] = {'waiting': True}
+            else:
+                chosen = rec['chosenModel']
+                launches[iid] = dict(model=chosen.get('model'), family=chosen.get('family'), retry=bool(rec.get('retryOf')))
+        print(json.dumps(launches))
         return 0
     if a.command == 'tier-families':
         f = Filler(cfg, World(cfg), preview=True)
