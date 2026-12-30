@@ -1,3 +1,4 @@
+import { resolveForkWsl, forkFailure, forkPreflight } from "../wsl/forkWsl.ts";
 import * as NodeOS from "node:os";
 
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
@@ -328,6 +329,7 @@ type FailedNodePtyResult = Extract<
 const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(function* (input: {
   readonly distro: string | null;
   readonly runtimeArchive: DesktopWslEnvironment.WslRuntimeArchive | null;
+  readonly splitFailure?: WslPreflightFailure;
   readonly allowBuild: boolean;
 }): Effect.fn.Return<
   WslPreflightSuccess | WslPreflightFailure,
@@ -342,6 +344,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
   const wslServerTree = yield* DesktopWslServerTree.DesktopWslServerTree;
   const fileSystem = yield* FileSystem.FileSystem;
 
+  if (input.splitFailure) return input.splitFailure;
   const distroProbe = yield* wslEnv.probeDistros.pipe(
     Effect.map((distros) => ({ _tag: "Success", distros }) as const),
     Effect.catch((error) => Effect.succeed({ _tag: "Failure", error } as const)),
@@ -428,6 +431,8 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
         input.runtimeArchive,
         stagedProbe.t3Home,
       );
+      if (!runtime.ok && input.runtimeArchive.split)
+        return failedStaged(forkFailure(input.runtimeArchive.split, runtime));
       if (runtime.ok) {
         yield* wslServerTree.cleanupLegacy;
         return {
@@ -446,6 +451,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
         { reason: runtime.reason },
       );
     } else {
+      if (input.runtimeArchive.split) return failedStaged(stagedProbe);
       yield* Effect.logWarning(
         "The staged WSL runtime probe failed; retrying from the mounted server tree.",
         { reason: stagedProbe.reason },
@@ -641,6 +647,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
         Effect.orElseSucceed(() => null),
       )
     : null;
+  const split = yield* resolveForkWsl(environment, archivePath, archiveHash);
   if (hasArchive && archiveHash === null) {
     yield* Effect.logWarning(
       "Ignoring the WSL runtime archive because its SHA-256 identity is missing or invalid; launching from the mounted server tree instead.",
@@ -661,6 +668,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
                 runtimeId: `sha256-${archiveHash}`,
                 sha256: archiveHash,
               },
+        ...forkPreflight(split),
         allowBuild: !environment.isPackaged,
       })
     : ({

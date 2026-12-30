@@ -1,0 +1,13 @@
+{
+  "why": "#3271 Require the packaged WSL pin and report failed rebuilds instead of starting a different server. Remove when upstream shares Windows client files with offline WSL.",
+  "added": [
+    "import { resolveForkWsl, forkFailure, forkPreflight } from \"../wsl/forkWsl.ts\";",
+    "readonly splitFailure?: WslPreflightFailure;",
+    "if (input.splitFailure) return input.splitFailure;",
+    "if (!runtime.ok && input.runtimeArchive.split)",
+    "return failedStaged(forkFailure(input.runtimeArchive.split, runtime));",
+    "if (input.runtimeArchive.split) return failedStaged(stagedProbe);",
+    "const split = yield* resolveForkWsl(environment, archivePath, archiveHash);",
+    "...forkPreflight(split),"
+  ]
+}
