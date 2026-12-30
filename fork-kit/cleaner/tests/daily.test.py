@@ -919,7 +919,7 @@ sys.exit(state.get('code', 0))
         self.assertTrue(os.path.isdir(job))                                 # stub heavy ran instead of local delete
         [call] = self.calls(heavy_state)
         self.assertEqual(call['queued'], '1')
-        self.assertEqual(call['argv'][:6], ['--kind', 'cleaner', '--mb', '512', '--wait', '300'])
+        self.assertEqual(call['argv'][:6], ['--kind', 'server.cleaner', '--mb', '512', '--wait', '300'])
         self.assertEqual(call['argv'][-2:], ['daily', '--hourly'])
 
         # Exit 76 with heavy's wait-timeout line is not a failure: returns 0, keeps last-alert, no status written.
