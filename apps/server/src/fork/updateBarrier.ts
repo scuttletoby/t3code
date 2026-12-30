@@ -388,6 +388,7 @@ export class UpdateBarrierService extends Context.Service<
     readonly status: Effect.Effect<UpdateBarrierStatus, ProjectionStore.ProjectionStoreV2Error>;
     /** The built-in updater inspects the same terminals before staging. */
     readonly terminalCommands: Effect.Effect<number>;
+    readonly terminalReason: Effect.Effect<string | null>;
     readonly lift: Effect.Effect<LiftAnswer>;
     /** Returns once none of that work runs any more, woken by its own events: when an update that ran
      * out of time tries again. Work the threads start later does not count. */
@@ -516,13 +517,13 @@ export const makeUpdateBarrier = (deps: {
       : Effect.undefined;
     if (terminal) {
       const named = new Set(notPaused.map((thread) => thread.threadId));
-      for (const { threadId, since } of terminal.busy) {
+      for (const { threadId, since, why } of terminal.busy) {
         if (named.has(threadId)) continue;
         named.add(threadId);
         notPaused.push({
           threadId,
           title: "Terminal",
-          why: "terminal command running",
+          why,
           since: iso(DateTime.makeUnsafe(since)),
         });
       }
@@ -678,6 +679,16 @@ export const makeUpdateBarrier = (deps: {
   return UpdateBarrierService.of({
     raise,
     status,
+    terminalReason: terminals
+      ? terminals
+          .check()
+          .pipe(
+            Effect.map(
+              ({ busy, uncertain }) =>
+                busy[0]?.why ?? (uncertain ? "terminal inspection incomplete" : null),
+            ),
+          )
+      : Effect.succeed(null),
     terminalCommands: terminals
       ? terminals.check().pipe(Effect.map(({ busy, uncertain }) => busy.length + Number(uncertain)))
       : Effect.succeed(0),

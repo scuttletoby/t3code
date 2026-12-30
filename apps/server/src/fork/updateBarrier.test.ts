@@ -314,7 +314,7 @@ describe("whyNotPaused", () => {
 });
 
 describe("update barrier service", () => {
-  const terminalFixture = Effect.gen(function* () {
+  const fixture = Effect.fnUntraced(function* (env: NodeJS.ProcessEnv) {
     const gate = yield* startedGate;
     const fs = yield* FileSystem.FileSystem;
     const cwd = yield* fs.makeTempDirectoryScoped();
@@ -326,11 +326,14 @@ describe("update barrier service", () => {
     let child: number | null = null;
     let failed = false;
     let missing = false;
-    let startTimeMicros = 1;
+    let startTimeMicros: number | undefined;
+    let childName = "build";
+    let promptCommand: string | undefined;
     let inspecting: Effect.Effect<void> = Effect.void;
     const manager = yield* makeWithOptions({
       logsDir: cwd,
-      env: {},
+      env,
+      foregroundProcessGroup: () => Effect.succeed(101),
       shellResolver: () => "/bin/bash",
       canonicalInput: () => Effect.succeed(false),
       processTable: Effect.suspend(() =>
@@ -342,30 +345,40 @@ describe("update barrier service", () => {
                 : [
                     { pid: 101, ppid: 1, name: "bash" },
                     ...(child !== null
-                      ? [{ pid: child, ppid: 101, name: "build", startTimeMicros }]
+                      ? [
+                          {
+                            pid: child,
+                            ppid: 101,
+                            name: childName,
+                            ...(startTimeMicros === undefined ? {} : { startTimeMicros }),
+                          },
+                        ]
                       : []),
                   ],
             ),
       ).pipe(Effect.tap(() => inspecting)),
       ptyAdapter: {
-        spawn: () =>
-          Effect.sync((): PtyProcess => ({
-            pid: ++pid,
-            write: (data) => {
-              writes.push(String(data));
-            },
-            resize: () => {},
-            kill: () => exit(),
-            onData: (handler) => {
-              outputs.add(handler);
-              return () => outputs.delete(handler);
-            },
-            onExit: (handler) => {
-              const done = () => handler({ exitCode: 0, signal: null });
-              exits.add(done);
-              return () => exits.delete(done);
-            },
-          })),
+        spawn: ({ env }) =>
+          Effect.sync((): PtyProcess => {
+            promptCommand = env.PROMPT_COMMAND;
+            return {
+              pid: ++pid,
+              write: (data) => {
+                writes.push(String(data));
+              },
+              resize: () => {},
+              kill: () => exit(),
+              onData: (handler) => {
+                outputs.add(handler);
+                return () => outputs.delete(handler);
+              },
+              onExit: (handler) => {
+                const done = () => handler({ exitCode: 0, signal: null });
+                exits.add(done);
+                return () => exits.delete(done);
+              },
+            };
+          }),
       },
     }).pipe(
       Effect.provideService(SpawnExecutableResolution, (command) => command),
@@ -399,7 +412,9 @@ describe("update barrier service", () => {
       missingRoot: (value: boolean) => {
         missing = value;
       },
-      child: (next: number | null, started = 1) => {
+      promptCommand,
+      child: (next: number | null, started?: number, name = "build") => {
+        childName = name;
         startTimeMicros = started;
         child = next;
       },
@@ -407,7 +422,8 @@ describe("update barrier service", () => {
         failed = next;
       },
     };
-  }).pipe(Effect.provide(NodeServices.layer));
+  }, Effect.provide(NodeServices.layer));
+  const terminalFixture = fixture({});
   const update = { by: "golive", targetVersion: "2" };
 
   it.effect("terminal handoff waits for input, holds launches and writes until lift", () =>
@@ -471,6 +487,214 @@ describe("update barrier service", () => {
     }),
   );
 
+  it.effect("a sampled job cannot spend the prompt owed to later authorized input", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      t.prompt();
+      yield* t.manager.write({ ...t.target, data: "first\r" });
+      t.child(201);
+      const timeout = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
+      if (timeout.paused || !timeout.busy) throw new Error("expected timeout");
+      const retry = yield* Effect.forkChild(t.barrier.whenEnded(timeout.busy));
+      yield* TestClock.adjust("1 second");
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      expect(
+        yield* t.manager.writeAuthorized({ ...t.target, data: "second\r" }, Effect.succeed(true)),
+      ).toBe(true);
+      t.child(null);
+      t.prompt("\x1b]13");
+      t.prompt("3;A\x07");
+      expect((yield* t.barrier.status).paused).toBe(false);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      yield* TestClock.adjust("1 second");
+      expect(retry.pollUnsafe()).toBeDefined();
+      t.child(202);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.child(null);
+      t.prompt();
+      expect((yield* t.barrier.status).paused).toBe(true);
+      expect(t.writes).toEqual(["first\r", "second\r"]);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect.each(["build", "bash"])("an unsampled %s cannot acknowledge queued input", (name) =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      t.prompt();
+      t.child(201, undefined, name);
+      yield* t.manager.write({ ...t.target, data: "next\r" });
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.child(null);
+      t.prompt("next\r\n\x1b[?2004h");
+      expect((yield* t.barrier.status).paused).toBe(false);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.prompt();
+      expect((yield* t.barrier.status).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect("a new command can reuse a basic-table PID without extending the previous retry", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      t.prompt();
+      yield* t.manager.write({ ...t.target, data: "first\r" });
+      t.child(201);
+      const timeout = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
+      if (timeout.paused || !timeout.busy) throw new Error("expected timeout");
+      const retry = yield* Effect.forkChild(t.barrier.whenEnded(timeout.busy));
+      yield* TestClock.adjust("1 second");
+      t.child(201, undefined, "another");
+      expect(yield* t.barrier.terminalCommands).toBe(1);
+      expect(retry.pollUnsafe()).toBeUndefined();
+      t.prompt();
+      yield* t.manager.write({ ...t.target, data: "second\r" });
+      yield* TestClock.adjust("2 seconds");
+      expect(retry.pollUnsafe()).toBeDefined();
+      expect(yield* t.barrier.terminalCommands).toBe(1);
+      t.child(null);
+      t.prompt();
+      expect(yield* t.barrier.terminalCommands).toBe(0);
+    }),
+  );
+
+  it.effect.each(["end", "abort", "timeout"] as const)(
+    "split multiline paste %s leaves one editable line",
+    (phase) =>
+      Effect.gen(function* () {
+        const t = yield* terminalFixture;
+        t.prompt();
+        const start = "\x1b[200~echo one\n";
+        const middle = "echo two\n\x1b[20";
+        const writes: string[] = [];
+        for (let i = 0; i < 2; i++) {
+          yield* t.manager.write({ ...t.target, data: start, bracketedPaste: "start" }, "viewer");
+          yield* t.manager.write(
+            { ...t.target, data: middle, bracketedPaste: "continue" },
+            "viewer",
+          );
+          if (phase === "timeout") yield* TestClock.adjust("16 seconds");
+          else
+            yield* t.manager.write(
+              { ...t.target, data: phase === "end" ? "1~" : "\x1b[201~", bracketedPaste: phase },
+              "viewer",
+            );
+          const submit = phase === "end" ? "\r" : "\x03";
+          writes.push(start, middle, phase === "end" ? "1~" : "\x1b[201~", submit);
+          yield* t.manager.write({ ...t.target, data: submit });
+          t.prompt("\x1b[?2004h");
+          expect(yield* t.barrier.terminalCommands).toBe(1);
+          t.prompt();
+        }
+        expect(t.writes).toEqual(writes);
+        expect(yield* pauseRuns(t.barrier, { ...update, waitMs: 0 })).toEqual({ paused: true });
+        yield* t.barrier.lift;
+      }),
+  );
+
+  it.effect.each([true, false])(
+    "prompt boundaries survive coalesced output (%s) and an incomplete suffix",
+    (together) =>
+      Effect.gen(function* () {
+        const t = yield* terminalFixture;
+        t.prompt("\x1b[?2004h");
+        yield* t.manager.write({ ...t.target, data: "true\r" });
+        t.prompt();
+        yield* t.manager.write({ ...t.target, data: "true\r\ntrue\r" });
+        const a = "\x1b]133;A\x07\x1b[?2004h";
+        if (together) t.prompt(a + a + "\x1b]133;A");
+        else for (const byte of a + a + "\x1b]133;A") t.prompt(byte);
+        expect(yield* t.barrier.terminalCommands).toBe(1);
+        t.prompt("\x1b");
+        expect(yield* t.barrier.terminalCommands).toBe(1);
+        t.prompt("\\");
+        expect(yield* t.barrier.terminalCommands).toBe(0);
+      }),
+  );
+
+  it.effect("raw input framing survives split delimiters, CRLF and editing keys", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture;
+      t.prompt();
+      for (const data of ["\x1b[2", "00~one\ntwo\x1b[201", "~\r", "\nnext"]) {
+        yield* t.manager.write({ ...t.target, data });
+      }
+      t.prompt();
+      expect(yield* t.barrier.terminalCommands).toBe(1);
+      yield* t.manager.write({ ...t.target, data: "\x04\r" });
+      t.prompt();
+      expect(yield* t.barrier.terminalCommands).toBe(0);
+      yield* t.manager.write({ ...t.target, data: "draft\x03" });
+      expect(yield* t.barrier.terminalCommands).toBe(1);
+      t.prompt();
+      expect(yield* t.barrier.terminalCommands).toBe(0);
+    }),
+  );
+
+  it.effect("a plain Bash prompt can signal readiness and completion without changing PS1", () =>
+    Effect.gen(function* () {
+      const t = yield* fixture({ PS1: "$ " });
+      expect(t.promptCommand).toBe("builtin printf '\\033]133;A;t3\\007'");
+      const prompt = "\x1b]133;A;t3\x07$ ";
+      t.prompt(prompt);
+      expect(yield* t.barrier.terminalReason).toBeNull();
+      expect(yield* pauseRuns(t.barrier, { ...update, waitMs: 0 })).toEqual({ paused: true });
+      yield* t.barrier.lift;
+      yield* t.manager.write({ ...t.target, data: "build\r" });
+      t.child(201);
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).notPaused[0]?.why).toBe("terminal command running");
+      t.child(null);
+      t.prompt("done\r\n$ ");
+      t.prompt(); // A second integration emitting its own OSC must not count twice.
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.prompt(prompt);
+      expect((yield* t.barrier.status).paused).toBe(true);
+      expect((yield* t.barrier.status).paused).toBe(true);
+      yield* t.barrier.lift;
+      expect(t.writes).toEqual(["build\r"]);
+    }),
+  );
+
+  it.effect("an unobservable prompt explains how to recover and cannot strand a retry", () =>
+    Effect.gen(function* () {
+      const t = yield* fixture({ PROMPT_COMMAND: "custom" });
+      expect(t.promptCommand).toBe("custom");
+      t.prompt("$ ");
+      expect(yield* t.barrier.terminalReason).toContain("close the terminal");
+      const result = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
+      if (result.paused || !result.busy) throw new Error("expected timeout");
+      expect(result.reason).toContain("close the terminal");
+      expect(yield* t.gate.isHeld).toBe(false);
+      const retry = yield* Effect.forkChild(t.barrier.whenEnded(result.busy));
+      yield* TestClock.adjust("1 second");
+      expect(retry.pollUnsafe()).toBeDefined();
+      yield* t.manager.write({ ...t.target, data: "build\r" });
+      t.child(201);
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).notPaused[0]?.why).toBe("terminal command running");
+      t.child(null);
+      t.prompt("done\r\n$ ");
+      expect((yield* t.barrier.status).notPaused[0]?.why).toContain("close the terminal");
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.prompt();
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.prompt();
+      expect((yield* t.barrier.status).paused).toBe(true);
+      yield* t.barrier.lift;
+      yield* t.manager.write({ ...t.target, data: "\x04" });
+      yield* t.barrier.raise(update);
+      expect((yield* t.barrier.status).paused).toBe(false);
+      t.exit();
+      yield* TestClock.adjust("1 second");
+      expect((yield* t.barrier.status).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
   it.effect("a terminal write racing an idle inspection invalidates its stop", () =>
     Effect.gen(function* () {
       const t = yield* terminalFixture;
@@ -525,7 +749,7 @@ describe("update barrier service", () => {
       Effect.gen(function* () {
         const t = yield* terminalFixture;
         t.prompt();
-        t.child(201);
+        t.child(201, 1);
         yield* TestClock.adjust("2 seconds");
         const result = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
         if (result.paused || !result.busy) throw new Error("expected timeout");

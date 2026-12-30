@@ -28,6 +28,9 @@
     "const updates = makeTerminalStop(clock);",
     "updates.end(process);",
     "updates.end(process);",
+    "const fallbackEnv = spawnEnv;",
+    "spawnEnv = updates.withPromptSignal(candidate.shell, spawnEnv, session.runtimeUnsetEnv);",
+    "spawnEnv = fallbackEnv;",
     "updates.start(spawnResult.process, session.threadId, spawnResult.shell);",
     "updates.output(spawnResult.process, data);",
     "updates.end(ptyProcess);",
@@ -38,7 +41,7 @@
     "const updateStop = updates.stop(freshTable, activePastes);",
     "updates.admit,",
     "updates.admit,",
-    "updates.input(process, data);",
+    "updates.input(process, data, bracketed);",
     "if (updates.holding()) input = yield* updates.pin(input, getSession);",
     "updateStop,"
   ]

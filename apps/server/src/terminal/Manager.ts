@@ -3588,6 +3588,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       );
     }
 
+    const fallbackEnv = spawnEnv;
+    spawnEnv = updates.withPromptSignal(candidate.shell, spawnEnv, session.runtimeUnsetEnv);
     const launch = yield* agentScope
       .wrap({
         command: lookup.success,
@@ -3617,6 +3619,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       };
     }
 
+    spawnEnv = fallbackEnv;
     const spawnError = attempt.failure;
     if (!isRetryableShellSpawnError(spawnError)) {
       return yield* spawnError;
@@ -4806,7 +4809,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         try: () => {
           session.inputCount += 1;
           process.write(PtyAdapter.ptyInput(data, binary));
-          updates.input(process, data);
+          updates.input(process, data, bracketed);
         },
         catch: writeError,
       });

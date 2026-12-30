@@ -1044,9 +1044,7 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.provideContext(releaseContext)),
     launcherRecord: readLauncherRecord(fs, statePath),
     barrier,
-    terminals: barrier.terminalCommands.pipe(
-      Effect.map((running) => activityReason({ ...noActivity, terminalCommands: running })),
-    ),
+    terminals: barrier.terminalReason,
     askHook,
     update: selfUpdate.update,
     resetAfterDroppedHandoff: selfUpdate.resetAfterDroppedHandoff,
