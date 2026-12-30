@@ -1162,17 +1162,27 @@ class Stops(Case):
         self.assertEqual(code, 0, text)
         self.assertIn(f'gone during the scan: {path}\n', text)
 
-        # Gone after discovering the common git directory. A sibling still needs the object list.
-        first, second = self.worktree('first', 'one'), self.worktree('second', 'two')
-
+        # All or part of a worktree goes after common directory discovery. Its sibling still needs the list.
         def during_inventory(cwd, *args, **more):
             if cwd == first and '--batch-all-objects' in args:
-                shutil.rmtree(first)
+                if partial:
+                    os.unlink(os.path.join(first, '.git'))
+                else:
+                    shutil.rmtree(first)
             return git(cwd, *args, **more)
-        with mock.patch.object(tool, 'run_git', during_inventory):
-            code, text = self.run_tool()
-        self.assertEqual((code, os.path.exists(second)), (0, False), text)
-        self.assertIn(f'gone during the scan: {first}\n', text)
+
+        for partial, left, right in ((False, 'first', 'second'), (True, 'partial', 'sibling')):
+            first, second = self.worktree(left, left), self.worktree(right, right)
+            with mock.patch.object(tool, 'run_git', during_inventory):
+                code, text = self.run_tool()
+            self.assertFalse(os.path.exists(second), text)
+            if partial:
+                self.assertEqual(code, 1, text)
+                self.assertIn(f'kept {first}: could not read: git cat-file:', text)
+                shutil.rmtree(first)
+            else:
+                self.assertEqual(code, 0, text)
+                self.assertIn(f'gone during the scan: {first}\n', text)
 
         path = self.clone('one')
         code, text = run(lambda: shutil.rmtree(os.path.join(path, '.git')))  # it is there, something inside is not

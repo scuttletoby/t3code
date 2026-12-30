@@ -14,20 +14,26 @@ class Local:
         self.git, self.unreadable = git, unreadable
         self.lists = {}
 
-    def objects(self, cwd, **options):
+    def _common(self, cwd, **options):
         directory = self.git(cwd, 'rev-parse', '--git-common-dir', **options)
         if directory.count('\n') != 1 or not directory.endswith('\n') or directory == '\n':
             raise self.unreadable('git rev-parse: cannot tell the common git directory')
         path = os.path.realpath(os.path.join(cwd, directory[:-1]))
-        common = path.lower() if sys.platform == 'darwin' else os.path.normcase(path)
+        return path.lower() if sys.platform == 'darwin' else os.path.normcase(path)
+
+    def objects(self, cwd, **options):
+        common = self._common(cwd, **options)
         if common not in self.lists:
             try:
                 self.lists[common] = self._read(cwd, **options)
             except self.unreadable as ex:
-                # A lost working directory says nothing about siblings. Preserve the cause for the caller's
-                # disappearance check, and remember repository failures so we don't repeat an expensive scan.
-                if not isinstance(ex.__context__, FileNotFoundError) and os.path.isdir(cwd):
-                    self.lists[common] = str(ex)
+                # The folder can still exist after losing .git or search permission. Share a failed scan
+                # only if Git still finds the same store. The caller needs the original error and its cause.
+                try:
+                    if self._common(cwd, **options) == common:
+                        self.lists[common] = str(ex)
+                except self.unreadable:
+                    pass
                 raise
         answer = self.lists[common]
         if isinstance(answer, str):
