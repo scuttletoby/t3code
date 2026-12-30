@@ -713,6 +713,44 @@ class Archive(unittest.TestCase):
             self.assertEqual(result[phase]["prunedEvents"], 3)
             self.assertEqual(result[phase]["promptGaps"], 0)
 
+    def test_external_job_only_skips_with_a_complete_recent_receipt(self):
+        self.claude()
+        self.cfg.update(maxAgeSeconds=90000, captureEverySeconds=72000)
+        config = self.root / "job.json"
+        config.write_bytes(vault.encode(self.cfg))
+        receipt = self.root / "last-ok"
+        tool = Path(__file__).resolve().parents[1] / "bin/provider-archive"
+
+        def due(expected):
+            self.assertEqual(
+                vault.scheduled("due", receipt, self.cfg),
+                ({"due": int(expected)}, int(not expected)),
+            )
+
+        due(True)
+        self.assertFalse(receipt.exists())
+        receipt.touch()  # Legacy completion stamp, no start time.
+        due(True)
+        run, _ = vault.scheduled("after-drain", self.archive, self.cfg)
+        receipt.write_bytes(vault.encode(dict(run, started=run["started"] - 72000)))
+        due(True)
+        receipt.write_bytes(vault.encode(dict(run, started=int(run["started"]))))
+        original = receipt.read_bytes()
+        due(False)
+        result = subprocess.run(
+            [tool, "due", receipt, config], capture_output=True, check=False
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"due": 0})
+        self.assertEqual(receipt.read_bytes(), original)
+        receipt.write_bytes(vault.encode(dict(run, failed=1)))
+        due(True)
+        receipt.write_bytes(vault.encode(dict(run, check={})))
+        due(True)
+        del run["check"]
+        receipt.write_bytes(vault.encode(run))
+        due(True)
+
     def test_mark_during_capture_and_daily_fallback(self):
         db = self.t3()
         self.cfg["maxAgeSeconds"] = 90000
@@ -730,7 +768,12 @@ class Archive(unittest.TestCase):
                 clock.return_value += 2
 
         def drain():
-            return vault.scheduled("after-drain", self.archive, self.cfg)[0]
+            path = self.archive / "provider-archive-receipt.json"
+            due, code = vault.scheduled("due", path, self.cfg)
+            receipt, _ = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(due, {"due": int("capture" in receipt)})
+            self.assertEqual(code, int("skipped" in receipt))
+            return receipt
 
         with patch.object(vault.sources, "scan", mark_after_scan):
             self.assertIn("capture", drain())

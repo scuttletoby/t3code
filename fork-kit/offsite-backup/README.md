@@ -279,6 +279,28 @@ before publication leaves the previous receipt due. Repeating a committed captur
 keeps all revisions. To stop scheduling, remove the wrapper or hook and its
 monitor check, keeping the store intact.
 
+### Checking whether a separate job is due
+
+A runner that launches capture and check separately can use the same interval
+and prune-mark rule before starting its worker.
+
+```sh
+"$tool" due "$last_success_receipt" "$config"
+```
+
+Exit 0 means run now, 1 means wait, and 2 means the probe failed. This reads
+the receipt and configured marks without starting a scan or updating the receipt.
+An empty legacy stamp or a partial run cannot postpone the next capture. Set
+`captureEverySeconds` to 72000 to become due 20 hours after the last start
+if no mark arrives sooner. Actual start time depends on the next drain.
+
+Keep the runner lock through both scans. Only after success, atomically replace
+the receipt with the same four fields as `after-drain` above. Record `started`
+before capture, with fractional seconds. The due check decides timing only.
+Check both phase results for failures, including any nonzero `promptGaps`,
+even if an older counter was higher. Only `accept-gaps` can acknowledge a
+specific historical prompt. Leave the last success intact on failure.
+
 ### Native Windows capture
 
 Keep the released kit in a stable private directory. Use the same private JSON
