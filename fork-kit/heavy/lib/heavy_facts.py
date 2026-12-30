@@ -88,11 +88,12 @@ import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 11                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 12                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 #                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
 #                                                 10: verified empty job slice and idle recovery timer (#2850)
 #                                                 11: agents marked `starting` (#2523)
+#                                                 12: macOS CPU load and core count (#2661)
 AGENT_SETTLE_SECONDS = 600                      # #2523: how long a new agent counts as `starting` (README.md there, as
 #                                                 `AGENT_SETTLE_MS` in slotObserve.ts): the time the shared amount covers
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
@@ -146,31 +147,59 @@ def _read_names(path, limit):
     return os.fsdecode(raw[:limit]), len(raw) > limit
 
 
-def load1():
+def _valid_load(value):
+    return float(value) if cr.is_num(value) and value >= 0 else None
+
+
+def load1(host=None):
+    """The 1-minute load average, or None when it cannot be read (never 0). Reads /proc/loadavg on Linux; on macOS
+    or where /proc/loadavg does not exist, asks the host (os.getloadavg()). An unreadable or broken /proc/loadavg
+    never falls back."""
+    host = host or rd.RealHost(ROOT)
+    if host.platform == 'darwin':
+        read = {'error': 'missing'}
+    else:
+        read = rd._read_text(host, '/proc/loadavg')
+        if 'text' in read:
+            try:
+                return _valid_load(float(read['text'].split()[0]))
+            except (ValueError, IndexError):
+                return None
+    if read['error'] != 'missing':
+        return None
     try:
-        return float(_read('/proc/loadavg').split()[0])
-    except (OSError, ValueError, IndexError):
+        avg = host.load_avg() if hasattr(host, 'load_avg') else None
+        return _valid_load(avg[0]) if isinstance(avg, (tuple, list)) and avg else None
+    except (OSError, TypeError, ValueError, IndexError):
         return None
 
 
 def cpu_reading(host):
     """The CPU readings of the brake (#1047): {'pressureSome10': the "some avg10" CPU pressure in percent (the share
-    of time some runnable task waited for a CPU) or None, 'hostCores': the CPUs the kernel has online (what
-    /proc/loadavg is a load of) or None}. In a container with a CPU limit (the cgroup root's cpu.max), its own
-    cpu.pressure, not the host's /proc/pressure/cpu: the host can be busy while the container's share is free. Only
-    the some line: a kernel before 5.13 writes no full line for the CPU. None: missing, turned off or unreadable."""
+    of time some runnable task waited for a CPU) or None, 'pressureSome60': "some avg60" or None, 'hostCores': the
+    CPUs the machine has online (what load1 is a load of; /sys/devices/system/cpu/online on Linux, host.cpu_count()
+    where that file does not exist) or None}. In a Linux container with a CPU limit (the cgroup root's cpu.max), its
+    own cpu.pressure, not the host's /proc/pressure/cpu: the host can be busy while the container's share is free.
+    Only the some line: a kernel before 5.13 writes no full line for the CPU. None: missing, turned off or unreadable."""
+    if host.platform == 'darwin':
+        return {'pressureSome10': None, 'pressureSome60': None, 'hostCores': rd._node_number(host.cpu_count)}
     capped = cr.is_num(rd._container_cpus(host, 'v2'))
     read = rd._read_text(host, rd.CGROUP + '/cpu.pressure' if capped else '/proc/pressure/cpu')
     some = rd._psi_line('some', read['text']) if 'text' in read else None
     m = re.search(r'^some avg10=[0-9]+\.[0-9]+ avg60=([0-9]+\.[0-9]+) ', read['text'], re.M | re.A) \
         if some is not None else None
     online = rd._read_text(host, '/sys/devices/system/cpu/online')
-    cores = 0
-    for part in online.get('text', '').strip().split(',') if 'text' in online else ():
-        lo, _, hi = part.partition('-')
-        cores = cores + int(hi or lo) - int(lo) + 1 if lo.isdigit() and (hi or lo).isdigit() else None
-        if cores is None:
-            break
+    cores = None
+    if 'text' in online:
+        cores = 0
+        for part in online['text'].strip().split(','):
+            lo, _, hi = part.partition('-')
+            if not (lo.isdigit() and (hi or lo).isdigit()) or int(hi or lo) < int(lo):
+                cores = None
+                break
+            cores += int(hi or lo) - int(lo) + 1
+    elif online['error'] == 'missing':
+        cores = rd._node_number(host.cpu_count)
     return {'pressureSome10': float(some) if some is not None and float(some) <= 100 else None,
             'pressureSome60': float(m.group(1)) if m and float(m.group(1)) <= 100 else None,
             'hostCores': cores or None}
@@ -1606,8 +1635,8 @@ def machine_tier(host, m, uid):
     kern.memorystatus_vm_pressure_level), else 'basic': a reading that failed is never free."""
     if host.platform != 'darwin':
         return cgroup_tier(m['cgroup'], uid)
-    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('osLevel') in DARWIN_LEVELS \
-        and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
+    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('cpuCores') is not None \
+        and m.get('osLevel') in DARWIN_LEVELS and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
     return 'macos' if whole else 'basic'
 
 
@@ -2613,6 +2642,11 @@ def read_machine(rule, where, carry, now):
     res += held
     notes += more
     notes += [f'{g["reading"]}: {g["instead"]}' for g in m['gaps']]
+    load = load1(host)
+    cpu = cpu_reading(host)
+    if tier == 'macos' and (load is None or cpu.get('hostCores') is None):
+        tier = 'basic'
+        notes.append('CPU load or core count gave no answer: CPU brake cannot be checked, never free')
     if tier == 'basic':
         notes.append(BASIC_WHY)
     elif tier == 'machine':
@@ -2633,7 +2667,7 @@ def read_machine(rule, where, carry, now):
                           'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
                           'capPsi': cap, 'pieces': pieces},
                 'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
-                'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
+                'notes': notes, 'load1': load, 'cpu': cpu,
                 'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
     readings['pressure'] = {}
     for group in ('agent', 'job'):
@@ -3943,7 +3977,7 @@ def ready(hq, slice_name=None):
     cgroup = m['cgroup']
     tier = machine_tier(host, m, uid)
     if tier == 'basic':
-        what = 'vm_stat or the memory pressure level cannot be read' if host.platform == 'darwin' else \
+        what = 'vm_stat, the memory pressure level or CPU cores cannot be read' if host.platform == 'darwin' else \
             'no cgroup v2' if cgroup != 'v2' else 'neither a systemd user manager for this user nor user.slice'
         return f'basic tier ({what}): heavy facts is never free on this machine'
     # #998 item 2: a caller outside its cgroup namespace (`0::/..`, the machine tier) is busy for every kind, and

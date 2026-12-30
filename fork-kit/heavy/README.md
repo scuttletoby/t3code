@@ -1157,8 +1157,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `sysctl kern.memorystatus_vm_pressure_level` (normal ok, warn elevated, critical severe), swap not counted (its
   files grow on demand). This user's T3 agents come from `ps -A -E` (T3 starts each agent with `T3CODE_THREAD_ID`
   and all it starts inherit it): one writer per thread id, its demand the RSS of its processes added up. Other
-  users' work and reservations cannot be seen there (a single-user Mac has none). When `vm_stat`, the pressure
-  level or `ps` gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
+  users' work and reservations cannot be seen there (a single-user Mac has none). CPU load comes from
+  `os.getloadavg()` and the core count from `os.cpu_count()`. When `vm_stat`, the pressure level, `ps`, CPU load
+  or core count gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
   without root ([macOS, per user](#macos-per-user-install-user)); heavy jobs need systemd and do not run there.
 
   Without cgroup v2, or without both a user manager and `user.slice` (Basic), agents and other users' work cannot
@@ -1390,13 +1391,16 @@ either caller.
 CPU pressure (`some avg10`) is at least `pressureSomeAvg10Pct` (80). The pressure is the machine's
 (`/proc/pressure/cpu`), or in a container with a CPU limit (the cgroup root's `cpu.max`) the container's own
 (`cpu.pressure` there): the host can be busy while the container's share is free. Only where no pressure is read
-does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (the load is the host's; it
-counts tasks waiting for I/O too, so it never overrides a pressure reading). A hold-down keeps it on while the
+does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (from `/proc/loadavg` and
+`/sys/devices/system/cpu/online` on Linux, or `os.getloadavg()` and the machine's CPU count where those files do not
+exist, as on macOS; the load is the host's; it counts tasks waiting for I/O too, so it never overrides a pressure
+reading). A hold-down keeps it on while the
 slower `some avg60` stands at `pressureSomeAvg60Pct` (60) or more, so one calm moment in a busy minute does not
 release it (stateless: both averages come from the same read). It brakes every start (#882 S7: CPU is its own
 signal, and the busy part of this machine was its CPU, not memory): jobs, MB alone and agents; every `fits` is then 0,
 and the reason names the reading (`NOT OK: cpu pressure 93% (some avg10; the brake is 80%)`). A missing or
-broken CPU PSI or load brakes nothing (the memory rule still decides). The shared TypeScript evaluator does not read
+broken CPU PSI or load brakes nothing on Linux (the memory rule still decides); on macOS a missing or unreadable CPU
+load or core count drops the tier to Basic (never free). The shared TypeScript evaluator does not read
 `cpu`: it brakes the kit's callers (`heavy`, `t3-capacity`) only. A cache from an older
 kit is not read (cache version 5), so the first call after an update starts "elevated", as after any update.
 
