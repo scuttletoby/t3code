@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import time
 import zlib
 from contextlib import closing
@@ -19,6 +20,7 @@ from pathlib import Path
 DAY = 86400000
 RESERVE = 8 * 2**30
 KINDS = ('provider', 'trace')
+WAITING = 'waiting-for-first-writer'
 FIELDS = 'seq,stream,generation,kind,pin,lo,hi,reason,at,mtime'
 PRODUCER_SCHEMA = (
     'CREATE TABLE IF NOT EXISTS pins(id TEXT PRIMARY KEY, stream TEXT, pos INTEGER DEFAULT 0, reason TEXT)',
@@ -160,11 +162,15 @@ def publish(queue, row, out, expected):
         part.unlink(missing_ok=True)
 
 
-def alive(db, queue, kind, now):
+def writer_problem(db, queue, kind, now):
     if (queue / (kind + '.outage')).exists():
-        return False
+        return 'outage'
     beat = db.execute('SELECT at,running FROM beats WHERE kind=?', (kind,)).fetchone()
-    return beat and beat[1] and 0 <= now - beat[0] <= 180000
+    if beat is None:
+        return WAITING
+    if not beat[1] or not 0 <= now - beat[0] <= 180000:
+        return 'outage'
+    return None
 
 
 def health(queue, root):
@@ -178,7 +184,7 @@ def health(queue, root):
     try:
         if db.execute('PRAGMA user_version').fetchone()[0] != 1:
             raise ValueError('unknown source schema')
-        down = [kind for kind in KINDS if not alive(db, queue, kind, now)]
+        down = [kind for kind in KINDS if writer_problem(db, queue, kind, now) == 'outage']
     finally:
         db.close()
     dst = sqlite3.connect((root / 'inventory.sqlite').as_uri() + '?mode=ro', uri=True)
@@ -213,8 +219,9 @@ def report(db, queue, now):
             if (not r or d in damaged or r['first'] % DAY > 180000 or
                     (d != today and r['last'] % DAY < DAY - 180000)):
                 gaps.add(d)
-        if not alive(db, queue, kind, now) or today not in days:
-            states[kind] = 'outage'
+        state = writer_problem(db, queue, kind, now)
+        if state or today not in days:
+            states[kind] = state or 'outage'
             gaps.add(today)
         elif db.execute("SELECT 1 FROM receipts WHERE kind=? AND reason='rotate' AND at>=? LIMIT 1",
                         (kind, now - now % DAY)).fetchone():
@@ -247,13 +254,21 @@ def legacy(home):
     return {'legacyIndexed': len(keys), 'legacyMissing': sum(k[:12] not in found for k in keys)}
 
 
-def run(home, queue, root, audit=False):
+def run_legacy(command):
+    try:
+        status = subprocess.run(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return status.returncode == 0
+    except OSError:
+        return False
+
+
+def run(home, queue, root, audit=False, fallback=None):
     private(root)
     with (root / 'collector.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with closing(producer(queue)) as db, closing(sqlite3.connect(root / 'inventory.sqlite')) as dst:
-                return collect(home, queue, root, audit, db, dst)
+                return collect(home, queue, root, audit, db, dst, fallback)
         except sqlite3.OperationalError as error:
             # Extended result codes keep the primary SQLite code in the low byte.
             code = getattr(error, 'sqlite_errorcode', None)
@@ -267,7 +282,7 @@ def run(home, queue, root, audit=False):
             return {'ok': False, 'busy': True}
 
 
-def collect(home, queue, root, audit, db, dst):
+def collect(home, queue, root, audit, db, dst, fallback):
     now = int(time.time() * 1000)
     db.row_factory = dst.row_factory = sqlite3.Row
     version = dst.execute('PRAGMA user_version').fetchone()[0]
@@ -408,6 +423,15 @@ def collect(home, queue, root, audit, db, dst):
               or 'outage' in states.values())
     result = dict(ok=ok, at=now, streams=states, incomplete=sorted(gaps), receipts=count,
                   bytes=total, errors=errors, pending=pending, pressure=pressure, **old)
+    if fallback:
+        # Overlap the first healthy pass. An interrupted or failed handoff retries
+        # both collectors, including after a downgrade and subsequent upgrade.
+        previous = dst.execute('SELECT state FROM history ORDER BY day DESC LIMIT 1').fetchone()
+        ready = ok and WAITING not in states.values()
+        if not ready or not previous or not json.loads(previous[0]).get('handoff'):
+            result['legacyOk'] = run_legacy(fallback)
+            result['ok'] = ok and result['legacyOk']
+        result['handoff'] = ready and result['ok']
     with dst:
         dst.execute('INSERT OR REPLACE INTO history VALUES(?,?)', (date(now), json.dumps(result)))
     return result
@@ -417,11 +441,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['inventory', 'provision', 'collect', 'audit', 'health'])
     parser.add_argument('--logs', type=Path, default=Path.home() / '.t3/userdata/logs')
+    parser.add_argument('--legacy', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.umask(0o077)
     home = Path.home()
     queue = args.logs.absolute() / '.archive-v1'
     root = home / '.local/share/t3-log-archive/v2'
+    fallback = args.legacy if args.action == 'collect' else None
     try:
         if args.action == 'inventory':
             result = dict(enabled=queue.is_dir(), writer=(queue / 'producer.sqlite').is_file(),
@@ -434,11 +460,13 @@ def main():
         elif args.action == 'health':
             result = health(queue, root)
         else:
-            result = run(home, queue, root, args.action == 'audit')
+            result = run(home, queue, root, args.action == 'audit', fallback)
     except (OSError, ValueError, sqlite3.Error, TypeError, KeyError) as e:
-        result = dict(ok=False, outage=True, error=type(e).__name__)
+        result = {'ok': False, 'outage': True, 'error': type(e).__name__}
+    if fallback and (result.get('busy') or result.get('error')):
+        result['legacyOk'] = run_legacy(fallback)
     print(json.dumps(result, sort_keys=True))
-    if args.action == 'collect' and result.get('busy'):
+    if args.action == 'collect' and result.get('busy') and result.get('legacyOk', True):
         return 0
     return 0 if result.get('ok', True) else 1
 
