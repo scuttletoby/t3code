@@ -126,9 +126,6 @@ class Archive(unittest.TestCase):
 
             waiting = windows("Monitor", notify=True)
             self.assertEqual((waiting.returncode, waiting.stdout.strip()), (0, b"PENDING"))
-            expire()
-            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
-            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
             game = vault.encode(dict(self.cfg, deferWhileRunning=["powershell"]))
             config.write_bytes(game)
             deferred = windows("Capture")
@@ -137,6 +134,8 @@ class Archive(unittest.TestCase):
             expire()
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
             config.write_bytes(vault.encode(self.cfg))
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
         else:
             self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
@@ -159,16 +158,21 @@ class Archive(unittest.TestCase):
             stale = dict(receipt, started=receipt["started"] - 86400)
             vault.publish(path, stale)
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            prior = json.loads(state.read_bytes())
+            vault.publish(state, dict(prior, since=prior["since"] - 901))
             with (self.archive / "schedule.lock").open("r+b") as lock:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
                 self.assertEqual(json.loads(state.read_bytes())["condition"], "Running")
                 self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 1)
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            with (self.archive / "schedule.lock").open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 expire()
-                self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"RED")
             vault.publish(path, dict(receipt, retry=2))
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
-            expire()
+            os.utime(path, (1, 1))
             self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
             vault.publish(path, dict(receipt, retry=3))
             self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
@@ -221,6 +225,24 @@ class Archive(unittest.TestCase):
         )
         self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
         self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
+        if WINDOWS:
+
+            def append_after_capture(config, archive):
+                scan(config, archive)
+                if archive.write:
+                    with file.open("ab") as writer:
+                        writer.write(LINE)
+
+            with patch.object(vault.sources, "scan", append_after_capture):
+                for _ in range(4):
+                    clock.return_value += self.cfg["maxAgeSeconds"]
+                    result, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                    self.assertEqual((result["check"]["pending"], code), (1, 0))
+                    self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+                    self.assertEqual(
+                        vault.scheduled("after-drain", self.archive, self.cfg),
+                        ({"skipped": 1, "ok": 1}, 0),
+                    )
 
     def test_interrupted_schedule_retains_history_and_retries(self):
         def schedule(action="after-drain"):
@@ -428,6 +450,11 @@ class Archive(unittest.TestCase):
                     vault.scheduled("status", self.archive, self.cfg), ({"retry": 1}, 1)
                 )
                 self.assertEqual(locked["capture"]["locked"], 1)
+                for attempt in (2, 3):
+                    retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                    self.assertEqual((retry["retry"], code), (attempt, 1))
+                    for phase in ("capture", "check"):
+                        self.assertEqual(retry[phase]["verifiedRevisions"], 0)
             finally:
                 _winapi.CloseHandle(lock)
             read = vault.sources.session_valid
@@ -442,21 +469,33 @@ class Archive(unittest.TestCase):
             with patch.object(vault.sources, "session_valid", append):
                 receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
             self.assertEqual(code, 1)
-            self.assertEqual(receipt["retry"], 2)
+            self.assertEqual(receipt["retry"], 4)
             changed = receipt["capture"]
             self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 0))
             self.assertEqual(changed["destinationItems"], 0)
             stable = self.claude("stable")
             os.utime(stable, (1, 1))
+            lock = _winapi.CreateFile(
+                str(stable), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0
+            )
+            try:
+                other, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                self.assertEqual((other["retry"], code), (1, 1))
+            finally:
+                _winapi.CloseHandle(lock)
+            clock = self.enterContext(patch("time.time", return_value=locked["started"] + 900))
             retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
             self.assertEqual(code, 0)
-            self.assertEqual(retry["check"]["filesUnchanged"], 1)
+            self.assertEqual(retry["check"]["filesUnchanged"], 2)
+            self.assertEqual(retry["capture"]["verifiedRevisions"], 1)
+            self.assertEqual(retry["lastFullVerify"], locked["started"])
+            self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
             file.write_bytes(LINE * 3)
             self.assertEqual(self.check()["pending"], 1)
-            path = self.archive / "provider-archive-receipt.json"
-            vault.publish(path, dict(retry, started=1))
+            clock.return_value = locked["started"] + self.cfg["maxAgeSeconds"]
             retry, code = vault.scheduled("after-drain", self.archive, self.cfg)
             self.assertEqual(code, 0)
+            self.assertEqual(retry["capture"]["verifiedRevisions"], 5)
             self.assertEqual(retry["capture"]["filesUnchanged"], 1)
             self.assertEqual(retry["capture"]["sourceBytes"], len(LINE * 3))
             self.assertEqual(

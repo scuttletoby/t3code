@@ -72,7 +72,7 @@ if ($Action -eq 'Monitor') {
     }
 
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    $since = if ($previous.condition -eq $condition) { $previous.since } else { $now }
+    $since = if ($previous.since) { $previous.since } else { $now }
     $limit = switch ($condition) {
         'Running' { 7200 }
         'Deferred' { 86400 }
@@ -81,14 +81,19 @@ if ($Action -eq 'Monitor') {
         { $Notify -and $_ -in 'Missing', 'Stale' } { 900 }
         default { 0 }
     }
-    $pending = $now -ge $since -and ($now - $since) -lt $limit
+    $start = if ($condition -eq 'Retry') {
+        $path = Join-Path $Store 'provider-archive-receipt.json'
+        ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeSeconds()
+    } else { $since }
+    $pending = $now -ge $start -and ($now - $start) -lt $limit
+    $problem = if ($condition -in 'Missing', 'Stale', 'Running', 'Deferred') { 'Overdue' } else { $condition }
     $notified = $previous.notified
     if ($Notify) {
-        if (!$pending -and !$deferred -and $notified -ne $condition) {
+        if (!$pending -and !$deferred -and $notified -ne $problem) {
             $shell = New-Object -ComObject WScript.Shell
             $null = $shell.Popup("Check the capture task and its receipt. Archive status: $condition.",
                 30, 'Provider archive RED', 16)
-            $notified = $condition
+            $notified = $problem
         }
         if ($previous.condition -ne $condition -or $previous.notified -ne $notified) {
             @{ condition=$condition; since=$since; notified=$notified } | ConvertTo-Json |
