@@ -285,12 +285,12 @@ Keep the released kit in a stable private directory. Use the same private JSON
 config and account aliases as above. Python expands `~` to the user profile.
 Register only real directories, including each separate profile in use.
 
-| Kind | Root |
-| --- | --- |
-| `codex` | `~/.codex` (both `sessions` and `archived_sessions`) |
-| `claude` | `~/.claude/projects` |
-| `neon` | `~/.gemini/antigravity` and each `~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp` |
-| `t3` | `~/.t3/userdata` when running a local server. Map its instances in `accounts`. |
+| Kind     | Root                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------- |
+| `codex`  | `~/.codex` (both `sessions` and `archived_sessions`)                                              |
+| `claude` | `~/.claude/projects`                                                                              |
+| `neon`   | `~/.gemini/antigravity` and each `~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp` |
+| `t3`     | `~/.t3/userdata` when running a local server. Map its instances in `accounts`.                    |
 
 Run these commands from the kit in Windows PowerShell as the signed-in user.
 Choose an owner-only folder under the profile on a private volume. Keep the
