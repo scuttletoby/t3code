@@ -16,6 +16,7 @@ import { models } from "./catalog.ts";
 import { recoverRuntimes, trackChild } from "./ownership.ts";
 import {
   download,
+  inspect,
   suggest,
   selectCard,
   install,
@@ -44,7 +45,35 @@ const testHost: Machine = {
   availableMemory: () => machine.freeRam,
 };
 it.each([
-  ["room beside an editor", {}, "qwen4-room"],
+  ["room for other programs", {}, "qwen4-room"],
+  ["a large editor", { freeRam: 10 * GiB, cards: [{ ...card, freeVram: 4096 }] }, "qwen35-small"],
+  [
+    "a 6 GB card",
+    { ram: 16 * GiB, freeRam: 10 * GiB, cards: [{ ...card, vram: 6144, freeVram: 5000 }] },
+    "qwen35-small",
+  ],
+  [
+    "an 8 GB card and less RAM",
+    { ram: 16 * GiB, freeRam: 12 * GiB, cards: [{ ...card, vram: 8192, freeVram: 7500 }] },
+    "qwen36-compact",
+  ],
+  [
+    "a 12 GB card",
+    { cards: [{ ...card, vram: 12288, freeVram: 11000 }] },
+    "qwen38-compact",
+    "Writing and questions",
+  ],
+  ["a 16 GB card", { cards: [{ ...card, vram: 16384, freeVram: 14000 }] }, "qwen4-full"],
+  [
+    "a 24 GB card",
+    { ram: 64 * GiB, cards: [{ ...card, vram: 24576, freeVram: 22000 }] },
+    "qwen38-large",
+    "Writing and questions",
+  ],
+  ["a small writing task", { freeRam: 7 * GiB }, "qwen35-light", "Writing and questions"],
+  ["only a writing model", { freeRam: 7 * GiB }, undefined],
+  ["the same computer for writing", {}, "qwen35-small", "Writing and questions"],
+  ["unknown free memory", { cards: [{ ...card, freeVram: NaN }] }, undefined],
   ["no card", { cards: [] }, undefined],
   ["unknown graphics memory", { cards: [{ ...card, vram: NaN }] }, undefined],
   [
@@ -61,17 +90,36 @@ it.each([
   ["a full disk", { disk: GiB }, undefined],
   ["busy graphics card", { cards: [{ ...card, freeVram: 4000 }] }, "qwen35-small"],
   ["no free memory", { freeRam: GiB }, undefined],
-] as const)("suggests only what fits with %s", (_, change, expected) => {
+] as const)("suggests only what fits with %s", (...[, change, expected, wish]) => {
   const report = suggest(
     { ...machine, ...change, cards: [...("cards" in change ? change.cards : machine.cards)] },
     "room",
+    wish,
   );
+  expect(report.choices).toHaveLength(models.length);
+  if (expected)
+    expect(report.choices[0]).toMatchObject({ id: expected, fits: true, suggested: true });
   expect(report.choices.filter((item) => item.suggested).map((item) => item.id)).toEqual(
     expected ? [expected] : [],
   );
 });
 
 it("checks the selected model again after a card replacement or a game starting", () => {
+  const busy = suggest({ ...machine, cards: [{ ...card, freeVram: 3072 }] }, "room").choices;
+  expect(busy.find((item) => item.id === "qwen4-room")).toMatchObject({
+    fits: false,
+    reason: expect.stringMatching(
+      /6144 MB free graphics memory, 3072 MB free now.*Close other programs/,
+    ),
+  });
+  expect(busy.find((item) => item.id === "qwen38-large")).toMatchObject({
+    fits: false,
+    reason: expect.stringMatching(/Too big.*24000 MB.*10240 MB/),
+  });
+  expect(
+    suggest({ ...machine, freeRam: 10 * GiB }, "room").choices.find((item) => item.suggested)
+      ?.reason,
+  ).toContain("failed our coding trial");
   const choice = suggest(machine, "full").choices.find((item) => item.suggested);
   expect(choice?.id).toBe("qwen4-full");
   const model = models.find((item) => item.id === choice?.id)!;
@@ -315,7 +363,10 @@ it.runIf(Context.get(Context.empty(), HostProcess.Platform) === "linux")(
           ...(await file(destination + ".tar", tar)),
         })),
       );
-      const model = { ...models[0]!, files: [await file("tiny.gguf", body)] };
+      const model = {
+        ...models.find((item) => item.id === "qwen4-room")!,
+        files: [await file("tiny.gguf", body)],
+      };
       const catalog = { models: [model], archives: { linux, win32: [] } };
       const busy = {
         ...testHost,
@@ -331,6 +382,38 @@ it.runIf(Context.get(Context.empty(), HostProcess.Platform) === "linux")(
           (message) => progress.push(message),
           catalog,
         );
+      const oldChoice = { mode: "room", model: "qwen4-room" } as const;
+      await expect(
+        install(testHost, oldChoice, root, signal, () => {}, { ...catalog, models: [] }),
+      ).rejects.toThrow("no longer available");
+      const check = (host: Machine, token = signal) =>
+        inspect(host, oldChoice.mode, root, token, undefined, catalog);
+      const controller = new AbortController();
+      await expect(
+        check(
+          {
+            ...testHost,
+            cards: async () => {
+              controller.abort();
+              return [card];
+            },
+          },
+          controller.signal,
+        ),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      const before = await NodeFSP.readdir(root);
+      expect((await check(busy)).choices[0]).toMatchObject({
+        fits: false,
+        suggested: false,
+        downloadGB: 0,
+      });
+      expect((await check(testHost)).choices[0]).toMatchObject({
+        fits: true,
+        suggested: true,
+        downloadGB: 0,
+      });
+      expect(await NodeFSP.readdir(root)).toEqual(before);
+      expect(downloads).toBe(0);
       const debris = NodePath.join(root, "runtime-building-999999999-AbCdef");
       await NodeFSP.mkdir(debris);
       const first = await setup();

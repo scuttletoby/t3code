@@ -19,6 +19,7 @@ export async function checkLocalSetup(
         {
           id: "large",
           name: "Large",
+          abilities: ["Coding"],
           fits: false,
           suggested: false,
           reason: "Needs more memory.",
@@ -27,6 +28,7 @@ export async function checkLocalSetup(
         {
           id: "small",
           name: "Small",
+          abilities: ["Writing and questions", "Coding"],
           fits: true,
           suggested: true,
           reason: "Fits.",
@@ -41,12 +43,33 @@ export async function checkLocalSetup(
   expect(document.body.innerText).toContain(summary);
   expect(state.localModel.mock.calls[0]?.[0]).toEqual({
     environmentId,
-    input: { action: "inspect", mode: "room" },
+    input: { action: "inspect", mode: "room", wish: "Coding" },
   });
   expect(state.mutateProviderInstance).not.toHaveBeenCalled();
-  const buttons = page.getByRole("button", { name: "Set up", exact: true });
-  await expect.element(buttons.first()).toBeDisabled();
-  await userEvent.click(buttons.last());
+  const blocked = page.getByRole("button", { name: "Set up Large" });
+  await expect.element(blocked).toHaveAttribute("aria-disabled", "true");
+  await expect.element(blocked).toHaveAccessibleDescription(/Needs more memory/);
+  const wish = page.getByRole("combobox", { name: "What do you want to do?" });
+  wish.element().focus();
+  await userEvent.tab();
+  await expect.element(blocked).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  const again = page.getByRole("button", { name: "Check again" });
+  const pending = Promise.withResolvers<ReturnType<typeof AsyncResult.success>>();
+  state.localModel.mockReturnValueOnce(pending.promise);
+  await userEvent.click(again);
+  await expect.element(page.getByText("Checking this computer…")).toBeVisible();
+  await userEvent.click(again);
+  await expect.element(blocked).toBeVisible();
+  const stale = "Previous graphics card";
+  pending.resolve(AsyncResult.success({ summary: stale, choices: [] }));
+  await userEvent.click(wish);
+  await userEvent.click(page.getByRole("option", { name: "Writing and questions" }));
+  await expect.element(blocked).toBeVisible();
+  expect(state.localModel.mock.calls.at(-1)?.[0].input.wish).toBe("Writing and questions");
+  expect(document.body.innerText).not.toContain(stale);
+  expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+  await userEvent.click(page.getByRole("button", { name: "Set up Small" }));
   expect(state.mutateProviderInstance.mock.calls[0]?.[0]).toMatchObject({
     operation: "upsert",
     instanceId: "pi_t3_local",

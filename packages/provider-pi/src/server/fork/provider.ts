@@ -3,6 +3,7 @@ import {
   LOCAL_MODEL_INSTANCE,
   ProviderInstanceEnvironmentVariableName,
   type LocalModelMode,
+  type LocalModelWish,
   type ServerProvider,
 } from "@t3tools/contracts";
 import {
@@ -64,7 +65,7 @@ const encodeModels = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const stops = new Map<string, () => Promise<void>>();
 export const localModelCommand = Effect.fn("LocalPi.command")(function* (
   stateDir: string,
-  input: { action: "inspect" | "stop"; mode: LocalModelMode },
+  input: { action: "inspect" | "stop"; mode: LocalModelMode; wish?: LocalModelWish },
 ) {
   const path = yield* Path.Path;
   const root = path.join(stateDir, "local-model");
@@ -75,7 +76,7 @@ export const localModelCommand = Effect.fn("LocalPi.command")(function* (
     return { summary: "Stopped.", choices: [] };
   }
   return yield* Effect.tryPromise({
-    try: (signal) => inspect(machine, input.mode, root, signal),
+    try: (signal) => inspect(machine, input.mode, root, signal, input.wish),
     catch: setupError,
   }).pipe(Effect.catch((error) => Effect.succeed({ summary: error.detail, choices: [] })));
 });
