@@ -811,6 +811,70 @@ class WorkflowsOff(Check):
         self.assertEqual(self.ids(self.run_check('workflows-off', repo='')), ['workflows.no-repo'])
 
 
+class WaitingList(Check):
+
+    def test_check_again_when_a_linked_decision_or_change_overtook_the_question(self):
+        issues = [{'number': n, 'title': title, 'body': '', 'created_at': '2026-10-01', 'comments': 0}
+                  for n, title in enumerate(('Keep the rule from #7?', 'Keep `src/limits.ts`?',
+                                             'Reversible technical choice', 'Does #8 still apply?'), 1)]
+        pages = {'issues?state=open&labels=review&per_page=100': [issues],
+                 'issues/7': {'number': 7, 'comments': 1},
+                 'issues/7/comments?per_page=100': [[{'id': 42, 'created_at': '2026-10-02',
+                                                       'author_association': 'OWNER', 'body': 'Owner decision: yes'}]],
+                 'issues/8': {'number': 8, 'comments': 0, 'closed_at': '2026-09-10'},
+                 'commits?path=src%2Flimits.ts&since=2026-10-01&per_page=1': [{'sha': 'abc'}]}
+        gh = self.script('gh', f'''
+            import sys, json
+            assert sys.argv[1] == 'api' and '-X' not in sys.argv
+            print(json.dumps({pages!r}[sys.argv[-1].split('/', 3)[-1]]))
+        ''')
+        findings = self.run_check('waiting-list', {'label': 'review'}, gh=gh, fix=True)
+        self.assertEqual([(f['where'], f['id']) for f in findings],
+                         [('#1', 'waiting-list.check-again'), ('#2', 'waiting-list.check-again'),
+                          ('#3', 'waiting-list.orchestrator')])
+        self.assertNotIn('src/limits', str(findings))
+        self.run_check('waiting-list', gh=self.script('offline', 'raise SystemExit(1)'), code=1)
+
+    def test_only_old_open_cards_without_a_recent_run_in_the_asking_chat(self):
+        import sqlite3
+        options = {'stateDir': self.root, 'projectId': 'one'}
+        path = os.path.join(self.root, 'statev2.sqlite')
+        self.run_check('waiting-list', options, repo='', code=1)
+        self.assertFalse(os.path.exists(path))
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE orchestration_v2_projection_threads (thread_id, project_id, deleted_at, archived_at);
+            CREATE TABLE orchestration_v2_projection_turn_items (thread_id, turn_item_id, type, status, payload_json);
+            CREATE TABLE orchestration_v2_projection_messages (thread_id, run_id, created_at, search_text, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES
+                ('chat', 'one', NULL, NULL), ('other', 'two', NULL, NULL), ('old', 'one', NULL, 'yesterday');
+        """)
+        db.commit()
+        self.assertEqual(self.run_check('waiting-list', options, repo=''), [])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        old = now - datetime.timedelta(days=8)
+        for key in ('waiting-link', 'recent-link'):
+            db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('chat', ?, 'link_request', 'waiting', ?)",
+                       (key, json.dumps({'startedAt': old.isoformat(), 'hint': 'private'})))
+        for when, text in ((old, 'waiting-link'), (now, 'recent-link and recent-step'), (now, 'unrelated activity')):
+            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('chat', 'run', ?, NULL, ?)",
+                       (when.isoformat(), json.dumps({'text': text})))
+        db.commit()
+        db.close()
+        steps = [{'id': key, 'threadId': thread, 'createdAt': when.timestamp() * 1000, 'state': state}
+                 for key, thread, when, state in [('abandoned', 'chat', old, 'open'), ('new', 'chat', now, 'open'),
+                                                 ('recent-step', 'chat', old, 'open'), ('archived', 'old', old, 'open'),
+                                                 ('elsewhere', 'other', old, 'open'), ('settled', 'chat', old, 'done')]]
+        self.write('needs-you-steps.json', json.dumps({'version': 1, 'steps': steps}))
+        for _ in range(2):
+            found = self.run_check('waiting-list', options, repo='', fix=True)
+            self.assertEqual(self.ids(found), ['waiting-list.link', 'waiting-list.step'])
+            self.assertEqual({f['where'].split()[-1] for f in found}, {'abandoned', 'waiting-link'})
+            self.assertNotIn('private', str(found))
+        self.write('needs-you-steps.json', '{"version": 0}')
+        self.run_check('waiting-list', options, repo='', code=1)
+
+
 class LabelHygiene(Check):
 
     def fake_gh(self, issues, code=0):
