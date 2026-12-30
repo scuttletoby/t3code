@@ -71,7 +71,7 @@ MAX_WINDOW_TRIES = 2
 # Machine job queue (fork-kit/heavy): used for scheduled healthy-disk whole runs when installed and configured here.
 HEAVY_BIN = '/usr/local/libexec/heavy/current/bin/heavy'
 HEAVY_CONFIG = '/etc/heavy/config.json'
-HEAVY_KIND = 'cleaner'
+HEAVY_KIND = 'server.cleaner'
 HEAVY_MB = 512
 HEAVY_WAIT_SECONDS = 300
 HEAVY_BUSY = 76
