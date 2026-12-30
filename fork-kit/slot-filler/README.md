@@ -1086,6 +1086,24 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
 - `maxAgents`, `maxWriters` (optional, whole numbers): a count cap, an owner setting only. Without them there is
   none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
   count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
+- Add `"maxAgentsPerAccount": {"example": 2}` at the top level to let the filler start up to two agents
+  on the provider instance `example` across projects, parents and machines. Use the instance id after the
+  machine's `accounts` mapping. Use the same id wherever a subscription is shared. Each limit is a whole
+  number of zero or more. Zero blocks new starts. Omitted accounts have no limit.
+  - The filler checks the timed hold first, then the account limit, then usage. This applies to every queued
+    or backlog item, including automatic jobs. An account list or model tier tries the next allowed instance.
+    Otherwise the job waits for a place in the usual priority order. `slot-filler status` shows live and
+    in-flight counts. A usage reset leaves both counts intact.
+  - With limits set, the existing default parent read requests `accountAgents=1`. T3 counts active local
+    threads using its slot gate's rules and includes live app-owned children under every parent, including
+    linked children and manual starts. A local child with an active run counts once. Older servers only
+    expose the children of parents the filler knows, and the filler logs that narrower scope. Work started
+    independently on a different server is invisible here. The limit controls this filler's starts only.
+  - An unanswered start takes a place until reconciled by request id. For a linked machine marked offline,
+    its reported work and unresolved starts keep their places for 15 minutes from the first offline pass.
+    After that the other machines can use those places. A job stays pinned to its original machine, and
+    counts again when it returns. A long network partition can therefore temporarily put an account over
+    its limit. The filler waits for places to free up and leaves running work alone.
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `diskFloor` (optional) protects the volume holding this machine's worktrees. Set `mount` to the exact mount point
   reported in `t3_environment_read` under `hostResources.disks` (for example `/work` or the Windows drive root
@@ -1250,7 +1268,7 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   `catch-up-rebase`; each left out keeps its default. `maxRunsPer10Minutes` and `maxRunsPerHour` are accepted and
   ignored (#2438).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
-- Slots are counted from the children of every parent the filler knows (see
+- Machine and host slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
 

@@ -21,6 +21,7 @@ import {
 } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { runningAgents } from "@t3tools/shared/agentSlots";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as DateTime from "effect/DateTime";
@@ -45,6 +46,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
@@ -718,9 +720,44 @@ const handleLinks = Effect.fn("FillerDelegate.handleLinks")(function* (
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const isNodeId = Schema.is(NodeId);
 
+// One optional snapshot with the default parent's list. A child can also have a local run,
+// while a linked child is visible here only through its parent's delegation record.
+const accountAgents = Effect.fn("FillerDelegate.accountAgents")(function* (
+  sql: SqlClient.SqlClient,
+  shells: ActiveRunShells.ActiveRunShells["Service"],
+) {
+  const snapshot = yield* shells.read;
+  const local = new Map(
+    runningAgents([...snapshot.threads, ...snapshot.archivedThreads], null).map(
+      (agent) => [agent.threadId, agent.instanceId] as const,
+    ),
+  );
+  const children = yield* sql<{
+    readonly child_thread_id: string | null;
+    readonly instance: string;
+    readonly environment: string | null;
+  }>`
+    SELECT child_thread_id, COALESCE(provider_instance_id, json_extract(payload_json, '$.providerInstanceId')) AS instance,
+           json_extract(payload_json, '$.remoteChild.environmentId') AS environment
+    FROM orchestration_v2_projection_subagents
+    WHERE origin = 'app_owned' AND status NOT IN ${sql.in([...SETTLED])}
+  `;
+  const agents = children.map((child) => {
+    const thread = child.environment === null ? child.child_thread_id : null;
+    const providerInstanceId = (thread && local.get(thread)) || child.instance;
+    if (thread) local.delete(thread);
+    return { providerInstanceId, environmentId: child.environment };
+  });
+  for (const providerInstanceId of local.values()) {
+    agents.push({ providerInstanceId, environmentId: null });
+  }
+  return agents;
+});
+
 const handleList = Effect.fn("FillerDelegate.handleList")(function* (
   sql: SqlClient.SqlClient,
   auth: Auth,
+  shells: ActiveRunShells.ActiveRunShells["Service"],
   threads: Pick<
     ThreadManagement.ThreadManagementService["Service"],
     "getThreadShell" | "getThreadRecords"
@@ -729,18 +766,20 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
   const request = yield* HttpServerRequest.HttpServerRequest;
   const denied = yield* admitCaller(auth, request, AuthOrchestrationReadScope);
   if (denied !== null) return denied;
-  const threadId = decodeThreadId(
-    new URL(request.url, "http://local.invalid").searchParams.get("parentThreadId"),
-  );
+  const query = new URL(request.url, "http://local.invalid").searchParams;
+  const threadId = decodeThreadId(query.get("parentThreadId"));
   if (Option.isNone(threadId))
     return HttpServerResponse.text("parentThreadId is required", { status: 400 });
   const answer = yield* Effect.gen(function* () {
     const shell = yield* threads.getThreadShell(threadId.value);
-    if (shell === null) return null;
+    const agents =
+      query.get("accountAgents") === "1" ? yield* accountAgents(sql, shells) : undefined;
+    if (shell === null) return { agents, gone: "missing", children: [], settlement: null };
     const records = yield* threads.getThreadRecords(threadId.value, ["subagents"]);
     const gone =
       shell.deletedAt !== null ? "deleted" : shell.archivedAt !== null ? "archived" : null;
     return {
+      agents,
       children: childrenOf(records.subagents),
       settlement: gone ? null : yield* parentSettlement(sql, shell),
       gone,
@@ -753,17 +792,19 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
   if (Option.isNone(answer)) return HttpServerResponse.text("Unavailable", { status: 503 });
   // A gone (archived or deleted) parent takes no start, but its children may still run: they are listed, so the
   // filler keeps counting their slots until each ends.
-  if (answer.value === null || answer.value.gone) {
+  if (answer.value.gone) {
     return json(404, {
       state: "refused",
       code: "parent_missing",
-      children: answer.value?.children ?? [],
-      parentGone: answer.value?.gone ?? "missing",
+      children: answer.value.children,
+      accountAgents: answer.value.agents,
+      parentGone: answer.value.gone,
     });
   }
   return json(200, {
     state: "ok",
     children: answer.value.children,
+    accountAgents: answer.value.agents,
     // Older kits use this flag alone to decide whether to hold a start.
     parentSettled:
       answer.value.settlement !== null && answer.value.settlement !== "automatic-delegate",
@@ -1500,6 +1541,7 @@ export const layerRoutes = Layer.unwrap(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const threads = yield* ThreadManagement.ThreadManagementService;
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const shells = yield* ActiveRunShells.ActiveRunShells;
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
     const links = yield* PeerLinks.PeerLinks;
     const peers = yield* PeerMcpClient.PeerMcpClient;
@@ -1571,7 +1613,7 @@ export const layerRoutes = Layer.unwrap(
     }
     return Layer.mergeAll(
       HttpRouter.add("POST", FILLER_DELEGATE_PATH, handleStart(auth, world)),
-      HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(sql, auth, threads)),
+      HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(sql, auth, shells, threads)),
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
       HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
       HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory(peers))),
@@ -1579,7 +1621,7 @@ export const layerRoutes = Layer.unwrap(
       guardApprovals,
     );
   }),
-);
+).pipe(Layer.provide(ActiveRunShells.layer));
 
 /** The routes in the server's routes (fork/forkLayers.ts). */
 export const layer = layerRoutes.pipe(

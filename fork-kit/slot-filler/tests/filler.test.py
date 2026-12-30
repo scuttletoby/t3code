@@ -121,7 +121,8 @@ class FakeApi:
         if rid not in self.by_request:
             self.by_request[rid] = f'task-{len(self.by_request) + 1}'
             self.own.get(body['parentThreadId'], self.live).append(
-                {'taskId': self.by_request[rid], 'status': 'running', 'live': True, 'environmentId': env})
+                {'taskId': self.by_request[rid], 'status': 'running', 'live': True, 'environmentId': env,
+                 'providerInstanceId': t_inst})
         if self.crash_after_start:
             self.crash_after_start = False
             raise Crash()
@@ -671,6 +672,45 @@ class SlotCounting(Base):
 
 
 class Caps(Base):
+    def test_an_account_window_opens_to_its_limit_then_the_next_priority_gets_the_freed_place(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 2}
+        self.meter('claudeAgent', 0)
+        self.meter('claude-north', 0)
+        for i in range(4):
+            self.item(f'w{i}', priority=i, machines=['north' if i == 3 else 'local'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2', 'w3'])
+        self.assertTrue(any('waiting for a place on account claudeAgent (2/2 agents)' in l for l in self.log_lines()))
+        self.w.api.live[0].update(live=False, status='completed')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2', 'w3'])
+
+    def test_a_manual_child_of_another_project_uses_a_place_even_on_an_older_server(self):
+        self.cfg['parents'] = [{'id': 'thread-other', 'repo': 'example/other'}]
+        self.w.api.own['thread-other'] = [{'taskId': 'manual', 'live': True, 'environmentId': 'env-north',
+                                          'providerInstanceId': 'claudeAgent'}]
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.item('next', machines=['local'])
+        self.run_filler()
+        self.assertFalse(self.w.api.starts)
+        del self.cfg['maxAgentsPerAccount']
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['next'])
+
+    def test_an_unclear_answer_reserves_the_account_across_machines_and_runs(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.w.api.refuse_next = [('orchestration_error', 'no answer')]
+        self.item('first', priority=2, machines=['north'])
+        self.item('next', machines=['local'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task first'])
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first'])
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
     def test_starts_by_priority_until_every_machine_is_full(self):
         for i, p in enumerate((5, 9, 1, 7)):
             self.item(f'w{i}', priority=p, mtime=1000 + i)
@@ -1793,6 +1833,13 @@ class AccountFallback(Base):
         with open(os.path.join(self.q, 'started', iid + '.json')) as f:
             return json.load(f)['account']
 
+    def test_the_first_free_instance_after_machine_mapping_gets_the_job(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 0}
+        self.cfg['machines']['local']['accounts'] = {'alias': 'claudeAgent'}
+        self.item('w1', account=['alias', 'spare'])
+        self.run_filler()
+        self.assertEqual(self.account_started(), 'spare')
+
     def test_a_full_first_account_falls_back_to_the_second(self):
         self.meter('claude-anne', 95)
         self.item('w1', account=self.ACCTS)
@@ -2731,6 +2778,34 @@ class StopsHalfWay(Base):
         super().setUp()
         self.cfg['machines']['north']['maxAgents'] = 0
 
+    def test_a_new_lower_limit_releases_only_confirmed_missing_starts_after_the_claim(self):
+        self.w.api.refuse_next = [('orchestration_error', 'no answer')] * 2
+        self.item('low')
+        self.item('high', priority=2)
+        self.run_filler()
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S - 1)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['high'])
+
+    def test_a_crash_after_dispatch_reconciles_by_lookup_even_when_the_account_is_full(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.item('first', priority=2)
+        self.item('next')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first'])
+        self.assertTrue(self.w.api.starts[-1].get('lookupOnly'))
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.w.api.live[0].update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first', 'next'])
+
     def test_a_crash_after_the_start_never_starts_twice(self):
         self.item('w1')
         children = self.w.api.children
@@ -3278,6 +3353,23 @@ class OfflineMachines(Base):
 
     def offline_lines(self):
         return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
+
+    def test_offline_children_and_pinned_starts_count_for_one_grace_then_only_the_request_stays_pinned(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 2}
+        self.pin_to_north()
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.w.api.live = [{'taskId': 'manual', 'live': True, 'environmentId': 'env-north',
+                            'providerInstanceId': 'claudeAgent'}]
+        self.item('next', machines=['local'])
+        for seconds in (0, sf.CLAIM_S - 1, sf.CLAIM_S):
+            self.w.now = lambda: NOW + datetime.timedelta(seconds=seconds)
+            self.run_filler()
+            self.assertEqual(self.started_ids(), ['next'] if seconds == sf.CLAIM_S else [])
+        self.assertEqual(len(self.to_north()), 1)
+        self.w.api.link_status = {}
+        self.run_filler()
+        self.assertTrue(self.to_north()[-1].get('lookupOnly'))
+        self.assertEqual(self.started_ids(), ['next'])
 
     def test_the_claim_of_a_cancelled_item_does_not_count_time_its_machine_is_offline(self):
         self.pin_to_north()
@@ -5965,6 +6057,16 @@ class Autostep(Base):
         self.assertEqual(self.run_filler(), 0)
         self.assertEqual(self.w.api.steps_calls, [])
         self.assertEqual(self.ids(), [])
+
+    def test_an_automatically_queued_lens_waits_for_an_agent_outside_the_known_parents(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.w.api.steps = [row(7, LENS1)]
+        children = self.w.api.children
+        self.w.api.children = lambda parent: dict(children(parent), accountAgents=[
+            {'providerInstanceId': 'claudeAgent', 'environmentId': 'env-north'}])
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+        self.assertFalse(self.w.api.starts)
 
     def test_a_green_head_without_a_lens_queues_one_opus_high_lens(self):
         self.w.api.steps = [row(7, LENS1)]
@@ -9076,7 +9178,9 @@ class Memory(Base):
                   wake={'files': ['~/ended.json']})
         path = self.write('cfg.json', json.dumps(ok))
         self.assertEqual(sf.load_config(path)['wake']['files'], [os.path.expanduser('~/ended.json')])
-        for bad in ({'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
+        for bad in ({'maxAgentsPerAccount': []}, {'maxAgentsPerAccount': {'bad id': 1}},
+                    {'maxAgentsPerAccount': {'example': True}}, {'maxAgentsPerAccount': {'example': -1}},
+                    {'maxAgentsPerAccount': {'example': 1.5}}, {'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
                     {'hosts': {'desk': {'maxAgents': '2'}}}, {'hosts': {'desk': {'inUse': None}}},
                     {'hosts': {'desk': {'inUse': {'file': 'desk.json'}}}},
                     {'hosts': {'desk': {'roomFloorMb': '8192'}}}, {'hosts': {'desk': {'memoryOf': 'north'}}},
@@ -10346,6 +10450,16 @@ class ModelTiers(Base):
         self.write(f'briefs/{iid}.md', f'item: {iid}\n')
         self.cfg['machines']['local']['inlineBrief'] = True
         return iid
+
+    def test_nightly_audit_skips_full_instances_and_waits_if_all_tiers_are_full(self):
+        iid = self.second_seat(0)
+        self.cfg['maxAgentsPerAccount'] = {'antigravity_a': 0, 'codex_a': 0}
+        self.run_filler()
+        self.assertFalse(self.w.api.starts)
+        self.cfg['maxAgentsPerAccount']['codex_a'] = 1
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertEqual(self.w.api.starts[0]['task']['target']['providerInstanceId'], 'codex_a')
 
     def test_audit_prefers_another_family_but_can_use_the_same_family_when_neon_is_full(self):
         iid = self.second_seat(100)
