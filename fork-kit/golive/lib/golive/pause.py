@@ -170,21 +170,53 @@ def _guard_did(state_dir, run_id):
 
 def hooks_pending(steps):
     """The marker can be present before the first hook. Older runs started with pre-hooks."""
-    began = ('pause-marker', 'started') in steps or ('pre-hooks', 'started') in steps
+    began = ('pause-marker', 'started') in steps or ('pre-hooks', 'started') in steps or ('pre-hooks', 'done') in steps
     return began and ('post-hooks', 'done') not in steps
 
 
-def _in_a_run(state_dir, by_itself=False):
+def marker_only_failure(run):
+    """A failed worker left cleanup pending for its own marker, before any hook or stop."""
+    from golive import coldcopy, journal
+
+    if not run or run['command'] not in ('switch', 'copy') or not run['end'] or not journal.needs_settling(run):
+        return False
+    steps = {(s['step'], s['phase']) for s in run['steps']}
+    if not hooks_pending(steps) or ('pause-marker', 'started') not in steps:
+        return False
+    if ('stopping', 'started') in steps or ('stop-service', 'started') in steps:
+        return False
+    cleanup = coldcopy.pending_cleanup(run)
+    return bool(cleanup and cleanup['markerOnly'])
+
+
+def clear_failed_marker(state_dir, run):
+    """Under the hooks lock, leave an unrelated pause for its own recovery or explicit resume."""
+    marker = read(state_dir)
+    if marker is None:
+        return 'no pre hook ran'
+    if marker.get('runId') == run['id'] and marker.get('by') == f't3-golive {run["command"]}':
+        unmark(state_dir)
+        return 'removed the pause marker left before the first hook'
+    return None
+
+
+def _resume_state(state_dir, by_itself=False):
+    from golive import journal
+
+    try:
+        runs, _ = journal.read(state_dir)
+    except (journal.Damaged, OSError) as e:
+        return f'the journal cannot be read ({e}), so a golive run may be between its pause and its resume', None
+    last = runs[-1] if runs else None
+    return _in_a_run(state_dir, last, by_itself), last
+
+
+def _in_a_run(state_dir, last, by_itself):
     """Why `resume` must wait: the last golive run paused the jobs for its stop and is not past its own post hooks
     (or its guard, which stand for them), or the journal cannot be read. None when it may resume. The same inside a
     held pause, where those post hooks only say that it stays on. by_itself (nobody asked, the watch does): also while
     a way back holds the jobs because the home may be half-restored."""
     from golive import journal
-    try:
-        runs, _ = journal.read(state_dir)
-    except (journal.Damaged, OSError) as e:
-        return f'the journal cannot be read ({e}), so a golive run may be between its pause and its resume'
-    last = runs[-1] if runs else None
     if last is None or last['settled']:
         return None
     steps = {(s['step'], s['phase']) for s in last['steps']}
@@ -288,7 +320,7 @@ def watch(cfg, adapter, run_one, say, sleep=time.sleep):
                 return 0
             over, wait = _over(marker, adapter), WATCH_POLL
             if over:
-                now = _in_a_run(cfg.state_dir, by_itself=True)
+                now, _ = _resume_state(cfg.state_dir, by_itself=True)
                 if now is None:
                     results = [run_one(p) for p in cfg.post_hooks]
                     if all(ok for ok, _ in results):
@@ -448,7 +480,9 @@ def main(args, cfg, run_hook, adapter, out=None, err=None):
     not_now = []
 
     def unless():
-        why = _in_a_run(cfg.state_dir)
+        why, last = _resume_state(cfg.state_dir)
+        if marker_only_failure(last):
+            return clear_failed_marker(cfg.state_dir, last)
         not_now.extend([why] if why else [])
         return why
     details = run_post_hooks(cfg.state_dir, cfg.post_hooks, run_one, end_held=True, unless=unless)

@@ -1143,7 +1143,11 @@ class Barrier(fx.PreStopFailures, CopyBase):
         self.addCleanup(patcher.stop)
 
     def test_the_stop_lies_between_raise_and_lift(self):
+        with pause.hooks_lock(self.m.state):
+            pause.mark(self.m.state, 't3-golive copy', 'previous', runId='earlier')
         self.copy()
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertEqual(self.calls().count('post'), 1)
         self.assertEqual([c for c in self.calls() if c in ('raise', 'stop', 'start', 'lift')],
                          ['raise', 'stop', 'start', 'lift'])
 
@@ -1156,20 +1160,6 @@ class Barrier(fx.PreStopFailures, CopyBase):
         self.assertFalse(barrier.needs_lift(self.last_run()))
         self.assertIsNotNone(journal.unfinished(self.m.state))
         self.assertNotIn('stop', self.calls())
-
-    def test_guard_retries_marker_removal_without_starting_jobs_that_never_paused(self):
-        with (
-            mock.patch.object(pause, '_fsync_dir', side_effect=OSError('mark sync')),
-            mock.patch.object(pause, 'unmark', side_effect=OSError('unlink failed')),
-            self.assertRaisesRegex(OSError, 'mark sync'),
-        ):
-            self.copy()
-        self.check_failure('mark sync.*unlink failed', ['raise', 'lift'])
-        run = self.last_run()
-        self.assertEqual(pause.read(self.m.state)['runId'], run['id'])
-        coldcopy.guard(config.load(), self.adapter, run['id'])
-        self.assertIsNone(pause.read(self.m.state))
-        self.assertNotIn('post', self.calls())
 
     def test_a_marker_sync_error_still_lifts_the_copy_barrier(self):
         self.adapter.guard_alive = False

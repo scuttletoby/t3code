@@ -272,7 +272,7 @@ def refusal(run, cfg, adapter, why, say, post_error=None):
                         held += f'; {told(got)}'
                 except Exception as lift:
                     held += f'; lift failed: {type(lift).__name__}: {lift}'
-    if isinstance(why, Exception) and not isinstance(why, journal.Refused):
+    if isinstance(why, BaseException) and not isinstance(why, journal.Refused):
         if post_error:
             why.add_note(f'then a post hook failed: {post_error}')
         if held:

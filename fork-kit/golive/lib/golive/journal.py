@@ -350,7 +350,12 @@ class Run:
         new = not os.path.exists(self._path)
         fd = os.open(self._path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
-            os.write(fd, line)
+            remaining = memoryview(line)
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    raise OSError('journal write made no progress')
+                remaining = remaining[written:]
             os.fsync(fd)
         finally:
             os.close(fd)

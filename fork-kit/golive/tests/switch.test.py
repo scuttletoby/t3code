@@ -2639,7 +2639,11 @@ class Barrier(fx.PreStopFailures, SwitchBase):
         self.barrier.busy = lambda: next(looks, [])
         up = []
         self.adapter.on['stop'] = lambda: up.append(self.barrier.barrier['by'])
+        with pause.hooks_lock(self.m.state):
+            pause.mark(self.m.state, 't3-golive copy', 'previous', runId='earlier')
         self.assertEqual(self.switch()['verified'], fx.TARGET)
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertEqual(self.calls().count('post'), 1)
         self.assertEqual(self.own_calls(), ['raise', 'pre', 'stop', 'lift', 'post'])
         self.assertEqual(up, [f't3-golive {self.last_run()["id"]} switch'])
         names = self.names()
@@ -3102,12 +3106,14 @@ class ForkFeatures(SwitchBase):
             with self.subTest(on), mock.patch.object(coldcopy, '_stamp', return_value=f'2099010{i + 1}T000000Z'):
                 self.m.set_report(self.before)
                 self.rehearsed()
+                before = len(self.calls())
                 with self.changed_after_the_check(on):
                     words = self.refused('the fork features changed since the check', said)
                 self.assertIn('T3 was not stopped', words)
                 self.assertEqual(self.server()['version'], fx.LIVE)
                 self.assertEqual(sha(self.m.path('home/userdata/statev2.sqlite')), self.db_before)
-                self.assertEqual(self.calls()[-3:], ['pre', 'quiet', 'post'])
+                # Feature validation already refused. Go straight to cleanup without another quiet command.
+                self.assertEqual(self.calls()[before:], ['quiet', 'quiet', 'run_detached', 'pre', 'post'])
         self.after = self.with_features(self.after, self.ON + ['handoff'])
         self.assertEqual(self.switch()['verified'], fx.TARGET)
         self.assertEqual(self.done('before')[0]['featuresOn'], sorted(self.ON + ['handoff']))  # in any order

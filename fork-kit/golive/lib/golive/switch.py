@@ -721,7 +721,7 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 return _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops)
 
 
-def _last_check(cfg, adapter, p, unit, stops, say):
+def _last_check(cfg, adapter, p):
     server = p['server']
     failed = check_mod.server_changed(cfg, adapter, server)
     # Read beside the running T3 only, as check's (fork #180): the server is checked again after the read.
@@ -731,14 +731,7 @@ def _last_check(cfg, adapter, p, unit, stops, say):
     if failed is None:  # check asked too, but the wait for quiet may have been long (a VPN address can go)
         ok, http = live.http_answers(server)
         failed = None if ok else f'no HTTP answer, so the new build could not be verified: {http}'
-    if failed is None and not coldcopy._guard_alive(adapter, unit):
-        failed = f'the guard {unit} is not running any more'
-    if failed is None and stops.got:
-        failed = f'stopped by {stops.names()}'
-    failed = failed or _blind(cfg, adapter, server) or coldcopy.open_gap(cfg.home)
-    if failed is None:
-        say(f'stopping {osadapter.UNIT} (t3 {server["version"]}) to switch to {cfg.target_version}')
-    return failed
+    return failed or _blind(cfg, adapter, server)
 
 
 def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
@@ -754,8 +747,10 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         p['barrier'],
         owner_says_go,
         say,
-        lambda: _last_check(cfg, adapter, p, unit, stops, say),
-        stopped=lambda: bool(stops.got),
+        lambda: _last_check(cfg, adapter, p),
+        unit,
+        f'stopping {osadapter.UNIT} (t3 {server["version"]}) to switch to {cfg.target_version}',
+        stopped=lambda: f'stopped by {stops.names()}' if stops.got else None,
     )
     error, lock, noted, watch = None, None, 0, None
 
@@ -833,9 +828,11 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
                 facts.update(found)
                 raise RuntimeError(f'verify failed: {"; ".join(found["problems"])}')
             facts.update(found, sha256=p['sha'], result=FINAL['verify'], **handoff.served(cfg.home))
-    except Exception as e:
+    except BaseException as e:
         if not p.get('stopping'):
             raise coldcopy.stop_refusal(run, cfg, adapter, e, say, watch)
+        if not isinstance(e, Exception):
+            raise  # the guard puts T3 back
         error, noted = e, len(stops.got)
     finally:
         if lock is not None:
@@ -920,7 +917,8 @@ def _needs_consent(cfg, run, lose_work_since):
 def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
     """The switch's guard (`t3-golive switch-guard`). Both the waiter and timer wait for the kit lock before
     recovery (including for a running back), then act only on the switch run `run_id` if it is the last run
-    and was killed (no end line; a run that ended put T3 back itself, or said loudly why not): it puts T3 back as
+    and was killed (no end line). An ended run may still need its barrier lifted or its unused pause marker
+    removed, never another rollback. For a killed run it puts T3 back as
     _put_back says (W1 at most once: never after a W1 stopped T3; on another boot only with lose_work_since), runs
     the post hooks if the run paused the jobs and no W1 holds them, and ends the run "failed". A W1 it may not run
     without consent leaves everything as it is (no end line). A journal it cannot read fails open: T3 is started if
@@ -933,7 +931,7 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
     did = []
     try:
         ended = journal.ended_run(cfg.state_dir, run_id)
-        if ended and not _left_up(ended):
+        if ended and not _left_up(ended) and not _marker_left(ended):
             return _guard_done(cfg, run_id, [f'nothing to do: run {run_id} ended'], say)
         with journal.lock(cfg.state_dir, 'switch-guard', exclusive=True, wait=True):
             try:
@@ -954,14 +952,18 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id, command='switch'))) else []
                 did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
                                             lambda p: coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT))
-            mine = runs[-1] if runs and runs[-1]['id'] == run_id else None
+            mine = runs[-1] if runs and runs[-1]['id'] == run_id and runs[-1]['command'] == 'switch' else None
             if mine is not None:
                 cfg = _installed_by(cfg, mine['steps'])
             if runs is not None and (mine is None or mine['end'] is not None or mine['settled']):
                 did.append(f'nothing to do: run {run_id} ended, was settled or is not the last run')
-                if any(r['id'] == run_id and _left_up(r) for r in runs):
+                if any(r['id'] == run_id and r['command'] == 'switch' and _left_up(r) for r in runs):
                     got = barrier.release(cfg, adapter, run_id, command='switch')
                     did.append(barrier.told(got) or 'no update barrier was up')
+                if mine and _marker_left(mine):
+                    with pause.hooks_lock(cfg.state_dir):
+                        if detail := pause.clear_failed_marker(cfg.state_dir, mine):
+                            did.append(detail)
             elif mine is not None and _needs_consent(cfg, mine, lose_work_since):
                 did.append(_needs_consent(cfg, mine, lose_work_since))
             elif mine is not None:
@@ -1004,6 +1006,10 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
     except journal.Busy as e:
         did.append(f'nothing done: {e}')
     return _guard_done(cfg, run_id, did, say)
+
+
+def _marker_left(run):
+    return run['command'] == 'switch' and not w1_holds(run['steps']) and pause.marker_only_failure(run)
 
 
 def _left_up(run):
