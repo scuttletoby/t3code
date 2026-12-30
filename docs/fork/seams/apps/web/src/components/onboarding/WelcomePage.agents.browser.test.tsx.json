@@ -1,0 +1,17 @@
+{
+  "why": "#3227: Check the first choices before an existing agent becomes ready and bulk setup is available.",
+  "added": [
+    "const workId = ProviderInstanceId.make(\"codex-work\");",
+    "const workAgent = agent(\"codex\", \"Codex Work\", { instanceId: workId });",
+    "const currentAgents = () =>",
+    "appAtomRegistry.get(state.providers as Atom.Atom<ReadonlyArray<ServerProvider>>);",
+    "const addWorkAgent = async () => setProviders([...currentAgents(), workAgent]);",
+    "[workId]: { driver: \"codex\", enabled: true },",
+    "expect(pageText()).not.toContain(\"Set up all\");",
+    "expect(pageText()).toContain(\"Claude subscription\");",
+    "expect(pageText()).toContain(\"ChatGPT login\");",
+    "expect(pageText()).toContain(\"Google account\");",
+    "await act(addWorkAgent);",
+    "await act(addWorkAgent);"
+  ]
+}

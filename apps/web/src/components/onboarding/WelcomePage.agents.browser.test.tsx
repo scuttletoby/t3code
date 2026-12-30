@@ -186,6 +186,11 @@ function signIn(instanceId: string, overrides: Partial<ProviderAuthState>): Prov
 
 const setProviders = (providers: ReadonlyArray<ServerProvider>) =>
   appAtomRegistry.set(state.providers as Atom.Writable<ReadonlyArray<ServerProvider>>, providers);
+const workId = ProviderInstanceId.make("codex-work");
+const workAgent = agent("codex", "Codex Work", { instanceId: workId });
+const currentAgents = () =>
+  appAtomRegistry.get(state.providers as Atom.Atom<ReadonlyArray<ServerProvider>>);
+const addWorkAgent = async () => setProviders([...currentAgents(), workAgent]);
 const setInstall = (instanceId: string, value: ProviderInstallState) =>
   appAtomRegistry.set(
     liveAtom(state.installs, instanceId) as Live<ProviderInstallState>,
@@ -225,6 +230,7 @@ async function click(label: string) {
 // The mocked modules read `state`, so every test starts by replacing all of it.
 // Antigravity is off until turned on; these computers have it on unless a test says otherwise.
 const ANTIGRAVITY_ON = {
+  [workId]: { driver: "codex", enabled: true },
   [ProviderInstanceId.make("antigravity")]: {
     driver: ProviderDriverKind.make("antigravity"),
     enabled: true,
@@ -335,6 +341,10 @@ it("starts with three closed rows, then installs every agent at once and opens t
   ]);
   await using _screen = await mountWelcome();
 
+  expect(pageText()).not.toContain("Set up all");
+  expect(pageText()).toContain("Claude subscription");
+  expect(pageText()).toContain("ChatGPT login");
+  expect(pageText()).toContain("Google account");
   expect(pageText()).toContain("Set up your agents. Install, sign in, paste a code.");
   const names = [...document.querySelectorAll("span.font-medium")].map((node) => node.textContent);
   expect(names.slice(0, 3)).toEqual(["Claude Code", "Codex", "Antigravity"]);
@@ -343,6 +353,7 @@ it("starts with three closed rows, then installs every agent at once and opens t
   expect(pageText()).not.toContain("Bring in your projects");
   expect(state.startProviderInstall).not.toHaveBeenCalled();
 
+  await act(addWorkAgent);
   await click("Set up all");
   await vi.waitFor(() => expect(state.startProviderInstall).toHaveBeenCalledTimes(3));
   expect(pageText()).toContain("Install Claude Code");
@@ -645,6 +656,7 @@ it("keeps a sign-in handed to a terminal from starting again by itself", async (
   await vi.waitFor(() => expect(pageText()).toContain("Sign-in stopped."));
   expect(state.startProviderAuth).not.toHaveBeenCalled();
   button("Start again");
+  await act(addWorkAgent);
   // Set up all queues Codex behind it; Claude Code's sign-in still waits for a click.
   await click("Set up all");
   expect(pageText()).toContain("Sign-in stopped.");

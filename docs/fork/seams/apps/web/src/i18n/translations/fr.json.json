@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages.",
   "added": [
     "\"a135458db20815f8\": \"Modèle local\",",
     "\"2ff1149c36eb04b0\": \"Exécuter sur cet ordinateur\",",
@@ -20,6 +20,21 @@
     "\"201d23b39a70d0df\": \"Reprendre\",",
     "\"0ba7023dd9ccd3b7\": \"Modèle local\",",
     "\"0eb81519071c2973\": \"Arrêter le modèle\",",
-    "\"abe3c1a5956168f0\": \"Recommandé pour cet ordinateur. \","
+    "\"abe3c1a5956168f0\": \"Recommandé pour cet ordinateur. \",",
+    "\"dffe3a6195e26938\": \"Le compte requis dépend de l’agent.\",",
+    "\"aa78a8ca0a26b798\": \"Installation\",",
+    "\"d0830e72c983ddbe\": \"Pas encore installé\",",
+    "\"604e61386d0e6b9b\": \"L’utilisation s’affichera ici une fois que vous aurez configuré un agent.\",",
+    "\"3cd0100b64ca899b\": \"Fonctionne sur cet ordinateur sans compte.\",",
+    "\"00076a37ff0bd84b\": \"Utilisez un abonnement Claude ou un compte Anthropic Console.\",",
+    "\"4f86b22d88ffc4fa\": \"Utilisez vos identifiants ChatGPT ou une clé API OpenAI.\",",
+    "\"7bd5da90d2e2729d\": \"Utilisez un compte Google ou une clé API Gemini.\",",
+    "\"887251e3e92b9c57\": \"Un abonnement payant Grok Build est requis.\",",
+    "\"8647f687030ac54f\": \"Utilisez un compte Kiro.\",",
+    "\"1260ea865206c8d2\": \"Utilisez vos identifiants Muse ou une clé API Meta.\",",
+    "\"64e3f6958eb0cef8\": \"Connectez-vous à fx via votre fournisseur de modèles.\",",
+    "\"e3655766e6657b7d\": \"Le compte requis dépend du modèle choisi.\",",
+    "\"94e44b4d8e600fd7\": \"Configurer le modèle local\",",
+    "\"0af7f2aa07a7e954\": \"Configurez un agent pour envoyer un message\","
   ]
 }

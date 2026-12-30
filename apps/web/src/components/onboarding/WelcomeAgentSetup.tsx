@@ -1,3 +1,4 @@
+import { AgentAccount, CompactAgentAccount } from "../fork/firstStart/AgentAccount";
 import { textDirection } from "~/textDirection";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -113,6 +114,7 @@ export function AgentRowLayout({
         <span className={cn("block truncate text-sm text-foreground", !compact && "font-medium")}>
           {name}
         </span>
+        {compact && <CompactAgentAccount provider={provider} />}
         {detail ? (
           <div className="line-clamp-2 text-xs leading-relaxed break-words text-muted-foreground">
             {detail}
@@ -597,6 +599,8 @@ export function SetupAgentRow({
         gt`Checking…`
       ) : waiting ? (
         installedLine
+      ) : !provider.installed ? (
+        <AgentAccount provider={provider} />
       ) : (
         gt`Not set up`
       );

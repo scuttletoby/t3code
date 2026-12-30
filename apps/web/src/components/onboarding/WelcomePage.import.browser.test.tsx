@@ -188,6 +188,8 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
       | "closeTerminal",
   ) => state[command]) as never,
 }));
+// prettier-ignore
+vi.mock(import("../settings/fork/LocalModel"), async (o) => ({ ...(await o()), LocalModelOffer: () => null }));
 
 import { welcomeImportSelectionKey } from "../../onboarding/welcomeState";
 import { appAtomRegistry } from "../../rpc/atomRegistry";

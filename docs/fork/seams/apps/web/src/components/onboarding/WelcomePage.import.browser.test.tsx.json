@@ -1,0 +1,7 @@
+{
+  "why": "#3227: The setup page now also shows a Local model row, which asks the server about this computer. These tests are about importing, so they leave the row out. One line, because the seam list cannot hold lines the file already has.",
+  "added": [
+    "// prettier-ignore",
+    "vi.mock(import(\"../settings/fork/LocalModel\"), async (o) => ({ ...(await o()), LocalModelOffer: () => null }));"
+  ]
+}
