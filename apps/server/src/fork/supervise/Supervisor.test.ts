@@ -613,6 +613,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
     () => {
       const state = threadsState();
       const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        localPage: Effect.die("not read"),
         reader: {
           here: "here" as never,
           read: Effect.die("not read"),
@@ -659,6 +660,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         ],
       };
       const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        localPage: Effect.die("not read"),
         reader: {
           here: "here" as never,
           read: Effect.die("not read"),

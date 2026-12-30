@@ -1,5 +1,5 @@
 {
-  "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. New thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room for the same model using upstream’s provider-specific window rules, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before. A 5-hour window is capped by what the same account's week still allows (#2781): poolMember asks fork/weeklyCap.ts first, whose null leaves the member to upstream, so the bars, the phone apps and the widgets agree; the re-export gives the server and web the window pairing without a new package export.",
+  "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. New thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room for the same model using upstream’s provider-specific window rules, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before. A 5-hour window is capped by what the same account's week still allows (#2781): poolMember asks fork/weeklyCap.ts first, whose null leaves the member to upstream, so the bars, the phone apps and the widgets agree; the re-export gives the server and web the window pairing without a new package export. Antigravity omits spent sessions (#3295). Restore those buckets for pooling and use the same whole-percent weekly boundary for account choice.",
   "added": [
     "export function paceOfShares(usedPercent: number, elapsed: number): LimitPace {",
     "/**",
@@ -16,9 +16,11 @@
     "import { forkAccountOrderSelection } from \"./fork/accountOrderSelection.ts\"; // Fork (account order)",
     "const ordered = forkAccountOrderSelection(input, providerAccountIdentity, exhaustedUsageWindow);",
     "if (ordered !== null) return ordered; // Fork (account order)",
-    "import { weeklyCappedMember } from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
+    "import * as weeklyCap from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
     "export * from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
-    "const weeklyCapped = weeklyCappedMember(account, reported, now); // Fork (weekly cap)",
-    "if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)"
+    "const weeklyCapped = weeklyCap.weeklyCappedMember(account, reported, now); // Fork (weekly cap)",
+    "if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)",
+    "if (driver === \"antigravity\") return weeklyCap.antigravityPlanWindows(windows);",
+    "accounts = accounts.map((account) => weeklyCap.withSpentSessions(account, now));"
   ]
 }

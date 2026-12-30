@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveNewThreadModelSelection } from "../usageLimits.ts";
+import { exhaustedUsageWindow, resolveNewThreadModelSelection } from "../usageLimits.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
 const fresh = "2026-09-03T11:50:00.000Z";
@@ -94,6 +94,23 @@ const otherModelLimit = {
 } as const;
 
 describe("new thread drafts follow the account order", () => {
+  it("skips only the Antigravity family whose week displays zero until its reset", () => {
+    const weekly = {
+      id: "gemini-weekly",
+      label: "Weekly",
+      kind: "weekly",
+      usedPercent: 99.67,
+      resetsAt,
+    } as const;
+    const provider = account("work", null, {
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: { checkedAt: fresh, windows: [weekly] },
+    });
+    expect(exhaustedUsageWindow(provider, now, "gemini-pro")?.resetsAt).toBe(resetsAt);
+    expect(exhaustedUsageWindow(provider, now, "claude-opus")).toBeUndefined();
+    expect(exhaustedUsageWindow(provider, Date.parse(resetsAt), "gemini-pro")).toBeUndefined();
+  });
+
   it.each([
     ["the default pick is spent: first account with room", [spentWork, openHome], {}, "home"],
     ["an explicit pick is never moved", [spentWork, openHome], { explicit: true }, null],

@@ -1,9 +1,8 @@
 /** Open requests from connected machines. Each answer goes to the machine that asked. */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { PromptIndex } from "@t3tools/contracts";
+import type { EnvironmentId, PromptIndex } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { KeyRoundIcon, ShieldQuestionIcon, HandIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import {
@@ -13,6 +12,8 @@ import {
 } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
+import { watchOwnerMachines } from "../ownerViews/ownerViewsApi";
+import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { PromptMirrorAnswer } from "../promptMirror/PromptMirrorAnswer";
 import { answerHere } from "../promptMirror/promptMirrorAnswer.logic";
 import { readPromptIndex } from "../promptMirror/promptMirrorApi";
@@ -23,41 +24,37 @@ import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 const EMPTY = { entries: [], loading: true } as const;
 
-export function usePromptIndexRows(interval = 15000): PromptIndex & { readonly loading?: boolean } {
+const prompts = ownerViewCache(async (environmentId, { signal }) => {
+  const result = await readPromptIndex({ environmentId, signal });
+  return result.type === "read" ? result.index : null;
+}, watchOwnerMachines);
+
+export function refreshPromptIndex(ids: ReadonlyArray<EnvironmentId>) {
+  for (const id of ids) void prompts.refresh(id);
+}
+
+export function usePromptIndexRows(interval = 15000): PromptIndex & { readonly loading: boolean } {
   const primary = usePrimaryEnvironmentId();
   const ids = useConnectedEnvironmentIds();
   const { environments } = useEnvironments();
-  const key = JSON.stringify([primary, ...ids]);
-  const [last, setLast] = useState<{ key: string; index: PromptIndex } | null>(null);
-  const read = useEffectEvent(async (signal: AbortSignal, readKey: string) => {
-    if (!primary) return;
-    const reads = await Promise.all(
-      ids.map(async (id) => {
-        const result = await readPromptIndex({ signal, environmentId: id });
-        return {
-          id,
-          label: environments.find((e) => e.environmentId === id)?.label ?? "another machine",
-          index: result.type === "read" ? result.index : null,
-        };
-      }),
-    );
-    if (!signal.aborted) setLast({ key: readKey, index: combinePrompts(primary, reads) });
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refresh open asks across connected servers, cancelling old reads when connections change
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      await read(controller.signal, key);
-      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), interval);
-    };
-    void poll();
-    return () => {
-      controller.abort();
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [key, interval]);
-  return last?.key === key ? last.index : EMPTY;
+  const rows = prompts.useRows(primary ? ids : [], interval);
+  if (!primary) return EMPTY;
+  const index = combinePrompts(
+    primary,
+    ids.flatMap((id) => {
+      const index = rows.get(id);
+      return index === undefined
+        ? []
+        : [
+            {
+              id,
+              label: environments.find((e) => e.environmentId === id)?.label ?? "another machine",
+              index,
+            },
+          ];
+    }),
+  );
+  return { ...index, loading: ids.some((id) => !rows.has(id)) };
 }
 
 export function NeedsYouPrompts({ index }: { readonly index: PromptIndex }) {
