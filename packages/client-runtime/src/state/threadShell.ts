@@ -168,6 +168,8 @@ const requestOf = (thread: OrchestrationV2ThreadShell): PendingSubagentRequest |
 
 // A wait only the user can end has no card and outlives the child's run; its end wakes the child.
 const waitsOnUser = (thread: OrchestrationV2ThreadShell) =>
+  // Only a side chat can ask directly. Older helpers can still send a mark without a question.
+  thread.lineage.sideChat === true &&
   backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? []);
 
 /** Provider-native

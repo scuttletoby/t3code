@@ -8,6 +8,8 @@ import type {
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import { isOrchestrationV2WorkActive, RunId } from "@t3tools/contracts";
+import { clearHelperWaitMarks } from "./fork/backgroundWait.ts";
+export { normalizeHelperWaits } from "./fork/backgroundWait.ts";
 import * as Predicate from "effect/Predicate";
 
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
@@ -288,6 +290,7 @@ export function pendingBackgroundTurnItems<Item extends PendingBackgroundWorkTur
 }
 
 export function derivePendingBackgroundWork(input: {
+  readonly backgroundOwner?: Pick<OrchestrationV2ThreadShell, "lineage" | "delegatedFrom">;
   readonly latestRun: PendingBackgroundWorkRun | null | undefined;
   readonly providerThreads: ReadonlyArray<PendingBackgroundWorkProviderThread>;
   readonly turnItems: ReadonlyArray<PendingBackgroundWorkTurnItem>;
@@ -350,6 +353,7 @@ export function derivePendingBackgroundWork(input: {
     }
   }
 
+  if (input.backgroundOwner) clearHelperWaitMarks(input.backgroundOwner, byTaskId);
   const remoteChildKeyByTaskId = new Map<string, string>();
   for (const item of pendingBackgroundTurnItems(input)) {
     const taskId = nativeTaskIdFromTurnItem(item);
