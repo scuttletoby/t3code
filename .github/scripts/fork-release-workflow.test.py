@@ -346,7 +346,7 @@ check("publish checks out only its guard scripts, at github.workflow_sha",
       len(guard) == 1 and guard[0].get("env") == {"REF": "${{ github.workflow_sha }}", "HISTORY": "tip",
                                                   "SPARSE": "/.github/scripts/"})
 
-# The release checks the whole fork for schema and migration changes (pull requests no longer do, owner 12-18):
+# The release checks the whole fork for schema and migration changes (pull requests check their own changes):
 # preflight, which every build and the publish job need, runs it over every commit since the upstream release it
 # is built on, with nothing that could let it pass silently (no if:, no continue-on-error, no narrower range).
 pre = steps(jobs["preflight"])
@@ -479,7 +479,8 @@ def eval_release_dag(event_name, *, ref="refs/heads/main", inputs=None, prefligh
                 continue
             ctx = {
                 "status": status,
-                "github": {"event_name": event_name, "ref": ref, "repository_id": "1455037189"},
+                "github": {"event_name": event_name, "ref": ref, "repository_id": "1455037189",
+                           "workflow": wf["name"]},
                 "inputs": inputs,
                 "needs": {n: {"result": results[n], "outputs": preflight_outputs if n == "preflight"
                               else route_outputs or {} if n == "route" else {}} for n in dn},
@@ -540,6 +541,25 @@ check("job graph: push to main publishes despite skipped tests; already_released
       f"push={push_run['publish']} done={push_done['publish']} fail={push_fail['publish']} "
       f"cancel={push_cancel['publish']} disp={disp_pub['publish']}/{disp_nopub['publish']}/{disp_test_fail['publish']} "
       f"call={call_pub['publish']}/{call_nopub['publish']}")
+alert = jobs.get("release_alert", {})
+
+
+def alert_result(run):
+    if run.get("release_alert") != "success":
+        return None
+    ctx = {"needs": {j: {"result": run[j]} for j in alert["needs"]}}
+    return gh_eval(steps(alert)[-1]["env"]["RESULT"].strip()[3:-2], ctx, raw=True)
+
+
+check("job graph: main release failures including preflight alert, only publication clears them",
+      all(alert_result(r) == "failure" for r in (
+          eval_release_dag("push", outcomes={"preflight": "failure"}), push_fail, disp_test_fail, push_mac_red))
+      and all(alert_result(r) == "success" for r in (push_run, disp_pub))
+      and all(r.get("release_alert") == "skipped" for r in (
+          push_done, push_cancel, disp_nopub, f_red, call_pub,
+          eval_release_dag("workflow_dispatch", ref="refs/heads/topic", inputs={"publish": True})))
+      and "fork-run-alert.sh" in steps(alert)[-1]["run"] and "--by-step" in steps(alert)[-1]["run"]
+      and alert["permissions"].get("issues") == "write")
 # The release pool's hand-off (#2696): the build job's keep step and the check's take step, run as written.
 import os, subprocess, tempfile
 # Run the real steps with a carried Mac version and a newer Windows build.

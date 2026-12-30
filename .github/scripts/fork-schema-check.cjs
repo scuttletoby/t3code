@@ -76,6 +76,19 @@ const DEPENDENCY_FIELDS = [
 const isTest = (file) => TEST_SOURCE.test(file);
 const isShippedSource = (file) => SHIPPED_SOURCE.test(file) && !isTest(file);
 
+// The light lane can skip unrelated changes. Include migrations even with a non-source
+// extension, package resolution inputs, and the check itself (release runs the merged copy).
+function isSchemaInput(file) {
+  return (
+    isShippedSource(file) ||
+    SCHEMA_ROOTS.some((pattern) => pattern.test(file)) ||
+    MANIFEST.test(file) ||
+    file === WORKSPACE_FILE ||
+    file.startsWith("patches/") ||
+    file === ".github/scripts/fork-schema-check.cjs"
+  );
+}
+
 /**
  * Files the schema roots import, transitively, plus what maps those imports (`mappings`, `imported`,
  * `holders`). Barrels on the way to a declaring file are guarded (an edit could re-point a name),
@@ -1100,6 +1113,7 @@ module.exports = {
   compareTrees,
   findSchemaChanges,
   guardFileChanges,
+  isSchemaInput,
   lex,
   parseRawDiff,
   schemaClosure,

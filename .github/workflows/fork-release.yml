@@ -267,11 +267,8 @@ jobs:
           TAG: ${{ inputs.macos_for }}
         run: bash .github/scripts/fork-release.sh mac-state "$TAG"
 
-      # T3 has no down-migrations, so a fork migration would strand installs that return to upstream. Pull requests no
-      # longer run this check (owner 12-18) and the daily run checks main only once a day, so the release checks the
-      # whole fork itself: every fork change since the upstream release it is built on (base_tag, an ancestor of the
-      # commit it releases). The fork carries no schema change, so the whole range must pass; it never waits for the
-      # daily run. Same script as fork-checks.yml's "Refuse schema and migration changes".
+      # Pull requests check their own changes. Before publishing, check the whole fork again
+      # from the upstream release. A fork migration would strand installs returning to upstream.
       - name: Refuse schema and migration changes since the upstream release
         # A macOS follow-up adds to a release whose own run checked this.
         if: ${{ !inputs.macos_for }}
@@ -1545,3 +1542,51 @@ jobs:
           done
           echo "::error::fork-fleet.yml was not dispatched: no macOS follow-up pass for run $RUN_ID (re-run this job)" >&2
           exit 1
+
+  # Include every job of a main release so a failure before publication is visible even
+  # when the publish job skips. A dry run or a macOS follow-up cannot clear an alert.
+  release_alert:
+    name: Report a blocked release
+    needs:
+      [
+        preflight,
+        tests,
+        route,
+        release_watch,
+        build_bundle,
+        desktop_linux_x64,
+        desktop_win_x64,
+        desktop_mac_arm64,
+        verify_mac_signature,
+        assemble,
+        publish,
+      ]
+    if: >-
+      github.repository_id == '1455037189' && github.ref == 'refs/heads/main' &&
+      github.workflow == 'Fork release' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.macos_for)) &&
+      !cancelled() && (failure() || needs.publish.result == 'success')
+    concurrency: fork-release-alert
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # v107
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            /.github/scripts/fork-run-alert.sh
+            /.github/scripts/fork-gh-guard.sh
+          sparse-checkout-cone-mode: false
+      - name: Update release alerts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+        run: bash .github/scripts/fork-run-alert.sh --title "Fork release failed on main" --result "$RESULT" --by-step
