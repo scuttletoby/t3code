@@ -4,8 +4,8 @@
 Each run (one at a time: a flock; a second run exits at once):
  1. asks T3 for the children of each parent thread it knows (the config's `parentThreadId`, the `parents` list,
     and each queue, backlog, in-flight or started item's own `parentThreadId`): one pool of slots for all of them.
-    A parent settled by hand (handed over to a new orchestrator) or gone stops only the items that report to it
-    (kept, the log says why); the others start as before;
+    A closed parent stops only its items. The configured orchestrator hears why once. An automatically settled
+    delegate reopens on its next start;
  2. finishes what a stopped run or an unclear answer left: an intent marker (state/inflight/<id>.json) is asked
     again on its machine, with its request id and parent, which the server answers with the task it already
     started, if any; a start never runs twice. A marker of an older parent is only looked up, never started. Each
@@ -1596,6 +1596,14 @@ class LensFormatMissing(BriefTooLong):
 ApiError = t3_api.ApiError
 
 
+class ParentMissing(ApiError):
+    def __init__(self, parent, data):
+        kids = data.get('children')
+        super().__init__(f'parent thread {parent}: parent_missing', 'parent_missing',
+                         kids if isinstance(kids, list) else None)
+        self.reason = data.get('parentGone')
+
+
 class Api(t3_api.Client):
     def __init__(self, cfg):
         s = cfg.get('server') or {}
@@ -1605,6 +1613,8 @@ class Api(t3_api.Client):
     def children(self, parent):
         """The answer: {'children': [...], 'parentSettled': bool}."""
         status, data = self._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.request.quote(parent, safe=''))
+        if status == 404 and data.get('code') == 'parent_missing':
+            raise ParentMissing(parent, data)
         if status != 200:
             kids = data.get('children')
             raise ApiError(f'parent thread {parent}: {data.get("code", status)}', data.get('code'),
@@ -2540,26 +2550,29 @@ class Filler:
             except ApiError as e:
                 if e.code != 'parent_missing':
                     raise
-                a = {'gone': True, 'children': e.children}
+                a = {'gone': True, 'children': e.children, 'parentGone': getattr(e, 'reason', None)}
             # A job make-room stopped goes on later: until then it is live, so nothing starts a second one for its work.
             stopped = {r['taskId'] for e in self.rooms().values() for r in e['stopped']}
             kids = [dict(c, live=True, status='waiting') if c.get('taskId') in stopped else c
                     for c in a.get('children') or []]
             self.parents[parent] = {'children': kids, 'settled': a.get('parentSettled') is True,
-                                    'gone': a.get('gone') is True}
+                                    'gone': a.get('gone') is True, 'goneReason': a.get('parentGone'),
+                                    'settlement': a.get('parentSettlement')}
         return self.parents[parent]
 
     def parent_hold(self, parent):
         """None when children may start under this parent now, else why not."""
         p = self.ask_parent(parent)
         if p['gone']:
-            return (f'its parent thread {parent} is gone or archived: nothing starts under it (give the item another '
-                    'parentThreadId, or delete it)')
-        if p['settled']:
-            return (f'its parent thread {parent} was settled by hand (handed over to a new orchestrator?): nothing '
-                    'starts under it; set parentThreadId (the item\'s, or the config\'s for items without one) to '
-                    'the thread that runs now')
-        return None
+            reason = {'archived': 'is archived', 'deleted': 'was deleted', 'missing': 'is missing'}.get(
+                p['goneReason'], 'is gone or archived')
+        elif p['settled']:
+            reason = {'explicit': 'was explicitly settled', 'automatic': 'was automatically settled'}.get(
+                p['settlement'], 'was settled (source unknown)')
+        else:
+            return None
+        return (f'its parent thread {parent} {reason}: nothing starts under it; set parentThreadId to the thread '
+                'that runs now')
 
     def known_parents(self):
         """Every parent thread whose children may hold a slot: the config's, the `parents` list, and those named
@@ -8819,6 +8832,15 @@ class Filler:
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
         self.publish_choices()
+        # Include starts still pinned after a lost answer, and items fill did not visit once all machines filled.
+        # tell_refusals groups siblings and tell falls back to the configured orchestrator for a closed parent.
+        for it, _, _, src, _ in queue + backlog:
+            parent = self.parent_of(it)
+            hold = self.parent_hold(parent)
+            if hold and os.path.exists(src or os.path.join(self.q, it['id'] + '.json')):
+                self.waiting_work(it, wanted)    # the idle alarm must not repeat this same warning
+                key = hashlib.sha256(json.dumps([parent, it['id']]).encode()).hexdigest()[:24]
+                self.refusals.setdefault(parent, {})[f'closed-parent:{key}'] = (it['id'], hold)
         self.tell_refusals()
         self.save_run_cap(queued | backlog_ids)
         self.note_batched()
@@ -9095,10 +9117,10 @@ def status(cfg, world=None, out=None):
                       f'{free_a} more agents / {free_w} writers by memory{mem}', file=out)
         if counts.get(None, {}).get('agents'):
             print(f'unknown machine: {counts[None]["agents"]} live', file=out)
-        for parent, a in f.parents.items():
-            if a['gone'] or a['settled']:
-                print(f'parent {parent} was {"gone or archived" if a["gone"] else "settled by hand"}: the filler '
-                      'starts nothing that reports to it', file=out)
+        for parent in f.parents:
+            hold = f.parent_hold(parent)
+            if hold:
+                print(f'waiting: {hold}', file=out)
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
