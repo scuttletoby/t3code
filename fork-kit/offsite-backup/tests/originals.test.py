@@ -1,5 +1,6 @@
 """Focused synthetic tests. Run directly with python3 -IB."""
 
+# fork-ci: may skip Archive.test_windows_items_first_seen_by_check
 import hmac
 import json
 import os
@@ -120,11 +121,13 @@ class Archive(unittest.TestCase):
             self.assertIn(b"RED", monitor.stdout)
             state = Path(f"{config}.monitor.json")
 
-            def age(seconds):
+            def age(seconds, *, asleep=False):
                 prior = json.loads(state.read_bytes())
-                prior["since"] -= seconds
-                if "outage" in prior:
-                    prior["outage"] -= seconds
+                for key in ("since", "outage", "resume"):
+                    if prior.get(key):
+                        prior[key] -= seconds
+                if asleep:
+                    prior["lastMonitor"] -= seconds
                 vault.publish(state, prior)
 
             waiting = windows("Monitor", notify=True)
@@ -192,8 +195,23 @@ class Archive(unittest.TestCase):
             self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
             vault.publish(path, receipt)
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
-            vault.publish(path, dict(receipt, retry=2))
+            vault.publish(path, dict(receipt, retry=1))
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(30 * 3600, asleep=True)
+            written = path.stat().st_mtime - 30 * 3600
+            os.utime(path, (written, written))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(901)
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+
+            vault.publish(path, dict(receipt, retry=1))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            for _ in range(3):
+                age(13 * 3600)
+                vault.publish(path, dict(receipt, retry=1))
+                self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
             os.utime(path, (1, 1))
             self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
             vault.publish(path, dict(receipt, retry=3))

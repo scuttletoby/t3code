@@ -74,7 +74,14 @@ if ($Action -eq 'Monitor') {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $since = if ($previous.since) { $previous.since } else { $now }
     $outage = if ($previous.outage) { $previous.outage } else { $since }
-    if ($previous.condition -eq 'Deferred') { $since = $now }
+    $resume = $previous.resume
+    $gap = if ($previous.lastMonitor) { $now - $previous.lastMonitor } else { 0 }
+    # Exclude time offline from the 24-hour limit. Repeated deferrals still count.
+    if ($gap -gt 900) { $outage += $gap }
+    if ($gap -gt 900 -or $previous.condition -eq 'Deferred') {
+        $since = $now
+        $resume = $now
+    }
     $limit = switch ($condition) {
         'Running' { 7200 }
         'Deferred' { 86400 }
@@ -83,13 +90,16 @@ if ($Action -eq 'Monitor') {
         { $Notify -and $_ -in 'Missing', 'Stale' } { 900 }
         default { 0 }
     }
-    $start = if ($condition -eq 'Retry') {
+    $start = $since
+    if ($condition -eq 'Retry') {
         $path = Join-Path $Store 'provider-archive-receipt.json'
-        ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeSeconds()
-    } else { $since }
-    if ($condition -eq 'Retry' -and $since -gt $outage -and $start -lt $since) {
-        $start = $since
-        $limit = 900
+        $written = ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeSeconds()
+        if ($written -gt $outage) { $outage = $written }
+        if ($written -gt $since) { $since = $written }
+        if ($resume -and $written -lt $resume) {
+            $start = $resume
+            $limit = 900
+        } else { $start = $written }
     }
     $pending = $now -ge $start -and ($now - $start) -lt $limit -and
         $now -ge $outage -and ($now - $outage) -lt 86400
@@ -102,10 +112,14 @@ if ($Action -eq 'Monitor') {
                 30, 'Provider archive RED', 16)
             $notified = $problem
         }
-        if ($previous.condition -ne $condition -or $previous.notified -ne $notified) {
-            @{ condition=$condition; since=$since; outage=$outage; notified=$notified } | ConvertTo-Json |
-                Set-Content -LiteralPath $state -Encoding ASCII
-        }
+        @{
+            condition = $condition
+            since = $since
+            outage = $outage
+            lastMonitor = $now
+            resume = $resume
+            notified = $notified
+        } | ConvertTo-Json | Set-Content -LiteralPath $state -Encoding ASCII
     }
     if ($pending) { Write-Output 'PENDING'; exit 0 }
     Write-Output 'RED'

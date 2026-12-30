@@ -350,9 +350,11 @@ pause capture without refreshing the receipt and silence all popups.
 Monitor checks every five minutes. The scheduled monitor gives a missing or
 stale receipt one wake (15 minutes) to recover at logon. It reports PENDING
 for up to two hours with the capture lock held. Stale and running share a
-clock. When a deferral ends, capture gets a fresh wake. Repeated deferrals
-cannot extend the outage beyond 24 hours without a RED report. A retry
-turns RED when the same item misses three consecutive captures or a pending
+clock. When a deferral ends or Monitor resumes after a gap longer than
+15 minutes, capture gets a fresh wake. The 24-hour outage limit includes
+repeated deferrals but excludes those gaps in monitoring. A completed
+capture with new items awaiting retry restarts that limit. A retry turns
+RED when the same item misses three consecutive captures or a pending
 retry gets no new receipt for an hour. A missing store, failed run or other
 loss is RED immediately. While a listed program runs, RED stays silent. The monitor
 records the current condition and last alert in `<config>.monitor.json` beside
