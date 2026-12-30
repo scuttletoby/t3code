@@ -11,7 +11,8 @@ An issue (not a pull request) **asks the owner** when it carries the label, or i
 prefixes as a word (`Owner question: ...`, not `Owner questions are ...`), or, with `topicQuestionTitles`, it reads
 `<Topic> Q<n>: ...` (`Issues page Q1: how far?`). A decision needs an answer after the prefix and colon. An ISO day
 and a parenthesized source may come before the colon. Only a GitHub `OWNER`, `MEMBER` or `COLLABORATOR` can record
-a resolution. See the [record formats](../../../docs/fork/owner-questions.md) for chat decisions, pauses, and
+a resolution. An opening question keeps the row visible. A decision followed by a question or a link still
+counts, including “yes, and can you check this too?”. See the [record formats](../../../docs/fork/owner-questions.md) for chat decisions, pauses, and
 questions resolved by the orchestrator. A person restoring the label asks again, even if the workflow uses that
 person's token. Only a bot's label can be ignored. Use the workflow token for automatic labelling.
 
@@ -53,15 +54,15 @@ Known limits (the row stays visible):
   fails the step or writes to an issue, and answered questions are not checked. Only the part names leave the body.
   `off` checks nothing. Its cases are in [`template-cases.json`](template-cases.json).
 - **`label` mode:** puts the label on a waiting question that lacks it (a question asked by title), and takes it off an
-  answered or closed one. Before removal it posts a short reason and undo instructions keyed to the label event.
-  It reads the issue back, including comments and label history. A changed question stops removal. An interrupted
-  run can finish the removal using the existing comment. It never writes an answer or closes an issue.
-  GitHub creates the label
-  on its first use if the repository has none. A label someone took off between the read and the write (a 404) is
+  answered or closed one. For open issues it first posts a short reason and undo instructions keyed to the label
+  event. An interrupted run reuses that comment. Closed issues need no comment because their timeline records
+  both the closure and label change. The action verifies the issue again before removal. A reopen, new label
+  event or changed answer stops removal. It never writes an answer or closes an issue.
+  GitHub creates the label on its first use if the repository has none. A label someone took off between the read and the write (a 404) is
   already off: no change, no error.
-- **Fails the step** (exit 1, an `::error::` line, no outputs) when the config cannot be read or is not valid, or a
-  read or label write fails. It never guesses: a question whose comments could not be read is neither listed nor
-  relabelled.
+- **Failures** return exit 1 without count outputs. A failed config or repository listing stops the whole run before
+  writes. An incomplete history or a failed write skips that issue only. The log and job summary give its number
+  and reason. The action continues through the other issues before returning failure.
 
 ## Config
 

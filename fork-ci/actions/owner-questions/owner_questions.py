@@ -82,7 +82,10 @@ def resolution(body, rule):
     if not answer:
         return None
     value = answer[1].strip().strip('*_').strip()
-    if not re.search(r'\w', value) or '?' in value or re.match(
+    # A follow-up question or a URL in the explanation does not retract the decision.
+    first = re.split(r'[.!](?=\s|$)|[\r\n]', value, maxsplit=1)[0]
+    question = '?' in first and not re.match(r'(?:yes|no)\s*,\s+', first, re.I)
+    if not re.search(r'\w', value) or question or re.match(
             r'(?:pending|undecided|unknown|not (?:yet|decided|sure)|no decision|needed|tbd)\b', value, re.I):
         return None
     if re.match(r'(?:later|parked)\b', value, re.I):
@@ -170,7 +173,7 @@ def gh_run(*args, input=None):
 def _pages(gh, path):
     r = gh('api', '--paginate', path, '--slurp')
     if r.returncode:
-        raise RuntimeError(f'gh api {path} failed: {(r.stderr or "").strip()[:300]}')
+        raise RuntimeError(f'gh api {path} failed')
     pages = json.loads(r.stdout)
     if not pages or not all(isinstance(page, list) for page in pages):
         raise RuntimeError(f'incomplete pages for {path}')
@@ -197,6 +200,8 @@ def _events(gh, path, rule):
               if e['event'] in ('labeled', 'unlabeled') and e['label']['name'].lower() == rule['label'].lower()]
     if not events or events[-1]['event'] != 'labeled':
         raise RuntimeError(f'incomplete label history for {path}')
+    if any(not e.get('actor') for e in events if e['event'] == 'labeled'):
+        raise RuntimeError('missing label actor')
     labels = [{'label': e['label']['name'], 'createdAt': e['created_at'],
                'byBot': e['actor']['type'] == 'Bot'}
               for e in events if e['event'] == 'labeled']
@@ -316,36 +321,33 @@ def _inspect(gh, repo, issue, rule):
     answered = closed or (answer is not None and _time(answer['createdAt'], None) is not None
                           and is_answered(labelled, decisions, events, rule))
     note = None
-    if answered and labelled:
-        if closed:
-            reason = 'issue closed'
-        else:
-            reason = f"{resolution(answer['body'], rule)} ([record](#issuecomment-{answer['id']}))"
-        undo = 'reopen and restore' if closed else 'restore'
-        note = (f"Off the waiting list — {reason}. To undo, {undo} `{rule['label']}`.\n\n"
+    if not closed and answered and labelled:
+        reason = f"{resolution(answer['body'], rule)} ([record](#issuecomment-{answer['id']}))"
+        note = (f"Off the waiting list — {reason}. To undo, restore `{rule['label']}`.\n\n"
                 f"<!-- waiting-list:{epoch} -->")
     return {'repo': repo, 'number': number, 'title': issue['title'], 'url': issue['html_url'],
             'labelled': labelled, 'answered': answered, 'body': issue.get('body'), 'comments': comments,
-            'note': note}
+            'closed': closed, 'epoch': epoch, 'note': note}
 
 
-def scan(gh, repo, rule):
-    """Read positive evidence only, including closed issues still carrying the label."""
+def _issues(gh, repo, rule):
+    """Complete the listings before writing anything, even when several repositories share the run."""
     path = f'repos/{repo}/issues?state='
     issues = _pages(gh, path + 'open&per_page=100')
     issues += _pages(gh, path + 'closed&labels=' + urllib.parse.quote(rule['label'], safe='') + '&per_page=100')
-    return [_inspect(gh, repo, i, rule) for i in issues
-            if 'pull_request' not in i and is_owner_question(i['title'], [e['name'] for e in i['labels']], rule)]
+    return [(repo, i) for i in issues if 'pull_request' not in i]
 
 
 def _still_settled(gh, question, rule):
-    """Read back after the comment. A new question, a reopen or a re-applied label wins."""
+    """Verify immediately before deletion. A new question, reopen or re-applied label wins."""
     repo, number = question['repo'], question['number']
     path = f'repos/{repo}/issues/{number}'
     r = gh('api', path)
     if r.returncode:
         raise RuntimeError(f'could not verify {path}')
     current = _inspect(gh, repo, json.loads(r.stdout), rule)
+    if question['closed']:
+        return current['closed'] and current['labelled'] and current['epoch'] == question['epoch']
     before = question['comments']
     after = current['comments']
     return (current['note'] == question['note'] and current['body'] == question['body']
@@ -378,7 +380,7 @@ def relabel(gh, question, rule):
         action = 'labelled'
     elif question['answered'] and question['labelled']:
         note = question['note']
-        if not any(c['body'] == note for c in question['comments']):
+        if note is not None and not any(c['body'] == note for c in question['comments']):
             result = gh('api', '-X', 'POST', f'repos/{repo}/issues/{number}/comments', '--input', '-',
                         input=json.dumps({'body': note}))
             if result.returncode:
@@ -392,7 +394,7 @@ def relabel(gh, question, rule):
     if r.returncode and action == 'unlabelled' and NOT_FOUND.search(r.stderr or ''):
         return None   # someone took the label off between the read and this write: it is off, as wanted
     if r.returncode:
-        raise RuntimeError(f'could not change the label on {repo}#{number}: {(r.stderr or "").strip()[:300]}')
+        raise RuntimeError(f'could not change the label on {repo}#{number}')
     return action
 
 
@@ -439,20 +441,35 @@ def cli(argv=None, env=None, gh=None, out=print):
     a = p.parse_args(argv)
     try:
         repos, rule = load_config(a.config, a.repo)
-        questions = [q for repo in repos for q in scan(gh, repo, rule)]
-        waiting = [q for q in questions if not q['answered']]
-        for q in waiting:
-            q['gaps'] = template_gaps(q['body'])
-            q['flags'] = list(flags(q))
-        changes = []
-        if a.mode == 'label':
-            for q in questions:
-                what = relabel(gh, q, rule)
-                if what is not None:
-                    changes.append((q, what))
+        issues = [item for repo in repos for item in _issues(gh, repo, rule)]
     except (ConfigError, RuntimeError, KeyError, TypeError, ValueError) as e:
         out(f'::error::owner-questions: {escape(e)}')
         return 1
+    waiting, changes, skipped = [], [], []
+    for repo, issue in issues:
+        try:
+            if not is_owner_question(issue['title'], [e['name'] for e in issue['labels']], rule):
+                continue
+            q = _inspect(gh, repo, issue, rule)
+            if not q['answered']:
+                q['gaps'] = template_gaps(q['body'])
+                q['flags'] = list(flags(q))
+            if a.mode == 'label':
+                what = relabel(gh, q, rule)
+                if what is not None:
+                    changes.append((q, what))
+            elif q['answered'] and q['labelled']:
+                reason = 'issue closed' if q['closed'] else q['note'].split('. To undo')[0]
+                out(f'would remove: {repo}#{q["number"]} {reason}')
+            if not q['answered']:
+                waiting.append(q)
+        except (RuntimeError, KeyError, TypeError, ValueError, AttributeError) as e:
+            # Only our fixed diagnostics may leave the issue. Never log response bodies or stderr.
+            number = issue.get('number') if isinstance(issue, dict) else None
+            reason = str(e) if isinstance(e, RuntimeError) else 'incomplete or invalid issue data'
+            message = f'skipped: {repo}#{number if isinstance(number, int) else "?"} — {reason}'
+            skipped.append(message)
+            out(f'::error::owner-questions: {escape(message)}')
     # Only the part names (fixed words) and the issue's number leave the body: its text reaches no log or output.
     gaps = None if a.template == 'off' else {(q['repo'], q['number']): q['gaps'] for q in waiting}
     incomplete = [{'repo': q['repo'], 'number': q['number'], 'missing': gaps[(q['repo'], q['number'])]}
@@ -461,14 +478,16 @@ def cli(argv=None, env=None, gh=None, out=print):
         out(f'waiting: {q["repo"]}#{q["number"]} {escape(q["title"])}')
         for flag in q['flags']:
             out(f'check: {q["repo"]}#{q["number"]} {flag}')
-    for q in questions:
-        if q['note'] and a.mode == 'list':
-            out(f'would remove: {q["repo"]}#{q["number"]} {q["note"].split(". To undo")[0]}')
     for q in incomplete:
         out(f'template: {q["repo"]}#{q["number"]} lacks {", ".join(q["missing"])}')
     for q, what in changes:
         out(f'{what}: {q["repo"]}#{q["number"]}')
-    append(env.get('GITHUB_STEP_SUMMARY'), summary(waiting, changes, rule, a.mode, gaps))
+    report = summary(waiting, changes, rule, a.mode, gaps)
+    if skipped:
+        report += '\n### Incomplete scan\n\n' + ''.join(f'- {escape(message)}\n' for message in skipped)
+    append(env.get('GITHUB_STEP_SUMMARY'), report)
+    if skipped:
+        return 1
     keep = ('repo', 'number', 'title', 'url', 'labelled')
     compact = lambda value: json.dumps(value, separators=(',', ':'))   # noqa: E731
     append(env.get('GITHUB_OUTPUT'),

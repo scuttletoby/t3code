@@ -70,6 +70,25 @@ export function isOwnerQuestion(issue: OwnerQuestionIssue, rule: OwnerQuestionRu
 // The day a decision may carry after its prefix (`Owner decision 2026-11-14: ...`).
 const DECISION_DATE = /^ \d{4}-\d{2}-\d{2}/;
 
+/** Preserve a typed decision prefix even when its text still needs clarification. */
+export function ownerDecisionText(body: string, rule: OwnerQuestionRule): string | null {
+  const text = body.trimStart().replace(/^\*\*|^__/, "");
+  const prefix = rule.decisionPrefix;
+  if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null;
+  const rest = text
+    .slice(prefix.length)
+    .replace(/^\*\*|^__/, "")
+    .replace(DECISION_DATE, "")
+    .replace(/^\*\*|^__/, "");
+  return (
+    /^(?: \([^)\n]+\))?:(?:\*\*|__)?\s*(.*)/s
+      .exec(rest)?.[1]
+      ?.trim()
+      .replace(/^[*_]+|[*_]+$/g, "")
+      .trim() ?? null
+  );
+}
+
 /**
  * Does this record settle the waiting row? A trusted no-question record can also retire a
  * title-based row without attributing an answer to the owner. A pause needs a return event.
@@ -81,22 +100,13 @@ export function isOwnerDecision(body: string, rule: OwnerQuestionRule): boolean 
     /^waiting list: no open question\.\s+orchestrator decision:\s*\w/i.test(text)
   )
     return true;
-  const prefix = rule.decisionPrefix;
-  if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return false;
-  const rest = text
-    .slice(prefix.length)
-    .replace(/^\*\*|^__/, "")
-    .replace(DECISION_DATE, "")
-    .replace(/^\*\*|^__/, "");
-  const value = /^(?: \([^)\n]+\))?:(?:\*\*|__)?\s*(.+)/s
-    .exec(rest)?.[1]
-    ?.trim()
-    .replace(/^[*_]+|[*_]+$/g, "")
-    .trim();
+  const value = ownerDecisionText(body, rule);
+  if (!value) return false;
+  // A later question does not retract a decision. A clear "yes, …" or "no, …" can also introduce a follow-up.
+  const first = value.split(/[.!](?=\s|$)|[\r\n]/, 1)[0] ?? "";
   if (
-    !value ||
     !/[\p{L}\p{N}_]/u.test(value) ||
-    value.includes("?") ||
+    (first.includes("?") && !/^(?:yes|no)\s*,\s+/i.test(first)) ||
     /^(?:pending|undecided|unknown|not (?:yet|decided|sure)|no decision|needed|tbd)\b/i.test(value)
   )
     return false;

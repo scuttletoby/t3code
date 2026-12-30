@@ -73,7 +73,24 @@
   ],
   "decisions": [
     { "rule": "default", "body": "Owner decision: no decision yet", "expect": false },
-    { "rule": "default", "body": "Owner decision: yes for one. What about two?", "expect": false },
+    { "rule": "default", "body": "Owner decision: yes for one. What about two?", "expect": true },
+    { "rule": "default", "body": "Owner decision: yes, and can you also check X?", "expect": true },
+    {
+      "rule": "default",
+      "body": "Owner decision: use option A. See https://example.invalid/?x=1",
+      "expect": true
+    },
+    { "rule": "default", "body": "Owner decision: yes\n\nWhat about the editor?", "expect": true },
+    {
+      "rule": "default",
+      "body": "Owner decision (recommendation first): replace X with Y?",
+      "expect": false
+    },
+    {
+      "rule": "default",
+      "body": "Owner decision: replace X with Y? It costs less.",
+      "expect": false
+    },
     { "rule": "default", "body": "Owner decision:", "expect": false },
     { "rule": "default", "body": "Owner decision (pending)", "expect": false },
     { "rule": "default", "body": "Owner decision: pending", "expect": false },

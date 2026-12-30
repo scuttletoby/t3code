@@ -73,6 +73,8 @@ class FakeGh:
                 found['labels'].remove(LABEL)
             return done()
         if len(parts) == 5:
+            if self.fail == 'reopened':
+                found['state'] = 'open'
             return done(json.dumps(detail(found)))
         if parts[5] == 'comments':
             rows = [{'id': n, 'body': c['body'], 'author_association': c['authorAssociation'],
@@ -83,6 +85,8 @@ class FakeGh:
             events = found['events'] or [{'label': LABEL, 'bot': True, 'createdAt': '2026-10-01T00:00:00Z'}]
             rows = [{'id': n, 'event': 'labeled', 'label': {'name': e['label']}, 'created_at': e['createdAt'],
                      'actor': {'type': 'Bot' if e['bot'] else 'User'}} for n, e in enumerate(events, 1)]
+            if found.get('missing_actor'):
+                rows[0]['actor'] = None
             if self.fail == 'no events':
                 rows = []
         return done(json.dumps([rows]))
@@ -313,12 +317,9 @@ class DatedDecisions(unittest.TestCase):
 class WaitingList(unittest.TestCase):
     def test_interrupted_after_comment_finishes_once_then_stays_off(self):
         for record in ('Owner decision (in chat): yes', 'Owner decision: parked until #42 ships',
-                       'Waiting list: no open question.', 'Waiting list: no open question. Orchestrator decision: one lane.',
-                       'closed'):
+                       'Waiting list: no open question.', 'Waiting list: no open question. Orchestrator decision: one lane.'):
             with self.subTest(record):
                 question = issue(3, 'Owner question: build it?', [LABEL], [record])
-                if record == 'closed':
-                    question['state'] = 'closed'
                 gh = FakeGh({'acme/web': [question]}, fail='DELETE')
                 self.assertEqual(run(None, mode='label', gh=gh)[0], 1)
                 gh.fail = None
@@ -331,6 +332,21 @@ class WaitingList(unittest.TestCase):
                 self.assertFalse(note.startswith('Owner decision'))
                 if 'parked' in record:
                     self.assertIn('return event', note)
+
+    def test_closed_issues_lose_only_the_label_unless_reopened_during_verification(self):
+        repos = {'acme/web': [dict(issue(7, 'Plan', [LABEL]), state='closed')]}
+        self.assertEqual(run(repos, mode='label')[:2], (0, removal(7)[1:]))
+        self.assertEqual(run(repos, mode='label', fail='reopened')[:2], (1, []))
+
+    def test_bad_history_between_two_good_issues_stays_private_and_does_not_stop_cleanup(self):
+        issues = [issue(n, 'Private title', [LABEL], ['Owner decision: private answer']) for n in (1, 2, 3)]
+        issues[1]['missing_actor'] = True
+        code, writes, outputs, report, lines = run({'acme/web': issues}, mode='label')
+        self.assertEqual((code, writes, outputs), (1, removal(1) + removal(3), {}))
+        for text in (report, '\n'.join(lines)):
+            self.assertIn('skipped: acme/web#2', text)
+            self.assertIn('missing label actor', text)
+            self.assertNotIn('private', text.lower())
 
     def test_reask_including_same_login_and_unreadable_history_leave_the_label(self):
         repos = {'acme/web': [issue(7, 'Plan', [LABEL], ['Owner decision: first part only'],
@@ -404,7 +420,8 @@ class Failures(unittest.TestCase):
     def test_a_refused_label_write_fails_the_step(self):
         code, writes, outputs, _, lines = run(REPO, mode='label', fail='POST')
         self.assertEqual(code, 1)
-        self.assertEqual(len(writes), 1)
+        # Both title labels and the reason comment were attempted, no delete followed the refusal.
+        self.assertEqual([w[0] for w in writes], ['POST', 'POST', 'POST'])
         self.assertEqual(outputs, {})
         self.assertIn('could not change the label on acme/web#1', lines[0])
 

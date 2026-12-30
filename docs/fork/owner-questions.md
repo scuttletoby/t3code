@@ -27,7 +27,8 @@ that starts with its label and a colon (bold or a heading is fine):
   `Owner decision (in chat): yes, use the smaller plan.` The issue event runs the label action.
 - When the owner defers, include the event that will bring it back, e.g.
   `Owner decision: parked until #42 ships.` The orchestrator restores the label at that event. A pause grants no
-  permission to build. A bare “later” needs clarification and stays visible.
+  permission to build. A bare “later” needs clarification and stays visible. The answer box warns before
+  posting a comment that will leave a question on the list.
 - After verifying that no question remains on a roadmap or duplicate, write `Waiting list: no open question.`
   A missing question mark, a checked box, or the word “approved” alone only calls for a check.
 - Restore the label to ask again. Reopen a closed issue first. The daily
