@@ -1,0 +1,8 @@
+{
+  "why": "#3296: Signal the running server after the standalone CLI stores a link. The signal contains no credentials.",
+  "added": [
+    "import * as ForkLinkCards from \"../fork/linkCards.ts\";",
+    "Effect.tap((links) => ForkLinkCards.notifyServer(links.linkCards, config.dbPath)),",
+    "Effect.scoped,"
+  ]
+}
