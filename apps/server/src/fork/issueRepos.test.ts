@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import {
   IssueTrackerKind,
+  type IssueTrackerProjectBinding,
   type OrchestrationProjectShell,
   type ProjectId,
   SourceControlProviderKind,
@@ -263,7 +264,12 @@ describe("IssueService with .t3code/issues.json", () => {
     updatedAt: "2026-07-01T00:00:00Z",
   });
 
-  const service = (projects: ReadonlyArray<OrchestrationProjectShell>, writes: string[]) => {
+  const service = (
+    projects: ReadonlyArray<OrchestrationProjectShell>,
+    writes: string[],
+    bindings = new Map<ProjectId, IssueTrackerProjectBinding>(),
+    canonical?: string,
+  ) => {
     const tracker = {
       kind: GITHUB,
       capabilities: {
@@ -278,6 +284,18 @@ describe("IssueService with .t3code/issues.json", () => {
         events: true,
         search: true,
       },
+      repositoryName: (scope) => Effect.succeed(canonical ?? scope),
+      create: ({ scope }) =>
+        Effect.sync(() => {
+          writes.push(scope);
+          return { key: "1", displayKey: "#1", url: `https://github.com/${scope}/issues/1` };
+        }),
+      getIssueLink: ({ scope }) =>
+        Effect.succeed({
+          title: "One",
+          displayKey: "#1",
+          url: `https://github.com/${canonical ?? scope}/issues/1`,
+        }),
       getViewer: () => Effect.succeed("me"),
       listIssues: (input) =>
         Effect.succeed({
@@ -311,7 +329,7 @@ describe("IssueService with .t3code/issues.json", () => {
           Layer.provide(
             Layer.mergeAll(
               Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
-                list: () => Effect.succeed(new Map()),
+                list: () => Effect.succeed(bindings),
               }),
               Layer.succeed(
                 IssueTrackerRegistry.IssueTrackerRegistry,
@@ -340,6 +358,66 @@ describe("IssueService with .t3code/issues.json", () => {
     key: "1",
     body: "ok",
   });
+
+  it.effect(
+    "uses the Settings repository without git until removed, never one supplied by a file",
+    () =>
+      Effect.gen(function* () {
+        const root = yield* workspace('{"repositories":["me/web","other/private"]}');
+        const { repositoryIdentity: _, ...notes } = forkProject(root);
+        const writes: string[] = [];
+        const bindings = new Map<ProjectId, IssueTrackerProjectBinding>();
+        const issues = yield* service([notes], writes, bindings);
+        const url = "https://github.com/me/web/issues/1";
+        const scope = () => issues.projectScope(notes.id);
+        for (const failure of [
+          yield* Effect.flip(scope()),
+          yield* Effect.flip(issues.resolveUrl(url, notes.id)),
+        ]) {
+          expect(failure.message).toContain("GitHub repository");
+          expect(failure.message).toContain("Retrying");
+        }
+        bindings.set(notes.id, { tracker: GITHUB, scope: "me/web" });
+        expect((yield* issues.list({ state: "open" })).entries.map((row) => row.scope)).toEqual([
+          "me/web",
+        ]);
+        const created = yield* issues.create({
+          ...(yield* scope()),
+          title: "One",
+          body: "",
+          labels: [],
+          assignees: [],
+        });
+        const resolved = yield* issues.resolveUrl(created.url, notes.id);
+        expect(resolved).toMatchObject({ projectId: notes.id, scope: "me/web", writable: true });
+        const link = yield* issues.linkMetadata(resolved);
+        expect(link.url).toBe(url);
+        yield* Effect.flip(issues.comment(comment("other/private")));
+        bindings.delete(notes.id);
+        yield* Effect.flip(issues.comment(comment("me/web")));
+        expect((yield* issues.list({ state: "open" })).entries).toEqual([]);
+        expect(writes).toEqual(["me/web"]);
+      }),
+  );
+
+  it.effect("refuses a renamed repository and gives a real remote precedence", () =>
+    Effect.gen(function* () {
+      const project = forkProject(yield* workspace(null));
+      const { repositoryIdentity: _, ...notes } = project;
+      const writes: string[] = [];
+      const bindings = new Map([[notes.id, { tracker: GITHUB, scope: "team/old" }]]);
+      const issues = yield* service([notes], writes, bindings, "team/new");
+      expect((yield* issues.list({ state: "open" })).errors[0]?.message).toContain("team/old");
+      expect((yield* Effect.flip(issues.comment(comment("team/old")))).message).toContain(
+        "Settings",
+      );
+      yield* Effect.flip(issues.linkMetadata(comment("team/old")));
+      const checkout = yield* service([project], writes, bindings);
+      yield* Effect.flip(checkout.comment(comment("team/old")));
+      yield* checkout.comment(comment("me/web"));
+      expect(writes).toEqual(["me/web"]);
+    }),
+  );
 
   it.effect("lists and writes only the named repository", () =>
     Effect.gen(function* () {

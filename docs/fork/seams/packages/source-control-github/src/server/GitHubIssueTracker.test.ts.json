@@ -1,0 +1,9 @@
+{
+  "why": "#2616: Exercise canonical name lookup through the authenticated GitHub adapter.",
+  "added": [
+    "const renamed = Response.json({ full_name: \"acme/web\" });",
+    "if (request.method === \"GET\" && request.url === \"https://api.github.com/repos/acme/old\")",
+    "return Effect.succeed(HttpClientResponse.fromWeb(request, renamed));",
+    "expect(yield* api.repositoryName(\"acme/old\")).toBe(\"acme/web\");"
+  ]
+}
