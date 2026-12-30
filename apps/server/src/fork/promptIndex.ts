@@ -976,7 +976,21 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     };
   });
 
-  return { reader: { here, read, readingOf } satisfies PromptIndexReader, forPeer };
+  // The web inbox already asks every connected machine. Resolve local requests and their
+  // destinations here without probing every other server again (including offline peers).
+  // Chat and the standalone HTTP index still need the full linked view.
+  const localPage = yield* Effect.cachedWithTTL(
+    Effect.gen(function* () {
+      const links = yield* linksNow;
+      const linked = new Set(
+        Option.isNone(links) ? [] : links.value.map((link) => link.environmentId),
+      );
+      const { index, world } = yield* resolve(linked, []);
+      return pageOf(index, { ...world, unavailable: world.unavailable || Option.isNone(links) });
+    }),
+    SHARED_READ,
+  );
+  return { reader: { here, read, readingOf } satisfies PromptIndexReader, forPeer, localPage };
 });
 
 const text = (body: string, status: number) =>
@@ -1036,6 +1050,7 @@ export class PromptIndexService extends Context.Service<
   PromptIndexService,
   {
     readonly reader: PromptIndexReader;
+    readonly localPage: Effect.Effect<PromptIndex>;
     /** `sessionId`: the link session asking; `null`: refused (the caller named this machine). */
     readonly forPeer: (
       caller: EnvironmentId,
@@ -1055,13 +1070,10 @@ export const layer = Layer.effect(PromptIndexService, makeReader());
 export const layerRoutes = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const { reader, forPeer } = yield* PromptIndexService;
-    // The same rows for fork.ownerRead (fork issue 2269).
+    const { reader, forPeer, localPage } = yield* PromptIndexService;
+
     yield* OwnerViews.register({
-      index: reader.read.pipe(
-        Effect.map(({ index, world }) => pageOf(index, world)),
-        Effect.catchCause(() => Effect.succeed("failed" as const)),
-      ),
+      index: localPage.pipe(Effect.catchCause(() => Effect.succeed("failed" as const))),
     });
     return Layer.mergeAll(
       HttpRouter.add("GET", PROMPT_INDEX_PATH, handleOwner(auth, reader)),

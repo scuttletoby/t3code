@@ -21,6 +21,28 @@ import {
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
+import { environmentSummaries } from "../../../state/presentation";
+import { primaryEnvironmentIdAtom } from "../../../state/primaryEnvironment";
+
+/** Keep watching while cached rows outlive the page. A machine can disconnect and
+ * reconnect, or the primary can change, while nobody has the inbox open. */
+export function watchOwnerMachines(retain: (ids: ReadonlyArray<EnvironmentId>) => void) {
+  return appAtomRegistry.subscribe(environmentSummaries.connectedEnvironmentIdsAtom, retain);
+}
+
+export function watchStepSource(retain: (ids: ReadonlyArray<EnvironmentId>) => void) {
+  const update = () => {
+    const primary = appAtomRegistry.get(primaryEnvironmentIdAtom);
+    const connected = appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom);
+    retain(primary && connected.includes(primary) ? [primary] : []);
+  };
+  const disconnect = watchOwnerMachines(update);
+  const changePrimary = appAtomRegistry.subscribe(primaryEnvironmentIdAtom, update);
+  return () => {
+    disconnect();
+    changePrimary();
+  };
+}
 
 const ownerRead = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "environment-data:fork:owner-read",
