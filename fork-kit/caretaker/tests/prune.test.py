@@ -4,7 +4,7 @@ state question (it runs again, it stops half-way, it meets old, empty or unknown
 REST paths the pass reads; the archive and worktree tests use real git.
 
   python3 -I -B fork-kit/caretaker/tests/prune.test.py"""
-import datetime, hashlib, json, os, runpy, subprocess, sys, tempfile, unittest
+import datetime, hashlib, io, json, os, runpy, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -493,15 +493,29 @@ class Prune(unittest.TestCase):
         self.assertEqual(self.run_pass(work=blocked)['planned'], [])
         self.assertRegex(' '.join(blocked.names(REPO, 99)), '^unknown:')
 
-    def queue_work(self):
+    def queue_work(self, command=None):
         queue, backlog = (os.path.join(self.sd, d) for d in ('queue', 'custom'))
         held = os.path.join(queue, 'held')
         os.makedirs(held)
         os.mkdir(backlog)
+        if command is None:
+            default = Path(self.sd, '.config/slot-filler/config.json')
+            default.parent.mkdir(parents=True)
+            default.write_text(json.dumps(dict(queueDir=queue, stateDir=self.sd, backlogDir=backlog)))
         cfg = config(self.sd)
-        cfg.update(mode='write', parents=['p'], server={'url': 'fake'}, filler={
-            'command': ['fake'], 'queueDir': queue, 'stateDir': self.sd, 'backlogDir': '~/custom',
-            'defaultRepo': REPO, 'briefTemplates': '~'})
+        cfg.update(
+            mode='write',
+            parents=['p'],
+            server={'url': 'fake'},
+            filler={
+                'command': command or ['fake'],
+                'queueDir': queue,
+                'stateDir': self.sd,
+                'backlogDir': '~/custom',
+                'defaultRepo': REPO,
+                'briefTemplates': '~',
+            },
+        )
         path = os.path.join(self.sd, 'config.json')
         with open(path, 'w') as f:
             json.dump(cfg, f)
@@ -637,41 +651,304 @@ class Prune(unittest.TestCase):
         if not target.startswith('lost ') or target == 'lost brief':
             self.assertTrue(work.refresh().names(REPO, 44))
 
-    def test_inline_start_keeps_the_sent_instructions(self):
-        cfg, work = self.queue_work()
-        filler = runpy.run_path(str(Path(HERE).parents[1] / 'slot-filler/bin/slot-filler'))
-        world = mock.Mock()
-        world.now.return_value = datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc)
+    def launch_fixture(self, inline=True, parked=None):
+        self.hub = Hub()
+        self.sf = runpy.run_path(str(Path(HERE).parents[1] / 'slot-filler/bin/slot-filler'))
+        self.world = mock.Mock()
+        self.world.now.return_value = datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc)
+        path = Path(self.sd, 'filler.json')
         settings = dict(
-            cfg['filler'],
             parentThreadId='p',
             repo=REPO,
-            log=os.path.join(self.sd, 'log'),
-            machines={'here': {'inlineBrief': True}},
+            queueDir=str(Path(self.sd, 'queue')),
+            stateDir=self.sd,
+            backlogDir=str(Path(self.sd, 'custom')),
+            machines={'here': {'inlineBrief': inline, 'host': 'host'}},
         )
-        f = filler['Filler'](settings, world)
-        brief = Path(self.sd, 'brief')
-        brief.write_text('Use origin/lonely and v2 for PR #44')
-        job = Path(work.queue_dir, 'job.json')
-        job.write_text(
+        if parked:
+            settings['retire'] = {'dirs': list(map(str, parked))}
+        path.write_text(json.dumps(settings))
+        self.settings = self.sf['load_config'](str(path))
+        self.cfg, self.work = self.queue_work(['fake', '--config', str(path)])
+        self.world.api.children = self.work.t3.children
+        self.brief = Path(self.sd, 'brief')
+        self.brief.write_text('Use origin/lonely and v2 for PR #44')
+        self.job = Path(self.work.queue_dir, 'job.json')
+        self.job.write_text(
             json.dumps(
                 dict(
-                    id='job', kind='writer', title='Work', brief=str(brief), inlineSha256='forged', prompt='Other work'
+                    id='job',
+                    kind='writer',
+                    title='Work',
+                    brief=str(self.brief),
+                    repo=REPO,
+                    inlineSha256='forged',
+                    prompt='Other work',
                 )
             )
         )
-        it, why = f.read_item(str(job))
+        self.other = Path(self.sd, 'other')
+        self.other.write_text('Second writer')
+        f = self.restart()
+        self.marker = Path(f.marker('job'))
+        self.record = Path(f.started_dir, 'job.json')
+        it, why = f.read_item(str(self.job))
         self.assertIsNone(why)
-        intent = dict(
+        self.intent = dict(
             item=it,
             machine='here',
             parentThreadId='p',
             requestId='request',
             target={'providerInstanceId': 'test'},
             prompt=f.new_prompt(it, 'here'),
+            askedAt=self.sf['iso'](self.world.now()),
         )
-        marker = Path(f.marker('job'))
-        filler['write_marker'](str(marker), intent)
+        self.sf['write_marker'](str(self.marker), self.intent)
+        self.children = [dict(taskId='old', title='Work', live=True)]
+        self.world.api.children.return_value = {'children': self.children}
+        return f
+
+    def restart(self):
+        f = self.sf['Filler'](self.settings, self.world)
+        f.children_now = self.world.api.children('p')['children']
+        f.read_offline(f.pinned())
+        return f
+
+    def add_writer(self, work, expected):
+        item = dict(
+            id='second',
+            kind='writer',
+            title='Repair',
+            brief=str(self.other),
+            pr=44,
+            repo=REPO,
+            ownerChoices=dict(type='none', reason='Routine maintenance.'),
+        )
+        out = io.StringIO()
+        rc = self.sf['add'](
+            self.settings,
+            json.dumps(item),
+            condition=json.dumps(work.writer_condition()),
+            world=self.world,
+            out=out,
+            err=out,
+        )
+        self.assertEqual(rc, expected, out.getvalue())
+        self.assertEqual(Path(work.queue_dir, 'second.json').exists(), expected == 0)
+
+    def check_protected(self):
+        for _ in range(2):
+            current = self.work.refresh()
+            self.run_pass(self.cfg, work=current)
+        if not current.names(REPO, 44):  # Same gate as Applier._queue_writer.
+            self.add_writer(current, 3)
+        self.assertFalse({'heads/lonely', 'tags/v2'} & set(self.hub.deletes))
+
+    def test_recover_continuation(self):
+        f = self.launch_fixture()
+        f.finish(self.intent, {'taskId': 'old'})
+        self.brief.write_text('Other work')
+        self.children[0].update(live=False, status='interrupted')
+        rec = dict(taskId='old', parentThreadId='p', machine='here', title='Work', done=True, told=True)
+        room = dict(held=True, floorMb=1, release=[], stopped=[rec])
+        f.save_room('host', room)
+        with self.subTest(legacy='missing timestamp'):
+            self.assertTrue(self.restart().room_holds('here'))
+        self.check_protected()
+        room['held'] = False
+        f.save_room('host', room)
+        sibling = self.record.with_name('batch.json')
+        sibling.write_text(json.dumps(dict(taskId='old', batchOf='job', id='batch')))
+        self.world.api.room.return_value = dict(state='continued', taskId='new')
+        original = self.sf['write_json']
+        failures = [self.record]
+
+        def save(path, data):
+            if failures and Path(path) == failures[0]:
+                failures.pop()
+                raise OSError('interrupted')
+            original(path, data)
+
+        with mock.patch.dict(f.give_back.__globals__, write_json=save):
+            left = f.give_back('host', room)
+        self.assertFalse(failures)
+        self.children.append(dict(taskId='new', title='Work', live=True))
+        self.check_protected()
+        self.assertTrue(left)
+        self.assertEqual(json.loads(sibling.read_text())['taskId'], 'new')
+        self.assertEqual(json.loads(self.record.read_text())['taskId'], 'old')
+        self.assertTrue({'old', 'new'} <= self.work.refresh().live)
+        for failure in ('read', 'list'):
+            f = self.restart()
+            fault = (
+                mock.patch.dict(f.give_back.__globals__, read_json=mock.Mock(side_effect=OSError()))
+                if failure == 'read'
+                else mock.patch.object(os, 'listdir', side_effect=OSError())
+            )
+            with fault:
+                self.assertTrue(f.give_back('host', f.rooms()['host']))
+            self.check_protected()
+        self.restart().settle_rooms()
+        self.restart().settle_rooms()
+        self.world.api.room.assert_called_once()
+        self.assertEqual(self.restart().rooms(), {})
+        for path in (self.record, sibling):
+            self.assertEqual(json.loads(path.read_text())['taskId'], 'new')
+        self.check_protected()
+        self.children[-1]['live'] = False
+        ended = self.work.refresh()
+        self.assertFalse(ended.names(REPO, 44))
+        self.add_writer(ended, 0)
+
+    def test_give_back_before_recovery_records_the_start(self):
+        f = self.launch_fixture()
+        self.job.unlink()
+        self.brief.write_text('Other work')
+        self.children[0].update(live=False, status='interrupted')
+        rec = dict(taskId='old', parentThreadId='p', machine='here', title='Work', done=True, told=True)
+        room = dict(held=False, floorMb=1, release=[], stopped=[rec])
+        f.save_room('host', room)
+        self.world.api.room.return_value = dict(state='continued', taskId='new')
+        self.world.api.start.return_value = dict(state='started', taskId='old')
+        # run() settles rooms before it recovers launches. The old start is still just a marker.
+        self.restart().settle_rooms()
+        self.restart().recover()
+        self.restart().settle_rooms()
+        self.children.append(dict(taskId='new', title='Work', live=True))
+        self.check_protected()
+        self.world.api.room.assert_called_once()
+        self.assertEqual(self.restart().rooms(), {})
+        self.assertEqual(json.loads(self.record.read_text())['taskId'], 'new')
+
+    def test_recover_lost_launch(self):
+        for case in ('unreadable', 'broken', 'removed', 'no target', 'wrong id'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as self.sd:
+                self.launch_fixture()
+                self.job.unlink()
+                self.brief.write_text('Other work')
+                api = self.world.api
+                api.start.return_value = dict(state='refused', code='not_found')
+                if case == 'unreadable':
+                    self.marker.chmod(0)
+                elif case == 'broken':
+                    self.marker.write_text('private instructions {')
+                elif case == 'wrong id':
+                    self.marker.write_text(json.dumps(dict(self.intent, item=dict(self.intent['item'], id='other'))))
+                else:
+                    self.settings['machines'] = {'other': {}}
+                    if case == 'no target':
+                        self.marker.write_text(json.dumps({k: v for k, v in self.intent.items() if k != 'target'}))
+                for _ in range(2):
+                    self.restart().recover()
+                    self.check_protected()
+                    self.assertTrue(self.marker.exists())
+                if case != 'removed':
+                    api.start.assert_not_called()
+                self.assertNotIn('private instructions', Path(self.settings['log']).read_text())
+                self.marker.chmod(0o600)
+                self.sf['write_marker'](str(self.marker), self.intent)
+                self.restart().recover()
+                self.assertTrue(self.marker.exists())
+                if case == 'removed':
+                    self.assertTrue(api.start.called)
+                    # Offline time cannot run down the claim. Restore the machine before the definitive negative.
+                    self.settings['machines']['here'] = {}
+                self.world.now.return_value += datetime.timedelta(seconds=self.sf['CLAIM_S'] + 1)
+                if case != 'removed':
+                    api.start.return_value = dict(state='started', taskId='old')
+                self.restart().recover()
+                self.restart().recover()
+                self.assertFalse(self.marker.exists())
+                for call in api.start.call_args_list:
+                    body = call.args[0]
+                    self.assertTrue(body['lookupOnly'])
+                    self.assertEqual(body['task']['target'], self.intent['target'])
+                if case == 'removed':
+                    for _ in range(2):
+                        self.run_pass(self.cfg, work=self.work.refresh())
+                    self.assertTrue({'heads/lonely', 'tags/v2'} <= set(self.hub.deletes))
+                    self.add_writer(self.work.refresh(), 0)
+                else:
+                    self.assertTrue(self.record.exists())
+                    self.check_protected()
+
+    def test_parked_work(self):
+        waiting, alias = (Path(self.sd, name) for name in ('waiting', 'alias'))
+        self.launch_fixture(parked=[waiting, alias, Path(self.sd, 'queue', 'held')])
+        self.marker.unlink()
+        self.job.unlink()
+        missing = self.work.refresh()
+        self.assertFalse(missing.names(REPO, 44))
+        self.run_pass(self.cfg, work=missing)
+        waiting.mkdir()
+        alias.symlink_to(waiting)
+        parked = waiting / 'job.json'
+        parked.write_text(json.dumps(dict(id='job', title='Work')))
+        self.add_writer(missing, 3)
+        self.assertFalse(missing.unchanged())
+        before = self.work.refresh()
+        self.assertFalse(before.names(REPO, 44))
+        incomplete = self.work.refresh()
+        incomplete.stamps.pop(str(waiting), None)
+        incomplete.stamps.pop(str(alias), None)
+        self.add_writer(incomplete, 3)
+        partial = self.work.refresh()
+        partial._files.pop(str(parked))
+        self.add_writer(partial, 3)
+        rest = self.hub.rest
+
+        def edit(method, path, body=None):
+            if path.endswith('/git/ref/heads/lonely'):
+                parked.write_text(json.dumps(dict(id='job', title='Use origin/lonely and v2 for PR #44')))
+            return rest(method, path, body)
+
+        with mock.patch.object(self.hub, 'rest', side_effect=edit):
+            self.run_pass(self.cfg, work=before)
+        self.assertFalse(before.unchanged())
+        self.add_writer(before, 3)
+        self.check_protected()
+        self.assertEqual(len(self.work.refresh().names(REPO, 44)), 1)
+        parked.unlink()
+        current = self.work.refresh()
+        config = Path(self.work.config_source)
+        original = config.read_text()
+        config.unlink()
+        self.assertIsNone(prune.agent_text(self.work.refresh()))
+        self.add_writer(current, 3)
+        config.write_text(original)
+        self.add_writer(self.work.refresh(), 0)
+
+    def test_incomplete_start_inputs(self):
+        for case in ('empty brief', '', '  '):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as self.sd:
+                f = self.launch_fixture(inline=case != 'empty brief')
+                f.finish(self.intent, {'taskId': 'old'})
+                self.assertTrue(self.work.refresh().names(REPO, 44))
+                item = json.loads(self.record.read_text())
+                if case == 'empty brief':
+                    self.brief.write_bytes(b'')
+                else:
+                    self.brief.write_text('Other work')
+                    self.record.write_text(json.dumps(dict(item, taskId=case)))
+                self.check_protected()
+                current = self.work.refresh()
+                for _ in range(2):
+                    self.assertTrue(current.names(REPO, 44))
+                if case == 'empty brief':
+                    self.assertFalse(current.names('other/repo', 44))
+                    errors = []
+                    current.instructions(dict(item), errors, started=True)
+                    self.assertTrue(errors)  # A second item uses the cached file.
+                    self.assertIsNone(prune.agent_text(current))
+                self.record.write_text(json.dumps(dict(id='legacy', title='PR #44', kind='writer')))
+                legacy = self.work.refresh()
+                self.assertFalse(legacy.names(REPO, 44))
+                self.assertIn('PR #44', prune.agent_text(legacy))
+                self.add_writer(legacy, 0)
+
+    def test_inline_start_keeps_the_sent_instructions(self):
+        f = self.launch_fixture()
+        cfg, work, brief, marker, intent = self.cfg, self.work, self.brief, self.marker, self.intent
         brief.write_text('Other work')
         f.finish(json.loads(marker.read_text()), {'taskId': 'live'})
         self.assertFalse(marker.exists())

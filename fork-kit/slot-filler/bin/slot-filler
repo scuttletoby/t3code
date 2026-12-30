@@ -1397,10 +1397,14 @@ def load_config(path):
     c['usageFallback'] = ufb
     rt = c.get('retire', {})
     days = rt.get('afterDays', RETIRE_AFTER_DAYS) if isinstance(rt, dict) else None
-    if not (isinstance(rt, dict) and set(rt) <= {'dir', 'afterDays', 'dirs'}
-            and (rt.get('dir') is None or (isinstance(rt['dir'], str) and rt['dir']))
-            and (days is None or (isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0))
-            and isinstance(rt.get('dirs', []), list) and all(isinstance(x, str) and x for x in rt.get('dirs', []))):
+    if not (
+        isinstance(rt, dict)
+        and set(rt) <= {'dir', 'afterDays', 'dirs'}
+        and (rt.get('dir') is None or (isinstance(rt['dir'], str) and rt['dir']))
+        and (days is None or (isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0))
+        and isinstance(rt.get('dirs', []), list)
+        and all(isinstance(x, str) and x.strip() for x in rt.get('dirs', []))
+    ):
         raise ConfigError(f'config {path}: "retire" must be {{"dir": "<folder>", "afterDays": <days, 0 or null: '
                           'never>, "dirs": ["<parked folder>", ...]}} (each optional)')
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
@@ -3110,7 +3114,7 @@ class Filler:
         (default retired/ next to the queue folder), `afterDays` (RETIRE_AFTER_DAYS), `dirs` (none)."""
         rt = self.cfg.get('retire') if isinstance(self.cfg.get('retire'), dict) else {}
         d = expand(rt.get('dir')) or os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'retired')
-        return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, [expand(x) for x in rt.get('dirs') or []]
+        return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, filler_work.parked_dirs(self.cfg)
 
     def retire_dest(self, path):
         """(dest path, raw dict) for moving `path` into retired/, or (None, None) when gone, unreadable, no JSON object,
@@ -5279,19 +5283,33 @@ class Filler:
                 return name
         return None
 
-    def started_records(self):
+    def started_records(self, *, resuming=None):
+        """For give-back, index every matching file, including batch members. A partial read cannot clear a room."""
         out = {}
-        if os.path.isdir(self.started_dir):
-            for n in os.listdir(self.started_dir):
-                if n.endswith('.json'):
-                    try:
-                        r = read_json(os.path.join(self.started_dir, n))
-                    except (OSError, ValueError):
-                        continue
-                    if isinstance(r, dict):     # one that is not an object: the recovery check says so
-                        if r.get('batchOf'):
-                            continue     # one task, one record: the batch's first item stands for all of them
-                        out[r.get('taskId')] = r
+        try:
+            names = os.listdir(self.started_dir)
+        except FileNotFoundError:
+            if resuming is not None and os.path.lexists(self.started_dir):
+                raise
+            return out
+        for n in names:
+            if not n.endswith('.json'):
+                continue
+            path = os.path.join(self.started_dir, n)
+            try:
+                r = read_json(path)
+                if not isinstance(r, dict):
+                    raise ValueError('invalid start record')
+                task = r.get('taskId')
+                if resuming is not None and 'taskId' in r and not thread_id_ok(task):
+                    raise ValueError('invalid started task id')
+                if resuming is not None and task in resuming:
+                    resuming[task].append((path, r))
+                if not r.get('batchOf'):
+                    out[task] = r
+            except (OSError, ValueError, TypeError):
+                if resuming is not None:
+                    raise
         return out
 
     def count(self, children):
@@ -7175,8 +7193,21 @@ class Filler:
         """The file a start came from: a backlog file (kept when it repeats), else the queue file."""
         return intent.get('from') or os.path.join(self.q, intent['item']['id'] + '.json')
 
-    def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None, target=None,
-              tier_choice=None, asked=None, agents=0):
+    def start(
+        self,
+        it,
+        name,
+        account=None,
+        skipped=None,
+        src=None,
+        keep=False,
+        hold=None,
+        target=None,
+        tier_choice=None,
+        asked=None,
+        agents=0,
+        recovery=None,
+    ):
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
@@ -7186,28 +7217,13 @@ class Filler:
         when `it` is its usage fallback; the marker keeps it for the started record."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
-        retry = os.path.exists(mk)
+        # Only recover can replay a marker. Never reconstruct a lost request from the current queue or config.
+        retry = recovery is not None
         if retry:
-            try:
-                intent = read_json(mk)
-            except (OSError, ValueError):
-                self.note(f'inflight/{it["id"]}',
-                          f'held unreadable intent for {it["id"]} on {name}; inspect {mk} before deleting {mk}')
-                return 'unknown'
-            if not (isinstance(intent, dict) and isinstance(intent.get('item'), dict)
-                    and isinstance(intent.get('machine'), str) and intent['machine']
-                    and isinstance(intent.get('requestId'), str) and intent['requestId']):
-                self.note(f'inflight/{it["id"]}',
-                          f'held malformed intent for {it["id"]} on {name}: missing machine, item, or requestId; '
-                          f'inspect {mk} before deleting {mk}')
-                return 'unknown'
-            raw_parent = intent.get('parentThreadId')
-            if raw_parent is not None and not thread_id_ok(raw_parent):
-                self.note(f'inflight/{it["id"]}',
-                          f'held malformed intent for {it["id"]} on {intent["machine"]}: invalid parentThreadId; '
-                          f'inspect {mk} before deleting {mk}')
-                return 'unknown'
+            intent = recovery
         else:
+            if os.path.lexists(mk) or hold:
+                return 'unknown'
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
                       'machine': name, 'at': iso(self.w.now()),
                       'item': dict(it, account=account) if account else it}
@@ -7235,38 +7251,32 @@ class Filler:
         saved_target = intent.get('target')
         is_tiered = job_kind_of(intent['item']) is not None or 'tierChoice' in intent
         if not retry:
-            if target is not None:
-                saved_target = intent['target'] = target
-            elif it.get('provider') in SUPPORTED_PROVIDERS:
-                saved_target = intent['target'] = self.target(it, machine, account=account)
+            saved_target = target if target is not None else self.target(it, machine, account=account)
         else:
             if is_tiered:
-                ok, why = validate_tier_target(saved_target, intent.get('tierChoice'), item=intent['item'])
+                ok, _ = validate_tier_target(saved_target, intent.get('tierChoice'), item=intent['item'])
                 if not ok:
-                    self.note(f'inflight/{it["id"]}',
-                              f'held incomplete intent for {it["id"]} on {machine}: {why}; inspect {mk} and that '
-                              f'machine\'s children before deleting {mk}')
+                    self.note(f'inflight/{it["id"]}', f'held intent marker {os.path.basename(mk)}: invalid tier target')
                     return 'malformed'
-            elif isinstance(intent['item'].get('provider'), str) and intent['item'].get('provider') in SUPPORTED_PROVIDERS:
-                dk_ok = (saved_target.get('driverKind') is None
-                         or (isinstance(saved_target.get('driverKind'), str)
-                             and saved_target['driverKind'] in PROVIDER_BY_DRIVER_KIND)) if isinstance(saved_target, dict) else False
-                if not (isinstance(saved_target, dict) and dk_ok
-                        and isinstance(saved_target.get('providerInstanceId'), str)
-                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
-                    self.note(f'inflight/{it["id"]}',
-                              f'held incomplete intent for {it["id"]} on {machine}: missing or invalid saved target; '
-                              f'inspect {mk} and that machine\'s children before deleting {mk}')
-                    return 'malformed'
-            elif saved_target is not None:
-                dk_raw = saved_target.get('driverKind') if isinstance(saved_target, dict) else None
-                dk_ok = dk_raw is None or (isinstance(dk_raw, str) and dk_raw in PROVIDER_BY_DRIVER_KIND)
-                if not (isinstance(saved_target, dict) and dk_ok
-                        and isinstance(saved_target.get('providerInstanceId'), str)
-                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
-                    self.note(f'inflight/{it["id"]}',
-                              f'held malformed intent for {it["id"]} on {machine}: invalid saved target; '
-                              f'inspect {mk} and that machine\'s children before deleting {mk}')
+            elif 'target' in intent or 'prompt' in intent or intent['item'].get('provider'):
+                if not (
+                    isinstance(saved_target, dict)
+                    and isinstance(saved_target.get('providerInstanceId'), str)
+                    and t3_codex_usage.valid_instance_id(saved_target['providerInstanceId'])
+                    and (
+                        saved_target.get('driverKind') is None
+                        or (
+                            isinstance(saved_target['driverKind'], str)
+                            and saved_target['driverKind'] in PROVIDER_BY_DRIVER_KIND
+                        )
+                    )
+                    and all(
+                        k not in saved_target or thread_id_ok(saved_target[k]) for k in ('environmentId', 'projectId')
+                    )
+                ):
+                    self.note(
+                        f'inflight/{it["id"]}', f'held intent marker {os.path.basename(mk)}: invalid saved target'
+                    )
                     return 'malformed'
         # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
         if retry and saved_target is not None and parent == current and not hold:
@@ -7295,6 +7305,7 @@ class Filler:
             return 'brief'
         if not look_only:
             # Written before each real ask: the claim of a cancelled item counts from the last one (reconcile_gone).
+            intent['target'] = body['task']['target']
             intent['askedAt'] = iso(self.w.now())
             if kept is None:
                 intent['prompt'] = body['task']['task']
@@ -7315,7 +7326,7 @@ class Filler:
                       f'started there: asking again next run with request {rid}, no other machine meanwhile, and '
                       f'nothing else on {machine} this run')
             return 'unknown'
-        if ans.get('state') == 'started' and ans.get('taskId'):
+        if ans.get('state') == 'started' and thread_id_ok(ans.get('taskId')):
             self.finish(intent, ans)
             return 'started'
         if ans.get('state') != 'refused':
@@ -7324,7 +7335,7 @@ class Filler:
         case = refusal_case(code, str(msg))
         msg = (f'{case}: ' if case else '') + str(msg)[:200]
         if look_only:
-            if code == 'request_rejected':
+            if code == 'request_rejected' and not self.claimed(mk, intent):
                 os.remove(mk)
                 self.log(f'dropped the intent for {it["id"]} under the old parent {parent}: refused there for good, '
                          'nothing started')
@@ -7372,7 +7383,12 @@ class Filler:
         after the last real ask, not counting time its machine is offline (a late task record can only arrive once
         it is back, so the claim starts again then)."""
         now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
-        if intent['machine'] in self.offline or asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
+        if (
+            intent['machine'] in self.offline
+            or intent['machine'] not in self.cfg['machines']
+            or asked is None
+            or asked.timestamp() - now > FUTURE_SKEW_S
+        ):
             # Offline, a marker from before askedAt, or a clock set back: the claim counts from now.
             asked = self.w.now()
             intent['askedAt'] = iso(asked)
@@ -7663,24 +7679,29 @@ class Filler:
                 iid = intent['item']['id']
                 machine = intent['machine']
             except (OSError, ValueError, KeyError, TypeError):
-                self.log(f'removed broken intent marker {n}')
-                os.remove(path)
+                self.note(f'inflight/{n}', f'held intent marker {n}: unreadable or incomplete')
                 continue
-            if not isinstance(iid, str) or not iid or not isinstance(machine, str) or not machine:
-                self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
-                          f'inspect {path} before deleting it')
+            if not (isinstance(iid, str) and ID_RE.fullmatch(iid) and n == iid + '.json' and thread_id_ok(machine)):
+                self.note(f'inflight/{n}', f'held intent marker {n}: invalid item.id or machine')
                 continue
             if machine in self.offline:
                 self.claimed(path, intent)     # before every skip below: the claim holds also while it is still queued
             raw_parent, frm = intent.get('parentThreadId'), intent.get('from')
-            fault = ('missing or invalid requestId' if not isinstance(intent.get('requestId'), str)
-                     or not intent['requestId'] else
-                     'invalid parentThreadId' if raw_parent is not None and not thread_id_ok(raw_parent) else
-                     'invalid source path' if frm is not None and not isinstance(frm, str) else None)
+            item = intent['item']
+            fault = (
+                'missing or invalid requestId'
+                if not thread_id_ok(intent.get('requestId'))
+                else 'invalid parentThreadId'
+                if not thread_id_ok(raw_parent)
+                else 'invalid source path'
+                if frm is not None and not (isinstance(frm, str) and frm.strip())
+                else 'invalid item'
+                if not all(isinstance(item.get(k), str) and item[k] for k in ('title', 'kind'))
+                else None
+            )
             if fault:
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: {fault}; '
-                          f'inspect {path} before deleting {path}')
-                if isinstance(frm, (str, type(None))) and not os.path.exists(self.source(intent)):
+                self.note(f'inflight/{n}', f'held intent marker {n}: {fault}')
+                if fault != 'invalid source path' and not os.path.exists(self.source(intent)):
                     self.stop_malformed(path, intent, fault)
                 continue
             done = os.path.join(self.started_dir, iid + '.json')
@@ -7690,7 +7711,10 @@ class Filler:
                     done_rec = read_json(done)
                 except (OSError, ValueError):
                     done_rec = None
-                if isinstance(done_rec, dict) and done_rec.get('requestId') == intent.get('requestId'):
+                if not (isinstance(done_rec, dict) and thread_id_ok(done_rec.get('taskId'))):
+                    self.note(f'inflight/{n}', f'held intent marker {n}: incomplete start record')
+                    continue
+                if done_rec.get('requestId') == intent.get('requestId'):
                     # A stop between writing started/ and retiring the marker (including an upgrade).
                     old = done_rec.copy()
                     self.save_inline(intent, done_rec, done)
@@ -7718,20 +7742,22 @@ class Filler:
                 self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path, daily=True))
                 continue        # kept, pinned to its machine, until someone looks: logged again once a day
             if machine in self.offline:
-                continue        # kept for when it is back: the read_offline line says why
-            parent = intent.get('parentThreadId') or self.cfg['parentThreadId']
+                continue  # kept for when it is back: the read_offline line says why
+            if machine not in self.cfg['machines']:
+                continue
+            parent = intent['parentThreadId']
             if parent == self.parent_of(intent['item']):
                 # The config may have changed since: a parent no longer allowed is only looked up, as a held one.
                 hold = self.parent_problem(intent['item']) or self.parent_hold(parent)
                 if hold:
-                    self.start(intent['item'], machine, hold=hold)   # a task its first try made is still recorded
+                    self.start(item, machine, hold=hold, recovery=intent)
                     continue
                 why = self.waiting_on(iid, machine)
                 if why:
                     self.note(f'inflight/{iid}', f'waiting {iid}: its start on {machine} has no clear answer yet; '
                               f'{why}')
                     continue
-            result = self.start(intent['item'], machine, agents=counts[machine]['agents'])
+            result = self.start(item, machine, agents=counts[machine]['agents'], recovery=intent)
             if result in ('started', 'unknown'):
                 self.take_slot(counts, machine, intent['item'].get('kind'))
             if result == 'parent_missing':
@@ -7745,12 +7771,11 @@ class Filler:
         request id and run twice."""
         iid, machine = intent['item']['id'], intent['machine']
         what = f'its {"backlog" if intent["item"].get("backlog") else "queue"} file is gone'
-        if machine not in self.cfg['machines']:
-            os.remove(path)
-            self.log(f'dropped the intent for {iid}: {what}, and {machine} is not in the config')
-            return
         claimed = self.claimed(path, intent)
-        got = self.start(intent['item'], machine, hold=what)
+        if intent.get('target') is None:
+            self.note(f'inflight/{iid}', f'held intent marker {os.path.basename(path)}: missing saved target')
+            return
+        got = self.start(intent['item'], machine, hold=what, recovery=intent)
         if got == 'malformed':
             self.stop_malformed(path, intent, 'invalid saved target')
         elif got == 'not_found' and not claimed:
@@ -8670,7 +8695,9 @@ class Filler:
         """Why make-room lets nothing start on the machine, or None."""
         host = self.cfg['machines'].get(name, {}).get('host')
         room = self.rooms().get(host)
-        return f'{name}: make-room keeps its host {host} free since {room["at"]}' if room and room['held'] else None
+        if room and room['held']:
+            return f'{name}: make-room keeps its host {host} free since {room.get("at", "unknown")}'
+        return None
 
     def room_ask(self, body):
         """T3's answer; one that gave none is {'state': 'refused', 'code', 'why'} too."""
@@ -8711,7 +8738,7 @@ class Filler:
                     r['told'] = True
                 self.save_room(host, room)
 
-    def continue_job(self, host, rec):
+    def continue_job(self, host, rec, matches):
         """None when the stopped job goes on (or has nothing left to do), else why it waits. T3 records the message as
         a new task of the parent, so the started record moves to that task."""
         old, parent = rec['taskId'], rec['parentThreadId']
@@ -8726,18 +8753,30 @@ class Filler:
             if kid.get('live', kid.get('status') not in SETTLED):
                 return 'T3 still ends it' if rec.get('done') else None      # None: make-room died before its stop
             if kid.get('status') == 'completed':
-                return None                                                 # it ended by itself before the stop
+                return None  # it ended by itself before the stop
+            # settle_rooms runs before recover. A stopped child with no start yet might still acquire
+            # one under its old id. Wait to move it until that launch has been accounted for.
+            if not matches:
+                try:
+                    for path in self.markers():
+                        pending = read_json(path)
+                        if not isinstance(pending, dict) or (
+                            pending.get('machine', rec['machine']) == rec['machine']
+                            and pending.get('parentThreadId', parent) == parent
+                        ):
+                            return 'waiting for launch recovery'
+                except (OSError, ValueError):
+                    return 'cannot read pending launches'
             ans = self.room_ask({'action': 'continue', 'parentThreadId': parent, 'taskId': old,
                                  'requestId': f'room-{old}', 'message': ROOM_CONTINUE})
-            if ans.get('state') == 'continued' and ans.get('taskId'):
-                for n in os.listdir(self.started_dir) if os.path.isdir(self.started_dir) else ():
-                    path = os.path.join(self.started_dir, n)
-                    with contextlib.suppress(OSError, ValueError, AttributeError):
-                        started = read_json(path) if n.endswith('.json') else {}
-                        if started.get('taskId') == old:
-                            write_json(path, dict(started, taskId=ans['taskId']))
-                self.log(f'give-back: "{rec["title"]}" goes on on {rec["machine"]} as task {ans["taskId"]}')
-                return None
+            if ans.get('state') == 'continued' and thread_id_ok(ans.get('taskId')):
+                # Save the receipt first. Until this write succeeds T3 can replay room-<old>.
+                rec['continuedTaskId'] = ans['taskId']
+                try:
+                    self.save_room(host, self.rooms()[host])
+                except OSError:
+                    return 'cannot save continuation'
+                return self.finish_continuation(rec, matches)
             if ans.get('code') not in ('not_found', 'parent_missing'):
                 return str(ans.get('message') or ans.get('why') or ans.get('code'))[:200]
         self.tell(f'room-lost-{old}', self.cfg['parentThreadId'],
@@ -8745,11 +8784,26 @@ class Filler:
                   f'{parent} is gone. Its thread and worktree on {rec["machine"]} keep the work: queue it again there.')
         return None
 
+    def finish_continuation(self, rec, matches):
+        new = rec['continuedTaskId']
+        try:
+            for path, started in sorted(matches):
+                write_json(path, dict(started, taskId=new))
+        except OSError:
+            return 'cannot update started records'
+        self.log(f'give-back: "{rec["title"]}" goes on on {rec["machine"]} as task {new}')
+        return None
+
     def give_back(self, host, room):
         """Undoes a make-room as far as it goes now, each step saved: [what is still open]. Every run tries that
         again, so a machine that sleeps gets its part once it answers. While the host is really in use its T3s stay
         drained, since a release starts at once what waited there; a stopped job goes on when a start of it may."""
-        left, recs = [], self.started_records()
+        left = []
+        matches = {rec['taskId']: [] for rec in room['stopped']}
+        try:
+            recs = self.started_records(resuming=matches) if matches else {}
+        except (OSError, ValueError, TypeError):
+            return ['cannot read started records']
         for name in list(room['release']):
             use = self.pc_use(name)
             if use and use[1] == pc_in_use.IN_USE:
@@ -8764,9 +8818,10 @@ class Filler:
             room['release'].remove(name)
             self.save_room(host, room)
         for rec in list(room['stopped']):
-            why = (f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
+            why = (self.finish_continuation(rec, matches[rec['taskId']]) if 'continuedTaskId' in rec else
+                   f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
                    self.pc_refuses(rec['machine'], recs.get(rec['taskId']) or {'kind': 'writer'})
-                   or self.continue_job(host, rec))
+                   or self.continue_job(host, rec, matches[rec['taskId']]))
             if why:
                 left.append(f'"{rec["title"]}" waits to go on: {why}')
                 continue
@@ -8910,8 +8965,13 @@ def make_room(cfg, host, floor_mb=None, world=None, out=None):
         f = Filler(cfg, world)
         try:
             old = f.rooms().get(host) or {}
-            room = {'held': True, 'floorMb': floor, 'release': list(mates), 'stopped': old.get('stopped') or [],
-                    'at': old['at'] if old.get('held') else iso(world.now())}
+            room = {
+                'held': True,
+                'floorMb': floor,
+                'release': list(mates),
+                'stopped': old.get('stopped') or [],
+                'at': old['at'] if old.get('held') and parse_time(old.get('at')) else iso(world.now()),
+            }
             f.save_room(host, room)
             free = free_host_memory(f, host, room, len(mates) > 1, out)
         except ApiError as e:
@@ -9149,8 +9209,16 @@ def status(cfg, world=None, out=None):
     with contextlib.suppress(ApiError):      # said above
         for host, room in f.rooms().items():
             jobs = '; '.join(r['title'] for r in room['stopped']) or 'none'
-            print(f'make-room: {host} ' + (f'kept free since {room["at"]} ({room["floorMb"]} MB)' if room['held'] else
-                                           'is being given back') + f'; stopped jobs that go on: {jobs}', file=out)
+            print(
+                f'make-room: {host} '
+                + (
+                    f'kept free since {room.get("at", "unknown")} ({room["floorMb"]} MB)'
+                    if room['held']
+                    else 'is being given back'
+                )
+                + f'; stopped jobs that go on: {jobs}',
+                file=out,
+            )
     held = [os.path.basename(p)[:-5] for p in f.queue_files(f.held_dir)]
     if cfg.get('focus') or held:
         print(f'focus: {", ".join(cfg.get("focus") or []) or "none (everything)"}; held outside it: '
@@ -9894,6 +9962,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
             os.fsync(fh.fileno())
         if condition is not None:
             try:
+                if not filler_work.covers_parked(cfg, folders, files):
+                    return refuse('parked work missing from the caretaker snapshot')
                 if not filler_work.unchanged({}, ended) or not filler_work.unchanged(folders, files):
                     return refuse('work changed since the caretaker checked')
                 if filler_work.launch_pending(f.state):

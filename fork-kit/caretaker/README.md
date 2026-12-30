@@ -28,6 +28,10 @@ files and parent threads; nothing about a project or machine lives in this kit.
 "Nobody works on it" is read the way the slot filler reads it: a queue, held, parked or backlog item that names
 the PR (its `pr` field, id, title or brief), a started item whose T3 task is live, or a live T3 child whose title
 names it. Set `filler.backlogDir` if the backlog lives outside the default `backlog/` next to the queue.
+The caretaker reads `retire.dirs` from the configuration used by `filler.command` on each snapshot.
+Pass `--config FILE` or `--config=FILE` in that command, or use `SLOT_FILLER_CONFIG` or the default
+`~/.config/slot-filler/config.json`. A wrapper must expose the same path. The file must be readable
+and agree on the queue and state directories. The usual held and parked folders are always checked.
 For templated work, set `filler.briefTemplates` to the same folder the slot filler uses. Queued and backlog
 items use the template and its variables. Any saved output must match that expansion. Started tasks use their
 saved brief. Owner instructions count in both cases. Jobs stopped by make-room stay active until give-back
@@ -44,6 +48,8 @@ folder, the queue's parent or an existing queue `briefs/` folder). Update both k
 
 For inline starts, the caretaker checks the original sent text as well as the current brief. A missing or
 changed private copy defers work. Older starts without a copy still use their recorded brief and metadata.
+An empty external brief defers pruning and writers for its repository. For a file-only launch the
+caretaker sees the current file. It cannot reconstruct earlier text after a nonempty rewrite.
 The caretaker watches the local Linux `started/` directory for in-place edits while pruning. If that watch
 is unavailable or reports any change or overflow, pruning with discarded starts waits. A conditional add
 checks those starts' file stamps once per writer. Neither path reads ended tasks' briefs.

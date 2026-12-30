@@ -17,6 +17,35 @@ def inline_path(start):
     return os.path.join(os.path.dirname(os.path.dirname(start)), 'inline', os.path.basename(start)[:-5] + '.txt')
 
 
+def parked_dirs(config):
+    """The filler and the caretaker expand retire.dirs from the same configuration."""
+    if not isinstance(config, dict) or not isinstance(config.get('retire', {}), dict):
+        raise ValueError('invalid slot filler configuration')
+    dirs = config.get('retire', {}).get('dirs', [])
+    if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip() for d in dirs):
+        raise ValueError('invalid parked folders')
+    return [os.path.expanduser(os.path.expandvars(d)) for d in dirs]
+
+
+def covers_parked(config, folders, files):
+    """An old caretaker may have omitted parked work. Verify coverage before accepting its stamps."""
+    checked = set()
+    for folder in parked_dirs(config):
+        if folder not in folders:
+            return False
+        if folders[folder] is None or tuple(folders[folder]) in checked:
+            continue
+        checked.add(tuple(folders[folder]))
+        # Work reads each directory under just one of its aliases.
+        aliases = [p for p, stamp in folders.items() if stamp == folders[folder]]
+        if os.path.join(config['queueDir'], 'started') in aliases:
+            continue  # Covered separately, including discarded history.
+        for name in os.listdir(folder):
+            if name.endswith('.json') and not any(os.path.join(p, name) in files for p in aliases):
+                return False
+    return True
+
+
 def launch_pending(state):
     folder = os.path.join(state, 'inflight')
     if version(folder, directory=True) is None:
@@ -100,6 +129,10 @@ def read_rooms(path, versions=None):
         for rec in room['stopped']:
             if not (
                 isinstance(rec, dict)
+                and (
+                    'continuedTaskId' not in rec
+                    or (isinstance(rec['continuedTaskId'], str) and rec['continuedTaskId'].strip())
+                )
                 and all(
                     isinstance(rec.get(k), str) and rec[k].strip()
                     for k in ('taskId', 'parentThreadId', 'machine', 'title')
@@ -110,7 +143,14 @@ def read_rooms(path, versions=None):
 
 
 def stopped_tasks(rooms):
-    return {r['taskId']: r for room in rooms.values() for r in room['stopped']}
+    # A crash while updating a batch can leave starts under either id.
+    return {
+        task: rec
+        for room in rooms.values()
+        for rec in room['stopped']
+        for task in (rec['taskId'], rec.get('continuedTaskId'))
+        if task
+    }
 
 
 def owner_key(it):

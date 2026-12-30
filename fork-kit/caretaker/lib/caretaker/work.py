@@ -57,8 +57,18 @@ def _watch_starts(work, folder):
 
 
 class Work:
-    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None, backlog_dir=None,
-                 brief_templates=None, state_dir=None):
+    def __init__(
+        self,
+        queue_dir=None,
+        default_repo=None,
+        parents=(),
+        t3=None,
+        backlog_dir=None,
+        brief_templates=None,
+        state_dir=None,
+        config_source=None,
+    ):
+        self.config_source = config_source
         self.queue_dir = queue_dir
         self.state_dir = state_dir
         self.backlog_dir = backlog_dir
@@ -90,8 +100,16 @@ class Work:
         self._brief_errors = {}
 
     def refresh(self):
-        return Work(self.queue_dir, self.default_repo, self.parents, self.t3, self.backlog_dir,
-                    self.brief_templates, self.state_dir).load()
+        return Work(
+            self.queue_dir,
+            self.default_repo,
+            self.parents,
+            self.t3,
+            self.backlog_dir,
+            self.brief_templates,
+            self.state_dir,
+            self.config_source,
+        ).load()
 
     def _entries(self, folder):
         try:
@@ -157,6 +175,17 @@ class Work:
         starts, stopped = [], {}
         if self.queue_dir:
             try:
+                if self.config_source:
+                    config = filler_work.read_input(self.config_source, self._files, as_json=True)
+                    parked = filler_work.parked_dirs(config)
+                    for key, expected in (('queueDir', self.queue_dir), ('stateDir', self.state_dir)):
+                        value = config.get(key)
+                        if not isinstance(value, str) or os.path.realpath(
+                            os.path.expanduser(os.path.expandvars(value))
+                        ) != os.path.realpath(expected):
+                            raise ValueError(f'wrong filler {key}')
+                    for i, directory in enumerate(parked):
+                        self.folders[f'parked {i + 1}'] = directory
                 self.stamps = self.work_stamps()
                 started = self.folders['started']
                 if self.stamps[started] is not None:
@@ -164,10 +193,17 @@ class Work:
                 if self.state_dir:
                     room = os.path.join(self.state_dir, filler_work.ROOM_FILE)
                     stopped = filler_work.stopped_tasks(filler_work.read_rooms(room, self._files))
+                seen = set()
                 for where, folder in self.folders.items():
+                    # Stamp every name, including missing paths and aliases that might be retargeted later.
+                    stamp = self.stamps[folder]
+                    if stamp and tuple(stamp[:2]) in seen:
+                        continue
+                    if stamp:
+                        seen.add(tuple(stamp[:2]))
                     for path, item, stamp in self._entries(folder):
                         if where == 'started':
-                            if 'taskId' in item and not isinstance(item['taskId'], str):
+                            if 'taskId' in item and not (isinstance(item['taskId'], str) and item['taskId'].strip()):
                                 self.gaps.append('invalid started task id')
                                 continue
                             starts.append((path, item, stamp))
@@ -258,7 +294,9 @@ class Work:
                 with open(path, encoding='utf-8') as f:
                     self._files.setdefault(path, filler_work.stamp(os.fstat(f.fileno())))
                     text = f.read(BRIEF_MAX + 1)
-                    if len(text) > BRIEF_MAX:
+                    if not text:
+                        self._brief_errors[path] = f'brief {os.path.basename(path)} is empty'
+                    elif len(text) > BRIEF_MAX:
                         self._brief_errors[path] = f'brief {os.path.basename(path)} is over {BRIEF_MAX} characters'
                     self._briefs[path] = text[:BRIEF_MAX]
             except (OSError, ValueError) as e:

@@ -1438,6 +1438,12 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   same id, and T3 looks it up before any refusal: it answers with the task it already started (even if the parent
   is idle or the slots are full by now), or starts it now. So a start is never lost and never doubled. Only `request_rejected` (T3 refused that id for good) gets a new id;
   its backoff count stays.
+- **Recovery inputs:** A start saves its exact target with the request. An unreadable or broken marker
+  remains in place for repair. If a cancelled item's machine disappears, a lookup can still use the
+  saved target. Without that target the marker stays. Offline time still extends the claim.
+- **Give-back interrupted:** The filler records the new task ID in `room.json` before updating the
+  starts for the old ID. Both IDs count as active until all matching files are updated. The next
+  run uses that receipt to finish the updates without asking for another continuation.
 - **An item cancelled or deleted while its start has no answer:** T3 may have made its task, so the marker stays and
   the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. The
   marker is dropped when T3 clearly answers that the request has no task, 15 minutes or more after the last real start
