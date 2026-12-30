@@ -1,7 +1,7 @@
 /**
  * Fork (supervisor step 5, issues 1627 and 2683): the reaction ladder over the ledger of told keys. Pure.
  * A key climbs while the tick still gives it: the thread to wake, the thread a person reads for it,
- * then the owner ("Waiting on you" and a push) only for a confirmed step only a person can take.
+ * then the alert channel only for a confirmed step only a person can take.
  */
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the message ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
@@ -19,9 +19,9 @@ const EntryState = Schema.Literals([
   "sent",
   /** The told thread is gone, stopped or refused it: it climbs on the next tick. */
   "refused",
-  /** Level 3, before its step is recorded (it is pushed already). */
+  /** Level 3, before logging the alert. */
   "listing",
-  /** Level 3: a step on "Waiting on you", and pushed. */
+  /** Level 3, logged and pushed. */
   "listed",
   /** A person marked its step done. */
   "done",
@@ -50,7 +50,7 @@ const LedgerEntry = Schema.Struct({
    * reads it is a later one.
    */
   seenRun: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  /** Level 3: the id of its "Waiting on you" step. */
+  /** Legacy step retained only until it is withdrawn. */
   step: Schema.optionalKey(Schema.String),
   /** Its last change (ms). */
   at: Schema.Number,
@@ -83,8 +83,7 @@ export interface LadderTick {
   readonly thread: (id: string) => ThreadNow;
   /** The thread a person reads for `id`, here and live, if it is not `id` itself. */
   readonly above: (id: string) => string | null;
-  /** The ids of the "Waiting on you" steps still open; null: they could not be read. */
-  readonly openSteps: ReadonlySet<string> | null;
+
   /** Keys whose state could not be read again now (the forge was unreadable): never to the owner. */
   readonly unconfirmed?: ReadonlySet<string>;
 }
@@ -129,12 +128,12 @@ export function messageText(entry: LedgerEntry): string {
       ? "it goes to the thread a person reads for you, if there is one"
       : entry.person === undefined
         ? "it stays in the supervisor's rows (wait_list with supervisor: true); nobody else is told"
-        : "it goes to the owner (Waiting on you, and a push)";
+        : "it goes to the alert channel";
   return `T3 supervisor (${entry.kind}, ${entry.subject}): ${entry.evidence}${earlier} ${ACTIONS[entry.kind]} It is read again first: if it is over by then, nothing more happens. If it is still so when this turn ends, ${next}.`;
 }
 
 /**
- * The step and its reason, as "Waiting on you" lists it and the push says it: plain words, no
+ * The alert and its reason, in plain words with no
  * ids. Only an entry with a person's step is listed.
  */
 export function stepText(entry: LedgerEntry) {
@@ -176,7 +175,7 @@ export function overdue(entry: LedgerEntry, now: ThreadNow): boolean {
 
 /**
  * One tick of the ladder: the entries as they are now. The caller sends each `sending` entry,
- * records each `listing` one's step, and withdraws the step of each that went `cleared`.
+ * logs each new alert and publishes those still outstanding.
  */
 export function stepLadder(
   entries: ReadonlyArray<LedgerEntry>,
@@ -217,13 +216,6 @@ export function stepLadder(
         next.push(
           row !== undefined && told !== null && overdue(current, tick.thread(told))
             ? climb(current, tick, told)
-            : current,
-        );
-        continue;
-      case "listed":
-        next.push(
-          tick.openSteps !== null && current.step !== undefined && !tick.openSteps.has(current.step)
-            ? { ...current, state: "done", at: tick.now }
             : current,
         );
         continue;

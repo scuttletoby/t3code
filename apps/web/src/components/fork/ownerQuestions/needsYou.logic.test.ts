@@ -8,6 +8,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  combinePrompts,
   isSignedOut,
   needsYou,
   needsYouCountText,
@@ -207,4 +208,33 @@ describe("waitingEmptyTitle", () => {
     );
     expect(waitingEmptyTitle(0, steps(false))).toBe("No question is waiting");
   });
+});
+
+it("counts each request once across machines and trusts an answer on the source machine", () => {
+  const entry = {
+    taskId: null,
+    task: "Sign in",
+    childThreadId: ThreadId.make("helper"),
+    kind: "step" as const,
+    promptId: "sign-in",
+    machine: null,
+    status: "open" as const,
+    label: "Enter the code",
+    reason: null,
+  };
+  const source = { id: laptop, label: "Laptop", index: { entries: [{ entry, reading: null }] } };
+  const peer = {
+    id: server,
+    label: "Server",
+    index: {
+      entries: [
+        { entry: { ...entry, machine: { environmentId: laptop, label: "Laptop" } }, reading: null },
+      ],
+    },
+  };
+  expect(combinePrompts(server, [source, peer]).entries).toHaveLength(1);
+  expect(
+    combinePrompts(server, [peer, { ...source, index: { entries: [] } }]).entries,
+  ).toHaveLength(0);
+  expect(combinePrompts(server, [peer, { ...source, index: null }]).unavailable).toBe(true);
 });

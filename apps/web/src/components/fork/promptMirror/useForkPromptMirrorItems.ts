@@ -7,6 +7,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import * as Hash from "effect/Hash";
+import * as Schema from "effect/Schema";
+import { useLocalStorage } from "../../../hooks/useLocalStorage";
 import { Atom } from "effect/reactivity";
 import { createElement, useEffect, useState } from "react";
 
@@ -35,6 +38,7 @@ export const PROMPT_MIRROR_POLL_SHOWN_MS = 10_000;
 /** While none show: a child may start waiting without the parent's shell changing. */
 export const PROMPT_MIRROR_POLL_IDLE_MS = 30_000;
 
+const HIDDEN_STEPS = Schema.Array(Schema.Number);
 const NO_ENTRIES: ReadonlyArray<MirrorEntry> = [];
 
 /** The mirror calls load on the first read, not with the composer (outside the hook: the React Compiler cannot compile `import()`). */
@@ -105,7 +109,7 @@ export function useForkPromptMirrorItems(
   const shell = useQuietThreadShell(threadRef);
   // A role thread's own kept questions (issue 808), shown first: this thread holds them.
   const roleQuestionItems = useRoleQuestionItems(threadRef);
-  // Commands a guard refused in this top thread's tree, to approve once (issue 1824).
+  // Requests from this chat and its direct helpers.
   const guardApprovalItems = useGuardApprovalItems(threadRef);
   const ownItems =
     guardApprovalItems.length === 0
@@ -133,6 +137,23 @@ export function useForkPromptMirrorItems(
     readonly entries: ReadonlyArray<MirrorEntry>;
   } | null>(null);
   const key = environmentId !== null && threadId !== null ? `${environmentId}:${threadId}` : null;
+  const [hidden, setHidden] = useLocalStorage("fork:steps:later", [], HIDDEN_STEPS);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  // Only a fingerprint is saved. A changed instruction or another chat gets its own choice.
+  const fingerprint = (entry: MirrorEntry) =>
+    Hash.string(
+      JSON.stringify([
+        environmentId,
+        threadId,
+        entry.machine?.environmentId,
+        entry.childThreadId,
+        entry.promptId,
+        entry.label,
+        entry.why,
+        entry.link,
+        entry.code,
+      ]),
+    );
   const entries = read !== null && read.key === key ? read.entries : NO_ENTRIES;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's prompt mirror for this thread when it changes, and polls while the thread is open
@@ -167,9 +188,21 @@ export function useForkPromptMirrorItems(
   });
   if (kept.length === 0) return ownItems;
   const items = promptMirrorItems(
-    kept,
+    kept.filter(
+      (entry) =>
+        (entry.machine === null || connectedSet.has(entry.machine.environmentId)) &&
+        (entry.kind !== "step" || !hidden.includes(fingerprint(entry))),
+    ),
     connectedSet,
     promptMirrorAnswerCard({ environmentId, threadId }, connected),
+    {
+      expanded,
+      toggle: (id) => setExpanded((current) => (current === id ? null : id)),
+      later: (entry) => {
+        setHidden((previous) => [...previous.slice(-99), fingerprint(entry)]);
+        setExpanded(null);
+      },
+    },
   );
   return ownItems.length === 0 ? items : [...ownItems, ...items];
 }
