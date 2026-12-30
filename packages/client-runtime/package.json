@@ -5,6 +5,7 @@
   "exports": {
     "./fork/update-pause": "./src/fork/updatePause.ts",
     "./fork/remote-task": "./src/fork/remoteTask.ts",
+    "./fork/task-permissions": "./src/fork/scheduledTaskPermissions.ts",
     "./fork/agent-memory": "./src/fork/agentMemory.ts",
     "./thread-message-jump": "./src/threadMessageJump.ts",
     "./html-render-citation": "./src/htmlRenderCitation.ts",

@@ -1,0 +1,30 @@
+{
+  "why": "Scheduled tasks (#3265) verify that templates open and save with Supervised permissions unless the user chooses another mode.",
+  "added": [
+    "it.each([\"approval-required\", \"auto-accept-edits\"])(",
+    "\"opens a template as Supervised and saves %s\",",
+    "async (expected) => {",
+    "setupEffortTask();",
+    "state.tasks = [];",
+    "await using editor = await render(<ScheduledTasksSettings />);",
+    "await editor.getByRole(\"button\", { name: \"Use template\" }).first().click();",
+    "const permission = page.getByLabelText(\"Permissions\");",
+    "await expect.element(permission).toHaveTextContent(\"Supervised\");",
+    "if (expected !== \"approval-required\") {",
+    "await permission.click();",
+    "await page.getByRole(\"option\", { name: \"Auto-accept edits\", exact: true }).click();",
+    "} // Leave the first draft's permission untouched.",
+    "await page.getByLabelText(\"Workspace\").click();",
+    "await page.getByRole(\"option\", { name: /Use the project checkout/ }).click();",
+    "await page.getByRole(\"button\", { name: \"Create task\" }).click();",
+    "await expect.poll(() => state.upsert.mock.lastCall?.[1].input.runtimeMode).toBe(expected);",
+    "}, // Save the prefilled prompt without replacing it.",
+    "); // Templates create new tasks.",
+    "const access = page.getByRole(\"combobox\", { name: \"Permissions\" });",
+    "await access.click();",
+    "await page.getByRole(\"option\", { name: \"Auto-accept edits\" }).click();",
+    "expect(state.upsert.mock.lastCall?.[1].input.runtimeMode).toBe(\"auto-accept-edits\");",
+    "runtimeMode: task.runtimeMode, // Editing effort preserves old permissions.",
+    "await expect.element(access).toHaveTextContent(\"Supervised\");"
+  ]
+}

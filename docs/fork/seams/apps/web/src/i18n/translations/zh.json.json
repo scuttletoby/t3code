@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
   "added": [
     "\"a135458db20815f8\": \"本地模型\",",
     "\"2ff1149c36eb04b0\": \"在此计算机上运行\",",
@@ -44,6 +44,7 @@
     "\"0af7f2aa07a7e954\": \"请先设置智能体再发送消息\",",
     "\"c0d61b5c2d3c9d8f\": \"助手可以跨项目阅读对话、发送消息和启动任务。新助手使用你的默认权限模式，你可以在对话中更改它。回复会使用你的 Claude 或 Codex 账号。此对话已停用你自己的 MCP 服务器。关闭此选项可隐藏快捷方式，并允许重命名、归档或删除该对话。\",",
     "\"6e3bf40d2282b365\": \"在此设备上优先显示每个项目的主对话，并将其余对话归入“其他对话”。\",",
-    "\"d2d38ff226712364\": \"在此设备上打开“议题”即可查看需要你处理的问题、登录请求和其他事项。关闭此选项后会打开完整的议题列表。\","
+    "\"d2d38ff226712364\": \"在此设备上打开“议题”即可查看需要你处理的问题、登录请求和其他事项。关闭此选项后会打开完整的议题列表。\",",
+    "\"fef9e6c7e62340b5\": \"受监督的任务可能会暂停，等待你回答问题。\","
   ]
 }

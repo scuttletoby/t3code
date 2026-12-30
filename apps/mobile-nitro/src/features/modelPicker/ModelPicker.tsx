@@ -105,6 +105,7 @@ export type DraftModelPickerTarget = {
   /** Leaves out providers the model can't come from. */
   readonly offersProvider?: (provider: ServerProvider) => boolean;
   readonly onSelectModel: (selection: ModelSelection) => void;
+  readonly onPickPermission?: () => void;
   /** Left out where only a model is chosen. */
   readonly runtimeMode?: RuntimeMode;
   readonly onUpdateRuntimeMode?: (runtimeMode: RuntimeMode) => void;
@@ -947,6 +948,7 @@ function ModelPickerContent() {
         if (target === null) return;
         if (isDraftTarget(target)) {
           appAtomRegistry.set(targetAtom, { ...target, runtimeMode: mode });
+          target.onPickPermission?.();
           target.onUpdateRuntimeMode?.(mode);
           return;
         }

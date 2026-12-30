@@ -17,6 +17,7 @@ export type ScheduledTaskEditor = {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly draft: ScheduledTaskDraft;
+  readonly keepPermissions?: boolean;
 };
 
 type ScheduledTaskEditorSession = {

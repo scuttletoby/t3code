@@ -298,6 +298,26 @@ describe("ScheduledTasksSettings", () => {
     );
   });
 
+  it.each(["approval-required", "auto-accept-edits"])(
+    "opens a template as Supervised and saves %s",
+    async (expected) => {
+      setupEffortTask();
+      state.tasks = [];
+      await using editor = await render(<ScheduledTasksSettings />);
+      await editor.getByRole("button", { name: "Use template" }).first().click();
+      const permission = page.getByLabelText("Permissions");
+      await expect.element(permission).toHaveTextContent("Supervised");
+      if (expected !== "approval-required") {
+        await permission.click();
+        await page.getByRole("option", { name: "Auto-accept edits", exact: true }).click();
+      } // Leave the first draft's permission untouched.
+      await page.getByLabelText("Workspace").click();
+      await page.getByRole("option", { name: /Use the project checkout/ }).click();
+      await page.getByRole("button", { name: "Create task" }).click();
+      await expect.poll(() => state.upsert.mock.lastCall?.[1].input.runtimeMode).toBe(expected);
+    }, // Save the prefilled prompt without replacing it.
+  ); // Templates create new tasks.
+
   it("keeps model options when the same model is reselected on a new task", async () => {
     const selection = setupEffortTask();
     await using screen = await render(<ScheduledTasksSettings />);
@@ -305,6 +325,10 @@ describe("ScheduledTasksSettings", () => {
     await page.getByRole("combobox", { name: "Workspace" }).click();
     await page.getByRole("option", { name: "Use the project checkout" }).click();
     await fillTitleAndPrompt();
+    const access = page.getByRole("combobox", { name: "Permissions" });
+    await expect.element(access).toHaveTextContent("Supervised");
+    await access.click();
+    await page.getByRole("option", { name: "Auto-accept edits" }).click();
     await page.getByRole("button", { name: "Model: GPT-5.4", exact: true }).click();
     await page.getByRole("option", { name: /GPT-5.4/ }).click();
     await expect.element(page.getByRole("button", { name: "High", exact: true })).toBeVisible();
@@ -315,6 +339,7 @@ describe("ScheduledTasksSettings", () => {
         input: expect.objectContaining({ modelSelection: selection }),
       }),
     );
+    expect(state.upsert.mock.lastCall?.[1].input.runtimeMode).toBe("auto-accept-edits");
   });
 
   it("saves a changed effort and drops options when switching models", async () => {
@@ -329,6 +354,7 @@ describe("ScheduledTasksSettings", () => {
       expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
         environmentId,
         input: expect.objectContaining({
+          runtimeMode: task.runtimeMode, // Editing effort preserves old permissions.
           modelSelection: {
             ...selection,
             options: expect.arrayContaining([{ id: "reasoningEffort", value: "low" }]),

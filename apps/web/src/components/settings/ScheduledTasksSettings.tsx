@@ -1,3 +1,4 @@
+import { useTaskPermissions } from "./fork/TaskPermissions";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { useAtomValue } from "@effect/atom-react";
@@ -1804,6 +1805,15 @@ function ScheduledTaskEditorForm({
       : scheduledTaskDefaultModel({ settings, providers, managedPolicy }, selectedProject ?? null);
   const activeInstanceId =
     activeSelection?.instanceId ?? firstInstance?.instanceId ?? ("" as ProviderInstanceId);
+  const permissions = useTaskPermissions({
+    source: { settings, providers, managedPolicy },
+    draft,
+    setDraft,
+    activeInstanceId,
+    project: selectedProject?.id ?? null,
+    isNew: !task,
+    disabled: !connected || saving,
+  }); // The displayed permission and the saved value follow the same destination.
   const activeModel = activeSelection?.model ?? "";
   const boundModelSelection = useThreadModelSelection(
     draft.threadId ? scopeThreadRef(environmentId, draft.threadId as ThreadId) : null,
@@ -1937,6 +1947,7 @@ function ScheduledTaskEditorForm({
       interactionMode: draft.interactionMode,
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: "web",
+      ...permissions.override,
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
     submissionPending.current = true;
@@ -2273,6 +2284,8 @@ function ScheduledTaskEditorForm({
               ) : null}
             </div>
           </Field>
+
+          {permissions.field}
 
           <div className="space-y-3">
             {session.task?.schedule.type === "interval" &&

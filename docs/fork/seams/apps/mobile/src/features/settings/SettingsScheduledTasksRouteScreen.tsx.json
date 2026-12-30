@@ -1,0 +1,9 @@
+{
+  "why": "New scheduled tasks (#3265), including templates, follow the selected project and computer until the user chooses a permission.",
+  "added": [
+    "import * as TaskMode from \"@t3tools/client-runtime/fork/task-permissions\";",
+    "keepPermissions: current.keepPermissions ?? false,",
+    "runtimeMode: current.draft.runtimeMode,",
+    "...TaskMode.taskDefault(config, draft.projectId, !draft.task && !current.keepPermissions),"
+  ]
+}

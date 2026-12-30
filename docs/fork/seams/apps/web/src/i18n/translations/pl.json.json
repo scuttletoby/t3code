@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
   "added": [
     "\"a135458db20815f8\": \"Model lokalny\",",
     "\"2ff1149c36eb04b0\": \"Uruchom na tym komputerze\",",
@@ -44,6 +44,7 @@
     "\"0af7f2aa07a7e954\": \"Skonfiguruj agenta, aby wysłać wiadomość\",",
     "\"c0d61b5c2d3c9d8f\": \"Asystent może czytać wątki z różnych projektów, wysyłać wiadomości i rozpoczynać zadania. Nowy asystent używa domyślnego trybu uprawnień. Możesz go zmienić w wątku. Do odpowiedzi służy Twoje konto Claude lub Codex. Twoje własne serwery MCP są w tym wątku wyłączone. Wyłącz tę opcję, aby ukryć skrót i móc zmienić nazwę wątku, zarchiwizować go lub usunąć.\",",
     "\"6e3bf40d2282b365\": \"Na tym urządzeniu pokazuj najpierw główny wątek każdego projektu, a pozostałe grupuj w sekcji Inne wątki.\",",
-    "\"d2d38ff226712364\": \"Otwórz zgłoszenia na tym urządzeniu, aby zobaczyć pytania, logowania i inne czynności wymagające Twojej uwagi. Wyłącz tę opcję, aby otwierać pełną listę zgłoszeń.\","
+    "\"d2d38ff226712364\": \"Otwórz zgłoszenia na tym urządzeniu, aby zobaczyć pytania, logowania i inne czynności wymagające Twojej uwagi. Wyłącz tę opcję, aby otwierać pełną listę zgłoszeń.\",",
+    "\"fef9e6c7e62340b5\": \"Nadzorowane zadanie może zostać wstrzymane do czasu udzielenia odpowiedzi na pytanie.\","
   ]
 }

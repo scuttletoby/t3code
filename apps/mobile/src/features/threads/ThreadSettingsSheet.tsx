@@ -312,6 +312,7 @@ type ThreadSettingsSessionProps = {
   readonly onClose: () => void;
   readonly restoreSelection?: (selection: ModelSelection) => ModelSelection;
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
+  readonly taskMode?: RuntimeMode;
   /** Left out where only a model is chosen. */
   readonly runtimeMode?: RuntimeMode;
   readonly onUpdateRuntimeMode?: (mode: RuntimeMode) => void;
@@ -592,6 +593,8 @@ function ThreadSettingsSessionProvider(
     void Haptics.selectionAsync();
     if (selection) {
       props.onSelectModel(selection);
+      // Changing a model must not pin or replace the task's permission.
+      if (props.taskMode) return props.onClose();
       if (props.runtimeMode) {
         const mode = compatibleRuntimeModeForChoices(
           props.runtimeMode,
@@ -616,6 +619,7 @@ function ThreadSettingsSessionProvider(
     ...(providerInstanceId ? { providerInstanceId } : {}),
     providerGroups,
     runtimeMode: compatibleRuntimeMode,
+    ...(props.taskMode && { runtimeMode: props.taskMode }),
     runtimeModeChoices,
     onUpdateRuntimeMode: props.onUpdateRuntimeMode,
     noModel: props.noModel && {
@@ -1003,6 +1007,9 @@ function ThreadSettingsOptionsItem(props: {
                 const label = session.runtimeModeChoices.find(
                   (choice) => choice.mode === session.runtimeMode,
                 )?.label;
+                const stored =
+                  !label && runtimeModeChoicesForSupportedModes([session.runtimeMode])[0];
+                if (stored) return m(stored.label);
                 return label === undefined ? undefined : m(label);
               })()}
               choices={session.runtimeModeChoices.map((choice) => ({
