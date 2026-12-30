@@ -1,0 +1,6 @@
+{
+  "why": "#3231: The interrupted command test requires restart continuation in both the replay harness and the service.",
+  "added": [
+    "}).pipe(Effect.provide(makeLayer({ settings: { continueThreadsAfterServerUpdate: true } }))),"
+  ]
+}

@@ -1238,7 +1238,7 @@ it.effect(
         ],
       });
       expect((yield* waitUnscoped).resultRun?.id).toBe("wake-2");
-    }).pipe(Effect.provide(makeLayer())),
+    }).pipe(Effect.provide(makeLayer({ settings: { continueThreadsAfterServerUpdate: true } }))),
 );
 
 it.effect(

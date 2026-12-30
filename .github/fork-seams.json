@@ -347,6 +347,10 @@
     "packages/client-runtime/src/scopedSettings.ts": {
       "lines": 1,
       "gone": 1
+    },
+    "apps/server/src/orchestration-v2/ThreadManagementService.test.ts": {
+      "lines": 1,
+      "gone": 1
     }
   }
 }
