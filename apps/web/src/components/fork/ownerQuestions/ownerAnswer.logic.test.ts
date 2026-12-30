@@ -7,6 +7,7 @@ import {
   ownerDecisionBody,
   postOwnerAnswer,
   recommendationOf,
+  shouldHideAfterPost,
 } from "./ownerAnswer.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
@@ -116,8 +117,12 @@ describe("postOwnerAnswer", () => {
     expect(writes).toEqual([`comment ${body}`]);
   });
 
-  it("posts the decision, then takes the waiting label off", async () => {
-    expect(ownerAnswerWarning("Owner decision: yes. What about the rest?", RULE)).toBeNull();
+  it("hides only a posted decision and takes the waiting label off after posting", async () => {
+    const clear = ownerAnswerWarning("Owner decision: yes. What about the rest?", RULE);
+    const unclear = ownerAnswerWarning("Owner decision: later", RULE);
+    expect(shouldHideAfterPost(true, unclear)).toBe(false);
+    expect(shouldHideAfterPost(true, clear)).toBe(true);
+    expect(shouldHideAfterPost(false, clear)).toBe(false);
     const { result, writes } = await run({});
     expect(writes).toEqual(["comment Owner decision: yes", "labels bug"]);
     expect(result).toEqual({ kind: "posted", labelLeft: null });

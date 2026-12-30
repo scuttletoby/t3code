@@ -35,6 +35,14 @@ export function ownerAnswerWarning(
   return /^(?:later|parked)\b/i.test(ownerDecisionText(body, rule) ?? "") ? "when" : "decision";
 }
 
+/** Only a posted decision can hide the row while the tracker refreshes. */
+export function shouldHideAfterPost(
+  posted: boolean,
+  warning: ReturnType<typeof ownerAnswerWarning>,
+): boolean {
+  return posted && warning === null;
+}
+
 /**
  * The issue's labels once answered, the whole set as trackers write it; null when the issue does
  * not carry the rule's label (a question asked by title), so no label write is sent.

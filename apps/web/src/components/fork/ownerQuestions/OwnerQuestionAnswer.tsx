@@ -26,6 +26,7 @@ import {
   ownerDecisionBody,
   postOwnerAnswer,
   recommendationOf,
+  shouldHideAfterPost,
 } from "./ownerAnswer.logic";
 
 /** A failed comment or label write, as upstream's toast reads it. */
@@ -75,7 +76,7 @@ export function OwnerQuestionAnswer({
       mayChangeLabels: access.labels,
       comment: async (text) => {
         const result = await comment({ environmentId, input: { ...reference, body: text } });
-        if (result._tag === "Success") onAnswered();
+        if (shouldHideAfterPost(result._tag === "Success", warning)) onAnswered();
         return result;
       },
       setLabels: (labels) => update({ environmentId, input: { ...reference, labels } }),
