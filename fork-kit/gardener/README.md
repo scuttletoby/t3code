@@ -240,6 +240,18 @@ All report only, and none needs root. Options as in each script's header.
   next good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
   failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
   names each unit and how to read its log. Never fixes (no start, stop or reset).
+- **waiting-list** (report only, even with `fix`): add `{"name":"waiting-list"}` to the project's checks. Reads
+  open issues with `label` (default `status:needs-owner-decision`). Set `decisionPrefix` to match the project's
+  owner-question rule when renamed. Reports reversible technical choices for the orchestrator. Marks “Check again”
+  for later decisions or closures on linked same-repository `#N` issues and default-branch changes to backticked
+  file paths. Uses the latest question or recommendation from a trusted commenter, otherwise the issue. More than
+  16 references triggers manual review. These are hints. Only the [issue event action](../../fork-ci/actions/owner-questions/README.md)
+  changes labels.
+  To include local machine steps and link cards, set both `stateDir` (the server's state directory) and
+  `projectId` (its local T3 project ID) in the check's `options` on that machine. Reads open steps and waiting
+  link cards on active threads. After seven days, reports those whose ID no run message in that thread named in
+  the past seven days. The local report identifies the thread and card. Public reports only count them. A missing
+  step file means no steps. An unreadable database or unknown step format fails the check.
 - **label-hygiene**: open issues of `repos` (default the project's `repo`) that still carry `status:needs-labels`
   (the [label check](../labels/README.md#status) flagged a missing required group and nobody fixed it:
   `label-hygiene.needs-labels`, warn) or no label at all (the issue-labels workflow did not run for them:
