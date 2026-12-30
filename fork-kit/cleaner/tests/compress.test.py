@@ -1016,6 +1016,30 @@ class Above(Case):
         code, lines = self.run_cleaner(self.cold_cfg())
         self.assertEqual((code, self.files()), (0, ['old.jsonl.zst']), lines)
 
+    def test_only_a_whole_top_level_subvolume_can_have_a_root_only_top(self):
+        fs, view, cold, path, cfg, table = self.own_view('root-only', kind='btrfs', device='8:9')
+        self.mount_lines[0] = ('/', '0:1', '/')  # fs is the only view of the top
+        self.mkdir('root-only', 'fs', '@')
+        self.mount_whole.update({('8:9', '/data'), ('8:9', '/@/data')})
+        real = self.c.guard.marker
+
+        def marker(here, fd=None):
+            if here == fs:
+                raise OSError(error, os.strerror(error), here)
+            return real(here, fd)
+
+        with self.kernel(table):
+            with mock.patch.object(self.c.guard, 'marker', marker):
+                for root, error in (('/@/data', errno.EACCES), ('/bind', errno.EACCES), ('/data', errno.EIO)):
+                    with self.subTest(root=root, error=error):
+                        self.mount_lines[-1] = (view, '8:9', root)
+                        self.assertKept(self.plan(cfg), cold, 'could not read', f'{fs}: {os.strerror(error)}')
+                self.mount_lines[-1] = (view, '8:9', '/data')
+                error = errno.EACCES
+                self.assertDeletes(self.plan(cfg), path, 'compress-cold')
+            self.file(os.path.join(fs, 'KEEP'), 'keep the disk')
+            self.assertKept(self.plan(cfg), cold, 'KEEP file', 'keep the disk')
+
     def test_views_are_followed_through_a_chain_of_mounts(self):
         """The view of the folder above can itself show only one folder: its own folder above is read in turn."""
         _, cold, path, cfg = self.view('chain', root='/a/b', fs=False)
@@ -1353,8 +1377,7 @@ class Above(Case):
             if here == '/':
                 break
             here = os.path.dirname(here)
-        def closed(refusal):   # a folder the walk must read that this user cannot open (a root-only btrfs top
-            # folder, where the subvolumes are mounted from): the guard rightly refuses it; the cleaner runs as root.
+        def closed(refusal):   # a required folder whose markers this user cannot look up
             m = refusal is not None and re.fullmatch(r'(/.*): Permission denied', refusal.detail)
             return bool(m) and refusal.code == 'could not read' and not os.access(m.group(1), os.R_OK | os.X_OK)
         if layered:
@@ -1714,15 +1737,15 @@ MUTATIONS = {
                                              Above, 'test_a_marker_made_between_the_plan_and_the_run_stops_it'),
     'the folders again after the copy is written': ('compress', 'refusal = _folders(cfg, facts, item)\n        refusal = refusal if isinstance(refusal, Refusal) else _in_use(',
                                                     'refusal = _in_use(', Above, 'test_a_marker_made_while_the_copy_is_written_keeps_the_original'),
-    'the folders above on its own filesystem': ('guard', 'stack.extend((place, True) for place in reversed(places))', 'pass',
+    'the folders above on its own filesystem': ('guard', 'stack.extend((place, True, optional_top) for place in reversed(places))', 'pass',
                                                 Above, 'test_a_marker_above_a_bind_mount_on_its_own_filesystem_keeps_it'),
-    'no view of the folder above keeps it': ('guard', "if not places and not ((device, root) in mounts.whole and up == '/'):", 'if False:',
+    'no view of the folder above keeps it': ('guard', 'if not places and not optional_top:', 'if False:',
                                              Above, 'test_a_bind_mount_whose_folder_above_no_mount_shows_keeps_it'),
-    'a whole btrfs subvolume needs no view': ('guard', "if not places and not ((device, root) in mounts.whole and up == '/'):", 'if not places:',
+    'a whole btrfs subvolume needs no view': ('guard', 'if not places and not optional_top:', 'if not places:',
                                               Above, 'test_a_whole_btrfs_subvolume_needs_no_view_above'),
     'a view must not be hidden': ('facts', 'if self.holding(place) == line:', 'if True:', Above, 'test_a_view_another_mount_hides_is_not_used'),
-    'only a top btrfs subvolume needs no view': ('guard', "if not places and not ((device, root) in mounts.whole and up == '/'):",
-                                                 'if not places and (device, root) not in mounts.whole:',
+    'only a top btrfs subvolume needs no view': ('guard', "optional_top = (device, root) in mounts.whole and up == '/'",
+                                                 'optional_top = (device, root) in mounts.whole',
                                                  Above, 'test_a_nested_btrfs_subvolume_needs_its_folders_above'),
     'a place shown must be a folder now': ('guard', 'hst = os.lstat(here)\n            except OSError as ex:',
                                            "hst = os.lstat('/')\n            except OSError as ex:",
