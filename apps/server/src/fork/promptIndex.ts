@@ -268,7 +268,7 @@ const buildIndex = (input: {
   };
   const local = input.local.flatMap((prompt): ReadonlyArray<IndexEntry> => {
     const asking = world.thread(prompt.threadId);
-    return asking === null || asking.deleted || asking.archived || asking.cancelled
+    return asking === null || asking.deleted || asking.archived
       ? []
       : [{ entry: card(prompt, null, "open"), reading: cardReader(asking, world) }];
   });
@@ -278,12 +278,7 @@ const buildIndex = (input: {
       return {
         entry: card(prompt, { environmentId: peer.environmentId, label: peer.label }, peer.status),
         reading:
-          prompt.direct &&
-          peer.status === "open" &&
-          target &&
-          !target.archived &&
-          !target.deleted &&
-          !target.cancelled
+          prompt.direct && peer.status === "open" && target && !target.archived && !target.deleted
             ? {
                 type: "thread",
                 environmentId: world.here,
@@ -576,7 +571,6 @@ const walkSources = (input: {
                       threadId: shell.delegatedFrom.threadId,
                     },
               deleted: shell.deletedAt !== null,
-              cancelled: shell.status === "cancelled" || shell.status === "interrupted",
               archived: shell.archivedAt !== null,
               linkSessionId: shell.linkOrigin?.sessionId ?? null,
             },

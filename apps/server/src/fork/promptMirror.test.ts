@@ -128,6 +128,7 @@ interface World {
   /** The prompt index's entries (promptIndex.ts); `null`: no index (a part tested alone). */
   index: ReadonlyArray<PromptIndex.IndexEntry> | null;
   parent: "there" | "missing" | "deleted";
+  parentStatus?: "cancelled" | "interrupted";
   childFails: boolean;
   there: RemoteTaskPrompts.PromptsRead;
   asks: number;
@@ -140,6 +141,7 @@ const layerThreads = (world: World) =>
         world.parent === "missing"
           ? null
           : ({
+              status: world.parentStatus,
               deletedAt: world.parent === "deleted" ? "2026-01-01T00:00:00.000Z" : null,
               archivedAt: null,
             } as never),
@@ -404,6 +406,24 @@ describe("the prompt mirror route", () => {
         const mirror = decodeMirror(yield* (yield* get("reader")).json);
         expect(mirror.entries.slice(0, 6).every((entry) => entry.taskId !== null)).toBe(true);
         expect(mirror.entries.slice(6)).toEqual([indexCard(launched, "request:launched")]);
+      }),
+    ),
+  );
+
+  it.effect("a running task can still ask its parent after Stop or a restart", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const get = yield* serve(world);
+        for (const status of ["cancelled", "interrupted"] as const) {
+          world.parentStatus = status;
+          const response = yield* get("reader");
+          expect(response.status).toBe(200);
+          const mirror = decodeMirror(yield* response.json);
+          expect(mirror.entries.map((entry) => entry.promptId)).toContain(
+            "request:mirror-question",
+          );
+        }
       }),
     ),
   );

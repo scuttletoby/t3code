@@ -17,7 +17,6 @@ export interface ChainThread {
   /** Lineage parent: a sub-agent's, a fork's or a side chat's. */
   readonly parentThreadId: ThreadId | null;
   readonly fork?: boolean;
-  readonly cancelled?: boolean;
   /** A thread a linked machine started here for one of its threads. */
   readonly delegatedFrom: {
     readonly environmentId: EnvironmentId;
@@ -211,7 +210,6 @@ export function cardReader(asking: ChainThread, world: ReadingWorld): Reading {
     return world.linked(environmentId)
       ? { type: "thread", environmentId, threadId, via: "chain", broken: null, leaving: asking.id }
       : { type: "waiting_list", broken: "unknown_machine" };
-  if (live(world, threadId) === null || world.thread(threadId)?.cancelled)
-    return { type: "waiting_list", broken: "missing" };
+  if (live(world, threadId) === null) return { type: "waiting_list", broken: "missing" };
   return { type: "thread", environmentId, threadId, via: "chain", broken: null };
 }

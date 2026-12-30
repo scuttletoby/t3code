@@ -35,7 +35,9 @@ even when the chat that started the work is gone. It tells you if some requests 
 A chat shows its own requests and those of helpers it started directly. Open a step to see why it
 is needed. **Not now** puts it aside in this chat on this device. A changed step appears again.
 **Done** tells the agent you completed it. A step disappears when done or withdrawn, or when
-its chat is archived, deleted or cancelled. Supervisor alerts stay out of the list.
+its chat is archived or deleted. Stopping a run or restarting the server keeps open steps visible.
+A step belongs to a chat, so cancelling a helper task alone does not settle it. Supervisor alerts
+stay out of the list.
 
 Agents use `needs_you_step` for actions only a person can take. The title (`step`) can have up
 to 80 characters and the reason (`why`) up to 300. An HTTPS `link` opens with a button and

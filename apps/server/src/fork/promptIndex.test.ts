@@ -57,6 +57,7 @@ const NODE = NodeId.make("node:open");
 const BOX_SESSION = "session:box-link";
 
 interface World {
+  parentStatus?: "cancelled" | "interrupted";
   /** Open prompts per thread here: the records a read finds. */
   questions: Record<string, ReadonlyArray<string>>;
   secrets: Record<string, ReadonlyArray<string>>;
@@ -142,6 +143,7 @@ const layers = (world: World) =>
             ? null
             : ({
                 id: threadId,
+                status: threadId === ORCHESTRATOR ? world.parentStatus : "running",
                 projectId: PROJECT,
                 title: `Title of ${threadId}`,
                 deletedAt: null,
@@ -414,6 +416,25 @@ describe("the prompt index", () => {
     }),
   );
 
+  it.effect(
+    "a stopped run leaves the chat’s step and its helper’s question in the index and chat",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        world.steps = [step("step:login", ORCHESTRATOR)];
+        const { reader: index } = yield* reader(world);
+        for (const status of ["cancelled", "interrupted"] as const) {
+          world.parentStatus = status;
+          yield* TestClock.adjust("3 seconds");
+          const rows = (yield* index.read).index;
+          expect(orchestratorCards(rows)).toEqual([
+            [null, LAUNCHED, "request:launched-question", "open"],
+            [null, ORCHESTRATOR, "step:login", "open"],
+          ]);
+        }
+      }),
+  );
+
   it.effect("a broken starter stays in the inbox and an inactive chat loses its step", () =>
     Effect.gen(function* () {
       const world = makeWorld();
@@ -434,11 +455,7 @@ describe("the prompt index", () => {
             reading: { type: "waiting_list" },
           },
         ]);
-        for (const inactive of [
-          { status: "cancelled" },
-          { archivedAt: "yesterday" },
-          { deletedAt: "today" },
-        ]) {
+        for (const inactive of [{ archivedAt: "yesterday" }, { deletedAt: "today" }]) {
           SHELLS[orphan] = { lineage: { parentThreadId: null }, ...inactive };
           yield* TestClock.adjust("3 seconds");
           expect((yield* index.read).index).toEqual([]);

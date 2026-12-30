@@ -48,8 +48,7 @@ const authorize = Effect.fn("fork.needsYou.authorize")(function* (
 });
 
 /**
- * A thread's title now; `null` when it is gone or its read failed, a defect included: one broken
- * thread read must not turn the whole list into a 500.
+ * Omit a gone or archived chat (undefined). A failed read keeps the step with no title (null).
  */
 const titleOf = (threads: Threads, threadId: string) =>
   threads.getThreadShell(ThreadId.make(threadId)).pipe(

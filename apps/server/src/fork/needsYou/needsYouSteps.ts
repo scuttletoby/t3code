@@ -45,15 +45,9 @@ export const stepFields = ({ link, code }: Pick<StepRecord, "link" | "code">) =>
   ...(code === undefined ? {} : { code }),
 });
 
-export const inactiveThread = (thread: {
-  status: string;
-  archivedAt: unknown;
-  deletedAt: unknown;
-}) =>
-  thread.archivedAt != null ||
-  thread.deletedAt != null ||
-  thread.status === "cancelled" ||
-  thread.status === "interrupted";
+/** Shell status describes the latest run. Stopping a run leaves the chat and its requests open. */
+export const inactiveThread = (thread: { archivedAt: unknown; deletedAt: unknown }) =>
+  thread.archivedAt != null || thread.deletedAt != null;
 
 /** Drops settled steps older than {@link KEEP_SETTLED_MS}; open ones always stay. */
 const pruneSteps = (records: ReadonlyArray<StepRecord>, now: number): ReadonlyArray<StepRecord> =>
