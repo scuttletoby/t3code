@@ -821,14 +821,17 @@ Pipelines agents used to rebuild each time, several turns each, as one command (
   clone), else one install. Run again, it fast-forwards the checked-out branch when it is clean and has no commits of
   its own (else a note says it is left as it was) and installs again when `pnpm-lock.yaml` is not the one installed.
 - `fork-precheck`: `vp fmt` and `vp lint` on the files changed against the base (the default base is fetched first,
-  and the base's commit and age are printed); then the fork checks behind most "Fork checks" reds (every
+  and the base's commit and age are printed). Changes to GT source files, catalogs or their configuration also run
+  `node scripts/i18n-check.ts`, including with `--push`. Then come the fork checks behind most "Fork checks" reds (every
   `run: node .github/scripts/fork-*.cjs` step of `.github/workflows/fork-checks.yml`, today the schema,
   upstream-files and seam checks; the workflow is the one list, and a script it names any other way fails closed),
   run as that workflow runs them, with the base
   branch's scripts and the same arguments (base: the merge-base, head: `HEAD`'s commits), printing only a failing
   check's lines (a check it cannot run fails; `--no-fork-checks` skips them); then the test files the change touches
   (a source file's own `NAME.test.*` beside it, else in the nearest `tests/` folder: its own folder's, then each one
-  above), once `t3-capacity` says OK where it is installed. Only its exit 1 (NOT OK) gives exit 3, "run it again
+  above), once `t3-capacity` says OK where it is installed. Settings schema and default changes also run the fork
+  report and settings docs tests. A change to kit code or tests selects every test in that kit. Deletions and both
+  sides of renames count when selecting these checks. Only capacity exit 1 (NOT OK) gives exit 3, "run it again
   later", and only when no step had failed (then it is exit 1); any other exit of `t3-capacity` (2: a wrong call, as
   `--kind` to one that takes only MB) gives exit 2 and says so, or exit 1 when a step had already failed.
   `fork-precheck --push` is the step before every push ([agent rules](../../docs/fork/agent-rules.md)), runnable
