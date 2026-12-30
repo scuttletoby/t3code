@@ -54,7 +54,8 @@ export function ScheduledTaskModelPickerRouteScreen() {
   const providerGroups = useMemo(() => groupByProvider(models), [models]);
 
   if (!editor) return <MissingTaskDraft />;
-  const permission = editor.keepPermissions || editor.draft.task ? editor.draft.runtimeMode : null;
+  const picked = "keepPermissions" in editor && editor.keepPermissions;
+  const permission = picked || editor.draft.task ? editor.draft.runtimeMode : null;
   const taskMode = TaskMode.scheduledTaskRuntimeMode(config, projectId, permission);
 
   return (
