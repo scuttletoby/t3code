@@ -27,16 +27,25 @@ index count and missing prefixes. An empty old index proves nothing about worklo
 An unreachable account is unknown. No credentials, names or log records belong in reports.
 
 Apply during the normal server update, before starting the new writer. The installer
-copies the collector by content hash, redirects the existing Linux user service with a
-drop-in and enables its persistent three-minute timer. On macOS it loads a LaunchAgent
-in the signed-in user's GUI domain. The last step creates the private marker directory
-and provisions its version-1 `producer.sqlite`. Reapply the same command after
-interruption or a kit update. A collector pass also initializes a missing or version-0
-file inside an existing private directory. Both paths preserve version-1 receipts.
+copies the collector by content hash and provisions the private marker directory
+and version-1 `producer.sqlite` before changing the schedule. Reapply after an
+interruption or a kit update. Provisioning preserves existing version-1 receipts.
 The installer leaves the server running.
-The first collection may report outage until both writers have started. Keep the old
-collector, archive and backup policy in place. The drop-in replaces the polling command
-while enabled. Check for local unit conditions that could skip the new command.
+
+The existing polling command keeps running on the timer until **both** trace and
+provider have reported. Each stream without a heartbeat row reports
+`waiting-for-first-writer`. Waiting alone passes health, but **without an old
+collector nothing is archived until the writer runs**. Check the install output.
+Keep the old command, archive and backup policy in place. The scheduled job drains
+receipts even during startup and runs both collectors on the first healthy pass.
+A duplicate across archives is possible. If a writer later stops or its heartbeat
+expires, the service fails and runs the old command again if available.
+
+On Linux the drop-in wraps a single plain `ExecStart` from the user service and
+keeps the existing timer. Check for local unit conditions that could skip the job.
+On macOS the installer loads a versioned `local.t3-log-archive.receipts-*` LaunchAgent
+in the signed-in user's GUI domain before retiring the previous job. It keeps the
+original plist in the kit installation directory for retries and rollback.
 
 ```sh
 python3 -IB fork-kit/log-archive/bin/archive.py health
@@ -135,10 +144,12 @@ Both audit and collect take the collector lock and can publish and expire object
    suppress an error or reuse the archive for a different writer. Unknown schemas
    require the matching release. Run audit and compare counts. Unrecoverable dates
    stay incomplete and require incident follow-up.
-4. To roll back, stop the writer during normal maintenance, drain the collector,
-   preserve the private marker directory under a separate name on the same
-   filesystem, and restore the previous service command or LaunchAgent. Do not
-   resume the old writer against an enabled queue or discard its preserved state.
+4. For a server downgrade, leave the schedule and queue in place. Check that the
+   old collector runs on the next pass and expect an outage until the writer
+   returns. Without an old collector, arrange polling before downgrading. For a
+   full kit rollback, stop the writer during maintenance, drain the collector and
+   restore the previous polling job before retiring the replacement. Preserve the
+   private marker directory and its contents on the same filesystem.
 
 ## Focused tests
 
