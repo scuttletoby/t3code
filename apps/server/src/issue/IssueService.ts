@@ -116,6 +116,7 @@ export function trackerDetail(error: IssueTrackerError): string {
 
 /** One project's resolved tracker: which driver, where it is served from, and its container. */
 interface ProjectTrackerBinding {
+  readonly fromSettings?: boolean;
   readonly tracker: IssueTrackerKind;
   readonly host: string;
   readonly scope: string;
@@ -323,6 +324,7 @@ const make = Effect.gen(function* () {
     ).pipe(
       Effect.zipWith(resolveStandaloneBindings(binding), (repositoryIdentity, standalone) => [
         ...standalone,
+        ...(repositoryIdentity === null ? ForkIssueRepos.configuredRepository(binding) : []),
         ...resolveGitHostBindings({ ...project, repositoryIdentity }),
       ]),
       Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)
@@ -490,6 +492,7 @@ const make = Effect.gen(function* () {
         (project) => project.writable,
         () => readOnly(operation),
       ),
+      Effect.tap(ForkIssueRepos.checkRepository(toIssueError(operation))),
     );
 
   const list: IssueService["Service"]["list"] = Effect.fn("IssueService.list")(function* (input) {
@@ -587,6 +590,7 @@ const make = Effect.gen(function* () {
                   .get(viewerKey(project))!
                   .pipe(Effect.map((viewer) => ({ involvement, viewer })));
           const page = yield* filter.pipe(
+            Effect.tap(() => ForkIssueRepos.verifyRepository(project)),
             Effect.flatMap((filter) =>
               project.api.listIssues({
                 ...filter,
@@ -762,6 +766,7 @@ const make = Effect.gen(function* () {
         }).pipe(
           Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
           Effect.mapError(toIssueError("detail")),
+          Effect.tap(ForkIssueRepos.checkLink(project, input.key)),
         );
       }),
     );
@@ -943,6 +948,7 @@ const make = Effect.gen(function* () {
   )(function* (projectId, select) {
     const { supported } = yield* listProjects({ projectId });
     if (supported.length === 0) {
+      yield* ForkIssueRepos.explainMissingBinding(projects, projectId);
       return yield* new IssueUnavailableError({ reason: "tracker-unsupported" });
     }
     const named = select?.scope?.trim().toLowerCase();
@@ -1046,11 +1052,16 @@ const make = Effect.gen(function* () {
       if (standalone === null) {
         const found = serve(onTracker);
         if (found === null) {
+          if (preferredProjectId && link.host === "github.com")
+            return yield* ForkIssueRepos.missingRepository("resolveUrl", link.scope);
           return yield* new IssueOperationError({
             operation: "resolveUrl",
             detail: `No project in T3 Code is on ${link.host}. Add any ${link.host} project to read its issues.`,
           });
         }
+        const gitTarget = () => serve(onTracker.filter((p) => !p.fromSettings))?.resolved;
+        if (found.lender.fromSettings && found.lender.project.id !== preferredProjectId)
+          return ForkIssueRepos.externalTarget(found.resolved, gitTarget());
         return found.resolved;
       }
       // Team keys repeat across workspaces, and each account reaches one: try the accounts in

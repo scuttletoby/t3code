@@ -108,6 +108,8 @@ export type IssueInvolvementFilter =
   | { readonly involvement: Exclude<IssueInvolvement, "all">; readonly viewer: string };
 
 export interface IssueTrackerApi {
+  /** Canonical name for a repository entered in Settings, after any redirects. */
+  readonly repositoryName?: (scope: string) => Effect.Effect<string, IssueTrackerError>;
   readonly kind: IssueTrackerKind;
   readonly capabilities: IssueCapabilities;
 

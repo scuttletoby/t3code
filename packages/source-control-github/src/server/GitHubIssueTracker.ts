@@ -42,6 +42,8 @@ import {
   toSummary,
 } from "./gitHubIssueJson.ts";
 
+import { readIssueRepository } from "./forkIssueRepository.ts";
+
 const KIND = IssueTrackerKind.make("github");
 
 const CAPABILITIES: IssueCapabilities = {
@@ -248,6 +250,7 @@ export const make = Effect.gen(function* () {
   return {
     kind: KIND,
     capabilities: CAPABILITIES,
+    repositoryName: readIssueRepository(api, fail("repositoryName")),
 
     getViewer: (input) =>
       client.IssueViewer({}).pipe(

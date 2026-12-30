@@ -29,6 +29,7 @@ import {
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
+import { validateGitHubBinding } from "../fork/issueRepos.ts";
 import * as IssueService from "./IssueService.ts";
 import {
   decodeIssueTrackerCredential,
@@ -428,6 +429,8 @@ const make = Effect.gen(function* () {
           Effect.mapError(secretFailure(anyTracker, "The project bindings could not be read.")),
         )).get(input.projectId);
       if (current !== undefined && current.accountId !== input.accountId) return;
+    } else if (input.binding.tracker === "github") {
+      yield* validateGitHubBinding(input.binding);
     } else {
       yield* requireAccount(
         (yield* requireTracker(input.binding.tracker)).kind,
