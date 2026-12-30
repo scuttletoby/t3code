@@ -6,7 +6,7 @@
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 
-// Files that define or apply the schema. Any change to them, or to what they import, is refused.
+// Files that define or apply the schema. Guard their imports whole except for proven fixed strings (see literalExports).
 const SCHEMA_ROOTS = [
   /^apps\/server\/src\/persistence\/Migrations(\/|\.ts$)/,
   /^apps\/server\/src\/persistence\/databaseMigrationHead\.ts$/,
@@ -100,6 +100,7 @@ function traceSchema(tree) {
     (file) => SCHEMA_ROOTS.some((pattern) => pattern.test(file)) && !isTest(file),
   );
   const closure = new Set(queue);
+  const literals = new Map();
   const unresolved = new Map();
   const mappings = new Map();
   const workspace = workspacePackages(tree);
@@ -123,8 +124,9 @@ function traceSchema(tree) {
         `${file}: a comment, string or template in it does not end, so its imports cannot be read.`,
       );
     }
-    const { names, typeOnly } = importedNames(source);
-    for (const match of source.code.matchAll(COMPUTED_IMPORT)) {
+    const { names, typeOnly, namedImports } = importedNames(source);
+    const computed = [...source.code.matchAll(COMPUTED_IMPORT)];
+    for (const match of computed) {
       ctx.unresolved(
         file,
         `${match[0].trim()}...`,
@@ -133,9 +135,29 @@ function traceSchema(tree) {
     }
     for (const match of source.code.matchAll(IMPORT_SPECIFIER)) {
       // A type-only import or export is erased at compile time, so it cannot change the schema.
-      if (typeOnly.has(match.indices[1][0])) continue;
+      const offset = match.indices[1][0];
+      if (typeOnly.has(offset)) continue;
       const specifier = source.group(match, 1);
       const reached = resolveImport(ctx, file, specifier, names.get(specifier));
+      // Only a direct, unambiguous named import qualifies. A second edge (including a
+      // side-effect import of the very same specifier) still queues the file normally.
+      if (
+        namedImports.has(offset) &&
+        !computed.length &&
+        reached.files.length === 1 &&
+        !reached.barrels.length &&
+        SCRIPT_SOURCE.test(reached.files[0])
+      ) {
+        const [target] = reached.files;
+        const fixed = literalExports(tree.read(target));
+        const values = [...names.get(specifier)].map((name) => [name, fixed.get(name)]);
+        if (values.every(([, value]) => value !== undefined)) {
+          for (const [name, value] of values) {
+            literals.set(JSON.stringify([file, specifier, name]), { target, name, value });
+          }
+          continue;
+        }
+      }
       // A test-path file that schema code imports ships with it, so it is guarded too.
       for (const target of reached.barrels) closure.add(target);
       for (const target of reached.files) {
@@ -152,7 +174,7 @@ function traceSchema(tree) {
     "the schema depends on. Fix the import (or teach the check this import shape)";
   // The package holding a file is its deepest workspace member directory.
   const holders = new Set(tree.has("package.json") ? ["package.json"] : []);
-  for (const file of closure) {
+  for (const file of [...closure, ...Array.from(literals.values(), (entry) => entry.target)]) {
     const holder = workspace.members
       .filter((member) => member.dir !== "" && file.startsWith(`${member.dir}/`))
       .sort((a, b) => b.dir.length - a.dir.length)[0];
@@ -160,6 +182,7 @@ function traceSchema(tree) {
   }
   return {
     closure,
+    literals,
     unresolved: [...unresolved.values()].map((reason) => reason.replace(/\.$/, `: ${why}.`)),
     outside: ctx.outside,
     imported: ctx.imported,
@@ -377,15 +400,57 @@ function workspacePackages(tree) {
   return { packages, broken, members };
 }
 
+// Look only at code. lex leaves the delimiters and every interpolation visible. Requiring
+// a statement boundary after the literal rules out calls, joins and continued expressions.
+// Keep the original spelling (including escapes) so no evaluation or decoding is needed.
+function fixedDeclarations(text) {
+  const source = lexed(text);
+  const declarations = [];
+  // Escaped identifiers and line endings the lexer does not treat as newlines are ambiguous.
+  if (source.open || source.code.includes("\\") || /[\u2028\u2029]|\r(?!\n)/.test(text))
+    return declarations;
+  const fixed =
+    /\bexport\s+const\s+([\w$]+)\s*=\s*((["'\x60])\s*\3|true\b|false\b|null\b|\d+)(?:\s+as\s+const)?\s*(?:;|$)/dg;
+  for (const match of source.code.matchAll(fixed)) {
+    const name = match[1];
+    // Fail closed on nested declarations and even a possible second binding (including
+    // destructuring, an alias, a parameter or a shadow in a different scope).
+    const prefix = source.code.slice(0, match.index);
+    if ((prefix.match(/{/g)?.length ?? 0) !== (prefix.match(/}/g)?.length ?? 0)) continue;
+    const word = name.replace(/\$/g, "\\$");
+    if (source.code.match(new RegExp(`(?<![\\w$])${word}(?![\\w$])`, "g"))?.length !== 1) continue;
+    declarations.push({ name, value: match[3] && source.group(match, 2), range: match.indices[0] });
+  }
+  return declarations;
+}
+
+function literalExports(text) {
+  return new Map(fixedDeclarations(text).map(({ name, value }) => [name, value]));
+}
+
+// Even a named import evaluates its module. Ignore only inert, unreferenced constant
+// declarations when comparing edits there. Keep imports, calls and other code verbatim,
+// including SQL assembled at runtime that the independent schema-statement scan misses.
+function moduleBody(text) {
+  let body = "";
+  let start = 0;
+  for (const { range } of fixedDeclarations(text)) {
+    body += text.slice(start, range[0]);
+    start = range[1];
+  }
+  return (body + text.slice(start)).trim();
+}
+
 /**
  * Names static clauses take per specifier (`*`: namespace or unreadable; none: takes all), and in
  * `typeOnly` the specifier offsets of type-only statements, which the closure does not follow.
  * @param {ReturnType<typeof lex>} source
- * @returns {{ names: Map<string, Set<string>>, typeOnly: Set<number> }}
+ * @returns {{ names: Map<string, Set<string>>, typeOnly: Set<number>, namedImports: Set<number> }}
  */
 function importedNames(source) {
   const names = new Map();
   const typeOnly = new Set();
+  const namedImports = new Set();
   for (const match of source.code.matchAll(IMPORT_CLAUSE)) {
     const [, typeKeyword, clause] = match;
     const specifier = source.group(match, 3);
@@ -410,6 +475,18 @@ function importedNames(source) {
     }
     const set = names.get(specifier) ?? new Set();
     names.set(specifier, set);
+    if (
+      match[0].startsWith("import") &&
+      !outside &&
+      !defaultNamedType &&
+      valueParts.length &&
+      valueParts.every(
+        (tokens) =>
+          tokens[0] !== "default" &&
+          (tokens.length === 1 || (tokens.length === 3 && tokens[1] === "as")),
+      )
+    )
+      namedImports.add(match.indices[3][0]);
     if (defaultNamedType) set.add("default");
     else if (/\*/.test(outside)) set.add("*");
     else if (outside) set.add("default");
@@ -418,7 +495,7 @@ function importedNames(source) {
     // runs x, so it is followed as a side-effect import is.
     if (!outside && !defaultNamedType && valueParts.length === 0) set.add("*");
   }
-  return { names, typeOnly };
+  return { names, typeOnly, namedImports };
 }
 
 /**
@@ -1003,6 +1080,33 @@ function compareTrees(before, after) {
   const union = (pick) => new Set(traces.flatMap((trace) => [...pick(trace)]));
   const closure = union((trace) => trace.closure);
   const reasons = [];
+  const literals = [];
+  const checkedModules = new Set();
+  for (const key of union((trace) => trace.literals.keys())) {
+    const [old, now] = traces.map((trace) => trace.literals.get(key));
+    const { target, name } = old ?? now;
+    const show = (entry) =>
+      entry ? JSON.stringify(entry.value) : "(missing or not a fixed string)";
+    const label = target + " exports " + name;
+    if (!old || !now || old.target !== now.target || old.value !== now.value) {
+      reasons.push(
+        label +
+          ": schema import changed from " +
+          show(old) +
+          " to " +
+          (now && now.target !== target ? now.target + " " : "") +
+          show(now),
+      );
+      continue;
+    }
+    literals.push(label + " = " + show(old));
+    if (closure.has(target) || checkedModules.has(target)) continue;
+    checkedModules.add(target);
+    const [a, b] = trees.map((tree) => tree.read(target));
+    if (a !== b && moduleBody(a) !== moduleBody(b)) {
+      reasons.push(label + ": changes code that may run when the schema loads this module");
+    }
+  }
   // An import the merge-base already could not follow is not the branch's doing: listed, not
   // refused. Only the ones the branch brings (a changed or newly guarded file, or a target it
   // moved or broke) are refused.
@@ -1051,7 +1155,13 @@ function compareTrees(before, after) {
     );
   }
   for (const patch of [...specsBefore.patches, ...specsAfter.patches]) closure.add(patch);
-  return { closure, reasons, known, outside: [...union((trace) => trace.outside)].sort() };
+  return {
+    closure,
+    reasons,
+    literals,
+    known,
+    outside: [...union((trace) => trace.outside)].sort(),
+  };
 }
 
 function main(argv) {
@@ -1086,6 +1196,7 @@ function main(argv) {
     `Schema code: ${closure.size} guarded files. Imports from outside this repository (their ` +
       `dependency specs are guarded, their code is not): ${outside.join(", ") || "none"}.`,
   );
+  for (const literal of judged.literals) console.log("Schema literal: " + literal);
   if (judged.known.length > 0) {
     console.log(
       "Imports of the schema code the check cannot follow, already on the merge-base (not this " +

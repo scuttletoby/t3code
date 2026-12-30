@@ -216,6 +216,127 @@ test("the closure follows relative and package subpath imports, not root barrels
   ]);
 });
 
+const literalRoot = `${MIGRATIONS}/001_Literal.ts`;
+const literalFile = "apps/server/src/condition.ts";
+const neighbor = "apps/server/src/settings.ts";
+const takeLiteral = 'import { S as condition, type Row } from "../../condition.ts";';
+const literal = 'export const S = "x" as const;';
+function literalTree(declaration, imports = takeLiteral, extra = {}) {
+  return treeOf({
+    [literalRoot]: imports,
+    [literalFile]: 'import "./settings.ts";\n' + declaration,
+    [neighbor]: "export const setting = 1;",
+    ...extra,
+  });
+}
+
+test("a direct static named import pins a fixed string, leaving unrelated settings free", () => {
+  for (const declaration of [literal, "export const S = 'x';", "export const S = `x\ny`"]) {
+    const before = literalTree(declaration);
+    const after = literalTree(declaration, takeLiteral, {
+      [neighbor]: "export const setting = 2;",
+    });
+    const result = compareTrees(before, after);
+    assert.deepEqual([...result.closure], [literalRoot]);
+    assert.deepEqual(result.reasons, []);
+    assert.match(result.literals.join(""), /condition.ts exports S = /);
+  }
+  const peers = (value) => literalTree(literal + "\nexport const other = " + value + ";");
+  assert.deepEqual(compareTrees(peers(1), peers(2)).reasons, []);
+});
+
+test("losing, gaining, changing or redirecting a fixed string is refused by name in either direction", () => {
+  const base = literalTree(literal);
+  for (const other of [
+    literalTree('export const S = "x ";'),
+    literalTree('export const S = "\\x78";'),
+    literalTree("export const S = `x${suffix}`;"),
+    literalTree("export const S = compute();"),
+    literalTree(""),
+    treeOf({ [literalRoot]: takeLiteral }),
+    literalTree(literal, takeLiteral.replace("condition.ts", "new.ts"), {
+      "apps/server/src/new.ts": literal,
+    }),
+  ]) {
+    for (const [a, b] of [
+      [base, other],
+      [other, base],
+    ]) {
+      assert.match(compareTrees(a, b).reasons.join("\n"), /condition\.ts exports S/);
+    }
+  }
+});
+
+test("uncertain declarations and other paths to the same module keep the entire import chain", () => {
+  const full = (tree, label) => {
+    const closure = schemaClosure(tree);
+    assert.ok(closure.has(literalFile) && closure.has(neighbor), label);
+  };
+  for (const declaration of [
+    'export let S = "x";',
+    'export const S = "x" + suffix;',
+    'export const S = "x"\n.trim();',
+    'export const S = make("x");',
+    "export const S = `x${suffix}`;",
+    "export const { S } = object;",
+    "export const [S] = list;",
+    "export const S = 1;",
+    literal + " export const S = other;",
+    literal + " function f(S) {}",
+    literal + " function f() { const { key: S } = obj; }",
+    "export namespace N { " + literal + " } export { real as S };",
+    'const fake = `export const S = "x";`; export { real as S };',
+    '/* export const S = "x"; */ export { real as S };',
+    'export { S } from "./settings.ts";',
+  ])
+    full(literalTree(declaration), declaration);
+  for (const statement of [
+    'import { fn } from "../../condition.ts";',
+    'import * as ns from "../../condition.ts";',
+    'import other from "../../condition.ts";',
+    'import "../../condition.ts";',
+    'import {} from "../../condition.ts";',
+    'export { S } from "../../condition.ts";',
+    'require("../../condition.ts");',
+    'import("../../condition.ts");',
+    "import(target);",
+    'import "../../condition.js";',
+  ]) {
+    full(
+      literalTree(literal + " export function fn() {}", takeLiteral + "\n" + statement),
+      statement,
+    );
+  }
+  full(literalTree(literal, takeLiteral.replace("type Row", "fn")), "same clause");
+  assert.match(
+    traceSchema(literalTree(literal, takeLiteral + "\nimport(target);")).unresolved.join(""),
+    /computed/,
+  );
+});
+
+test("loading the exporter must not introduce executable code, even when SQL is built at runtime", () => {
+  for (const load of [
+    'sql.exec("DELETE FROM rows");',
+    "const x = run(sql);",
+    'import "./side.ts";',
+  ]) {
+    assert.match(
+      compareTrees(literalTree(literal), literalTree(literal + load)).reasons.join(""),
+      /may run/,
+    );
+  }
+  // The shipped-source scan is independent of the import closure, even further down the graph.
+  const after = 'db.exec("DROP TABLE items");';
+  const result = compareTrees(
+    literalTree(literal),
+    literalTree(literal, takeLiteral, { [neighbor]: after }),
+  );
+  assert.match(
+    findSchemaChanges([changed(neighbor, "", after)], result).join(""),
+    /schema statement/,
+  );
+});
+
 test("type-only imports and exports are not followed; value names and side-effect imports are", () => {
   const closure = schemaClosure(
     treeOf({
@@ -909,6 +1030,19 @@ test("e2e: an ordinary change passes and says how many files it checked", () => 
   const result = prAgainstBase({ "apps/server/src/feature/Store.ts": "export const x = 2;\n" });
   assert.equal(result.code, 0, result.output);
   assert.match(result.output, /No database schema changes \(1 changed files checked\)/);
+});
+
+test("e2e: prints the fixed text and refuses a newly preferred file even with the same text", () => {
+  const base = {
+    [literalRoot]: takeLiteral.replace("condition.ts", "condition"),
+    [literalFile]: literal,
+  };
+  const pass = prAgainstBase({ [neighbor]: "export const setting = 1;" }, base);
+  assert.equal(pass.code, 0, pass.output);
+  assert.ok(pass.output.includes("condition.ts exports S = " + JSON.stringify('"x"')));
+  const moved = prAgainstBase({ "apps/server/src/condition": literal }, base);
+  assert.equal(moved.code, 1, moved.output);
+  assert.match(moved.output, /condition\.ts exports S/);
 });
 
 test("e2e: a pull request that edits the check passes, listing it for the gate's review", () => {
