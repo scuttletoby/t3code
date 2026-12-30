@@ -26,7 +26,6 @@
     "it.each([",
     "]);",
     "expect(detail.checksState).toBe(\"pending\");",
-    "[\"branch protection\", { refUpdateRule: { requiredStatusCheckContexts: [\"Done\"] } }],",
     "[",
     "\"a ruleset\",",
     "refUpdateRule: null,",
@@ -49,7 +48,6 @@
     "[check({ name: \"lint\", status: \"COMPLETED\", conclusion: \"SUCCESS\", isRequired: true })],",
     "baseRef: {",
     "compare: null,",
-    "refUpdateRule: { requiredStatusCheckContexts: [\"Done\"] },",
     "rules: { nodes: [], pageInfo: { hasNextPage: true, endCursor: \"next\" } },",
     "expect(detail.checks).toEqual([",
     "{ name: \"lint\", status: \"success\", description: null, url: null },",
@@ -67,6 +65,11 @@
     "status: \"pending\",",
     "unreported: true,",
     "description: \"Waiting for this required check to report a status.\",",
-    "url: null,"
+    "url: null,",
+    "],",
+    "[",
+    "\"branch protection\",",
+    "{ refUpdateRule: { requiresLinearHistory: false, requiredStatusCheckContexts: [\"Done\"] } },",
+    "refUpdateRule: { requiresLinearHistory: false, requiredStatusCheckContexts: [\"Done\"] },"
   ]
 }
