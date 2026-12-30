@@ -222,6 +222,7 @@ export interface PeerFound {
   readonly label: string;
   /** `offline`: its last answer, kept in memory since it stopped answering. */
   readonly status: "open" | "offline";
+  readonly unavailable?: boolean;
   readonly prompts: ReadonlyArray<PeerPrompt>;
 }
 
@@ -355,7 +356,7 @@ const pageOf = (
   return { entries, ...(world.unavailable ? { unavailable: true } : {}) };
 };
 
-/** Threads here, not archived or deleted, with a pending request or a waiting secret/link card. */
+/** Threads here, not archived or deleted, with a pending request or waiting card. One extra detects truncation. */
 export const threadsWithOpenPrompts = Effect.fn("PromptIndex.threadsWithOpenPrompts")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly thread_id: string }>`
@@ -373,7 +374,7 @@ export const threadsWithOpenPrompts = Effect.fn("PromptIndex.threadsWithOpenProm
         )
       )
     ORDER BY t.updated_at DESC
-    LIMIT ${MAX_THREADS}
+    LIMIT ${MAX_THREADS + 1}
   `;
   return rows.map((row) => ThreadId.make(row.thread_id));
 }, NodeSqliteClient.readOnly);
@@ -467,76 +468,74 @@ const promptsOfThread = (
     ),
   );
 
-/**
- * Open steps whose asking chat is still active, oldest first.
- */
-const stepPrompts = (threads: Threads, steps: Effect.Effect<ReadonlyArray<StepRecord>>) =>
-  steps.pipe(
-    Effect.map((records) =>
-      records
-        .filter((record) => record.state === "open" && PROMPT_ID.test(record.threadId))
-        .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-        .slice(0, MAX_THREADS),
-    ),
-    Effect.flatMap((open) =>
-      Effect.forEach(
-        open,
-        (record) =>
-          threads.getThreadShell(ThreadId.make(record.threadId)).pipe(
-            Effect.map((shell): ReadonlyArray<IndexedPrompt> =>
-              shell === null || inactiveThread(shell)
-                ? []
-                : [
-                    {
-                      threadId: shell.id,
-                      title: shell.title,
-                      kind: "step",
-                      promptId: record.id,
-                      label: record.step,
-                      ...stepFields(record),
-                      why: record.why,
-                    },
-                  ],
-            ),
-            Effect.orElseSucceed(() => [] as ReadonlyArray<IndexedPrompt>),
-          ),
-        { concurrency: READ_CONCURRENCY },
-      ),
-    ),
-    Effect.map((found) => found.flat()),
+/** Preserve every verified row. Missing reads and the lookahead row make the list partial. */
+const readBatch = <A>(
+  items: ReadonlyArray<A> | null,
+  read: (item: A) => Effect.Effect<ReadonlyArray<IndexedPrompt> | null>,
+) =>
+  Effect.forEach((items ?? []).slice(0, MAX_THREADS), read, { concurrency: READ_CONCURRENCY }).pipe(
+    Effect.map((found) => ({
+      unavailable: items === null || items.length > MAX_THREADS || found.includes(null),
+      prompts: found.flatMap((rows) => rows ?? []),
+    })),
   );
+
+/** A gone chat has no step. A failed lookup cannot establish that. */
+const stepPrompts = (threads: Threads, record: StepRecord) => {
+  if (!PROMPT_ID.test(record.threadId)) return Effect.succeed(null);
+  return threads.getThreadShell(ThreadId.make(record.threadId)).pipe(
+    Effect.map((shell): ReadonlyArray<IndexedPrompt> =>
+      shell === null || inactiveThread(shell)
+        ? []
+        : [
+            {
+              threadId: shell.id,
+              title: shell.title,
+              kind: "step",
+              promptId: record.id,
+              label: record.step,
+              ...stepFields(record),
+              why: record.why,
+            },
+          ],
+    ),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("prompt index: a step's thread cannot be read", {
+        threadId: record.threadId,
+        cause,
+      }).pipe(Effect.as(null)),
+    ),
+  );
+};
 
 /** Every open prompt here, the steps after the others. */
 const localPrompts = (
   threads: Threads,
   sql: SqlClient.SqlClient | undefined,
-  candidates: Effect.Effect<ReadonlyArray<ThreadId>>,
+  candidates: Effect.Effect<ReadonlyArray<ThreadId> | null>,
   steps: Effect.Effect<ReadonlyArray<StepRecord> | null>,
 ) =>
   Effect.all(
     [
       candidates.pipe(
-        Effect.flatMap((ids) =>
-          Effect.forEach(ids, (threadId) => promptsOfThread(threads, sql, threadId), {
-            concurrency: READ_CONCURRENCY,
-          }),
-        ),
-        Effect.map((found) => ({
-          unavailable: found.includes(null),
-          prompts: found.flatMap((row) => row ?? []),
-        })),
+        Effect.flatMap((ids) => readBatch(ids, (id) => promptsOfThread(threads, sql, id))),
       ),
       steps.pipe(
         Effect.flatMap((records) =>
-          records === null ? Effect.succeed(null) : stepPrompts(threads, Effect.succeed(records)),
+          readBatch(
+            records
+              ?.filter((record) => record.state === "open")
+              .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)) ?? null,
+            (record) => stepPrompts(threads, record),
+          ),
         ),
       ),
     ],
     { concurrency: 2 },
   ).pipe(
-    Effect.map(([{ prompts, unavailable }, open]) => ({
-      local: [...prompts, ...(open ?? [])],
-      unavailable: unavailable || open === null,
+    Effect.map(([cards, open]) => ({
+      local: [...cards.prompts, ...open.prompts],
+      unavailable: cards.unavailable || open.unavailable,
     })),
   );
 
@@ -597,6 +596,7 @@ const walkSources = (input: {
 });
 
 const PeerAnswer = Schema.Struct({
+  unavailable: Schema.optionalKey(Schema.Boolean),
   prompts: Schema.Array(
     Schema.Struct({
       threadId: ThreadId,
@@ -633,7 +633,11 @@ const checkedAnswer = (answer: PeerAnswer): ReadonlyArray<PeerPrompt> | null => 
 };
 
 export type PeerRead =
-  | { readonly type: "known"; readonly prompts: ReadonlyArray<PeerPrompt> }
+  | {
+      readonly type: "known";
+      readonly unavailable?: boolean;
+      readonly prompts: ReadonlyArray<PeerPrompt>;
+    }
   /** A version without the route, or an answer refused: it reports nothing, not offline. */
   | { readonly type: "none" }
   | { readonly type: "unreachable" };
@@ -662,8 +666,11 @@ const makePeerReader = (
       if (response.status === 503) return { type: "unreachable" } as const;
       if (response.status !== 200) return { type: "none" } as const;
       const answer = Option.flatMap(yield* response.json.pipe(Effect.option), decodePeerAnswer);
-      const prompts = Option.isNone(answer) ? null : checkedAnswer(answer.value);
-      return prompts === null ? ({ type: "none" } as const) : { type: "known" as const, prompts };
+      if (Option.isNone(answer)) return { type: "none" } as const;
+      const prompts = checkedAnswer(answer.value);
+      return prompts === null
+        ? ({ type: "none" } as const)
+        : { type: "known" as const, prompts, unavailable: answer.value.unavailable === true };
     },
     (effect) =>
       effect.pipe(
@@ -691,7 +698,11 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
   const freshMs = Duration.toMillis(Duration.fromInputUnsafe(fresh));
   const answers = new Map<
     string,
-    { readonly at: number; readonly prompts: ReadonlyArray<PeerPrompt> }
+    {
+      readonly at: number;
+      readonly prompts: ReadonlyArray<PeerPrompt>;
+      readonly unavailable: boolean;
+    }
   >();
   const failedAt = new Map<string, number>();
   const keepOnly = (links: ReadonlyArray<LinkNow>) => {
@@ -709,7 +720,12 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
     const key = linkKey(peer);
     const kept = answers.get(key);
     const failed = failedAt.get(key);
-    const found = (status: "open" | "offline", prompts: ReadonlyArray<PeerPrompt>) => ({
+    const found = (
+      status: "open" | "offline",
+      prompts: ReadonlyArray<PeerPrompt>,
+      unavailable = false,
+    ) => ({
+      unavailable,
       environmentId: peer.environmentId,
       label: peer.label,
       status,
@@ -719,7 +735,7 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
       return found("offline", kept?.prompts ?? []);
     }
     if (kept !== undefined && failed === undefined && now - kept.at < freshMs) {
-      return found("open", kept.prompts);
+      return found("open", kept.prompts, kept.unavailable);
     }
     const result = yield* read(peer.environmentId);
     if (result.type === "unreachable") {
@@ -733,8 +749,9 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
       return found("offline", []);
     }
     const prompts = result.prompts;
-    answers.set(key, { at: now, prompts });
-    return found("open", prompts);
+    const unavailable = result.unavailable === true;
+    answers.set(key, { at: now, prompts, unavailable });
+    return found("open", prompts, unavailable);
   });
   return { ask, keepOnly };
 };
@@ -818,7 +835,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
           Effect.provideService(SqlClient.SqlClient, sqlRead.value),
           Effect.catchCause((cause) =>
             Effect.logWarning("prompt index: open prompts cannot be listed", { cause }).pipe(
-              Effect.as([] as ReadonlyArray<ThreadId>),
+              Effect.as(null),
             ),
           ),
         )
@@ -905,7 +922,8 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
       index: buildIndex({ local, peers, world }),
       world: {
         ...world,
-        unavailable: unavailable || peers.some((peer) => peer.status === "offline"),
+        unavailable:
+          unavailable || peers.some((peer) => peer.status === "offline" || peer.unavailable),
       },
     };
   });
@@ -949,10 +967,13 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     caller: EnvironmentId,
     sessionId: string,
     withSteps: boolean,
-  ): Effect.fn.Return<PeerPrompts | null> {
+  ): Effect.fn.Return<PeerAnswer | null> {
     if (caller === here) return null;
     const { index, world } = yield* peerRead;
-    return peerPrompts(index, world, caller, sessionId, withSteps);
+    return {
+      prompts: peerPrompts(index, world, caller, sessionId, withSteps),
+      ...(world.unavailable ? { unavailable: true } : {}),
+    };
   });
 
   return { reader: { here, read, readingOf } satisfies PromptIndexReader, forPeer };
@@ -988,7 +1009,7 @@ export const handlePeer = Effect.fn("fork.promptIndex.handlePeer")(function* (
   );
   if (Option.isNone(prompts)) return text("Unavailable", 503);
   if (prompts.value === null) return text("environmentId names this machine", 400);
-  return HttpServerResponse.jsonUnsafe({ prompts: prompts.value } satisfies PeerAnswer, {
+  return HttpServerResponse.jsonUnsafe(prompts.value, {
     headers: { "cache-control": "no-store" },
   });
 });
@@ -1020,7 +1041,7 @@ export class PromptIndexService extends Context.Service<
       caller: EnvironmentId,
       sessionId: string,
       withSteps: boolean,
-    ) => Effect.Effect<PeerPrompts | null>;
+    ) => Effect.Effect<PeerAnswer | null>;
   }
 >()("t3/fork/promptIndex/PromptIndexService") {}
 

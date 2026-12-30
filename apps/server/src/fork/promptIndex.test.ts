@@ -57,6 +57,7 @@ const NODE = NodeId.make("node:open");
 const BOX_SESSION = "session:box-link";
 
 interface World {
+  unreadable?: ThreadId;
   parentStatus?: "cancelled" | "interrupted";
   /** Open prompts per thread here: the records a read finds. */
   questions: Record<string, ReadonlyArray<string>>;
@@ -66,6 +67,7 @@ interface World {
   /** What the linked machine answers; `null`: it does not answer. */
   box: ReadonlyArray<PromptIndex.PeerPrompt> | null;
   boxAsks: number;
+  boxPartial?: boolean;
   /** Whether this machine is linked to the box now, and when that pairing was made. */
   boxLinked: boolean;
   boxLinkedAt: number;
@@ -138,19 +140,21 @@ const layers = (world: World) =>
     Layer.mock(ThreadManagement.ThreadManagementService)({
       ensureLegacyTranscript: () => Effect.void,
       getThreadShell: (threadId) =>
-        Effect.succeed(
-          SHELLS[threadId] === undefined
-            ? null
-            : ({
-                id: threadId,
-                status: threadId === ORCHESTRATOR ? world.parentStatus : "running",
-                projectId: PROJECT,
-                title: `Title of ${threadId}`,
-                deletedAt: null,
-                archivedAt: null,
-                ...SHELLS[threadId],
-              } as never),
-        ),
+        threadId === world.unreadable
+          ? Effect.die("failed shell read")
+          : Effect.succeed(
+              SHELLS[threadId] === undefined
+                ? null
+                : ({
+                    id: threadId,
+                    status: threadId === ORCHESTRATOR ? world.parentStatus : "running",
+                    projectId: PROJECT,
+                    title: `Title of ${threadId}`,
+                    deletedAt: null,
+                    archivedAt: null,
+                    ...SHELLS[threadId],
+                  } as never),
+            ),
       getThreadRecords: ((threadId: ThreadId) =>
         Effect.succeed(records(world, threadId) as never)) as never,
     }),
@@ -209,7 +213,11 @@ const reader = (world: World) =>
           world.boxAsks += 1;
           return world.box === null
             ? ({ type: "unreachable" } as const)
-            : ({ type: "known", prompts: world.box } as const);
+            : ({
+                type: "known",
+                prompts: world.box,
+                unavailable: world.boxPartial === true,
+              } as const);
         }),
     }).pipe(Effect.provide(context));
   });
@@ -435,6 +443,64 @@ describe("the prompt index", () => {
       }),
   );
 
+  it.effect("failed reads flag partial lists locally and over a link until recovery", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.unreadable = ThreadId.make("thread:unreadable");
+      world.steps = [step("step:missing", world.unreadable), step("step:live", SUBAGENT)];
+      const { reader: index, forPeer } = yield* reader(world);
+      const partial = yield* index.read;
+      expect(partial.world.unavailable).toBe(true);
+      expect(partial.index.map(({ entry }) => entry.promptId)).toContain("step:live");
+      expect((yield* forPeer(BOX, BOX_SESSION, true))?.unavailable).toBe(true);
+      delete world.unreadable;
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(false);
+      expect((yield* forPeer(BOX, BOX_SESSION, true))?.unavailable).toBeUndefined();
+    }),
+  );
+
+  it.effect("a failed candidate query cannot look like an empty inbox", () =>
+    Effect.gen(function* () {
+      // The in-memory SQL service is present but the projection tables do not exist.
+      const context = yield* Layer.build(layers(makeWorld()));
+      const { reader: index } = yield* PromptIndex.makeReader({
+        steps: Effect.succeed([]),
+        readPeer: () => Effect.succeed({ type: "known" as const, prompts: [] }),
+      }).pipe(Effect.provide(context));
+      expect((yield* index.read).world.unavailable).toBe(true);
+    }),
+  );
+
+  it.effect("a partial peer answer stays partial in cache until a fresh complete answer", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.boxPartial = true;
+      const { reader: index } = yield* reader(world);
+      expect((yield* index.read).world.unavailable).toBe(true);
+      world.boxPartial = false;
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(true);
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(false);
+    }),
+  );
+
+  it.effect("a full batch is complete only if the query has no further candidates", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.secrets = {};
+      world.questions = Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [`thread:${i}`, []]),
+      );
+      const { reader: index } = yield* reader(world);
+      expect((yield* index.read).world.unavailable).toBe(false);
+      world.questions[SUBAGENT] = ["request:more"];
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(true);
+    }),
+  );
+
   it.effect("a broken starter stays in the inbox and an inactive chat loses its step", () =>
     Effect.gen(function* () {
       const world = makeWorld();
@@ -587,7 +653,7 @@ describe("the prompt index", () => {
       expect(orchestratorCards((yield* index.read).index)).toEqual([
         [null, LAUNCHED, "request:launched-question", "open"],
       ]);
-      expect(yield* forPeer(BOX, BOX_SESSION, false)).toEqual([
+      expect((yield* forPeer(BOX, BOX_SESSION, false))?.prompts).toEqual([
         {
           threadId: delegated,
           title: `Title of ${delegated}`,
@@ -607,13 +673,17 @@ describe("the prompt index", () => {
           readingThreadId: BOX_THREAD,
         },
       ]);
-      expect(yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION, false)).toEqual(
-        [],
-      );
+      expect(
+        (yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION, false))?.prompts,
+      ).toEqual([]);
       // A build that reads steps asks for them: its step, with its reason, after the other prompts.
       const withSteps = yield* forPeer(BOX, BOX_SESSION, true);
-      expect(withSteps?.map((prompt) => prompt.kind)).toEqual(["question", "pairing", "step"]);
-      expect(withSteps?.at(-1)?.why).toBe("the backup reads the photos folder");
+      expect(withSteps?.prompts.map((prompt) => prompt.kind)).toEqual([
+        "question",
+        "pairing",
+        "step",
+      ]);
+      expect(withSteps?.prompts.at(-1)?.why).toBe("the backup reads the photos folder");
       delete SHELLS[delegated];
     }),
   );
@@ -634,7 +704,7 @@ describe("the prompt index", () => {
         // Not the owner's own prompts (thread ids, titles, secret labels) to a self-named caller.
         expect(yield* forPeer(HERE, "session:any-link", false)).toBeNull();
         // Another link calling itself the box: the delegated thread is not its session's work.
-        expect(yield* forPeer(BOX, "session:other-link", false)).toEqual([]);
+        expect((yield* forPeer(BOX, "session:other-link", false))?.prompts).toEqual([]);
         delete SHELLS[delegated];
       }),
   );
@@ -678,7 +748,7 @@ describe("the prompt index", () => {
           PromptIndex.PROMPT_INDEX_PEER_PATH,
           PromptIndex.handlePeer(auth, (caller, sessionId, withSteps) => {
             asked.push(`${caller} over ${sessionId}${withSteps ? " with steps" : ""}`);
-            return Effect.succeed(caller === HERE ? null : []);
+            return Effect.succeed(caller === HERE ? null : { prompts: [] });
           }),
         );
         const services = yield* Layer.build(
