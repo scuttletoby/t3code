@@ -1,10 +1,18 @@
 {
-  "why": "#3226: Exercise local setup without signed-in providers against the existing settings fixture.",
+  "why": "#3226: Exercise local setup without signed-in providers against the existing settings fixture. #3249: Check provider update permissions with both the saved opt-out and the fresh default.",
   "added": [
     "import { checkLocalSetup } from \"./fork/localModelSettings.testkit\";",
     "localModel: vi.fn(),",
     "\"environment-data:fork:local-model\": state.localModel,",
     "it(\"offers a local model without a sign-in and saves only the chosen profile\", () =>",
-    "checkLocalSetup(setup, panel, environmentId, state));"
+    "checkLocalSetup(setup, panel, environmentId, state));",
+    "state.settings = { ...DEFAULT_UNIFIED_SETTINGS };",
+    "state.settings = { ...state.settings, autoUpdateProviders: false };",
+    "const toggle = page.getByRole(\"switch\", { name: \"Automatically update provider CLIs\" });",
+    "await expect.element(toggle).not.toBeChecked();",
+    "await _screen.rerender(panel());",
+    "await expect.element(toggle).toBeChecked();",
+    "await userEvent.click(toggle);",
+    "expect(state.updateSettings).toHaveBeenCalledWith({ autoUpdateProviders: false });"
   ]
 }
