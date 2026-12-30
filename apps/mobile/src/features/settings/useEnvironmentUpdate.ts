@@ -12,6 +12,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { showNothingNewer } from "../../fork/newestBuild/newestBuild";
 import * as Dialog from "../../components/ui/Dialog";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
@@ -80,7 +81,10 @@ export function useEnvironmentUpdate(input: {
           fromVersion: check?.fromVersion ?? "",
         })
       : await updateServer({ environmentId, input: { targetVersion } });
-    if (result._tag === "Success") setInstalled(targetVersion);
+    if (result._tag === "Success") {
+      if (showNothingNewer(result.value, (notice) => Dialog.alert(label, notice), startCheck)) return;
+      setInstalled(targetVersion);
+    }
     else if (!isAtomCommandInterrupted(result)) {
       showReason(
         gt`Not updated`,
