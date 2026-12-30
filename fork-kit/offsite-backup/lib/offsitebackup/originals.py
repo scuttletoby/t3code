@@ -1,7 +1,6 @@
 """Private, append-only provider export. Only integer coverage totals may leave this process."""
 
 import argparse
-import fcntl
 import hmac
 import io
 import json
@@ -18,6 +17,11 @@ from pathlib import Path
 
 from . import sources
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
@@ -30,6 +34,7 @@ def require(ok):
 
 def initialize(folder):
     # Explicit initialization. Losing a mount or key must never start another history.
+    private_path(folder)
     folder.mkdir(mode=0o700)
     key = os.urandom(32)
     (folder / "inventory.key").write_bytes(key)
@@ -143,7 +148,7 @@ class Inventory:
         if stamps != after:
             self.counts["changedWhileRead"] += 1
             self.retries[identity] = self.retries.get(identity, 0) + 1
-            if self.retries[identity] >= 3 or not after[0]:
+            if os.name == "nt" or self.retries[identity] >= 3 or not after[0]:
                 self.failed.add(identity)
         elif not valid:
             # Even a pending file first seen by check can disappear before capture.
@@ -151,7 +156,9 @@ class Inventory:
         else:
             self.retries.pop(identity, None)
             # A coarse filesystem clock can hide another write in the same tick.
-            if all(max(s[3:]) < (self.started - 2) * 1e9 for s in stamps if s):
+            if os.name != "nt" and all(
+                max(s[3:]) < (self.started - 2) * 1e9 for s in stamps if s
+            ):
                 self.verified[identity] = stamps
 
     def save_scan(self):
@@ -226,6 +233,7 @@ class Inventory:
     def verify(self, output=None):
         # Re-read even historical bytes from the destination, independently of source discovery.
         if output:
+            private_path(output)
             output.mkdir(mode=0o700)
         for n, raw in self.db.execute("SELECT n,record FROM revisions ORDER BY n"):
             item = json.loads(raw)
@@ -353,10 +361,21 @@ FAILURES = (
 )
 
 
+def private_path(folder):
+    if os.name == "nt":
+        # Python 3.14 creates mode 0700 directories with an owner/admin ACL.
+        path = folder.absolute()
+        require(path.resolve() == path and Path.home().resolve() in path.parents)
+
+
 def validate_store(folder):
+    private_path(folder)
     for path in (folder, folder / "inventory.key", folder / "originals.sqlite"):
         s = path.lstat()
-        require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
+        if os.name == "nt":
+            require(not sources.reparse(s))
+        else:
+            require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
         require(
             stat.S_ISDIR(s.st_mode)
             if path == folder
@@ -441,20 +460,30 @@ def scheduled(action, folder, config):
 
     # Serialize the due decision through publication, including the gap between
     # the two SQLite transactions. A process exit releases the lock.
-    with (folder / "inventory.key").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_path = folder / ("schedule.lock" if os.name == "nt" else "inventory.key")
+    with lock_path.open("a+b" if os.name == "nt" else "rb") as lock:
+        if os.name == "nt":
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # T3 marks include milliseconds. Keep subsecond precision so another
         # drain in the same second can tell which marks this run covered.
         started = time.time()
         try:
             last = json.loads(path.read_bytes())
             report = receipt_status(last, max_age)
+            retry = os.name == "nt" and any(
+                last[phase].get("changedWhileRead") or last[phase].get("locked")
+                for phase in ("capture", "check")
+            )
         except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
             pass  # No complete receipt to justify skipping this run.
         else:
             if (
                 "failed" not in report
                 and "stale" not in report
+                and not retry
                 and 0 <= started - last["started"] < period
                 and not sources.new_prune_mark(config, last["started"], started)
             ):
