@@ -17,7 +17,11 @@ import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { PromptMirrorAnswer } from "../promptMirror/PromptMirrorAnswer";
 import { answerHere } from "../promptMirror/promptMirrorAnswer.logic";
 import { readPromptIndex } from "../promptMirror/promptMirrorApi";
-import { promptIndexShownWhere, promptMirrorEntryTitle } from "../promptMirror/promptMirrorItems";
+import {
+  promptIndexShownWhere,
+  promptMirrorEntryTitle,
+  promptStepTitle,
+} from "../promptMirror/promptMirrorItems";
 import { combinePrompts } from "./needsYou.logic";
 import { StepInstructions } from "./StepInstructions";
 import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
@@ -48,7 +52,7 @@ export function usePromptIndexRows(interval = 15000): PromptIndex & { readonly l
         : [
             {
               id,
-              label: environments.find((e) => e.environmentId === id)?.label ?? "another machine",
+              label: environments.find((e) => e.environmentId === id)?.label ?? id,
               index,
             },
           ];
@@ -61,11 +65,7 @@ export function NeedsYouPrompts({ index }: { readonly index: PromptIndex }) {
   const navigate = useNavigate();
   const connected = useConnectedEnvironmentIds();
   const primary = usePrimaryEnvironmentId();
-  const shown = index.entries.filter(
-    ({ entry }) =>
-      !(entry.kind === "step" && entry.machine === null) &&
-      (!entry.machine || connected.includes(entry.machine.environmentId)),
-  );
+  const shown = index.entries;
   if ((shown.length === 0 && !index.unavailable) || primary === null) return null;
   return (
     <section aria-label="Prompts waiting in threads" className="flex flex-col gap-1">
@@ -95,7 +95,10 @@ export function NeedsYouPrompts({ index }: { readonly index: PromptIndex }) {
                 {entry.kind === "step" ? entry.label : promptMirrorEntryTitle(entry)}
               </p>
               {entry.kind === "step" ? (
-                <StepInstructions link={entry.link} code={entry.code} />
+                <>
+                  <p className="text-xs text-muted-foreground">{promptStepTitle(entry)}</p>
+                  <StepInstructions link={entry.link} code={entry.code} />
+                </>
               ) : null}
               {entry.why ? <p className="text-xs text-muted-foreground">{entry.why}</p> : null}
               <p className="text-xs text-muted-foreground">{promptIndexShownWhere(row)}</p>

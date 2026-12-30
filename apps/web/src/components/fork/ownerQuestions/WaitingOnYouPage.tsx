@@ -53,7 +53,13 @@ import {
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
-import { needsYou, needsYouCountText, needsYouMachines, waitingEmptyTitle } from "./needsYou.logic";
+import {
+  needsYou,
+  needsYouCountText,
+  needsYouMachines,
+  pagePromptIndex,
+  waitingEmptyTitle,
+} from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
 import { NeedsYouPrompts, refreshPromptIndex, usePromptIndexRows } from "./NeedsYouPrompts";
@@ -149,7 +155,8 @@ export function WaitingOnYouPage() {
     (environmentId) => providersByEnvironment.get(environmentId),
   );
   const pairing = usePairingWaits();
-  const promptRows = usePromptIndexRows();
+  const index = usePromptIndexRows();
+  const promptRows = pagePromptIndex(index);
 
   const targets = ownerQuestionTargets(
     environments
@@ -305,7 +312,7 @@ export function WaitingOnYouPage() {
   const checking =
     guardApprovals.loading ||
     pairing.loading ||
-    promptRows.loading ||
+    index.loading ||
     (!machineSteps.view.nothingWaits &&
       machineSteps.view.rows.length === 0 &&
       !machineSteps.view.problem);
@@ -315,6 +322,21 @@ export function WaitingOnYouPage() {
     machineSteps.view.problem !== null ||
     onMachines.unread.length > 0 ||
     pairing.unreadHosts.length > 0;
+  const summary = needsYouCountText({
+    prompts: promptRows,
+    guards: guardApprovals.rows.length,
+    localSteps: machineSteps.view.rows.length,
+    questions: view.waiting.length,
+    signIns: onMachines.signedOut.length,
+    updates: serverUpdates.rows.length,
+    pairings: pairing.count,
+  });
+  const status =
+    checking || view.checking > 0 || (isPending && noneAnswered)
+      ? "Checking what’s waiting on you…"
+      : incomplete || (issuesSupported && !complete)
+        ? "Some requests couldn’t be checked."
+        : null;
   const body: ReactNode = !issuesSupported ? (
     <PullRequestsUnavailableState
       title="Issues unavailable"
@@ -324,19 +346,11 @@ export function WaitingOnYouPage() {
     <PullRequestListGhost />
   ) : noneAnswered && listError ? (
     <PullRequestsUnavailableState error={listError} onRetry={retry} refreshing={isPending} />
-  ) : (
+  ) : summary && view.waiting.length === 0 && view.checking === 0 ? null : (
     <WaitingQuestions
       view={view}
       complete={complete}
-      emptyTitle={waitingEmptyTitle(
-        onMachines.signedOut.length +
-          serverUpdates.rows.length +
-          pairing.count +
-          promptRows.entries.length +
-          Number(checking || incomplete) +
-          guardApprovals.rows.length,
-        machineSteps.view,
-      )}
+      emptyTitle={waitingEmptyTitle(Number(status !== null), machineSteps.view)}
       environmentLabels={showEnvironment ? environmentLabels : undefined}
       open={open}
     />
@@ -357,16 +371,10 @@ export function WaitingOnYouPage() {
           <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
             <div className="flex items-center gap-2">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                {checking || view.checking > 0 || (isPending && noneAnswered)
-                  ? "Checking what’s waiting on you…"
-                  : incomplete || (issuesSupported && !complete)
-                    ? "Some requests couldn’t be checked."
-                    : needsYouCountText(
-                        view.waiting.length,
-                        onMachines.signedOut.length,
-                        machineSteps.view.rows.length,
-                        issuesSupported,
-                      )}
+                {[summary, status].filter(Boolean).join(" · ") ||
+                  (issuesSupported
+                    ? "Nothing is waiting on you."
+                    : "No requests on your machines.")}
                 {view.waiting.length > 0 ? " Select a question to open the issue." : null}
               </p>
               <Button

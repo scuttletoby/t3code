@@ -21,6 +21,7 @@ import {
 import type { ReactNode } from "react";
 
 import { Button } from "../../ui/button";
+import { stepMachineTitle } from "../ownerQuestions/needsYouSteps.logic";
 import { StepInstructions } from "../ownerQuestions/StepInstructions";
 import { ComposerBanner } from "../../chat/ComposerBanner";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
@@ -51,6 +52,8 @@ const taskName = (entry: MirrorEntry): string =>
 
 const machineName = (entry: MirrorEntry): string =>
   entry.machine === null ? "this machine" : entry.machine.label;
+
+export const promptStepTitle = (entry: MirrorEntry) => stepMachineTitle(machineName(entry));
 
 const entryKey = (entry: MirrorEntry): string =>
   `${entry.taskId ?? `${entry.machine?.environmentId ?? ""}:${entry.childThreadId}`}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
