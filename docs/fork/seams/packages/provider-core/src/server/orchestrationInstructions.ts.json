@@ -1,7 +1,6 @@
 {
-  "why": "Fork issue 2269: every ask of the person reaches the top orchestrator; a child reports a need to its parent instead of asking the person in a thread they do not read. Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
+  "why": "Fork issue 2269: every ask of the person reaches the top orchestrator; a child reports a need to its parent instead of asking the person in a thread they do not read. Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions. Tell all providers that a helper must not set needsUserAction. (#3268)",
   "added": [
-    "- As a subagent or child, never ask the person directly: a step only they can take goes to \\`needs_you_step\\`, a secret to \\`request_secret\\`, anything else to your parent as \\`NEED: ...\\` in your result.",
     "// Fork: replace only the delegation section. Keep tool routing and preview instructions shared.",
     "export const HANDS_ON_INSTRUCTIONS = `## T3 Code orchestration",
     "Do the requested task yourself in this thread, including reviews and re-checks. Then stop and wait for the person.",
@@ -19,6 +18,7 @@
     "return withHandsOnGuidance(t3OrchestrationPrompt({ ...input, handsOn: false }));",
     "handsOn = false,",
     "if (hasT3Mcp && handsOn)",
-    "return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));"
+    "return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));",
+    "- As a subagent or child, never ask the person directly or set \\`needsUserAction\\`. Send a step only they can take to \\`needs_you_step\\`, a secret to \\`request_secret\\`, and anything else to your parent as \\`NEED: ...\\` in your result."
   ]
 }

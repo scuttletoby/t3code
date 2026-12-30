@@ -1,0 +1,7 @@
+{
+  "why": "Only real helper requests reach parents. A marked wait cannot promote an ordinary question to a user-only card. (#3268)",
+  "added": [
+    "// Only a side chat can ask directly. Older helpers can still send a mark without a question.",
+    "thread.lineage.sideChat === true &&"
+  ]
+}

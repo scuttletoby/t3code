@@ -651,6 +651,21 @@ describe("v2 thread shell lists", () => {
       ...v2ShellSnapshot,
       threads: [root, { ...child, pendingBackgroundTasks: login }],
     });
+    expect(registry.get(parent)).toMatchObject({ pendingSubagentRequest: null });
+    expect(registry.get(inputs)).toHaveLength(0);
+    const waiting = registry.get(threads.threadShellAtom({ environmentId, threadId: child.id }));
+    expect(waiting?.hasPendingUserInput).toBe(false);
+    expect(waiting?.pendingBackgroundTasks[0]?.awaited).toBe(true);
+    expect(waiting?.pendingBackgroundTasks[0]?.needsUserAction).toBeUndefined();
+
+    const live = { ...child, status: "running" as const, pendingBackgroundTasks: login };
+    const request = { id: RuntimeRequestId.make("real"), createdAt: v2Now };
+    const idle = { ...root, latestRunRequestedAt: v2Now };
+    const show = (next: OrchestrationV2ThreadShell) =>
+      registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [idle, next] });
+    show({ ...live, pendingRuntimeRequest: { ...request, kind: "command" } });
+    expect(registry.get(parent)).toMatchObject({ pendingSubagentRequest: "approval" });
+    show({ ...live, pendingRuntimeRequest: { ...request, kind: "user_input" } });
     expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
     expect(resolveThreadListStatus(registry.get(parent)!)).toBe("input");
     expect(registry.get(inputs).map((thread) => thread.id)).toEqual([child.id]);
@@ -844,6 +859,14 @@ describe("v2 thread shell lists", () => {
         { ...helper, pendingRuntimeRequest: { ...approval, kind: "user_input" as const } },
       ],
     });
+    // A stale task mark cannot promote its helper's question past a live coordinator.
+    const coordinator = registry.get(threads.threadShellAtom(parentRef));
+    expect(coordinator?.pendingSubagentRequest).toBeNull();
+    expect(registry.get(inputs).map((row) => row.id)).toEqual([helper.id]);
+
+    const card = { ...approval, kind: "user_input" as const, userOnly: true };
+    const asking = { ...task, pendingRuntimeRequest: card };
+    registry.set(snapshotAtom(remoteEnvironmentId), { ...v2ShellSnapshot, threads: [asking] });
     expect(registry.get(threads.threadShellAtom(parentRef))?.pendingSubagentRequest).toBe(
       "user_input",
     );
