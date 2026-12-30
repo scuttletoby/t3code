@@ -7,16 +7,18 @@ import {
   type EnvironmentId,
   type LocalModelMode,
   type LocalModelReport,
+  type LocalModelWish,
   type ProviderInstanceConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
 
 import { T, useGT } from "gt-react";
 import { CpuIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { Button } from "../../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { Switch } from "../../ui/switch";
 import { SettingsRow, SettingsSection } from "../settingsLayout";
 
@@ -119,6 +121,9 @@ function LocalModelSettings({
   const gt = useGT();
   const choice = localChoice(instance);
   const [mode, setMode] = useState<LocalModelMode>(choice?.mode ?? "room");
+  const [wish, setWish] = useState<LocalModelWish>("Coding");
+  const [check, setCheck] = useState(0);
+  const wishes = { Coding: gt`Coding`, "Writing and questions": gt`Writing and questions` };
   const stop = useAtomCommand(localModel);
   const enabled = instance?.enabled === true;
   const ready = enabled && provider?.status === "ready";
@@ -172,7 +177,7 @@ function LocalModelSettings({
         <>
           <SettingsRow
             title={gt`Use all of this computer`}
-            description={gt`Off by default to leave room for other programs. Turning this on may download a larger model.`}
+            description={gt`Leave this off to keep room for other programs. Only setting up a model starts a download.`}
             control={
               <Switch
                 aria-label={gt`Use all of this computer`}
@@ -181,34 +186,78 @@ function LocalModelSettings({
               />
             }
           />
-          <Suggestions
-            key={mode}
-            environmentId={environmentId}
-            mode={mode}
-            save={onSave}
-            previous={choice?.model}
+        </>
+      ) : null}
+      {!readOnly && (!enabled || ready || failed) ? (
+        <>
+          <SettingsRow
+            title={gt`This computer`}
+            description={
+              enabled ? gt`Go back to setup or turn off the local model to change it.` : undefined
+            }
+            control={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setCheck((value) => value + 1)}
+              >{gt`Check again`}</Button>
+            }
           />
+          {!enabled || check > 0 ? (
+            <>
+              <SettingsRow
+                title={gt`What do you want to do?`}
+                control={
+                  <Select
+                    value={wish}
+                    onValueChange={(value) => {
+                      if (value) setWish(value);
+                    }}
+                  >
+                    <SelectTrigger size="sm" aria-label={gt`What do you want to do?`}>
+                      <SelectValue>{wishes[wish]}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup align="end" alignItemWithTrigger={false}>
+                      <SelectItem value="Coding">{wishes.Coding}</SelectItem>
+                      <SelectItem value="Writing and questions">
+                        {wishes["Writing and questions"]}
+                      </SelectItem>
+                    </SelectPopup>
+                  </Select>
+                }
+              />
+              <Suggestions
+                key={`${mode}-${wish}-${check}`}
+                wish={wish}
+                labels={wishes}
+                environmentId={environmentId}
+                mode={mode}
+                save={enabled ? undefined : onSave}
+                previous={choice?.model}
+              />
+            </>
+          ) : null}
         </>
       ) : null}
     </SettingsSection>
   );
 }
 
-function useLocalReport(environmentId: EnvironmentId, mode: LocalModelMode) {
+function useLocalReport(environmentId: EnvironmentId, mode: LocalModelMode, wish?: LocalModelWish) {
   const inspect = useStableCallback(useAtomCommand(localModel, { reportFailure: false }));
   const [result, setResult] = useState<LocalModelReport | null>();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Read the selected server's current hardware when setup opens or its memory mode changes.
   useEffect(() => {
     const controller = new AbortController();
     void inspect(
-      { environmentId, input: { action: "inspect", mode } },
+      { environmentId, input: { action: "inspect", mode, ...(wish ? { wish } : {}) } },
       { signal: controller.signal },
     ).then((response) => {
       if (!controller.signal.aborted)
         setResult(response._tag === "Success" ? response.value : null);
     });
     return () => controller.abort();
-  }, [environmentId, mode, inspect]);
+  }, [environmentId, mode, wish, inspect]);
   return result;
 }
 
@@ -245,6 +294,8 @@ export function LocalModelOffer({ environmentId }: { environmentId: EnvironmentI
 }
 
 function Suggestions({
+  wish,
+  labels,
   environmentId,
   mode,
   save,
@@ -252,11 +303,14 @@ function Suggestions({
 }: {
   environmentId: EnvironmentId;
   mode: LocalModelMode;
-  save: (next: ProviderInstanceConfig) => Promise<boolean>;
+  wish: LocalModelWish;
+  labels: Record<LocalModelWish, string>;
+  save: ((next: ProviderInstanceConfig) => Promise<boolean>) | undefined;
   previous: string | undefined;
 }) {
   const gt = useGT();
-  const result = useLocalReport(environmentId, mode);
+  const prefix = useId();
+  const result = useLocalReport(environmentId, mode, wish);
   if (!result)
     return (
       <SettingsRow
@@ -269,41 +323,67 @@ function Suggestions({
     );
   return (
     <>
-      <SettingsRow title={gt`This computer`} description={result.summary} />
+      <SettingsRow
+        title={<span role="status">{result.summary}</span>}
+        description={
+          result.choices.length && !result.choices.some((item) => item.suggested)
+            ? gt`No model fits this task right now.`
+            : undefined
+        }
+      />
+      {previous && result.choices.length && !result.choices.some((item) => item.id === previous) ? (
+        <SettingsRow
+          title={gt`Your previous model is no longer available. Choose another model.`}
+        />
+      ) : null}
       {result.choices.map((item) => (
         <SettingsRow
           key={item.id}
-          title={item.name}
+          title={
+            <span className={item.fits ? undefined : "text-muted-foreground"}>{item.name}</span>
+          }
           description={
-            <>
+            <span id={`${prefix}-${item.id}`}>
+              {item.abilities?.length ? (
+                <span className="block">
+                  {item.abilities.map((ability) => labels[ability]).join(" · ")}
+                </span>
+              ) : null}
               {item.suggested ? (
                 <strong>
                   <T>Suggested for this computer. </T>
                 </strong>
               ) : null}
               {item.reason} {gt`${{ size: item.downloadGB }} GB to download.`}
-            </>
+            </span>
           }
           control={
-            <Button
-              size="sm"
-              variant={item.suggested ? "default" : "outline"}
-              disabled={!item.fits}
-              onClick={() =>
-                void save({
-                  driver: localDriver,
-                  displayName: "Local model",
-                  enabled: true,
-                  usageAccess: "denied",
-                  config: {
-                    managedLocal: { mode, model: item.id },
-                    binaryPath: "t3-managed-local",
-                  },
-                })
-              }
-            >
-              {previous === item.id ? gt`Resume` : gt`Set up`}
-            </Button>
+            save ? (
+              <Button
+                size="sm"
+                variant={item.suggested ? "default" : "outline"}
+                aria-describedby={`${prefix}-${item.id}`}
+                aria-disabled={!item.fits}
+                onClick={
+                  !item.fits
+                    ? undefined
+                    : () =>
+                        void save({
+                          driver: localDriver,
+                          displayName: "Local model",
+                          enabled: true,
+                          usageAccess: "denied",
+                          config: {
+                            managedLocal: { mode, model: item.id },
+                            binaryPath: "t3-managed-local",
+                          },
+                        })
+                }
+              >
+                {previous === item.id ? gt`Resume` : gt`Set up`}
+                <span className="sr-only"> {item.name}</span>
+              </Button>
+            ) : undefined
           }
         />
       ))}
