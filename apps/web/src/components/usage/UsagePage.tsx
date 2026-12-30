@@ -1,3 +1,4 @@
+import { filterPrompts, UsageSetupHint } from "../fork/firstStart/usage";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -256,6 +257,8 @@ export function UsagePage() {
       driver: request.driver,
     })),
   );
+
+  const noAgents = filterPrompts(accessPrompts, selectedEnvironments, presentationsWithProviders);
 
   const canReadDiagnostics = selectedEnvironments.some(
     (environment) => environment.canReadDiagnostics,
@@ -553,6 +556,8 @@ export function UsagePage() {
           <WorkspacePageContainer width="wide">
             {accessPrompts.length > 0 ? (
               <UsageAccessQuestion prompts={accessPrompts} />
+            ) : noAgents ? (
+              <UsageSetupHint />
             ) : selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0

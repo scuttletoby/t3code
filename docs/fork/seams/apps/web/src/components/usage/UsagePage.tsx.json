@@ -1,10 +1,14 @@
 {
-  "why": "The Usage page keeps its answers readable while a computer is still reading its usage. Upstream fades every figure to 40% until the slowest connected computer has answered again, so one slow or silent computer leaves the whole page dark. The fork fades only what has no answer yet (fadeOnlyUnanswered) and names what is still being read (UsageUpdatingNote): two imports, two lines at the end of usageLoading, and one element. No upstream line changes. Drop this seam if upstream stops fading settled answers.",
+  "why": "The Usage page keeps its answers readable while a computer is still reading its usage. Upstream fades every figure to 40% until the slowest connected computer has answered again, so one slow or silent computer leaves the whole page dark. The fork fades only what has no answer yet (fadeOnlyUnanswered) and names what is still being read (UsageUpdatingNote): two imports, two lines at the end of usageLoading, and one element. No upstream line changes. Drop this seam if upstream stops fading settled answers. #3227: Ask for usage access only for agents present on the selected computers.",
   "added": [
     "import { fadeOnlyUnanswered } from \"../fork/usageUpdating/usageUpdating.logic\"; // Fork (usage updating)",
     "import { UsageUpdatingNote } from \"../fork/usageUpdating/UsageUpdatingNote\"; // Fork (usage updating)",
     "const readable = fadeOnlyUnanswered(providers, selectedEnvironments, hiddenProviders); // Fork (usage updating)",
     "if (readable !== null) return readable; // Fork (usage updating)",
-    "<UsageUpdatingNote {...{ selectedEnvironments, hiddenProviders, refreshingUsage }} />"
+    "<UsageUpdatingNote {...{ selectedEnvironments, hiddenProviders, refreshingUsage }} />",
+    "import { filterPrompts, UsageSetupHint } from \"../fork/firstStart/usage\";",
+    "const noAgents = filterPrompts(accessPrompts, selectedEnvironments, presentationsWithProviders);",
+    ") : noAgents ? (",
+    "<UsageSetupHint />"
   ]
 }

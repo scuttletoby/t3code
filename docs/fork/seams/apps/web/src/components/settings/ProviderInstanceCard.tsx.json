@@ -1,8 +1,12 @@
 {
-  "why": "A Codex provider instance's card, in list and editor mode, notes from the fork-owned settings/fork/CodexSharedSignInNotice.tsx when it shares its sign-in home (auth.json) with another instance.",
+  "why": "A Codex provider instance's card, in list and editor mode, notes from the fork-owned settings/fork/CodexSharedSignInNotice.tsx when it shares its sign-in home (auth.json) with another instance. #3227: Put setup before optional configuration for an installable missing agent.",
   "added": [
     "import { CodexSharedSignInNotice } from \"./fork/CodexSharedSignInNotice\";",
     "<CodexSharedSignInNotice environmentId={environmentId} instanceId={instanceId} />",
-    "<CodexSharedSignInNotice environmentId={environmentId} instanceId={instanceId} />"
+    "<CodexSharedSignInNotice environmentId={environmentId} instanceId={instanceId} />",
+    "needsInstallation,",
+    "const installation = needsInstallation(effectiveProvider) ? setup : null;",
+    "if (installation) setup = undefined;",
+    "{installation}"
   ]
 }

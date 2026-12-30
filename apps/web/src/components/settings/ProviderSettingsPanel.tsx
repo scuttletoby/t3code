@@ -790,6 +790,7 @@ export function EnvironmentProviderSettings({
       !isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork
       (driver === "codex" ||
         driver === "claudeAgent" ||
+        driver === "antigravity" ||
         isDirty ||
         resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
         defaultInstanceId === targetInstanceId)

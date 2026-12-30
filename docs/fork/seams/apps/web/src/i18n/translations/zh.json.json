@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages.",
   "added": [
     "\"a135458db20815f8\": \"本地模型\",",
     "\"2ff1149c36eb04b0\": \"在此计算机上运行\",",
@@ -20,6 +20,21 @@
     "\"201d23b39a70d0df\": \"继续\",",
     "\"0ba7023dd9ccd3b7\": \"本地模型\",",
     "\"0eb81519071c2973\": \"停止模型\",",
-    "\"abe3c1a5956168f0\": \"推荐在此计算机上使用。 \","
+    "\"abe3c1a5956168f0\": \"推荐在此计算机上使用。 \",",
+    "\"dffe3a6195e26938\": \"所需的账号取决于智能体。\",",
+    "\"aa78a8ca0a26b798\": \"安装\",",
+    "\"d0830e72c983ddbe\": \"尚未安装\",",
+    "\"604e61386d0e6b9b\": \"设置智能体后，用量将显示在这里。\",",
+    "\"3cd0100b64ca899b\": \"在这台计算机上运行，无需账号。\",",
+    "\"00076a37ff0bd84b\": \"使用 Claude 订阅或 Anthropic Console 账号。\",",
+    "\"4f86b22d88ffc4fa\": \"使用 ChatGPT 登录凭据或 OpenAI API 密钥。\",",
+    "\"7bd5da90d2e2729d\": \"使用 Google 账号或 Gemini API 密钥。\",",
+    "\"887251e3e92b9c57\": \"需要 Grok Build 付费套餐。\",",
+    "\"8647f687030ac54f\": \"使用 Kiro 账号。\",",
+    "\"1260ea865206c8d2\": \"使用 Muse 登录凭据或 Meta API 密钥。\",",
+    "\"64e3f6958eb0cef8\": \"通过模型提供商登录 fx。\",",
+    "\"e3655766e6657b7d\": \"所需的账号取决于你选择的模型。\",",
+    "\"94e44b4d8e600fd7\": \"设置本地模型\",",
+    "\"0af7f2aa07a7e954\": \"请先设置智能体再发送消息\","
   ]
 }
