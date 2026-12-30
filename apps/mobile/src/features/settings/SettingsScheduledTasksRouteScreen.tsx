@@ -1,3 +1,4 @@
+import * as TaskMode from "@t3tools/client-runtime/fork/task-permissions";
 import { getMessages, msg, T, useGT, useLocale, useMessages, Var } from "gt-react-native";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
@@ -707,10 +708,12 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
                 !current || target.environmentId === current.environmentId
                   ? current
                   : {
+                      keepPermissions: current.keepPermissions ?? false,
                       environmentId: target.environmentId,
                       environmentLabel: target.label,
                       draft: {
                         ...draftForEnvironment(target.environmentId),
+                        runtimeMode: current.draft.runtimeMode,
                         title: current.draft.title,
                         prompt: current.draft.prompt,
                         schedule: current.draft.schedule,
@@ -940,6 +943,7 @@ function TaskForm({
       interactionMode: draft.task?.interactionMode ?? "default",
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: draft.task?.creationSource ?? "mobile",
+      ...TaskMode.taskDefault(config, draft.projectId, !draft.task && !current.keepPermissions),
     };
     submissionPending.current = true;
     setSaving(true);

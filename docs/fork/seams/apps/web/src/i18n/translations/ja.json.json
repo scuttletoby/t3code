@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
   "added": [
     "\"a135458db20815f8\": \"ローカルモデル\",",
     "\"2ff1149c36eb04b0\": \"このコンピューターで実行\",",
@@ -44,6 +44,7 @@
     "\"0af7f2aa07a7e954\": \"メッセージを送信するにはエージェントを設定してください\",",
     "\"c0d61b5c2d3c9d8f\": \"アシスタントは複数のプロジェクトのスレッドを読み、メッセージを送信し、作業を開始できます。新しいアシスタントには既定の権限モードが適用されます。モードはスレッド内で変更できます。返信には Claude または Codex のアカウントを使用します。このスレッドでは独自の MCP サーバーは無効です。オフにするとショートカットが非表示になり、スレッドの名前変更、アーカイブ、削除が可能になります。\",",
     "\"6e3bf40d2282b365\": \"このデバイスでは各プロジェクトのメインスレッドを先頭に表示し、残りを「その他のスレッド」にまとめます。\",",
-    "\"d2d38ff226712364\": \"このデバイスで「Issues」を開くと、回答が必要な質問やサインインなど、対応が必要な項目が表示されます。オフにすると、すべての Issue が一覧表示されます。\","
+    "\"d2d38ff226712364\": \"このデバイスで「Issues」を開くと、回答が必要な質問やサインインなど、対応が必要な項目が表示されます。オフにすると、すべての Issue が一覧表示されます。\",",
+    "\"fef9e6c7e62340b5\": \"監督モードのタスクは、質問に回答するまで一時停止することがあります。\","
   ]
 }

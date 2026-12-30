@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
   "added": [
     "\"a135458db20815f8\": \"로컬 모델\",",
     "\"2ff1149c36eb04b0\": \"이 컴퓨터에서 실행\",",
@@ -44,6 +44,7 @@
     "\"0af7f2aa07a7e954\": \"메시지를 보내려면 에이전트를 설정하세요\",",
     "\"c0d61b5c2d3c9d8f\": \"어시스턴트는 여러 프로젝트의 스레드를 읽고 메시지를 보내고 작업을 시작할 수 있습니다. 새 어시스턴트는 기본 권한 모드를 사용합니다. 스레드에서 이 모드를 변경할 수 있습니다. 답변에는 Claude 또는 Codex 계정을 사용합니다. 이 스레드에서는 직접 설정한 MCP 서버가 꺼져 있습니다. 이 옵션을 끄면 바로 가기가 숨겨지고 스레드 이름을 바꾸거나 스레드를 보관 또는 삭제할 수 있습니다.\",",
     "\"6e3bf40d2282b365\": \"이 기기에서 각 프로젝트의 기본 스레드를 맨 위에 표시하고 나머지는 기타 스레드 아래에 모읍니다.\",",
-    "\"d2d38ff226712364\": \"이 기기에서 이슈를 열면 질문, 로그인 등 직접 처리해야 할 항목이 표시됩니다. 이 옵션을 끄면 전체 이슈 목록이 열립니다.\","
+    "\"d2d38ff226712364\": \"이 기기에서 이슈를 열면 질문, 로그인 등 직접 처리해야 할 항목이 표시됩니다. 이 옵션을 끄면 전체 이슈 목록이 열립니다.\",",
+    "\"fef9e6c7e62340b5\": \"감독 모드의 작업은 질문에 답할 때까지 일시 중지될 수 있습니다.\","
   ]
 }

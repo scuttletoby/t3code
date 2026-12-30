@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause.",
   "added": [
     "\"a135458db20815f8\": \"Local model\",",
     "\"2ff1149c36eb04b0\": \"Run on this computer\",",
@@ -44,6 +44,7 @@
     "\"0af7f2aa07a7e954\": \"Set up an agent to send a message\",",
     "\"c0d61b5c2d3c9d8f\": \"The assistant can read threads across projects, send messages and start work. A new assistant uses your default permission mode. You can change it in the thread. Replies use your Claude or Codex account. Your own MCP servers are off for this thread. Turn this off to hide the shortcut and allow renaming, archiving or deleting the thread.\",",
     "\"6e3bf40d2282b365\": \"Show each project’s main thread first and group the rest under Other threads on this device.\",",
-    "\"d2d38ff226712364\": \"Open Issues on this device to see questions, sign-ins and other steps that need your attention. Turn this off to open the full issue list instead.\","
+    "\"d2d38ff226712364\": \"Open Issues on this device to see questions, sign-ins and other steps that need your attention. Turn this off to open the full issue list instead.\",",
+    "\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\","
   ]
 }
