@@ -518,6 +518,95 @@ class Precheck(Base):
         self.assertNotIn('FAILED', r.stdout + r.stderr)
         self.assertNotIn('No database schema changes', r.stdout + r.stderr, 'a passing check prints nothing')
 
+    def test_catalog_inputs_include_removals_and_push_rechecks_after_an_interruption(self):
+        source = 'apps/mobile-nitro/src/screen.tsx'
+        catalog = 'apps/web/src/i18n/translations/en.json'
+        git('add', '-A', cwd=self.repo)
+        self.commit(
+            {
+                'scripts/i18n-check.ts': 'console.log("checked catalogs");\n'
+                'if (process.env.FAKE_STOP) process.kill(process.pid, "SIGTERM");\n',
+                source: 'old',
+                catalog: '{}',
+            }
+        )
+        # The generator excludes tests and does not read server code or docs.
+        self.commit(
+            {
+                'apps/web/src/screen.test.tsx': 'test',
+                'apps/server/src/api.ts': 'server',
+                'fork-kit/demo/README.md': 'docs',
+            }
+        )
+        r = self.precheck('--base', 'HEAD~', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('checked catalogs', r.stdout)
+        git('rm', '-q', source, cwd=self.repo)
+        git('commit', '-qm', 'remove screen', cwd=self.repo)
+        for env, expected in (({'FAKE_STOP': '1'}, 1), ({}, 0)):
+            r = self.precheck('--push', '--base', 'HEAD~', '--no-fork-checks', env=env)
+            self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.count('checked catalogs'), 1)
+            if expected:
+                self.assertIn('vp run i18n:generate', r.stdout + r.stderr)
+                self.assertIn('rerun only what failed', r.stdout)
+        self.assertEqual(len(self.calls('vp')), 3, 'a deletion alone must never format or lint the entire tree')
+        write(os.path.join(self.repo, catalog), '{"new":1}')
+        r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count('checked catalogs'), 1)
+
+    def test_settings_schema_adds_both_contract_checks_once(self):
+        report, docs = 'apps/server/src/golive/forkReport.test.ts', 'packages/shared/src/forkDocs.test.ts'
+        git('add', '-A', cwd=self.repo)
+        self.commit({report: 'report', docs: 'docs'})
+        for name in ('forkSettings', 'settings', 'forkDefaults'):
+            schema = f'packages/contracts/src/{name}.ts'
+            self.commit({schema: 'schema', **({report: 'changed'} if name == 'settings' else {})})
+            r = self.precheck('--base', 'HEAD~', '--no-fork-checks')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertCountEqual(self.words('vp')[-1], ['test', 'run', report, docs])
+
+    def test_kit_change_runs_only_its_whole_suite_and_rename_rechecks_both_kits(self):
+        self.capacity()
+        git('add', '-A', cwd=self.repo)
+        cmd = 'fork-kit/one/bin/tool'
+        gone = 'fork-kit/one/tests/old.test.py'
+        self.commit(
+            {
+                cmd: 'tool',
+                gone: 'raise AssertionError()',
+                'fork-kit/one/tests/a.test.py': 'print("one a")',
+                'fork-kit/one/tests/b.test.sh': 'echo "one b"',
+                'fork-kit/one/tests/skipped.test.rb': 'raise',
+                'fork-kit/two/tests/c.test.py': 'print("two c")',
+                'fork-kit/other/tests/d.test.py': 'raise AssertionError()',
+            }
+        )
+        git('rm', '-q', gone, cwd=self.repo)
+        r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('one a', r.stdout)
+        self.assertIn('one b', r.stdout)
+        self.assertNotIn('two c', r.stdout)
+        self.assertIn('skipped.test.rb: no runner', r.stdout)
+        git('commit', '-qm', 'remove test', cwd=self.repo)
+        git('mv', cmd, 'fork-kit/two/tool', cwd=self.repo)
+        write(os.path.join(self.repo, 'fork-kit/two/tests/new.test.py'), 'print("two new")')
+        for _ in range(2):
+            r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for message in ('one a', 'one b', 'two c', 'two new'):
+                self.assertEqual(r.stdout.count(message), 1, r.stdout)
+        git('add', '-A', cwd=self.repo)
+        git('commit', '-qm', 'move tool', cwd=self.repo)
+        write(os.path.join(self.repo, 'fork-kit/empty/lib/code.py'), 'code')
+        write(os.path.join(self.repo, 'fork-kit/other/README.md'), 'docs')
+        r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('no test file', r.stdout)
+        self.assertEqual(len(self.calls('t3-capacity')), 3)
+
     def test_a_failure_keeps_the_run_folder_and_prints_what_reruns_only_the_failed(self):
         """#2387: fix in place and rerun only what failed. The run folder is kept with rerun.sh (vitest's report
         narrows its run to the failed files; a failed fork check reruns the base's script copied there); a run
