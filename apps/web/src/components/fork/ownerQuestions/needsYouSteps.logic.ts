@@ -69,10 +69,17 @@ export function needsYouStepsView(
       nothingWaits: false,
     };
   }
-  const rows = answer.steps
-    .filter((step) => !doneHere.has(step.id))
-    .map((step) => rowOf(step, machine));
-  return { rows, problem: null, nothingWaits: rows.length === 0 };
+  // A missing title means the server could not verify that the asking thread is still active.
+  const open = answer.steps.filter((step) => !doneHere.has(step.id));
+  const rows = open.filter((step) => step.threadTitle !== null).map((step) => rowOf(step, machine));
+  return {
+    rows,
+    problem:
+      rows.length === open.length
+        ? null
+        : `Some steps at ${machine} are hidden because their threads couldn’t be checked.`,
+    nothingWaits: open.length === 0,
+  };
 }
 
 /**

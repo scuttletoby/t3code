@@ -15,7 +15,7 @@ const step = (id: string, extra: { why?: string; threadTitle?: string | null } =
   step: `Do ${id}`,
   why: extra.why ?? "",
   threadId: ThreadId.make(`thread:${id}`),
-  threadTitle: extra.threadTitle ?? null,
+  threadTitle: extra.threadTitle === undefined ? "Build" : extra.threadTitle,
   createdAt: 1,
 });
 
@@ -37,13 +37,13 @@ describe("needsYouStepsView", () => {
           steps: [
             step("a", { why: "Screen capture needs it", threadTitle: "Build" }),
             step("b", { why: "It asked for a key!" }),
-            step("c"),
+            step("c", { threadTitle: null }),
           ],
         },
       },
       "Desk",
     );
-    expect(view.problem).toBeNull();
+    expect(view.problem).toContain("Some steps at Desk are hidden");
     expect(view.rows).toEqual([
       {
         id: "a",
@@ -57,9 +57,8 @@ describe("needsYouStepsView", () => {
         threadId: "thread:b",
         title: "Needs you at Desk",
         step: "Do b",
-        detail: "It asked for a key!",
+        detail: 'It asked for a key! Asked by the thread "Build".',
       },
-      { id: "c", threadId: "thread:c", title: "Needs you at Desk", step: "Do c", detail: "" },
     ]);
   });
 
@@ -91,6 +90,7 @@ describe("nothingWaits", () => {
       needsYouStepsView({ type: "loaded", answer: { state: "read", steps } }, "Desk");
     expect(read([]).nothingWaits).toBe(true);
     expect(read([step("a")]).nothingWaits).toBe(false);
+    expect(read([step("a", { threadTitle: null })]).nothingWaits).toBe(false);
     // Loading, a failed read and an unreadable file are not known to be empty.
     expect(needsYouStepsView({ type: "loading" }, "Desk").nothingWaits).toBe(false);
     expect(needsYouStepsView({ type: "loaded", answer: null }, "Desk").nothingWaits).toBe(false);
