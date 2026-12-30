@@ -14,34 +14,101 @@ $ErrorActionPreference = 'Stop'
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $tool = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\provider-archive'
 
+function Test-Deferred {
+    $settings = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($process in $settings.deferWhileRunning) {
+        if (Get-Process -Name $process -ErrorAction SilentlyContinue) { return $true }
+    }
+    return $false
+}
+
+function Test-Capturing {
+    $path = Join-Path $Store 'schedule.lock'
+    if (!(Test-Path -LiteralPath $path)) { return $false }
+    # Read the byte protected by msvcrt.locking without competing for the lock.
+    $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    try { $null = $stream.ReadByte() }
+    catch {
+        if (($_.Exception.InnerException.HResult -band 65535) -eq 33) { return $true }
+        throw
+    } finally { $stream.Dispose() }
+    return $false
+}
+
+function Get-ArchiveCondition {
+    foreach ($file in 'inventory.key', 'originals.sqlite') {
+        if (!(Test-Path -LiteralPath (Join-Path $Store $file) -PathType Leaf)) { return 'Store' }
+    }
+    $report = & $Python -IB $tool status $Store $Config | ConvertFrom-Json
+    if ($report.incomplete) { return 'Incomplete' }
+    if ($report.retry -ge 3) { return 'RetriesExhausted' }
+    if ($report.failed -and $report.error -eq 'FileNotFoundError' -and
+        !(Test-Path -LiteralPath (Join-Path $Store 'provider-archive-receipt.json'))) {
+        $gap = 'Missing'
+    } elseif ($report.stale) { $gap = 'Stale' }
+    elseif ($report.retry) { $gap = 'Retry' }
+    elseif ($LASTEXITCODE -eq 0 -and $report.ok -eq 1) { $gap = 'Green' }
+    else { return 'Failed' }
+    if (Test-Capturing) { return 'Running' }
+    if ($deferred -and $gap -ne 'Green') { return 'Deferred' }
+    return $gap
+}
+
 if ($Action -eq 'Monitor') {
+    $state = "$Config.monitor.json"
+    $previous = $null
+    if (Test-Path -LiteralPath $state) {
+        try { $previous = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json }
+        catch { $previous = $null }
+    }
     try {
-        $report = & $Python -IB $tool status $Store $Config
-        if ($LASTEXITCODE -eq 0 -and ($report | ConvertFrom-Json).ok -eq 1) {
-            Write-Output 'GREEN'
-            exit 0
-        }
-    } catch {
-        # A missing interpreter or unreadable report must also alert.
+        $deferred = Test-Deferred
+        $condition = Get-ArchiveCondition
+    } catch { $condition = 'Failed' }
+    if ($condition -eq 'Green') {
+        if ($Notify -and (Test-Path -LiteralPath $state)) { Remove-Item -LiteralPath $state }
+        Write-Output 'GREEN'
+        exit 0
     }
-    Write-Output 'RED'
+
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $since = if ($previous.condition -eq $condition) { $previous.since } else { $now }
+    $limit = switch ($condition) {
+        'Running' { 7200 }
+        'Deferred' { 86400 }
+        'Retry' { 3600 }
+        # The logon triggers can arrive in either order. Allow one capture wake.
+        { $Notify -and $_ -in 'Missing', 'Stale' } { 900 }
+        default { 0 }
+    }
+    $pending = $now -ge $since -and ($now - $since) -lt $limit
+    $notified = $previous.notified
     if ($Notify) {
-        $shell = New-Object -ComObject WScript.Shell
-        $null = $shell.Popup('Check the capture task and its receipt. Coverage is missing, incomplete or overdue.',
-            30, 'Provider archive RED', 16)
+        if (!$pending -and !$deferred -and $notified -ne $condition) {
+            $shell = New-Object -ComObject WScript.Shell
+            $null = $shell.Popup("Check the capture task and its receipt. Archive status: $condition.",
+                30, 'Provider archive RED', 16)
+            $notified = $condition
+        }
+        if ($previous.condition -ne $condition -or $previous.notified -ne $notified) {
+            @{ condition=$condition; since=$since; notified=$notified } | ConvertTo-Json |
+                Set-Content -LiteralPath $state -Encoding ASCII
+        }
     }
+    if ($pending) { Write-Output 'PENDING'; exit 0 }
+    Write-Output 'RED'
     exit 1
 }
 
 if ($Action -eq 'Capture') {
-    $settings = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($process in $settings.deferWhileRunning) {
-        if (Get-Process -Name $process -ErrorAction SilentlyContinue) {
-            Write-Output '{"deferred":1}'
-            exit 0
-        }
+    if (Test-Deferred) {
+        Write-Output '{"deferred":1}'
+        exit 0
     }
-    & $Python -IB $tool after-drain $Store $Config
+    $result = & $Python -IB $tool after-drain $Store $Config
+    Write-Output $result
+    $retry = ($result | ConvertFrom-Json).retry
+    if ($retry -gt 0 -and $retry -lt 3) { exit 0 }
     exit $LASTEXITCODE
 }
 
@@ -62,10 +129,10 @@ foreach ($phase in 'Capture', 'Monitor') {
     $start = if ($phase -eq 'Capture') { 1 } else { 5 }
     $timer = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($start) `
         -RepetitionInterval (New-TimeSpan -Minutes $minutes)
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" {1} "{2}" "{3}" "{4}"' -f `
-        $PSCommandPath, $phase, $Store, $Config, $Python
+    $arguments = '--headless "{0}" -NoProfile -NonInteractive -File "{1}" {2} "{3}" "{4}" "{5}"' -f `
+        $shell, $PSCommandPath, $phase, $Store, $Config, $Python
     if ($phase -eq 'Monitor') { $arguments += ' -Notify' }
-    $command = New-ScheduledTaskAction -Execute $shell -Argument $arguments
+    $command = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument $arguments
     $task = New-ScheduledTask -Action $command -Settings $settings -Principal $principal -Trigger $logon,$timer
     $name = "Provider archive $phase $($user.User.Value)"
     if ($PSCmdlet.ShouldProcess($name, 'Register scheduled task')) {

@@ -77,15 +77,22 @@ class Archive(unittest.TestCase):
         kit = Path(__file__).resolve().parents[1]
         job = kit / "macos/drain-and-capture"
 
-        def windows(action):
+        def windows(action, *args):
+            script = kit / "windows/provider-archive.ps1"
+            if args:
+                wrapper = self.root / "notify.ps1"
+                wrapper.write_text(
+                    "function New-Object { throw 'unexpected popup' }\n"
+                    "& $args[0] Monitor $args[1] $args[2] $args[3] -Notify\n"
+                    "exit $LASTEXITCODE"
+                )
             return subprocess.run(
                 [
                     "powershell.exe",
                     "-NoProfile",
                     "-NonInteractive",
                     "-File",
-                    kit / "windows/provider-archive.ps1",
-                    action,
+                    *([wrapper, script] if args else [script, action]),
                     self.archive,
                     config,
                     sys.executable,
@@ -110,9 +117,12 @@ class Archive(unittest.TestCase):
             monitor = windows("Monitor")
             self.assertEqual(monitor.returncode, 1)
             self.assertIn(b"RED", monitor.stdout)
+            waiting = windows("Monitor", "-Notify")
+            self.assertEqual((waiting.returncode, waiting.stdout.strip()), (0, b"PENDING"))
             config.write_bytes(vault.encode(dict(self.cfg, deferWhileRunning=["powershell"])))
             deferred = windows("Capture")
             self.assertEqual(json.loads(deferred.stdout), {"deferred": 1})
+            self.assertEqual(windows("Monitor", "-Notify").stdout.strip(), b"PENDING")
             config.write_bytes(vault.encode(self.cfg))
         else:
             self.assertEqual(drain("exit 7").returncode, 7)
@@ -129,6 +139,32 @@ class Archive(unittest.TestCase):
             monitor = windows("Monitor")
             self.assertEqual(monitor.returncode, 0)
             self.assertIn(b"GREEN", monitor.stdout)
+            import msvcrt
+
+            path = self.archive / "provider-archive-receipt.json"
+            state = Path(f"{config}.monitor.json")
+            stale = dict(receipt, started=receipt["started"] - 86400)
+            vault.publish(path, stale)
+            self.assertEqual(windows("Monitor", "-Notify").stdout.strip(), b"PENDING")
+            with (self.archive / "schedule.lock").open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                self.assertEqual(windows("Monitor", "-Notify").stdout.strip(), b"PENDING")
+                self.assertEqual(json.loads(state.read_bytes())["condition"], "Running")
+                self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 1)
+            for problem in ({"failed": 1}, {"check": {"missing": 1}}):
+                vault.publish(path, dict(receipt, **problem))
+                config.write_bytes(vault.encode(dict(self.cfg, deferWhileRunning=["powershell"])))
+                red = windows("Monitor", "-Notify")
+                self.assertEqual((red.returncode, red.stdout.strip()), (1, b"RED"))
+                self.assertFalse(json.loads(state.read_bytes())["notified"])
+            config.write_bytes(vault.encode(self.cfg))
+            previous = json.loads(state.read_bytes())
+            previous["notified"] = previous["condition"]
+            vault.publish(state, previous)
+            self.assertEqual(windows("Monitor", "-Notify").stdout.strip(), b"RED")
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", "-Notify").stdout.strip(), b"GREEN")
+            self.assertFalse(state.exists())
         again = drain('printf "{}\\n" >> "$1"')
         self.assertEqual(json.loads(again.stdout), {"skipped": 1, "ok": 1})
 
