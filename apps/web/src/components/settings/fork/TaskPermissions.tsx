@@ -4,7 +4,7 @@ import {
 } from "@t3tools/client-runtime/fork/task-permissions";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScheduledTaskModelSource } from "@t3tools/client-runtime/scheduled-task-model";
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useState } from "react";
 import type { DraftState } from "../scheduledTasksSettings.logic";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -19,7 +19,7 @@ export function useTaskPermissions(props: {
   readonly source: ScheduledTaskModelSource;
   readonly project: ProjectId | null;
   readonly draft: DraftState;
-  readonly setDraft: Dispatch<SetStateAction<DraftState>>;
+  readonly setDraft: (update: (current: DraftState) => DraftState) => void;
   readonly isNew: boolean;
   readonly activeInstanceId: string;
   readonly disabled: boolean;

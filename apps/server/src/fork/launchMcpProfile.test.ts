@@ -26,6 +26,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import * as LaunchNotices from "../mcp/LaunchNotices.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
@@ -119,6 +120,7 @@ const harness = (
     title: "Sender",
   };
   const base = Layer.mergeAll(
+    Layer.succeed(LaunchNotices.LaunchNotices, { watch: () => Effect.void }),
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed(options.providers ?? []),
       // Like the real registry: the folder's scan holds the same providers.

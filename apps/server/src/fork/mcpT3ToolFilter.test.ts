@@ -33,6 +33,7 @@ import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as LaunchNotices from "../mcp/LaunchNotices.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
@@ -215,6 +216,7 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
     ),
     Layer.provide(
       Layer.mergeAll(
+        Layer.succeed(LaunchNotices.LaunchNotices, { watch: () => Effect.void }),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) =>
             Effect.succeed({
