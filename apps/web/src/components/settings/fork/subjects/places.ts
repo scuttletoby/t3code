@@ -141,7 +141,7 @@ export function subjectFor(path: string, hash: string): Subject | null {
 
 export type Selection = { subject: Subject; source: Source; block?: string | undefined };
 
-export function primaryBlockSubject(source: Source, block: string) {
+function primaryBlockSubject(source: Source, block: string) {
   const preferred = fallback[source];
   return blocks[source][preferred]?.includes(block)
     ? preferred

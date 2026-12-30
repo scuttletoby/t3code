@@ -69,7 +69,7 @@
     overflow: hidden;
   }
 
-  nav[data-subjects]:not([data-compact-open]) [data-settings-section] {
+  nav[data-subjects]:not([data-compact-open]) div:has(> [role="group"]) {
     display: none;
   }
 

@@ -1,0 +1,4 @@
+{
+  "why": "#3239: The upstream update report invokes the settings placement check by filename from Bash.",
+  "added": ["\".github/scripts/fork-settings-places.cjs\","]
+}
