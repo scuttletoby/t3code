@@ -6,7 +6,6 @@ import {
   type ClientSettings,
   type ServerSettings,
 } from "@t3tools/contracts";
-import { SettingResetButton } from "../settingsLayout";
 import { useLocale, useGT } from "gt-react";
 import { useClientSettings, updateClientSettings } from "../../../hooks/useSettings";
 import { useOptionalSettingsScope } from "../SettingsScopeContext";
@@ -145,9 +144,7 @@ export function useRowReset(
   const device = useDeviceReset(id);
   const english = useLocale() === "en";
   return {
-    action: device && (
-      <SettingResetButton ariaLabel={gt`Reset to default`} onClick={device.reset} />
-    ),
+    button: device && { ariaLabel: gt`Reset to default`, onClick: device.reset },
     summary: english && (
       <span
         data-reset-summary=""
