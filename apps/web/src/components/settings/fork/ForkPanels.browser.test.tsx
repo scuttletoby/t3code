@@ -378,4 +378,27 @@ describe("ForkSettingsPanel", () => {
     expect(savedHandoff.mode).toBe("handoff");
     expect("roles" in savedHandoff).toBe(false);
   });
+
+  it("mounts and reveals the three previously missing search-target controls under Advanced", async () => {
+    for (const [targetId, controlLabel] of [
+      ["update-command", "Program that runs updates"],
+      ["usage-pacing-exempt-lenses", "Exempt lens reviewers"],
+      ["usage-pacing-exempt-labels", "Exempt issue labels"],
+    ] as const) {
+      setup({});
+      await using screen = await render(<ForkSettingsPanel />, {
+        router: `/settings/fork#${targetId}`,
+      });
+      const advanced = screen.getByRole("button", { name: /^Advanced Models,/ });
+      await expect.element(advanced).toHaveAttribute("aria-expanded", "true");
+      await vi.waitFor(() => {
+        expect(document.activeElement?.id).toBe(targetId);
+      });
+      const control =
+        targetId === "usage-pacing-exempt-lenses"
+          ? screen.getByRole("switch", { name: controlLabel })
+          : screen.getByRole("textbox", { name: controlLabel });
+      await expect.element(control).toBeVisible();
+    }
+  });
 });

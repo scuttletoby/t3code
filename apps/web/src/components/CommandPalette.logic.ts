@@ -45,7 +45,8 @@ import { type ReactNode } from "react";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
 import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
-import type { Project, SidebarThreadSummary, Thread } from "../types";
+import { type Project, type SidebarThreadSummary, type Thread } from "../types";
+import { applyForkPaletteSettingsSearch } from "./settings/forkSettingsSearchWords"; // Fork
 
 export const RECENT_THREAD_LIMIT = 12;
 export const ITEM_ICON_CLASS = "size-4 text-icon-muted";
@@ -699,6 +700,7 @@ export function filterCommandPaletteGroups(
     }
   }
 
+  applyForkPaletteSettingsSearch(searchableGroups, searchQuery); // Fork
   const messageItems = searchesEverything ? (input.threadMessageItems ?? []) : [];
   const currentQuery = searchQuery.trim();
   const phraseItems = messageItems.filter(
