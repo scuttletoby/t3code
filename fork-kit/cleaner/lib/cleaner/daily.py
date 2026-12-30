@@ -26,7 +26,7 @@ failed. `fork-cleaner plan` checks first that this user can use the channel (`ch
 A run stops cleanly before the unit's time limit (#1784): after RUN_SECONDS it starts no new delete, ends the one
 in progress and writes its run file, the status file, which says what it left (`stoppedEarly`), and then the report
 (and the status file again, whole): a run the unit's limit kills in the report still says so. Such a run is not the
-finished run: the next hourly start goes on (stopped_early), whatever the disk. Stopping early with deletes done is no failure; stopping
+finished run: the next hourly start goes on, whatever the disk. Stopping early with deletes done is no failure; stopping
 early with none done ends 1 and alerts, so a run that only ever runs out of time is seen.
 
 One alert per failure: the timer starts it every hour, and a lasting failure (run mode refused while an old timer is
@@ -297,9 +297,10 @@ def _minutes(hhmm):
     return int(h) * 60 + int(m)
 
 
-def window_day(window, at):
+def window_day(window, at, *, continuation=False):
     """The UTC start date ('YYYY-MM-DD') of the active window instance when `at` (epoch seconds) falls inside
-    `window` ('HH:MM-HH:MM' UTC, half-open [start, end), may cross midnight), else None (off or outside)."""
+    `window` ('HH:MM-HH:MM' UTC, half-open [start, end), may cross midnight), else None (off or outside).
+    For a scheduled continuation, an overnight window owns the gap until the next start too."""
     if not window:
         return None
     start, end = (_minutes(part) for part in window.split('-'))
@@ -307,7 +308,7 @@ def window_day(window, at):
     minute = tm.tm_hour * 60 + tm.tm_min
     length = (end - start) % (24 * 60)
     pos = (minute - start) % (24 * 60)
-    if pos >= length:
+    if pos >= length and not (continuation and start > end):
         return None
     return time.strftime('%Y-%m-%d', time.gmtime(int(at) - pos * 60 - tm.tm_sec))
 
@@ -401,18 +402,26 @@ def queue_run(say, memory=None, *, heavy_bin=HEAVY_BIN, heavy_config=HEAVY_CONFI
     return done.returncode
 
 
-def stopped_early(cfg, today, wday=None):
-    """What the last whole run left, from the status file, when it started on `today` (or in the current window
-    `wday`, for a window that crosses midnight) and stopped early; else None (it did not, it started another day,
-    or a status file from before `stoppedEarly`, none, or one it cannot read)."""
-    status = read_status(cfg)
+def _continuation(status, window, at):
+    """Pending deletes, owning day and queue origin, or None once the stop has expired."""
     early = status.get('stoppedEarly')
-    if not isinstance(early, dict):
+    if not isinstance(early, dict) or not early:
         return None
+    today = _stamp(at)[:10]
+    day = _status_day(status, window)
+    scheduled = status.get('scheduled')
+    if window and scheduled is None:
+        # Older retries rewrote day with the retry date outside the window. A manual stop there
+        # looks identical. Queue either and avoid crediting a window that had not started yet.
+        scheduled = True
+        retry = _parse_stamp(status.get('at'))
+        if retry is not None and day == _stamp(retry)[:10]:
+            day = window_day(window, retry, continuation=True) or day
+    owner = window_day(window, at, continuation=scheduled)
+    if window and (owner or scheduled):
+        return (early, day, scheduled) if day == (owner or today) else None
     if str(status.get('at', '')).startswith(today + 'T'):
-        return early
-    if wday is not None and _status_day(status, cfg.whole_run_window) == wday:
-        return early
+        return early, day if window else today, False
     return None
 
 
@@ -502,8 +511,10 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
     at = now()
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
     wday = window_day(cfg.whole_run_window, at)
-    run_day = wday or today
-    if hourly and not stopped_early(cfg, today, wday):
+    status = read_status(cfg)
+    pending = _continuation(status, cfg.whole_run_window, at) if cfg.daily_mode == 'run' else None
+    early, run_day, scheduled = pending or (None, wday or today, False)
+    if hourly:
         try:
             left = free(cfg.low_free_path)
         except OSError as ex:
@@ -511,21 +522,21 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
         else:
             why = f'{left:.0f} GB free on {cfg.low_free_path}, under {cfg.low_free_gb} GB (lowFreeGB): runs'
         if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):
-            scheduled, scheduled_note = False, None
-            if cfg.daily_mode == 'run' and wday is not None:
-                done, tries = _whole_state(cfg, wday)
+            scheduled_note = None
+            if not early and cfg.daily_mode == 'run' and wday is not None:
+                done, tries = _whole_state(cfg, wday, status=status)
                 if not done and tries < MAX_WINDOW_TRIES:
-                    if queue is not None:
-                        queued = queue(say, memory)
-                        if queued is not None:
-                            return queued
-                    say(f'fork-cleaner daily: hourly start, inside wholeRunWindow {cfg.whole_run_window} UTC '
-                        f'({wday}, {left:.0f} GB free): runs whole'
-                        + (f' (retry {tries + 1} of {MAX_WINDOW_TRIES})' if tries else ''))
                     scheduled = True
+                    scheduled_note = (f'inside wholeRunWindow {cfg.whole_run_window} UTC '
+                                      f'({wday}, {left:.0f} GB free): runs whole'
+                                      + (f' (retry {tries + 1} of {MAX_WINDOW_TRIES})' if tries else ''))
                 elif not done:
                     scheduled_note = f'whole run for {wday} already failed {tries} times (not trying again today)'
-            if not scheduled:
+            if scheduled and queue is not None:
+                queued = queue(say, memory)
+                if queued is not None:
+                    return queued
+            if not scheduled and not early:
                 if cfg.daily_mode == 'run' and cfg.checkpoint_repos and read_status(cfg, CHECKPOINT_FILE).get('day') != today:
                     return _daily(cfg, say, facts, run, systemctl, report, at, today, budget, checkpoints_only=True)
                 if cfg.daily_mode == 'run' and temp_due(cfg):
@@ -541,11 +552,12 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
                 if memory is not None:
                     memory.ran = False      # no success: the last alert stays
                 return 0
+            if scheduled_note:
+                say(f'fork-cleaner daily: hourly start, {scheduled_note}')
         else:
             say(f'fork-cleaner daily: hourly start, the low-disk safety net; {why}')
-    elif hourly:
-        say(f'fork-cleaner daily: the last run today stopped early ({stopped_early(cfg, today, wday).get("left")} left): '
-            'goes on')
+        if early:
+            say(f'fork-cleaner daily: the last run stopped early ({early.get("left")} left): goes on')
     lines = []
 
     def tell(line):
@@ -554,31 +566,41 @@ def daily(cfg, say=print, facts=Facts, run=run_command, systemctl=SYSTEMCTL, rep
 
     crash = None
     try:
-        final = _daily(cfg, tell, facts, run, systemctl, report, at, today, budget, run_day=run_day)
+        final = _daily(cfg, tell, facts, run, systemctl, report, at, today, budget,
+                       run_day=run_day, scheduled=scheduled)
     except Exception as ex:         # a bug: the status says "failed" now (not "late" 30 h later); then the journal
         crash, final = ex, 1
         tell(f'fork-cleaner daily: crashed ({type(ex).__name__}): see journalctl --user -u fork-cleaner')
-    final = _finish(cfg, say, at, lines, final, budget, run_day=run_day)
+    final = _finish(cfg, say, at, lines, final, budget, run_day=run_day, scheduled=scheduled)
     if crash is not None:
         raise crash                 # its traceback goes to the journal, and the unit fails
     return final
 
 
-def _finish(cfg, say, at, lines, final, budget, run_day=None):
+def _finish(cfg, say, at, lines, final, budget, run_day=None, scheduled=False):
     """Writes the status file of a whole run, for the gardener's cleaner-daily check. A run mode start that did not
     get through its list (refused: lock busy, an old timer on; failed or crashed before or while deleting) keeps
-    what today's early stop left (`stoppedEarly`), so the next hourly start still goes on."""
+    what the pending run left (`stoppedEarly`), so the next hourly start still goes on."""
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
     day = run_day or today
     before_status = read_status(cfg)
-    status = {'version': STATUS_VERSION, 'at': _stamp(at), 'day': day, 'mode': cfg.daily_mode, 'exit': final,
-              'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
+    status = {
+        'version': STATUS_VERSION,
+        'at': _stamp(at),
+        'mode': cfg.daily_mode,
+        'exit': final,
+        'summary': lines[-1] if lines else '',
+        'unread': [l for l in lines if l.startswith('  ')][:40],
+    }
     if budget.left:
         status['stoppedEarly'] = {'left': budget.left, 'deleted': budget.deleted}
+        status['scheduled'] = scheduled
     elif not budget.finished and cfg.daily_mode == 'run':
-        before = stopped_early(cfg, today, day if cfg.whole_run_window else None)
-        if before is not None:
-            status['stoppedEarly'] = before
+        # Another run may have updated the status while we were trying to start.
+        pending = _continuation(before_status, cfg.whole_run_window, at)
+        if pending:
+            status['stoppedEarly'], day, status['scheduled'] = pending
+    status['day'] = day
     if cfg.daily_mode == 'run':
         prior_done, prior_tries = _whole_state(cfg, day, status=before_status)
         if (final == 0 and not status.get('stoppedEarly')) or prior_done:
@@ -594,13 +616,13 @@ def _finish(cfg, say, at, lines, final, budget, run_day=None):
     return final
 
 
-def _early_status(cfg, say, at, budget, code, done, unread, run_day=None):
+def _early_status(cfg, say, at, budget, code, done, unread, run_day=None, scheduled=False):
     """Writes the status of a run that stopped early before its report, which walks every class's sizes: if the unit's
     time limit kills the run there, the next hourly start still goes on. `_finish` replaces it at the end."""
     day = run_day or time.strftime('%Y-%m-%d', time.gmtime(at))
     try:
         write_status(cfg, {'version': STATUS_VERSION, 'at': _stamp(at), 'day': day, 'mode': cfg.daily_mode,
-                           'exit': code,
+                           'exit': code, 'scheduled': scheduled,
                            'summary': f'fork-cleaner daily ({cfg.daily_mode}): {done}; the report has not ended',
                            'unread': [l for l in unread if l.startswith('  ')][:40],
                            'stoppedEarly': {'left': budget.left, 'deleted': budget.deleted}})
@@ -613,7 +635,7 @@ def _stamp(seconds):
 
 
 def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkpoints_only=False, temp_only=False,
-           run_day=None):
+           run_day=None, scheduled=False):
     mode = cfg.daily_mode
     if mode == 'run':
         try:
@@ -658,7 +680,7 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
         codes.append(1)
         done.append(f'{step} exit {code} (could not write {path}: {ex.strerror})')
     if budget.left:
-        # Work done is no failure: the next start goes on (stopped_early). None done is: it only ran out of time.
+        # Work done is no failure: the next start goes on. None done is: it only ran out of time.
         done.append(f'stopped early ({budget.left} left for the next start, {budget.deleted} deleted)')
         if not budget.deleted:
             codes.append(1)
@@ -673,7 +695,7 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
 
     if budget.left:
         _early_status(cfg, say, at, budget, 1 if any(codes) else 0, '; '.join(done), comparing.unread(lines),
-                      run_day=run_day)
+                      run_day=run_day, scheduled=scheduled)
     code = report(cfg, say, out=os.path.join(cfg.daily_dir, REPORT_FILE))
     codes.append(code)
     done.append(f'report exit {code}')
