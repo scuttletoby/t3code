@@ -448,12 +448,43 @@ def publish(path, receipt):
         staged.replace(path)
 
 
-def scheduled(action, folder, config):
-    validate_store(folder)
-    path = folder / "provider-archive-receipt.json"
+def skip_report(path, config, period, now):
+    """Return the previous status only when a complete run justifies waiting."""
+    try:
+        last = json.loads(path.read_bytes())
+        report = receipt_status(last, config["maxAgeSeconds"])
+        started = last["started"]
+        retry = os.name == "nt" and any(
+            last[phase].get("changedWhileRead") or last[phase].get("locked")
+            for phase in ("capture", "check")
+        )
+        if (
+            "failed" in report
+            or "stale" in report
+            or retry
+            or not 0 <= now - started < period
+        ):
+            return None
+        if not all("verifiedRevisions" in last[p] for p in ("capture", "check")):
+            return None
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if sources.new_prune_mark(config, started, now):
+        return None
+    return report
+
+
+def scheduled(action, target, config):
     max_age = config["maxAgeSeconds"]
     period = config.get("captureEverySeconds", min(86400, max_age))
     require(type(period) is int and type(max_age) is int and 0 < period <= max_age)
+    if action == "due":
+        due = skip_report(target, config, period, time.time()) is None
+        return {"due": int(due)}, int(not due)
+
+    folder = target
+    validate_store(folder)
+    path = folder / "provider-archive-receipt.json"
     if action == "status":
         report = receipt_status(json.loads(path.read_bytes()), max_age)
         return report, int("ok" not in report)
@@ -470,24 +501,9 @@ def scheduled(action, folder, config):
         # T3 marks include milliseconds. Keep subsecond precision so another
         # drain in the same second can tell which marks this run covered.
         started = time.time()
-        try:
-            last = json.loads(path.read_bytes())
-            report = receipt_status(last, max_age)
-            retry = os.name == "nt" and any(
-                last[phase].get("changedWhileRead") or last[phase].get("locked")
-                for phase in ("capture", "check")
-            )
-        except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
-            pass  # No complete receipt to justify skipping this run.
-        else:
-            if (
-                "failed" not in report
-                and "stale" not in report
-                and not retry
-                and 0 <= started - last["started"] < period
-                and not sources.new_prune_mark(config, last["started"], started)
-            ):
-                return {"skipped": 1, **report}, int("ok" not in report)
+        report = skip_report(path, config, period, started)
+        if report is not None:
+            return {"skipped": 1, **report}, int("ok" not in report)
 
         receipt = {"started": started}
         try:
@@ -513,27 +529,30 @@ def main():
             "check",
             "verify",
             "restore",
+            "due",
             "after-drain",
             "status",
         ),
     )
-    parser.add_argument("folder", type=Path)
+    parser.add_argument(
+        "target", type=Path, help="receipt file for due, store otherwise"
+    )
     parser.add_argument("argument", nargs="?", type=Path)
     args = parser.parse_args()
     try:
         config = (
             json.loads(args.argument.read_bytes())
             if args.action
-            in ("accept-gaps", "capture", "check", "after-drain", "status")
+            in ("accept-gaps", "capture", "check", "due", "after-drain", "status")
             else None
         )
-        if args.action in ("after-drain", "status"):
-            result, code = scheduled(args.action, args.folder, config)
+        if args.action in ("due", "after-drain", "status"):
+            result, code = scheduled(args.action, args.target, config)
             print(json.dumps(result, sort_keys=True))
             return code
         output = args.argument if args.action == "restore" else None
         require(args.action != "restore" or output)
-        counts = run(args.action, args.folder, config, output)
+        counts = run(args.action, args.target, config, output)
         print(json.dumps(dict(counts), sort_keys=True))
         return int(incomplete(counts))
     except Exception as exc:  # noqa: BLE001 - all input failures must be redacted
