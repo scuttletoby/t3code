@@ -257,7 +257,10 @@ describe("the answer for a pick, per policy state", () => {
         JSON.stringify(raw),
       );
       assert.include(text, "so every agent pick is refused", JSON.stringify(raw));
-      assert.include(text, `Settings → Fork → ${SETTINGS_HEADING}`);
+      assert.include(
+        text,
+        `Settings → How agents work → Agent limits, model rules, waits & handoffs → ${SETTINGS_HEADING}`,
+      );
     }
     const advise = answer(unreadable({ mode: "advise", allow: [{ model: OPUS }] }), claude("x"));
     assert.isFalse("refuse" in advise);

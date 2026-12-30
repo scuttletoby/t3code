@@ -1,4 +1,5 @@
 import {
+  DEFAULT_MODEL_POLICY,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -86,6 +87,12 @@ describe("noEffortWarning", () => {
 
   it("stays quiet while the policy is off", () => {
     expect(noEffortWarning({ mode: "off", selections: [bare], providers: [codex] })).toBeNull();
+  });
+
+  it("accepts provider defaults for cost advice but still warns after switching to enforce", () => {
+    const input = { ...DEFAULT_MODEL_POLICY, selections: [bare], providers: [codex] };
+    expect(noEffortWarning(input)).toBeNull();
+    expect(noEffortWarning({ ...input, mode: "enforce" })).toEqual({ modelName: "GPT-5.4" });
   });
 
   it("stays quiet for a model without an effort control", () => {

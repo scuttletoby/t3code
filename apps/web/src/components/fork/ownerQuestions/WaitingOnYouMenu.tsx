@@ -9,6 +9,7 @@ import {
   useSidebarMobile,
 } from "../../ui/sidebar";
 import { useGuardApprovals } from "../guardApprovals/GuardApprovals";
+import { waitingRequestCount } from "./needsYou.logic";
 import { usePromptIndexRows } from "./NeedsYouPrompts";
 
 export function WaitingOnYouMenu() {
@@ -17,7 +18,7 @@ export function WaitingOnYouMenu() {
   const index = usePromptIndexRows(30000);
   const connected = useConnectedEnvironmentIds();
   const guards = useGuardApprovals(connected);
-  const count = index.entries.length + guards.rows.length;
+  const count = waitingRequestCount(index, guards.rows.length);
   if (count === 0 && !index.unavailable) return null;
   return (
     <SidebarMenu>

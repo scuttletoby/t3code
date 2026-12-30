@@ -106,7 +106,8 @@ const fixText = (fix: ModelPolicyFix | undefined, route: PolicyRoute): string =>
   }
 };
 
-const SETTINGS_PLACE = "Settings → Fork → Models agents may use";
+const SETTINGS_PLACE =
+  "Settings → How agents work → Agent limits, model rules, waits & handoffs → Models agents may use";
 
 const textLength = (text: string) => Array.from(text).length;
 

@@ -72,7 +72,7 @@ vi.mock(import("../../../hooks/useSettings"), async (original) => ({
 }));
 
 import { CalmSidebarTop } from "./CalmSidebarTop";
-import { calmSidebarView } from "./calmSidebar.logic";
+import { CALM_HINT_KEY, calmSidebarView } from "./calmSidebar.logic";
 import { ForkThreadRoleBadge } from "./ForkThreadRoleBadge";
 import { CALM_OTHER_EXPANDED_KEY, useForkCalmSidebar } from "./useForkCalmSidebar";
 
@@ -128,8 +128,8 @@ describe("calm sidebar top rows", () => {
     expect(onToggle).toHaveBeenCalledTimes(1);
   });
 
-  it("calm on with no role held: the hint names where to make one, and nothing folds", async () => {
-    await using screen = await render(
+  it("shows setup help only when the user explicitly enabled calm view", async () => {
+    const sidebar = (
       <ul>
         <CalmSidebarTop
           view={{ kind: "no-roles" }}
@@ -137,11 +137,19 @@ describe("calm sidebar top rows", () => {
           onToggle={() => {}}
           render={renderRow}
         />
-      </ul>,
+      </ul>
     );
+    localStorage.removeItem(CALM_HINT_KEY);
+    {
+      await using fresh = await render(sidebar);
+      await expect.element(fresh.getByTestId("fork-calm-no-roles")).not.toBeInTheDocument();
+    }
+    localStorage.setItem(CALM_HINT_KEY, "true");
+    await using screen = await render(sidebar);
+    localStorage.removeItem(CALM_HINT_KEY);
     const hint = screen.getByTestId("fork-calm-no-roles");
     await expect.element(hint).toBeInTheDocument();
-    expect(hint.element().textContent).toContain("no thread holds a role yet");
+    expect(hint.element().textContent).toContain("Settings → How agents work");
     expect(hint.element().textContent).toContain("pick Role");
     await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
   });

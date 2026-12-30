@@ -2,7 +2,6 @@
  * Fork: the "Waiting on you" rows for steps only a person at a machine can take. A failed read or
  * an unreadable file is named, so a missing row never reads as "nothing to do".
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the text of the fork's own page, English only like the page; upstream's translation catalogs hold no fork keys. */
 import type { NeedsYouStep, NeedsYouStepDoneAnswer, NeedsYouSteps } from "@t3tools/contracts";
 
 export interface NeedsYouStepRow {
@@ -31,6 +30,8 @@ export type NeedsYouStepsLoad =
   | { readonly type: "loading" }
   | { readonly type: "loaded"; readonly answer: NeedsYouSteps | null };
 
+export const stepMachineTitle = (machine: string) => `Needs you at ${machine}`;
+
 const rowOf = (step: NeedsYouStep, machine: string): NeedsYouStepRow => {
   const parts = [
     step.why === "" ? null : step.why,
@@ -39,7 +40,7 @@ const rowOf = (step: NeedsYouStep, machine: string): NeedsYouStepRow => {
   return {
     id: step.id,
     threadId: step.threadId,
-    title: `Needs you at ${machine}`,
+    title: stepMachineTitle(machine),
     step: step.step,
     ...(step.link === undefined ? {} : { link: step.link }),
     ...(step.code === undefined ? {} : { code: step.code }),
