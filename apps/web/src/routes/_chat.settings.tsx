@@ -1,3 +1,5 @@
+import { SubjectPage } from "../components/settings/fork/subjects/SubjectPage";
+import { SubjectLinks } from "../components/settings/fork/subjects/navigation";
 import { onDevice } from "../components/settings/fork/deviceRestore";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { Outlet, createFileRoute, useLocation, useRouter } from "@tanstack/react-router";
@@ -118,6 +120,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
       </SettingsScopeNotice>
     );
   }
+  children = <SubjectPage pathname={pathname}>{children}</SubjectPage>;
   // Scheduled tasks shows disconnected machines itself and must keep an open editor's draft.
   if (
     SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
@@ -186,6 +189,7 @@ function SettingsContentLayout() {
               <AppRouteModalClose />
             </div>
           </header>
+          <SubjectLinks pathname={pathname} />
           <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
             <SettingsScopeBoundary pathname={pathname}>
               <Outlet />

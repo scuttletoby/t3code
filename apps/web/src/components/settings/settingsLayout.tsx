@@ -1,3 +1,5 @@
+import { useBlock, useIncludeRow, useNestedPanel } from "./fork/subjects/selection";
+import { useSubjectTarget } from "./fork/subjects/navigation";
 import "./fork/rows.css";
 import { ScopeLabel, useRowReset, ResetLabel } from "./fork/rowDetails";
 import { SettingsGroup } from "./SettingsGroup";
@@ -243,6 +245,9 @@ export function SettingsSection({
   children: ReactNode;
 }) {
   const targetRef = useSettingsSearchTarget<HTMLElement>(sectionProps.id);
+  const block = useBlock(sectionProps.id);
+  if (block === "skip") return null;
+  if (block === "rows") return children;
 
   return (
     <section
@@ -505,6 +510,7 @@ export function SettingsRow({
       />
     ) : null;
   const renderedStatus = status;
+  if (!useIncludeRow(rowProps.id)) return null;
   const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);
   const everywhere = rowProps.id === "assistant-home";
   const declared = devicePreference || serverScoped || settingKeys.length > 0;
@@ -779,7 +785,12 @@ export function SettingsPageContainer({
     select: (location) => location.state.settingsTargetHighlight !== false,
   });
   const targetId = hash.replace(/^#/, "") || null;
+  const jump = useSubjectTarget(hash);
+  const nested = useNestedPanel(children, hash);
+  if (nested) return nested.content;
+  if (jump.handled) searchTargetFallbacks = { ...searchTargetFallbacks, [hash]: "" };
   const clearTargetHash = () => {
+    if (jump.consume()) return;
     void navigate({
       hash: "",
       replace: true,

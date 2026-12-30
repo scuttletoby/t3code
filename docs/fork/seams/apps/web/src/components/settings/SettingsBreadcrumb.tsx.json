@@ -1,0 +1,8 @@
+{
+  "why": "#3239: Route old settings destinations to subjects and keep named navigation available on phones.",
+  "added": [
+    "import { SubjectTitle, useSubject } from \"./fork/subjects/navigation\";",
+    "const subject = useSubject(pathname);",
+    "if (subject) return <SubjectTitle subject={subject} />;"
+  ]
+}

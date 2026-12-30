@@ -1,0 +1,6 @@
+{
+  "why": "#3239: Route old settings destinations to subjects and keep named navigation available on phones.",
+  "added": [
+    "if (environments.length < 2 && !scope.groups.length && !scope.search.machine) return null;"
+  ]
+}

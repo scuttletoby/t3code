@@ -1,3 +1,4 @@
+import { SubjectList, useSubject } from "./fork/subjects/navigation";
 import {
   lazy,
   Suspense,
@@ -150,6 +151,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const navArea = workspaceAreaProps("settings-nav", 0, gt`Settings sections`);
   const navigate = useNavigate();
   const preloadSection = useSettingsSectionPrefetch();
+  const subject = useSubject(pathname);
   const currentHash = useLocation({ select: (location) => location.hash });
   const activePath = SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -309,6 +311,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     <nav
       {...navArea}
       role="navigation"
+      data-subjects={subject ?? undefined}
+      data-compact-open={compactSearchOpen || undefined}
       onKeyDown={handleNavKeyDown}
       onBlur={(event) => {
         if (!isSearching && !event.currentTarget.contains(event.relatedTarget)) {
@@ -512,9 +516,13 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       </SidebarMenu>
                     );
                   })}
+                  {subject && (
+                    <SubjectList active={subject} close={() => setCompactSearchOpen(false)} />
+                  )}
                   {navGroups.map((group, index) => (
                     <div
                       key={group.heading}
+                      hidden={Boolean(subject)}
                       className="flex flex-col gap-1 max-md:border-t max-md:border-sidebar-border max-md:pt-4 max-md:first:border-t-0 max-md:first:pt-0"
                     >
                       <h3

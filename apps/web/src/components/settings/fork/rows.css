@@ -34,3 +34,32 @@
 [data-reset-summary] + button > [data-reset-label] {
   display: inline;
 }
+
+[data-subjects] [hidden] {
+  display: none;
+}
+
+@media (width < 48rem) {
+  nav[data-subjects]:not([data-compact-open]) {
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    inset-inline-start: 0;
+    height: 3rem;
+    overflow: hidden;
+    border: 0;
+    background: transparent;
+  }
+
+  nav[data-subjects]:not([data-compact-open]) [data-sidebar="content"] {
+    overflow: hidden;
+  }
+
+  nav[data-subjects]:not([data-compact-open]) [data-settings-section] {
+    display: none;
+  }
+
+  nav[data-subjects] + div > header {
+    padding-inline-start: 3.25rem;
+  }
+}

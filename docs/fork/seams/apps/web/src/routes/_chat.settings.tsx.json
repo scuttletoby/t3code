@@ -1,8 +1,12 @@
 {
-  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3239: Route old settings destinations to subjects and keep named navigation available on phones.",
   "added": [
+    "import { SubjectPage } from \"../components/settings/fork/subjects/SubjectPage\";",
+    "import { SubjectLinks } from \"../components/settings/fork/subjects/navigation\";",
     "import { onDevice } from \"../components/settings/fork/deviceRestore\";",
+    "children = <SubjectPage pathname={pathname}>{children}</SubjectPage>;",
     "const DeviceReset = onDevice(RestoreDeviceDefaultsButton);",
-    "const RestoreDeviceDefaultsButton = DeviceReset;"
+    "const RestoreDeviceDefaultsButton = DeviceReset;",
+    "<SubjectLinks pathname={pathname} />"
   ]
 }

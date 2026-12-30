@@ -1,11 +1,17 @@
 {
-  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3239: Route old settings destinations to subjects and keep named navigation available on phones.",
   "added": [
+    "import { useBlock, useIncludeRow, useNestedPanel } from \"./fork/subjects/selection\";",
+    "import { useSubjectTarget } from \"./fork/subjects/navigation\";",
     "import \"./fork/rows.css\";",
     "import { ScopeLabel, useRowReset, ResetLabel } from \"./fork/rowDetails\";",
+    "const block = useBlock(sectionProps.id);",
+    "if (block === \"skip\") return null;",
+    "if (block === \"rows\") return children;",
     "<ScopeLabel />",
     "const reset = useRowReset(rowProps.id, settingKeys, settingField, source === \"project\");",
     "resetAction = resetAction ?? (reset.button && <SettingResetButton {...reset.button} />);",
+    "if (!useIncludeRow(rowProps.id)) return null;",
     "const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);",
     "const everywhere = rowProps.id === \"assistant-home\";",
     "const declared = devicePreference || serverScoped || settingKeys.length > 0;",
@@ -14,6 +20,11 @@
     "{reset.summary}",
     "{differentScope && <ScopeLabel device={isDevice} everywhere={everywhere} />}",
     "<ResetLabel tooltip={tooltip} />",
+    "const jump = useSubjectTarget(hash);",
+    "const nested = useNestedPanel(children, hash);",
+    "if (nested) return nested.content;",
+    "if (jump.handled) searchTargetFallbacks = { ...searchTargetFallbacks, [hash]: \"\" };",
+    "if (jump.consume()) return;",
     "data-readable={width === \"readable\" || undefined}"
   ]
 }
