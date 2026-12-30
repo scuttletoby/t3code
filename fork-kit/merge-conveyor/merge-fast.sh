@@ -74,6 +74,8 @@
 #     head, same verdict, mergeable, fork:merge-ready on, no hold label; before each --admin call the hold is read again.
 # State question: $RF keeps verdicts. Old rerun lines have no effect. A bypass needs evidence for the exact failed
 # jobs, so an old verdict without evidence, a new attempt or missing state requires a fresh judgement.
+# A failed evidence read leaves only an unreadable marker in $RF to suppress repeated logs. The next invocation
+# tries the read again. A successful empty result counts as evidence.
 # A merged PR is gone from the list. The conflict file asks catch-up once per head+tip. For a red bypass, match
 # the follow-up body and check for comments whose writes may have lost their replies before posting again. After
 # posting ($PO), a refused merge can resume without posting again. The audit line has merged:false until the
@@ -343,17 +345,22 @@ follow_up(){ # <title> <body> <PR number> <head>: reuse the issue or comment if 
     echo "#$num"
   else gh_ issue create -R "$R" --title "$1" --label "$IL" "${ILA[@]}" --body-file "$BODY"; fi
 }
-MAINJOBS=""; MAINREAD=0
+MAINJOBS=""; MAINRC=""
 main_jobs(){ # MAINJOBS: jobs {n,c,f,u} of the base branch's newest completed $MAINWF run, read once per conveyor run
-  # (call it outside $(...), or the answer is lost); empty = unknown
-  [ "$MAINREAD" = 1 ] && return 0
-  MAINREAD=1
-  local id; id=$(gh_ api "repos/$R/actions/workflows/$MAINWF/runs?branch=$BASE&status=completed&per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null)
-  [ -n "$id" ] || return 0
-  MAINJOBS=$(gh_ api "repos/$R/actions/runs/$id/jobs?per_page=100" --jq "[.jobs[]|{n:(.name|split(\" / \")|last),c:.conclusion,f:([.steps[]?|select(.conclusion==\"failure\")|.name][0]//\"\"),u:.html_url}]" 2>/dev/null)
+  # Cache the status too. A failed read must keep every PR relying on it red for this invocation.
+  [ -z "$MAINRC" ] || return "$MAINRC"
+  MAINRC=1
+  local id; id=$(gh_ api "repos/$R/actions/workflows/$MAINWF/runs?branch=$BASE&status=completed&per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null) || return 1
+  if [ -z "$id" ]; then
+    MAINJOBS='[]'
+  else
+    MAINJOBS=$(gh_ api "repos/$R/actions/runs/$id/jobs?per_page=100" --jq "[.jobs[]|{n:(.name|split(\" / \")|last),c:.conclusion,f:([.steps[]?|select(.conclusion==\"failure\")|.name][0]//\"\"),u:.html_url}]" 2>/dev/null) || return 1
+    [ -n "$MAINJOBS" ] || return 1
+  fi
+  MAINRC=0
 }
 declare -A CL=()   # classify's answer per "<check name>|<job id>" this run (a finished job never changes)
-classify(){ # <check name> <job id> -> CAUSE: "night <why>" | "main <evidence>" | "infra <evidence>" | "related <why>"
+classify(){ # <check name> <job id> -> CAUSE: "night <why>" | "main <evidence>" | "infra <evidence>" | "related <why>" | "unreadable <what>"
   # (call it outside $(...), or the answer is not kept)
   local k="$1|$2"
   [ -n "${CL[$k]:-}" ] || { classify_once "$1" "$2"; CL[$k]=$CAUSE; }
@@ -363,11 +370,13 @@ classify_once(){ # <check name> <job id> -> CAUSE, read from GitHub (classify ke
   local j c f m
   if [[ "$1" =~ $NIGHT_CHECKS ]]; then CAUSE="night-only check (owner 12-18): the nightly audit runs it"; return; fi
   j=$(gh_ api "repos/$R/actions/jobs/$2" --jq '"\(.conclusion)\t\([.steps[]?|select(.conclusion=="failure")|.name][0]//"")"' 2>/dev/null) \
-    || { CAUSE="related job $2 unreadable"; return; }
+    || { CAUSE="unreadable job $2"; return; }
   c=${j%%$'\t'*}; f=${j#*$'\t'}
   if [ -n "$f" ] && [[ "$f" =~ $NIGHT_STEPS ]]; then CAUSE="night-only step ($f, owner 12-18): the nightly audit runs it"; return; fi
   if [ -n "$f" ] && [[ "$f" =~ $NIGHT_TEST_STEPS ]]; then
-    local t ft="" lst; lst=$(gh_ api "repos/$R/actions/jobs/$2/logs" --allow-escape-sequences 2>/dev/null | sed -n 's/.*##\[error\]\([^ ]*\) failed (exit [0-9]*).*/\1/p' | sort -u)
+    local t ft="" lst
+    lst=$(set -o pipefail; gh_ api "repos/$R/actions/jobs/$2/logs" --allow-escape-sequences 2>/dev/null | sed -n 's/.*##\[error\]\([^ ]*\) failed (exit [0-9]*).*/\1/p' | sort -u) \
+      || { CAUSE="unreadable log for job $2"; return; }
     while IFS= read -r t; do
       [ -n "$t" ] || continue; [[ "$t" =~ $NIGHT_TESTS ]] || { ft=""; break; }; ft+="${ft:+, }$t"
     done <<<"$lst"
@@ -385,14 +394,15 @@ classify_once(){ # <check name> <job id> -> CAUSE, read from GitHub (classify ke
     CAUSE="infra $c${f:+ at step $f} (non-test job)"; return
   fi
   if [ "$c" = failure ] && [ -n "$f" ]; then
-    main_jobs
-    m=$(jq -r --arg n "${1##*/ }" --arg f "$f" '[.[]?|select(.n==$n and .c=="failure" and .f==$f)|.u][0] // empty' <<<"${MAINJOBS:-[]}" 2>/dev/null)
+    main_jobs || { CAUSE="unreadable $BASE nightly run or jobs"; return; }
+    m=$(jq -r --arg n "${1##*/ }" --arg f "$f" '[.[]?|select(.n==$n and .c=="failure" and .f==$f)|.u][0] // empty' <<<"$MAINJOBS" 2>/dev/null) \
+      || { CAUSE="unreadable $BASE nightly jobs"; return; }
     if [ -n "$m" ]; then CAUSE="main fails at the same step ($f) on $BASE: $m"; return; fi
   fi
   CAUSE="related ${c}${f:+ at step $f}"
 }
 red(){ # <n> <head> <ready label on>: judge the first red (header)
-  local n=$1 h=$2 rd=$3 j fl fj full rids k cached nm jid cause bad=0 ev="" now why
+  local n=$1 h=$2 rd=$3 j fl fj full rids k cached nm jid cause bad=0 unreadable=0 ev="" now why
   [ "$(head -c 2 "$S/merge-fast-bypass" 2>/dev/null)" = on ] || return 0   # switch: "on" in merge-fast-bypass
   if [ "$rd" != true ]; then taken_off "$n" "$h"; [ $? = 1 ] || return 0; fi   # held: no judging (CI cost)
   j=$(row "$n"); [ -n "$j" ] || return 0   # this round's row (its checks); the bypass reads the PR again (fresh)
@@ -418,11 +428,18 @@ red(){ # <n> <head> <ready label on>: judge the first red (header)
     fj=$(jq -r '.[]|[.n,(.j|tostring)]|@tsv' <<<"$fl") || return 0
     while IFS=$'\t' read -r nm jid; do
       if [ "$jid" = null ] && ! [[ "$nm" =~ $NIGHT_CHECKS ]]; then cause="related no job record"; else classify "$nm" "$jid"; cause=$CAUSE; fi
-      case "$cause" in related*) bad=1;; esac
+      case "$cause" in related*) bad=1;; unreadable*) unreadable=1;; esac
       ev+="- \`$nm\`: $cause"$'\n'
     done <<<"$fj"
     if [ "$bad" = 1 ]; then
       echo "$k judged related" >>"$RF"; log "#$n fast: red at ${h:0:12}, related or unknown: left red. $(tr '\n' ' ' <<<"$ev")"; return 0
+    fi
+    if [ "$unreadable" = 1 ]; then
+      if ! grep -qxF "$k unreadable" "$RF" 2>/dev/null; then
+        echo "$k unreadable" >>"$RF"
+        log "#$n fast: red at ${h:0:12}, unreadable evidence: next run. $(tr '\n' ' ' <<<"$ev")"
+      fi
+      return 0
     fi
     ev=${ev%$'\n'}
     cached=$(jq -nc --argjson fl "$fl" --arg ev "$ev" '{failed:$fl,evidence:$ev}') || return 0

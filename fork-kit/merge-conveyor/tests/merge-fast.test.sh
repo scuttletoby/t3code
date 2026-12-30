@@ -14,6 +14,7 @@ ok(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fa
 setup(){
   T="$ROOT/$1"; mkdir -p "$T/bin" "$T/s"; export FAKE="$T/fake"; mkdir -p "$FAKE"; : >"$FAKE/calls.log"; : >"$FAKE/merged"
   echo tip1 >"$FAKE/tip"; use_config "$FORK_CFG"
+  echo '{"workflow_runs":[{"id":900}]}' >"$FAKE/nightly.json"
   cat >"$T/bin/gh" <<'GH'
 #!/bin/bash
 echo "$*" >>"$FAKE/calls.log"; args=("$@")
@@ -41,7 +42,7 @@ case "$*" in
     [ -e "$f" ] && { cat "$f" >&2; exit 1; }; echo "$*" >>"$FAKE/dispatches";;
   "api repos/$REPO/actions/jobs/"*/logs*) j=${2%/logs}; cat "$FAKE/jobs/${j##*/}.log" 2>/dev/null;;
   "api repos/$REPO/actions/jobs/"*) j=${2##*/}; jq -r "$(flag --jq)" "$FAKE/jobs/$j.json";;
-  "api repos/$REPO/actions/workflows/$NIGHTWF/runs"*) jq -rn "{workflow_runs:[{id:900}]}|$(flag --jq)";;
+  "api repos/$REPO/actions/workflows/$NIGHTWF/runs"*) jq -r "$(flag --jq)" "$FAKE/nightly.json";;
   "api repos/$REPO/actions/runs/900/jobs"*) jq -r "$(flag --jq)" "$FAKE/mainjobs.json";;
   "api repos/$REPO/issues/"*/comments*) cat "$FAKE/posted";;
   "api repos/$REPO/issues/"*/events*) e=${2#repos/$REPO/issues/}; e=${e%%/*}
@@ -358,6 +359,36 @@ touch "$FAKE/lost_reply"; fast >/dev/null
 ok "resume: no merge without confirmed comment" "$(wc -l <"$FAKE/merged")" "0"
 rm "$FAKE/lost_reply"; fast >/dev/null
 ok "resume: judgement, follow-up, comment and merge each happen once"   "$(grep -c 'actions/jobs/5301 ' "$FAKE/calls.log") $(grep -c '^issue create' "$FAKE/calls.log") $(grep -c '^issue comment' "$FAKE/calls.log") $(grep -c '^pr comment' "$FAKE/calls.log") $(cat "$FAKE/merge_calls")" "1 1 0 1 53 head53 admin"
+
+# A failed read must leave the head red without saving a verdict. Restore only the missing responses.
+setup unreadable; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
+job 5501 failure "Run tests"
+jq -s . <(pr 54 green MERGEABLE '[]' false "Record" 5401) <(pr 55 green MERGEABLE '[]' false "Test 1" 5501) >"$FAKE/prs.json"
+fast >/dev/null
+ok "resume: unreadable job and base jobs leave no merge or verdict" "$(wc -l <"$FAKE/merged") $(grep -c ' judged ' "$T/s/merge-fast-reruns")" "0 0"
+job 5401 failure "Checkout"
+cp "$ROOT/red/fake/mainjobs.json" "$FAKE/mainjobs.json"
+fast >/dev/null
+ok "resume: both failures qualify once the job and base jobs can be read" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "54 head54 admin 55 head55 admin "
+
+setup unreadablelog; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"; use_config "$ROOT/night/night.json"
+echo '{"jobs":[]}' >"$FAKE/mainjobs.json"
+job 5601 failure "Fork script tests"
+jq -s . <(pr 56 green MERGEABLE '[]' false "Workflow lint and upstream drift" 5601) >"$FAKE/prs.json"
+fast >/dev/null
+ok "resume: unreadable test log leaves no merge or verdict" "$(wc -l <"$FAKE/merged") $(grep -c ' judged ' "$T/s/merge-fast-reruns")" "0 0"
+cp "$ROOT/night/fake/jobs/3301.log" "$FAKE/jobs/5601.log"
+fast >/dev/null
+ok "resume: the recovered log proves the failure is night-only" "$(cat "$FAKE/merge_calls")" "56 head56 admin"
+
+# No failed files and no nightly run are valid answers. An unavailable run list is not.
+setup unreadablerun; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
+job 5701 failure "Fork script tests"; : >"$FAKE/jobs/5701.log"
+jq -s . <(pr 57 green MERGEABLE '[]' false "Workflow lint and upstream drift" 5701) >"$FAKE/prs.json"
+rm "$FAKE/nightly.json"; fast >/dev/null; fast >/dev/null
+ok "resume: repeated run list failures logged once without a verdict" "$(grep -c '#57 fast: .*unreadable' "$T/s/conveyor.log") $(grep -c ' judged ' "$T/s/merge-fast-reruns")" "1 0"
+echo '{"workflow_runs":[]}' >"$FAKE/nightly.json"; fast >/dev/null; fast >/dev/null
+ok "resume: empty log and no completed run give a lasting verdict" "$(grep -c '^57 head57 157 judged related$' "$T/s/merge-fast-reruns") $(grep -c "workflows/$NIGHTWF/runs" "$FAKE/calls.log") $(wc -l <"$FAKE/merged")" "1 3 0"
 
 # 5d. Owner-only fast lane in the public fork (owner 12-18): an outside author's PR, green, red or cheap, is never merged,
 #     labelled, re-run or bypassed (logged once per head); an owner App's PR (gh prints "app/<slug>") merges. In a
