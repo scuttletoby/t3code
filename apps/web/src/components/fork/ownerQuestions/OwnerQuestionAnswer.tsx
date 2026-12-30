@@ -29,9 +29,11 @@ type CommandFailure = { readonly _tag: "Failure"; readonly cause: Cause.Cause<un
 export function OwnerQuestionAnswer({
   entry,
   rule,
+  onAnswered,
 }: {
   readonly entry: EnvironmentIssueEntry;
   readonly rule: OwnerQuestionRule;
+  readonly onAnswered: () => void;
 }) {
   const { environmentId } = entry;
   const reference = {
@@ -65,7 +67,11 @@ export function OwnerQuestionAnswer({
       labels: detail.labels,
       rule,
       mayChangeLabels: access.labels,
-      comment: (text) => comment({ environmentId, input: { ...reference, body: text } }),
+      comment: async (text) => {
+        const result = await comment({ environmentId, input: { ...reference, body: text } });
+        if (result._tag === "Success") onAnswered();
+        return result;
+      },
       setLabels: (labels) => update({ environmentId, input: { ...reference, labels } }),
     });
     if (outcome.kind === "not-posted") {
@@ -96,8 +102,7 @@ export function OwnerQuestionAnswer({
     setPosting(false);
     setAnswer("");
     setOpen(false);
-    // The fresh read carries the decision, so the rule takes the question off the list.
-    detailQuery.refresh();
+    // The write already refreshes the shared detail.
     refreshIssueLists(environmentId);
   };
 

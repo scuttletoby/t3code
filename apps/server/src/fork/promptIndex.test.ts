@@ -250,6 +250,25 @@ const makeWorld = (): World => ({
 });
 
 describe("the prompt index", () => {
+  it.effect("the multi-machine inbox gets local rows without waiting for linked machines", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.box = null;
+      const { localPage } = yield* reader(world);
+      expect((yield* localPage).entries.map(({ entry }) => entry.promptId)).toContain(
+        "request:launched-question",
+      );
+      yield* localPage;
+      expect(world.boxAsks).toBe(0);
+      expect(world.listed).toBe(1);
+      world.questions = {};
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* localPage).entries.map(({ entry }) => entry.promptId)).not.toContain(
+        "request:launched-question",
+      );
+    }),
+  );
+
   it.effect("answers and run completion between lookups cannot produce a partial prompt set", () =>
     Effect.gen(function* () {
       const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
@@ -448,13 +467,15 @@ describe("the prompt index", () => {
       const world = makeWorld();
       world.unreadable = ThreadId.make("thread:unreadable");
       world.steps = [step("step:missing", world.unreadable), step("step:live", SUBAGENT)];
-      const { reader: index, forPeer } = yield* reader(world);
+      const { reader: index, forPeer, localPage } = yield* reader(world);
+      expect((yield* localPage).unavailable).toBe(true);
       const partial = yield* index.read;
       expect(partial.world.unavailable).toBe(true);
       expect(partial.index.map(({ entry }) => entry.promptId)).toContain("step:live");
       expect((yield* forPeer(BOX, BOX_SESSION, true))?.unavailable).toBe(true);
       delete world.unreadable;
       yield* TestClock.adjust("3 seconds");
+      expect((yield* localPage).unavailable).toBeUndefined();
       expect((yield* index.read).world.unavailable).toBe(false);
       expect((yield* forPeer(BOX, BOX_SESSION, true))?.unavailable).toBeUndefined();
     }),

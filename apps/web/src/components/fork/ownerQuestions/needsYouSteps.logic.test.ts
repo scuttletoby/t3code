@@ -1,14 +1,9 @@
 // What the "Waiting on you" page shows of the steps only a person at a machine can take.
-import { ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-import {
-  doneNotSaved,
-  initialNeedsYouStepsState,
-  needsYouStepsView,
-  stepDoneSaved,
-  stepsReadArrived,
-} from "./needsYouSteps.logic";
+import { doneNotSaved, needsYouStepsView } from "./needsYouSteps.logic";
 
 const step = (id: string, extra: { why?: string; threadTitle?: string | null } = {}) => ({
   id,
@@ -62,15 +57,6 @@ describe("needsYouStepsView", () => {
     ]);
   });
 
-  it("hides a step pressed Done here until the next read", () => {
-    const view = needsYouStepsView(
-      { type: "loaded", answer: { state: "read", steps: [step("a"), step("b")] } },
-      "Desk",
-      new Set(["a"]),
-    );
-    expect(view.rows.map((row) => row.id)).toEqual(["b"]);
-  });
-
   it("names a failed read and an unreadable file, never showing them as nothing waiting", () => {
     expect(needsYouStepsView({ type: "loaded", answer: null }, "Desk").problem).toContain(
       "Could not read the steps that need you at Desk",
@@ -117,27 +103,76 @@ describe("doneNotSaved", () => {
   });
 });
 
-describe("stepsReadArrived", () => {
-  const listing = (...ids: string[]) =>
-    ({ state: "read", steps: ids.map((id) => step(id)) }) as const;
-  const shown = (state: ReturnType<typeof stepsReadArrived>) =>
-    needsYouStepsView(state.load, "Desk", new Set(state.doneHere.keys())).rows.map((r) => r.id);
+it("shares reads, streams each machine and never restores a step from before Done", async () => {
+  const desk = EnvironmentId.make("desk");
+  const remote = EnvironmentId.make("remote");
+  const slow = Promise.withResolvers<string[]>();
+  const stale = Promise.withResolvers<string[]>();
+  const replies = [Promise.resolve(["a", "b"]), stale.promise, Promise.resolve(["b", "c"])];
+  const cache = ownerViewCache((id) => (id === remote ? slow.promise : replies.shift()!));
+  const offline = cache.refresh(remote);
+  await Promise.all([cache.refresh(desk), cache.refresh(desk)]);
+  await cache.refresh(desk, 30000);
+  expect(cache.getSnapshot().get(desk)).toEqual(["a", "b"]);
+  expect(replies).toHaveLength(2);
+  const old = cache.refresh(desk);
+  cache.saved(desk, (ids) => ids.filter((id) => id !== "a"));
+  expect(cache.getSnapshot().get(desk)).toEqual(["b"]);
+  stale.resolve(["a", "b"]);
+  await old;
+  expect(cache.getSnapshot().get(desk)).toEqual(["b", "c"]);
+  cache.reset();
+  slow.resolve(["old"]);
+  await offline;
+  expect(cache.getSnapshot().size).toBe(0);
+});
 
-  it("keeps a step pressed Done hidden when a read started before the Done lands late", () => {
-    // Read 1 starts, then Done on "a" is saved (ticket 2), then read 1 lands with "a" still open.
-    let state = stepsReadArrived(initialNeedsYouStepsState, 0, listing("a", "b"));
-    state = stepDoneSaved(state, "a", 2);
-    state = stepsReadArrived(state, 1, listing("a", "b"));
-    expect(shown(state)).toEqual(["b"]);
-    // A read that started after the Done is the truth again.
-    state = stepsReadArrived(state, 3, listing("b"));
-    expect(shown(state)).toEqual(["b"]);
-    expect(state.doneHere.size).toBe(0);
-  });
+it("forgets a disconnected source and ignores its old replies even after reconnect", async () => {
+  const id = EnvironmentId.make("desk");
+  const stale = Promise.withResolvers<string>();
+  const replies = [Promise.resolve("old"), stale.promise, Promise.resolve("new")];
+  const cache = ownerViewCache(() => replies.shift()!);
+  await cache.refresh(id);
+  const connection = cache.connection(id);
+  const old = cache.refresh(id);
+  cache.retain([]);
+  expect(cache.getSnapshot().has(id)).toBe(false);
+  await cache.refresh(id, 30_000);
+  expect(cache.connection(id)).not.toBe(connection);
+  stale.resolve("stale");
+  await old;
+  expect(cache.getSnapshot().get(id)).toBe("new");
+});
 
-  it("ignores a read older than the one shown", () => {
-    let state = stepsReadArrived(initialNeedsYouStepsState, 5, listing("b"));
-    state = stepsReadArrived(state, 4, listing("a", "b"));
-    expect(shown(state)).toEqual(["b"]);
-  });
+it("reports hung and throwing reads as unavailable and can read again", async () => {
+  vi.useFakeTimers();
+  try {
+    const id = EnvironmentId.make("desk");
+    const hung = Promise.withResolvers<string>();
+    let aborted = false;
+    let tries = 0;
+    const cache = ownerViewCache((_id, { signal }) => {
+      tries++;
+      if (tries === 1) {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+        });
+        return hung.promise;
+      }
+      if (tries === 2) throw new Error("offline");
+      return Promise.resolve("new");
+    });
+    const first = cache.refresh(id);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first;
+    expect(aborted).toBe(true);
+    hung.reject(new Error("late rejection"));
+    expect(cache.getSnapshot().get(id)).toBeNull();
+    await cache.refresh(id);
+    expect(cache.getSnapshot().get(id)).toBeNull();
+    await cache.refresh(id);
+    expect(cache.getSnapshot().get(id)).toBe("new");
+  } finally {
+    vi.useRealTimers();
+  }
 });

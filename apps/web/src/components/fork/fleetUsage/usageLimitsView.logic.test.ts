@@ -428,7 +428,7 @@ describe("window naming, scoping, auto-hide, prefix stripping, hidden windows, a
     expect(prepared.windows.map((w) => w.displayLabel)).toEqual(["5-hour", "Session"]);
   });
 
-  it("scopes 5-hour window strictly to accounts reporting it while preserving multi-account rail", () => {
+  it.each([40, 100])("omits weekly-only Codex at %i%% used", (weeklyUsed) => {
     const providers = [
       makeProvider({
         id: "codex-1",
@@ -441,7 +441,7 @@ describe("window naming, scoping, auto-hide, prefix stripping, hidden windows, a
             id: "secondary",
             kind: "weekly",
             label: "Weekly",
-            usedPercent: 40,
+            usedPercent: weeklyUsed,
             windowDurationMins: 10080,
           },
         ],
@@ -814,8 +814,9 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
     { showUsed = false, now = FRI_2300_UTC } = {},
   ) => {
     const [pool] = collectLimitPools(collectLimitAccounts(presentationsOf(providers)), now);
+    if (!pool) return undefined;
     const window = prepareProviderPool({
-      pool: pool!,
+      pool,
       now,
       timestampFormat: "24-hour",
       showUsed,
@@ -834,6 +835,50 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
       }
     );
   };
+
+  it("counts a missing Antigravity session until the spent week resets, even on a partial refresh", () => {
+    const first = plan({ id: "a1", weeklyUsed: 99.67, fiveHourUsed: 59, cost: 25 });
+    const second = plan({ id: "a2", weeklyUsed: 100 });
+    const missing = {
+      ...second,
+      usageLimits: {
+        ...second.usageLimits!,
+        windows: [
+          ...second.usageLimits!.windows.filter((w) => w.id !== "gemini-5h"),
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "Claude and GPT session",
+            usedPercent: 80,
+          } as const,
+        ],
+      },
+    };
+    expect(fiveHour([first, missing])).toMatchObject({
+      headline: 0,
+      shares: [0, 0],
+      widths: [0, 0],
+      blocked: 71,
+      paceLeft: 0,
+      restores: [50, 50],
+    });
+    expect(fiveHour([missing])).toMatchObject({ headline: 0, blocked: 100, shares: [0] });
+    expect(
+      fiveHour([{ ...missing, usageLimits: { ...missing.usageLimits, windows: [] } }]),
+    ).toBeUndefined();
+    const [pool] = collectLimitPools(
+      collectLimitAccounts(presentationsOf([missing])),
+      FRI_2300_UTC,
+    );
+    expect(pool?.windows.find((w) => w.id === "gemini-5h")?.resets[0]?.at).toBe(
+      FRI_2300_UTC + 90 * HOUR,
+    );
+    expect(fiveHour([missing], { now: FRI_2300_UTC + 90 * HOUR })).toBeUndefined();
+    expect(fiveHour([first, plan({ id: "a2", weeklyUsed: 0, fiveHourUsed: 10 })])).toMatchObject({
+      headline: 45,
+      shares: [0, 90],
+    });
+  });
 
   it("keeps account widths in the same order when the reported reset times cross", () => {
     const first = plan({ id: "a1", weeklyUsed: 97, cost: 25 });
@@ -893,9 +938,9 @@ describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
     expect(fiveHour(resetsSoon, { now: FRI_2300_UTC + 2 * HOUR })).toMatchObject(uncapped);
   });
 
-  it("leaves an account with a spent week nothing to use, with or without a learned cost", () => {
+  it.each([99.67, 100])("caps a week at %f%% used even without a learned cost", (weeklyUsed) => {
     expect(
-      fiveHour([plan({ id: "a1", weeklyUsed: 100 }), plan({ id: "a2", weeklyUsed: 0, cost: 25 })]),
+      fiveHour([plan({ id: "a1", weeklyUsed }), plan({ id: "a2", weeklyUsed: 0, cost: 25 })]),
     ).toMatchObject({ headline: 50, blocked: 50, shares: [0, 100] });
   });
 });

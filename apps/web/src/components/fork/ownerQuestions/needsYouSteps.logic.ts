@@ -47,12 +47,7 @@ const rowOf = (step: NeedsYouStep, machine: string): NeedsYouStepRow => {
   };
 };
 
-export function needsYouStepsView(
-  load: NeedsYouStepsLoad,
-  machine: string,
-  /** Steps pressed Done here, hidden before the next read confirms it. */
-  doneHere: ReadonlySet<string> = new Set(),
-): NeedsYouStepsView {
+export function needsYouStepsView(load: NeedsYouStepsLoad, machine: string): NeedsYouStepsView {
   if (load.type === "loading") return { rows: [], problem: null, nothingWaits: false };
   const answer = load.answer;
   if (answer === null) {
@@ -70,7 +65,7 @@ export function needsYouStepsView(
     };
   }
   // A missing title means the server could not verify that the asking thread is still active.
-  const open = answer.steps.filter((step) => !doneHere.has(step.id));
+  const open = answer.steps;
   const rows = open.filter((step) => step.threadTitle !== null).map((step) => rowOf(step, machine));
   return {
     rows,
@@ -80,46 +75,6 @@ export function needsYouStepsView(
         : `Some steps at ${machine} are hidden because their threads couldn’t be checked.`,
     nothingWaits: open.length === 0,
   };
-}
-
-/**
- * What the page holds between reads. Reads and Dones take tickets from one counter, in the order
- * they start (a read) or are saved (a Done), so a read that started before a Done cannot show that
- * step again when it lands late, and an older read never replaces a newer one.
- */
-export interface NeedsYouStepsState {
-  readonly load: NeedsYouStepsLoad;
-  /** The ticket of the read `load` holds; -1 before any read landed. */
-  readonly readTicket: number;
-  /** Steps whose Done was saved here, with the ticket taken when it was saved. */
-  readonly doneHere: ReadonlyMap<string, number>;
-}
-
-export const initialNeedsYouStepsState: NeedsYouStepsState = {
-  load: { type: "loading" },
-  readTicket: -1,
-  doneHere: new Map(),
-};
-
-/** A read that started with `ticket` answered (`null`: it failed). */
-export function stepsReadArrived(
-  state: NeedsYouStepsState,
-  ticket: number,
-  answer: NeedsYouSteps | null,
-): NeedsYouStepsState {
-  if (ticket < state.readTicket) return state;
-  // A Done saved after this read started is not in its answer yet: keep that step hidden.
-  const doneHere = new Map([...state.doneHere].filter(([, savedAt]) => savedAt > ticket));
-  return { load: { type: "loaded", answer }, readTicket: ticket, doneHere };
-}
-
-/** A Done the server saved, with the ticket taken when its answer came. */
-export function stepDoneSaved(
-  state: NeedsYouStepsState,
-  id: string,
-  ticket: number,
-): NeedsYouStepsState {
-  return { ...state, doneHere: new Map(state.doneHere).set(id, ticket) };
 }
 
 /** Why a Done the server answered was not saved; `null` when the step no longer waits. */

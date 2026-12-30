@@ -86,6 +86,7 @@ vi.mock(import("../guardApprovals/guardApprovalsApi"), () => ({
 }));
 
 const { useForkPromptMirrorItems } = await import("./useForkPromptMirrorItems");
+const { resetGuardApprovalsCache } = await import("../guardApprovals/GuardApprovals");
 
 /** Well under the polls: a card must go on the re-read, not on the next poll. */
 const QUICKER_THAN_POLL = 2_000;
@@ -116,8 +117,9 @@ const question = {
 const QUESTION_TITLE = "Task “fix the login test” on Build box waits on a question";
 /** Each test starts with no children, no connections, no parent prompt and no run stop. */
 function resetStubs() {
+  resetGuardApprovalsCache();
   state.children = [];
-  state.connected = ["env-b"];
+  state.connected = ["env-a", "env-b"];
   state.parentAsks = false;
   state.runStop = null;
   state.guards = [];
@@ -309,6 +311,24 @@ describe("guard requests above the composer", () => {
     threadTitle: "Child",
     topThreadId: "thread-parent",
     topThreadTitle: "Root",
+  });
+
+  it("drops a disconnected machine’s approvals and reads again on reconnect", async () => {
+    resetStubs();
+    state.mirror = null;
+    state.guards = [guardRequest(1)];
+    await using screen = await render(<Banners threadRef={REF} />);
+    const request = (n: number) =>
+      screen.getByRole("listitem").filter({ hasText: `Start task ${n}` });
+    await expect.element(request(1)).toBeVisible();
+    state.connected = ["env-b"];
+    await screen.rerender(<Banners threadRef={REF} />);
+    expect(request(1).elements()).toHaveLength(0);
+    state.guards = [guardRequest(2)];
+    state.connected = ["env-a", "env-b"];
+    await screen.rerender(<Banners threadRef={REF} />);
+    await expect.element(request(2), { timeout: QUICKER_THAN_POLL }).toBeVisible();
+    expect(request(1).elements()).toHaveLength(0);
   });
 
   it("a decided request goes at once, also while the machine still lists it", async () => {

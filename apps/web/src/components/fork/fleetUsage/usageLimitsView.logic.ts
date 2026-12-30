@@ -23,6 +23,7 @@ import {
   type LimitPoolMember,
   type LimitPoolWindow,
   type LimitPresentations,
+  paceRemainingPercent,
   providersWithLimits,
   remainingPercent,
   usageLimitDisplayPercent,
@@ -231,6 +232,9 @@ function memberShares(member: LimitPoolMember, showUsed: boolean) {
  * member still has `> 0%` left in the short window or in its parent `Weekly` window.
  */
 export function shouldAutoHideShortWindow(poolWindow: LimitPoolWindow): boolean {
+  // Keep the depleted Antigravity accounts and their weekly resets visible.
+  if (poolWindow.members[0]?.account.driver === "antigravity" && poolWindow.kind === "session")
+    return false;
   if (poolWindow.members.length === 0) return false;
   for (const member of poolWindow.members) {
     const rawShort = findRawAccountWindow(member.account, member.window);
@@ -854,7 +858,19 @@ export function prepareProviderPool(input: {
       poolWindow.members.length === 1
         ? remainingPercent(poolWindow.members[0]!.window)
         : sliceResult.weightedRemainingPercent;
-    const pace = computePaceInfo(headlineRemainingPercent, poolWindow.paceRemainingPercent);
+    // A suppressed session resets with the week, but its original clock still
+    // measures pace. Never treat a weekly reset as a five-hour countdown.
+    let paceLeft = poolWindow.paceRemainingPercent;
+    if (paceLeft === null && pool.driver === "antigravity" && poolWindow.kind === "session") {
+      const clocks = poolWindow.members
+        .map((member) =>
+          paceRemainingPercent(findRawAccountWindow(member.account, member.window), now),
+        )
+        .filter((clock) => clock !== null);
+      if (clocks.length > 0)
+        paceLeft = clocks.reduce((sum, clock) => sum + clock, 0) / clocks.length;
+    }
+    const pace = computePaceInfo(headlineRemainingPercent, paceLeft);
     const resetModel = buildResetPopoverModel(
       poolWindow.members,
       shorthands,
