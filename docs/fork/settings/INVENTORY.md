@@ -99,6 +99,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.placementNeeds`                     | fleet           | harmless | none (#2400)                        |
 | `server.playtest`                           | machine-meaning | risky    | none (#2400)                        |
 | `server.previousWorktreesDirectories`       | state           | harmless | T3 itself                           |
+| `server.proactiveDelegation`                | fleet           | person   | none (#2400)                        |
 | `server.projectAgentBrowserAccessOverrides` | fleet           | guard    | none (#2400)                        |
 | `server.projectAutoPullOverrides`           | fleet           | harmless | none (#2400)                        |
 | `server.projectScriptOverrides`             | fleet           | harmless | none (#2400)                        |

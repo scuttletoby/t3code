@@ -7,18 +7,31 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import stat
 import time
 import zlib
+from contextlib import closing
+from pathlib import Path
 
 DAY = 86400000
 RESERVE = 8 * 2**30
 KINDS = ('provider', 'trace')
 FIELDS = 'seq,stream,generation,kind,pin,lo,hi,reason,at,mtime'
+PRODUCER_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS pins(id TEXT PRIMARY KEY, stream TEXT, pos INTEGER DEFAULT 0, reason TEXT)',
+    """CREATE TABLE IF NOT EXISTS receipts(
+         seq INTEGER PRIMARY KEY, stream TEXT, generation INTEGER, kind TEXT, pin TEXT,
+         lo INTEGER, hi INTEGER, reason TEXT, at INTEGER, mtime INTEGER, ack INTEGER DEFAULT 0, published TEXT,
+         UNIQUE(stream,generation))""",
+    'CREATE INDEX IF NOT EXISTS waiting ON receipts(pin) WHERE ack=0',
+    'CREATE TABLE IF NOT EXISTS days(kind TEXT, day TEXT, first INTEGER, last INTEGER, writes INTEGER, PRIMARY KEY(kind,day))',
+    'CREATE TABLE IF NOT EXISTS beats(kind TEXT PRIMARY KEY, at INTEGER, running INTEGER)',
+    'CREATE TABLE IF NOT EXISTS gaps(kind TEXT, since INTEGER, until INTEGER, reason TEXT)',
+    'PRAGMA user_version=1',
+)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS inventory(
  seq INTEGER PRIMARY KEY, stream TEXT, generation INTEGER, kind TEXT, pin TEXT,
@@ -57,6 +70,40 @@ def regular(file):
     if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid():
         raise ValueError('unsafe file')
     return s
+
+
+def producer(queue):
+    check_private(queue)
+    source = queue / 'producer.sqlite'
+    try:
+        source.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        pass
+    info = regular(source)
+    if info.st_nlink != 1:
+        raise ValueError('unsafe producer link')
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        source.chmod(0o600)
+    db = sqlite3.connect(source.as_uri() + '?mode=rw', uri=True, timeout=1)
+    try:
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0:
+            if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                raise ValueError('producer requires WAL')
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                # Another provisioner or an older writer may have won the lock.
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+                if version == 0:
+                    for statement in PRODUCER_SCHEMA:
+                        db.execute(statement)
+                    version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version != 1:
+            raise ValueError('unknown source schema')
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 def check(file):
@@ -204,22 +251,25 @@ def run(home, queue, root, audit=False):
     private(root)
     with (root / 'collector.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return collect(home, queue, root, audit)
+        try:
+            with closing(producer(queue)) as db, closing(sqlite3.connect(root / 'inventory.sqlite')) as dst:
+                return collect(home, queue, root, audit, db, dst)
+        except sqlite3.OperationalError as error:
+            # Extended result codes keep the primary SQLite code in the low byte.
+            code = getattr(error, 'sqlite_errorcode', None)
+            if code is None:  # Python before 3.11
+                if str(error) not in ('database is locked', 'database table is locked'):
+                    raise
+            elif (code & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # Keep the last complete report. A scheduled pass can resume at
+            # either commit boundary, but a partial audit cannot certify health.
+            return {'ok': False, 'busy': True}
 
 
-def collect(home, queue, root, audit):
+def collect(home, queue, root, audit, db, dst):
     now = int(time.time() * 1000)
-    if not queue.is_dir():
-        raise FileNotFoundError
-    private(queue)
-    source = queue / 'producer.sqlite'
-    regular(source)
-    db = sqlite3.connect(source.as_uri() + '?mode=rw', uri=True, timeout=1)
-    db.row_factory = sqlite3.Row
-    if db.execute('PRAGMA user_version').fetchone()[0] != 1:
-        raise ValueError('unknown source schema')
-    dst = sqlite3.connect(root / 'inventory.sqlite')
-    dst.row_factory = sqlite3.Row
+    db.row_factory = dst.row_factory = sqlite3.Row
     version = dst.execute('PRAGMA user_version').fetchone()[0]
     if version not in (0, 1):
         raise ValueError('unknown inventory schema')
@@ -360,14 +410,12 @@ def collect(home, queue, root, audit):
                   bytes=total, errors=errors, pending=pending, pressure=pressure, **old)
     with dst:
         dst.execute('INSERT OR REPLACE INTO history VALUES(?,?)', (date(now), json.dumps(result)))
-    dst.close()
-    db.close()
     return result
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['inventory', 'collect', 'audit', 'health'])
+    parser.add_argument('action', choices=['inventory', 'provision', 'collect', 'audit', 'health'])
     parser.add_argument('--logs', type=Path, default=Path.home() / '.t3/userdata/logs')
     args = parser.parse_args()
     os.umask(0o077)
@@ -379,6 +427,10 @@ def main():
             result = dict(enabled=queue.is_dir(), writer=(queue / 'producer.sqlite').is_file(),
                           collector=(root / 'inventory.sqlite').is_file(),
                           logs=args.logs.is_dir(), **legacy(home))
+        elif args.action == 'provision':
+            queue.mkdir(mode=0o700, exist_ok=True)
+            producer(queue).close()
+            result = {'ok': True}
         elif args.action == 'health':
             result = health(queue, root)
         else:
@@ -386,6 +438,8 @@ def main():
     except (OSError, ValueError, sqlite3.Error, TypeError, KeyError) as e:
         result = dict(ok=False, outage=True, error=type(e).__name__)
     print(json.dumps(result, sort_keys=True))
+    if args.action == 'collect' and result.get('busy'):
+        return 0
     return 0 if result.get('ok', True) else 1
 
 

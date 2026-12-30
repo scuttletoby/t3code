@@ -1,0 +1,5 @@
+- Change: The optional log archive seals trace and provider logs for a local collector. The kit provisions the receipt database and the writer retries an unavailable file every minute.
+- Why: Preserve log ranges across rotation while keeping archive setup outside the shipped app and ordinary logging available during outages.
+- Setting: none
+- Default: off until the local collector provisions the log directory
+- PR: [#3194](https://github.com/scuttletoby/t3code/pull/3194)

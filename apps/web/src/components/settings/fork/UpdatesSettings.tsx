@@ -99,7 +99,7 @@ export function AutomaticUpdatesQuietCommandRow() {
   );
 }
 
-function UpdateCommandRow() {
+export function UpdateCommandRow() {
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();

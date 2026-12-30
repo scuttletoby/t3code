@@ -1,0 +1,4 @@
+{
+  "why": "#3226: Match the server permission for local model setup and stop.",
+  "added": ["\"fork.localModel\": AuthProvidersManageScope,"]
+}

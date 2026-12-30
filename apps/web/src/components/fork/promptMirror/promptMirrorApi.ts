@@ -3,7 +3,7 @@
  * (fork issue 2269: any connected machine, over its `fork.ownerRead`), and the prompt index, from
  * this app's own server (the primary environment), which reads its linked machines.
  */
-import type { PromptIndex, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, PromptIndex, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
 
 import { readPrimaryEnvironmentId } from "../../../state/environments";
 import { readOwnerView } from "../ownerViews/ownerViewsApi";
@@ -34,9 +34,9 @@ export type PromptIndexRead =
   { readonly type: "failed" } | { readonly type: "read"; readonly index: PromptIndex };
 
 export async function readPromptIndex(
-  options: { readonly signal?: AbortSignal } = {},
+  options: { readonly signal?: AbortSignal; readonly environmentId?: EnvironmentId } = {},
 ): Promise<PromptIndexRead> {
-  const primary = readPrimaryEnvironmentId();
+  const primary = options.environmentId ?? readPrimaryEnvironmentId();
   if (primary === null) return { type: "failed" };
   const answer = await readOwnerView(primary, { view: "index" }, options);
   return answer === null || answer === "not_run"

@@ -84,6 +84,7 @@ export const SERVER_SETTING_CLASSES = {
   usagePacingExempt: fleet(),
   accountOrder: fleet(),
   accountThreadRules: fleet(),
+  proactiveDelegation: fleet("person"),
   waitFor: fleet(),
   waitChecks: machineMeaning("risky"),
   agentSlots: machineMeaning("risky"),

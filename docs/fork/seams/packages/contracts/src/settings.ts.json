@@ -1,5 +1,5 @@
 {
-  "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the sidebar's Memory section). automaticUpdates stays inline: upstream's pending setting has the same name and place. `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts): a listed built-in default instance reads as off in resolveProjectProviderInstanceEnabled, also where a project override turns it on, and saving the list needs the same provider scope as saving providerInstances. New thread permissions default to Supervised in the settings schema (#2955).",
+  "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the sidebar's Memory section). automaticUpdates stays inline: upstream's pending setting has the same name and place. `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts): a listed built-in default instance reads as off in resolveProjectProviderInstanceEnabled, also where a project override turns it on, and saving the list needs the same provider scope as saving providerInstances. New thread permissions default to Supervised in the settings schema (#2955). New installs wait for a person to resume after a restart (#3231).",
   "added": [
     "import * as ForkSettings from \"./forkSettings.ts\";",
     "export * from \"./forkSettings.ts\";",
@@ -18,6 +18,7 @@
     "automaticUpdates: Schema.optionalKey(Schema.Boolean),",
     "if (ForkSettings.isRemovedBuiltInProviderInstance(settings, instanceId)) return false; // Fork",
     "key === \"removedBuiltInProviderInstances\" || // Fork: removing a provider is provider authority",
-    "Schema.withDecodingDefault(Effect.succeed(\"approval-required\" as const)), // Fork: new installs"
+    "Schema.withDecodingDefault(Effect.succeed(\"approval-required\" as const)), // Fork: new installs",
+    "Schema.withDecodingDefault(Effect.succeed(false)), // Fork: ask before resuming after restart"
   ]
 }

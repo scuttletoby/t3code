@@ -75,10 +75,10 @@ describe("answerHere", () => {
     ).toBeNull();
   });
 
-  it("a task's questions, approvals, unknown cards and cards with no id are not answered here", () => {
+  it("only identified open requests have an answer target", () => {
     const all = connected("env-a", "env-b");
-    expect(answerHere(entry({ kind: "question" }), PARENT, all)).toBeNull();
-    expect(answerHere(entry({ kind: "approval" }), PARENT, all)).toBeNull();
+    expect(answerHere(entry({ kind: "question" }), PARENT, all)?.kind).toBe("question");
+    expect(answerHere(entry({ kind: "approval" }), PARENT, all)?.kind).toBe("approval");
     expect(
       answerHere(entry({ status: "unknown", kind: null, reason: "unreachable" }), PARENT, all),
     ).toBeNull();

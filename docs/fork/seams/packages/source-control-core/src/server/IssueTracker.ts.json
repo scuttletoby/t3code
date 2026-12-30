@@ -1,0 +1,7 @@
+{
+  "why": "#2616: Allow a tracker to confirm the current name before using a manually bound repository.",
+  "added": [
+    "/** Canonical name for a repository entered in Settings, after any redirects. */",
+    "readonly repositoryName?: (scope: string) => Effect.Effect<string, IssueTrackerError>;"
+  ]
+}

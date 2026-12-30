@@ -346,6 +346,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "proactive-delegation",
+    title: "Let agents delegate without asking",
+    to: FORK_PAGE,
+    searchTerms: ["hands-on subagents delegation review automatic"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "unlink-finished-pull-requests",
     title: "Remove finished PRs from threads",
     to: FORK_PAGE,
@@ -534,5 +542,11 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["usagePlanLabels usage limits plan tier label override pro max"],
     environmentOnly: true,
     scope: "environment-defaults",
+  },
+  {
+    id: "restore-defaults",
+    title: "Restore device defaults",
+    to: "/settings/general" as const,
+    searchTerms: ["restore defaults reset settings factory undo changes original"],
   },
 ] as const;

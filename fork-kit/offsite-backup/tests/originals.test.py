@@ -9,19 +9,21 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from offsitebackup import originals as vault
 
+WINDOWS = os.name == "nt"
 ID = "11111111-2222-4333-8444-555555555555"
 LINE = json.dumps({"sessionId": ID}).encode() + b"\n"
 
 
 class Archive(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=Path.home() if WINDOWS else None)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.archive = self.root / "private"
@@ -72,17 +74,48 @@ class Archive(unittest.TestCase):
         self.capture()  # A manually populated store has no scheduled receipt.
         config = self.root / "private config.json"
         config.write_bytes(vault.encode(self.cfg))
-        job = Path(__file__).resolve().parents[1] / "macos/drain-and-capture"
+        kit = Path(__file__).resolve().parents[1]
+        job = kit / "macos/drain-and-capture"
+
+        def windows(action):
+            return subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    kit / "windows/provider-archive.ps1",
+                    action,
+                    self.archive,
+                    config,
+                    sys.executable,
+                ],
+                capture_output=True,
+            )
 
         def drain(script):
+            if WINDOWS:
+                with file.open("ab") as stream:
+                    stream.write(b"{}\n")
+                return windows("Capture")
             return subprocess.run(
                 [job, self.archive, config, "/bin/sh", "-c", script, "drain", file],
                 capture_output=True,
+                check=False,
             )
 
         with self.assertRaises(FileNotFoundError):
             vault.scheduled("status", self.archive, self.cfg)
-        self.assertEqual(drain("exit 7").returncode, 7)
+        if WINDOWS:
+            monitor = windows("Monitor")
+            self.assertEqual(monitor.returncode, 1)
+            self.assertIn(b"RED", monitor.stdout)
+            config.write_bytes(vault.encode(dict(self.cfg, deferWhileRunning=["powershell"])))
+            deferred = windows("Capture")
+            self.assertEqual(json.loads(deferred.stdout), {"deferred": 1})
+            config.write_bytes(vault.encode(self.cfg))
+        else:
+            self.assertEqual(drain("exit 7").returncode, 7)
         with self.assertRaises(FileNotFoundError):
             vault.scheduled("status", self.archive, self.cfg)
 
@@ -92,6 +125,10 @@ class Archive(unittest.TestCase):
         self.assertEqual(receipt["capture"]["revisions"], 3)
         self.assertEqual(receipt["check"]["verifiedRevisions"], 3)
         self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+        if WINDOWS:
+            monitor = windows("Monitor")
+            self.assertEqual(monitor.returncode, 0)
+            self.assertIn(b"GREEN", monitor.stdout)
         again = drain('printf "{}\\n" >> "$1"')
         self.assertEqual(json.loads(again.stdout), {"skipped": 1, "ok": 1})
 
@@ -118,7 +155,9 @@ class Archive(unittest.TestCase):
                 file.write_bytes(LINE * 2)
 
         with patch.object(vault.sources, "scan", sleep_after_scan):
-            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 1)
+            self.assertEqual(
+                vault.scheduled("after-drain", self.archive, self.cfg)[1], 1
+            )
         self.assertEqual(
             vault.scheduled("status", self.archive, self.cfg), ({"stale": 1}, 1)
         )
@@ -152,6 +191,29 @@ class Archive(unittest.TestCase):
             schedule()
         self.assertEqual(schedule("status")[1], 1)
         self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
+        self.assertEqual(schedule(), ({"skipped": 1, "ok": 1}, 0))
+        if WINDOWS:
+            import msvcrt
+
+            with (self.archive / "schedule.lock").open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                with self.assertRaises(OSError):
+                    schedule()
+        path = self.archive / "provider-archive-receipt.json"
+        for partial in (
+            b"{",
+            vault.encode({"started": clock.return_value}),
+            vault.encode({"started": 1, "finished": 1}),
+            vault.encode(
+                {
+                    "started": clock.return_value,
+                    "finished": clock.return_value,
+                    "capture": {},
+                }
+            ),
+        ):
+            path.write_bytes(partial)
+            self.assertEqual(schedule()[0]["capture"]["revisions"], 3)
         clock.return_value += 60
         file.write_bytes(b"{}\n")
         receipt, code = schedule()
@@ -161,7 +223,7 @@ class Archive(unittest.TestCase):
             [p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2, b"{}\n"]
         )
 
-    @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
+    @unittest.skipUnless(WINDOWS or shutil.which("zstd"), "requires zstd")
     def test_compressed_rollouts_keep_session_and_distinct_parts(self):
         root = self.source("codex")
         (root / "archived_sessions").mkdir()
@@ -175,7 +237,12 @@ class Archive(unittest.TestCase):
         plain.unlink()
         for suffix, data in [("", line), (f"_{ID.replace('1', 'a')}", line * 2)]:
             path = active / f"{stem}{suffix}.jsonl.zst"
-            path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data))
+            if WINDOWS:
+                from compression import zstd
+
+                path.write_bytes(zstd.compress(data))
+            else:
+                path.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data))
         result = self.capture()
         self.assertFalse(vault.incomplete(result), result)
         self.assertEqual((result["nativeSessions"], result["destinationItems"]), (1, 2))
@@ -218,7 +285,8 @@ class Archive(unittest.TestCase):
         mtime = file.stat().st_mtime_ns
         file.write_bytes(changed)
         os.utime(file, ns=(mtime, mtime))
-        self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
+        if not WINDOWS:
+            self.assertNotEqual(file.stat().st_ctime_ns, initial.st_ctime_ns)
         with (
             patch.object(vault.Inventory, "verify", side_effect=OSError),
             self.assertRaises(OSError),
@@ -237,7 +305,7 @@ class Archive(unittest.TestCase):
         self.assertEqual(
             {p.read_bytes() for _, p in self.restored()}, {LINE, changed, b"{}\n"}
         )
-        with sqlite3.connect(self.archive / "originals.sqlite") as db:
+        with closing(sqlite3.connect(self.archive / "originals.sqlite")) as db, db:
             db.execute("DELETE FROM revisions WHERE n=1")
         with self.assertRaises(ValueError):
             vault.run("verify", self.archive)
@@ -255,6 +323,11 @@ class Archive(unittest.TestCase):
             # The first capture was too close to the last write.
             self.assertEqual(self.capture()["filesRead"], 1)
             self.assertEqual(opened.call_count, 2)
+            if WINDOWS:
+                for scan in (self.capture, self.check):
+                    result = scan()
+                    self.assertEqual((result["filesRead"], result["revisions"]), (1, 2))
+                return
             opened.reset_mock()
             for scan in (self.capture, self.check):
                 result = scan()
@@ -282,6 +355,40 @@ class Archive(unittest.TestCase):
 
     def test_changed_while_read_retries_escalates_and_survives_loss(self):
         file = self.claude()
+        if WINDOWS:
+            import _winapi
+
+            with vault.sources.opened(file.parent, file.name):
+                rotated = file.rename(file.with_suffix(".old"))
+                rotated.rename(file)
+            lock = _winapi.CreateFile(
+                str(file), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0
+            )
+            try:
+                locked, code = vault.scheduled("after-drain", self.archive, self.cfg)
+                self.assertEqual(code, 1)
+                self.assertEqual(locked["capture"]["unverified"], 1)
+                self.assertEqual(locked["capture"]["locked"], 1)
+            finally:
+                _winapi.CloseHandle(lock)
+            read = vault.sources.session_valid
+
+            def append(*args):
+                valid = read(*args)
+                if file.stat().st_size == len(LINE):
+                    with file.open("ab") as writer:
+                        writer.write(LINE)
+                return valid
+
+            with patch.object(vault.sources, "session_valid", append):
+                receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 1)
+            changed = receipt["capture"]
+            self.assertEqual((changed["changedWhileRead"], changed["unverified"]), (1, 1))
+            self.assertEqual(changed["destinationItems"], 0)
+            self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
+            self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE * 2])
+            return
         add = vault.Inventory.add
 
         def busy(archive, identity, path, stream):
@@ -349,7 +456,7 @@ class Archive(unittest.TestCase):
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             result = self.capture()
             self.assertEqual((result["filesRead"], result["revisions"]), (1, 3))
-            self.assertEqual(self.check()["filesUnchanged"], 1)
+            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 1)
         self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
         self.assertEqual([p.read_bytes() for _, p in self.restored()], [LINE, LINE * 2])
         with db:
@@ -367,12 +474,19 @@ class Archive(unittest.TestCase):
             "PRAGMA journal_mode=WAL; CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO steps VALUES(7);"
         )
         self.assertGreater((conv / f"{ID}.db-wal").stat().st_size, 0)
+        if WINDOWS:
+            committed = db.serialize()
         media = root / "media_cas"
+        self.assertFalse(vault.incomplete(self.capture()))
         media.mkdir()
         (media / ("b" * 64)).write_bytes(b"image")
         secret = root / "credentials.json"
         secret.write_bytes(b"excluded")
-        (media / ("a" * 64)).symlink_to(secret)
+        link = media / ("a" * 64)
+        if WINDOWS:
+            link.hardlink_to(secret)
+        else:
+            link.symlink_to(secret)
         (conv / "settings.db").write_bytes(b"excluded")
         file = self.claude()
         side = file.parent / ID / "subagents"
@@ -383,17 +497,25 @@ class Archive(unittest.TestCase):
         (file.parent / ID / "tool-results" / "credentials.txt").write_bytes(b"excluded")
         with patch("time.time", return_value=file.stat().st_ctime + 60):
             self.assertEqual(self.capture()["skipped"], 3)
-            self.assertEqual(self.check()["filesUnchanged"], 4)
+            self.assertEqual(self.check()["filesRead" if WINDOWS else "filesUnchanged"], 4)
             db.execute("INSERT INTO steps VALUES(8)")
             db.commit()
             changed = self.check()
-            self.assertEqual((changed["filesRead"], changed["pending"]), (1, 1))
+            self.assertEqual(
+                (changed["filesRead"], changed["pending"]), (4 if WINDOWS else 1, 1)
+            )
+        media.rename(root / "old-media")
+        self.assertEqual(self.check()["missing"], 1)
         result = self.restored()
         self.assertEqual(len(result), 4)
         for item, p in result:
             self.assertNotIn(b"excluded", p.read_bytes())
             if item["path"].endswith(".db"):
-                with sqlite3.connect(p) as restored:
+                if WINDOWS:
+                    self.assertEqual(p.read_bytes(), committed)
+                with closing(
+                    sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)
+                ) as restored:
                     self.assertEqual(
                         restored.execute("SELECT * FROM steps").fetchall(), [(7,)]
                     )
@@ -453,6 +575,219 @@ class Archive(unittest.TestCase):
         )
         db.commit()
         return db
+
+    def test_coverage_survives_local_expiry_but_requires_the_right_scope(self):
+        self.t3()
+        project = self.root / "claude/one/project"
+        memory = project / "memory"
+        memory.mkdir()
+        (memory / "notes.md").write_text("notes")
+        side = project / ID / "tool-results"
+        side.mkdir(parents=True)
+        (side / "result.txt").write_text("output")
+        other = ID.replace("1", "2")
+        (project / f"{other}.jsonl").write_text(json.dumps({"sessionId": other}) + "\n")
+        history = sqlite3.connect(self.source("history") / "history.sqlite")
+        self.addCleanup(history.close)
+        history.execute(
+            "CREATE TABLE sessions(machine,source,account,session_id,is_subagent)"
+        )
+        history.execute(
+            "INSERT INTO sessions VALUES('local','claude','one',?,0)", (ID,)
+        )
+        history.commit()
+        recovery = self.root / "cache/project"
+        recovery.mkdir(parents=True)
+        (project / f"{ID}.jsonl").rename(recovery / f"{ID}.jsonl")
+        self.assertEqual(self.check()["missingNative"], 1)
+        self.cfg["sources"].append(
+            dict(self.cfg["sources"][0], root=str(recovery.parent))
+        )
+        self.assertFalse(vault.incomplete(self.capture()))
+        self.cfg["sources"].pop()
+        (side / "result.txt").rename(self.root / "output")
+        for scan in (self.check, self.capture, self.check):
+            result = scan()
+            self.assertEqual(result["archivedOnly"], 2)
+            self.assertFalse(vault.incomplete(result))
+        history.execute("UPDATE sessions SET account='two'")
+        history.commit()
+        self.assertEqual(self.check()["missingHistory"], 1)
+        (memory / "unknown.jsonl").write_bytes(LINE)
+        self.assertEqual(self.check()["skipped"], 1)
+
+    def test_explicit_gap_acceptance_is_atomic_and_never_covers_a_new_gap(self):
+        db = self.t3()
+        db.executescript("DELETE FROM orchestration_events")
+        item = {"id": "m", "threadId": "t", "reason": "ordering lost before capture"}
+        request = {
+            "origin": "local",
+            "owner": "user",
+            "account": "one",
+            "items": [item],
+        }
+
+        def accept():
+            return vault.run("accept-gaps", self.archive, request)
+
+        with self.assertRaises(ValueError):
+            accept()
+        self.assertEqual(self.capture()["promptGaps"], 1)
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            accept()
+        self.assertEqual(self.check()["promptGaps"], 1)
+        with self.assertRaises(ValueError):
+            vault.run(
+                "accept-gaps",
+                self.archive,
+                dict(request, items=[item, dict(item, id="absent")]),
+            )
+        self.assertEqual(self.check()["promptGaps"], 1)
+        for _ in range(2):
+            accept()
+            for scan in (self.capture, self.check):
+                result = scan()
+                self.assertEqual(result["acceptedPromptGaps"], 1)
+                self.assertFalse(vault.incomplete(result))
+        db.executescript("""
+            INSERT INTO orchestration_v2_projection_messages
+            SELECT 'new', json_set(payload_json,'$.id','new'), 'user','t'
+            FROM orchestration_v2_projection_messages;
+        """)
+        for scan in (self.capture, self.check):
+            result = scan()
+            self.assertEqual(
+                (result["promptGaps"], result["acceptedPromptGaps"]), (1, 1)
+            )
+            self.assertTrue(vault.incomplete(result))
+        self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 1)
+        self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 1)
+        db.executescript("""
+            UPDATE orchestration_v2_projection_messages
+            SET payload_json=replace(payload_json,'last','edit')
+        """)
+        self.assertEqual(self.capture()["promptGaps"], 2)
+        with self.assertRaises(ValueError):
+            accept()
+
+    def test_drain_captures_marked_updates_before_pruning(self):
+        db = self.t3()
+        self.cfg["maxAgeSeconds"] = 90000
+        clock = self.enterContext(patch("time.time", return_value=1700000000))
+
+        def drain():
+            result, code = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(code, 0, result)
+            return result
+
+        drain()
+        self.assertIn("skipped", drain())  # Old metadata without updated_at.
+        db.executescript("""
+            ALTER TABLE orchestration_v2_projection_metadata ADD COLUMN updated_at;
+            UPDATE orchestration_v2_projection_messages SET payload_json =
+                json_set(payload_json, '$.text', 'edited');
+            INSERT INTO orchestration_events
+                SELECT 9,'9',2,payload_json,'message.updated','thread','t'
+                FROM orchestration_v2_projection_messages;
+            INSERT INTO orchestration_v2_projection_metadata
+                VALUES('event-log-prune-mark',9,'2023-11-14T22:13:20.125Z');
+        """)
+        clock.return_value += 0.5
+        self.assertEqual(drain()["capture"]["promptEvents"], 3)
+        self.assertEqual(drain(), {"skipped": 1, "ok": 1})
+
+        clock.return_value = 1700000000.125 + 86400
+        db.executescript("""
+            INSERT INTO orchestration_events VALUES(10,'10',2,'{}','node.updated','thread','t');
+            INSERT INTO orchestration_v2_projection_metadata
+                VALUES('event-log-pruned-through',9,NULL);
+            DELETE FROM orchestration_events WHERE sequence<=9;
+            UPDATE orchestration_v2_projection_metadata SET updated_at='2023-11-15T22:13:20.125Z'
+                WHERE projection_name='event-log-prune-mark';
+        """)
+        result = drain()
+        for phase in ("capture", "check"):
+            self.assertEqual(result[phase]["prunedEvents"], 3)
+            self.assertEqual(result[phase]["promptGaps"], 0)
+
+    def test_external_job_only_skips_with_a_complete_recent_receipt(self):
+        self.claude()
+        self.cfg.update(maxAgeSeconds=90000, captureEverySeconds=72000)
+        config = self.root / "job.json"
+        config.write_bytes(vault.encode(self.cfg))
+        receipt = self.root / "last-ok"
+        tool = Path(__file__).resolve().parents[1] / "bin/provider-archive"
+
+        def due(expected):
+            self.assertEqual(
+                vault.scheduled("due", receipt, self.cfg),
+                ({"due": int(expected)}, int(not expected)),
+            )
+
+        due(True)
+        self.assertFalse(receipt.exists())
+        receipt.touch()  # Legacy completion stamp, no start time.
+        due(True)
+        run, _ = vault.scheduled("after-drain", self.archive, self.cfg)
+        receipt.write_bytes(vault.encode(dict(run, started=run["started"] - 72000)))
+        due(True)
+        receipt.write_bytes(vault.encode(dict(run, started=int(run["started"]))))
+        original = receipt.read_bytes()
+        due(False)
+        result = subprocess.run(
+            [tool, "due", receipt, config], capture_output=True, check=False
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"due": 0})
+        self.assertEqual(receipt.read_bytes(), original)
+        receipt.write_bytes(vault.encode(dict(run, failed=1)))
+        due(True)
+        receipt.write_bytes(vault.encode(dict(run, check={})))
+        due(True)
+        del run["check"]
+        receipt.write_bytes(vault.encode(run))
+        due(True)
+
+    def test_mark_during_capture_and_daily_fallback(self):
+        db = self.t3()
+        self.cfg["maxAgeSeconds"] = 90000
+        clock = self.enterContext(patch("time.time", return_value=1700000000))
+        scan = vault.sources.scan
+
+        def mark_after_scan(config, archive):
+            scan(config, archive)
+            if archive.write:
+                db.executescript("""
+                    ALTER TABLE orchestration_v2_projection_metadata ADD COLUMN updated_at;
+                    INSERT INTO orchestration_v2_projection_metadata
+                        VALUES('event-log-prune-mark',8,'2023-11-14T22:13:21Z');
+                """)
+                clock.return_value += 2
+
+        def drain():
+            path = self.archive / "provider-archive-receipt.json"
+            due, code = vault.scheduled("due", path, self.cfg)
+            receipt, _ = vault.scheduled("after-drain", self.archive, self.cfg)
+            self.assertEqual(due, {"due": int("capture" in receipt)})
+            self.assertEqual(code, int("skipped" in receipt))
+            return receipt
+
+        with patch.object(vault.sources, "scan", mark_after_scan):
+            self.assertIn("capture", drain())
+        self.assertIn("capture", drain())
+        self.assertIn("skipped", drain())
+        db.executescript("DELETE FROM orchestration_v2_projection_metadata;")
+        self.assertIn("skipped", drain())
+        db.executescript("DROP TABLE orchestration_v2_projection_metadata;")
+        self.assertIn("skipped", drain())
+        db.execute("BEGIN EXCLUSIVE")
+        self.assertIn("skipped", drain())
+        db.rollback()
+        clock.return_value += 86400
+        self.assertIn("capture", drain())
 
     def test_prune_between_capture_and_check_and_interrupted_rescan(self):
         db = self.t3()
@@ -563,7 +898,7 @@ class Archive(unittest.TestCase):
 
     def test_old_empty_inaccessible_stale_and_destination_damage(self):
         old = self.source("t3", accounts={})
-        with sqlite3.connect(old / "statev2.sqlite") as db:
+        with closing(sqlite3.connect(old / "statev2.sqlite")) as db, db:
             db.execute("CREATE TABLE unrelated(n)")
 
         self.assertTrue(self.capture()["unverified"])
@@ -574,7 +909,7 @@ class Archive(unittest.TestCase):
         self.capture()
         with patch("time.time", return_value=1):
             self.assertTrue(vault.run("check", self.archive, self.cfg)["stale"])
-        with sqlite3.connect(self.archive / "originals.sqlite") as db:
+        with closing(sqlite3.connect(self.archive / "originals.sqlite")) as db, db:
             db.execute("DELETE FROM blocks")
         with self.assertRaises(ValueError):
             vault.run("check", self.archive, self.cfg)

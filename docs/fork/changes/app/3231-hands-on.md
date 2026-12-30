@@ -1,0 +1,5 @@
+- Change: New installations ask the agent to finish the requested task itself and wait. Delegation, agent waits, resuming after updates and the permanent Assistant are separate choices.
+- Why: People can work step by step with their chosen provider without starting other agents.
+- Setting: `server.proactiveDelegation`, `server.waitFor`, `server.assistant`
+- Default: off for new installations. Upgrades keep previous settings.
+- PR: [#3231](https://github.com/scuttletoby/t3code/issues/3231)

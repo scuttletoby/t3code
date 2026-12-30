@@ -1,7 +1,6 @@
 """Private, append-only provider export. Only integer coverage totals may leave this process."""
 
 import argparse
-import fcntl
 import hmac
 import io
 import json
@@ -18,6 +17,11 @@ from pathlib import Path
 
 from . import sources
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
@@ -30,6 +34,7 @@ def require(ok):
 
 def initialize(folder):
     # Explicit initialization. Losing a mount or key must never start another history.
+    private_path(folder)
     folder.mkdir(mode=0o700)
     key = os.urandom(32)
     (folder / "inventory.key").write_bytes(key)
@@ -56,6 +61,7 @@ class Inventory:
         self.bound = set()
         self.expected = set()
         self.registered = set()
+        self.provider_scopes = set()
 
     def digest(self, data):
         return hmac.digest(self.key, data, "sha256").hex()
@@ -80,6 +86,9 @@ class Inventory:
             self.index(record)
         require(hmac.compare_digest(self.seal(state), seal))
         self.state = json.loads(state) if state is not None else {}
+        self.accepted = {
+            tuple(k): v for k, v in self.state.get("acceptedPromptGaps", [])
+        }
         require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
         registry = self.latest.get(("registry", "", "", "", "sources", ""))
         if registry:
@@ -139,7 +148,7 @@ class Inventory:
         if stamps != after:
             self.counts["changedWhileRead"] += 1
             self.retries[identity] = self.retries.get(identity, 0) + 1
-            if self.retries[identity] >= 3 or not after[0]:
+            if os.name == "nt" or self.retries[identity] >= 3 or not after[0]:
                 self.failed.add(identity)
         elif not valid:
             # Even a pending file first seen by check can disappear before capture.
@@ -147,7 +156,9 @@ class Inventory:
         else:
             self.retries.pop(identity, None)
             # A coarse filesystem clock can hide another write in the same tick.
-            if all(max(s[3:]) < (self.started - 2) * 1e9 for s in stamps if s):
+            if os.name != "nt" and all(
+                max(s[3:]) < (self.started - 2) * 1e9 for s in stamps if s
+            ):
                 self.verified[identity] = stamps
 
     def save_scan(self):
@@ -160,14 +171,43 @@ class Inventory:
         finished = time.time()
         if finished < self.started:
             self.verified.clear()
-        state = encode(
-            {
-                "scanned": finished,
-                "full": self.full,
-                "verified": list(self.verified.items()),
-                "retries": list(self.retries.items()),
-            }
+        self.state.update(
+            scanned=finished,
+            full=self.full,
+            verified=list(self.verified.items()),
+            retries=list(self.retries.items()),
         )
+        self.save_state()
+
+    def accept_gaps(self, request):
+        require(self.captured and request["items"])
+        scope = ("t3", request["origin"], request["owner"], request["account"])
+        messages_with_events = {
+            self.read_row(item)[1]["id"]
+            for name, item in self.latest.items()
+            if name[:5] == (*scope, "event")
+        }
+        for entry in request["items"]:
+            name = (*scope, "prompt", entry["id"])
+            reason = entry["reason"]
+            require(isinstance(reason, str) and reason.strip())
+            require(name in self.latest and entry["id"] not in messages_with_events)
+            prompt = self.latest[name]
+            msg = self.read_row(prompt)
+            require(
+                msg["threadId"] == entry["threadId"]
+                and msg["id"] == entry["id"]
+                and msg["role"] == "user"
+                and isinstance(msg["text"], str)
+            )
+            decision = {"digest": prompt["digest"], "reason": reason}
+            require(self.accepted.setdefault(name, decision) == decision)
+        self.state["acceptedPromptGaps"] = list(self.accepted.items())
+        self.save_state()
+        self.counts["acceptedPromptGaps"] = len(self.accepted)
+
+    def save_state(self):
+        state = encode(self.state)
         if self.version == 1:
             self.db.execute("ALTER TABLE head ADD COLUMN scan BLOB")
         self.db.execute(
@@ -193,6 +233,7 @@ class Inventory:
     def verify(self, output=None):
         # Re-read even historical bytes from the destination, independently of source discovery.
         if output:
+            private_path(output)
             output.mkdir(mode=0o700)
         for n, raw in self.db.execute("SELECT n,record FROM revisions ORDER BY n"):
             item = json.loads(raw)
@@ -272,15 +313,26 @@ class Inventory:
     def reconcile(self):
         absent = self.latest.keys() - self.observed.keys()
         pruned = absent & self.pruned
+        archived = {
+            k
+            for k in absent
+            if len(k) == 6
+            and k[:4] in self.provider_scopes
+            and k[4] in ("session", "sidecar")
+            and k not in self.retries
+            and k not in self.failed
+        }
+        covered = self.native | {k[:4] + k[5:] for k in archived if k[4] == "session"}
         self.counts.update(
+            archivedOnly=len(archived),
             sourceItems=sum(k[0] != "registry" for k in self.observed),
             destinationItems=sum(k[0] != "registry" for k in self.latest),
-            missing=len(absent - pruned),
+            missing=len(absent - pruned - archived),
             prunedEvents=len(pruned),
             nativeSessions=len(self.native),
             unbound=len(self.native - self.bound),
-            missingNative=len(self.bound - self.native),
-            missingHistory=len(self.expected - self.native),
+            missingNative=len(self.bound - covered),
+            missingHistory=len(self.expected - covered),
         )
         # Include the ordered chunk references, scope, lengths and restore paths.
         for name, item in self.observed.items():
@@ -309,10 +361,21 @@ FAILURES = (
 )
 
 
+def private_path(folder):
+    if os.name == "nt":
+        # Python 3.14 creates mode 0700 directories with an owner/admin ACL.
+        path = folder.absolute()
+        require(path.resolve() == path and Path.home().resolve() in path.parents)
+
+
 def validate_store(folder):
+    private_path(folder)
     for path in (folder, folder / "inventory.key", folder / "originals.sqlite"):
         s = path.lstat()
-        require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
+        if os.name == "nt":
+            require(not sources.reparse(s))
+        else:
+            require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
         require(
             stat.S_ISDIR(s.st_mode)
             if path == folder
@@ -332,13 +395,16 @@ def run(action, folder, config=None, output=None):
     if write and shutil.disk_usage(folder).free < config.get("reserveBytes", 8 * 2**30):
         raise OSError("space")
     scan = action in ("capture", "check")
-    mode = "rw" if scan else "ro"
+    modify = scan or action == "accept-gaps"
+    mode = "rw" if modify else "ro"
     uri = (folder / "originals.sqlite").absolute().as_uri() + "?mode=" + mode
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN IMMEDIATE" if scan else "BEGIN")
+        db.execute("BEGIN IMMEDIATE" if modify else "BEGIN")
         archive = Inventory(db, key, write, counts)
         archive.inspect()
+        if action == "accept-gaps":
+            archive.accept_gaps(config)
         if scan:
             archive.begin_scan(config)
             sources.scan(config, archive)
@@ -367,8 +433,9 @@ def receipt_status(receipt, max_age):
         return {"failed": 1}
     if not 0 < started <= receipt["finished"] <= time.time() <= started + max_age:
         return {"stale": 1}
-    for phase in ("capture", "check"):
-        counts = receipt[phase]
+    # A completed scan with gaps waits for its next due time. A partial
+    # receipt missing either phase cannot establish that the job finished.
+    for counts in (receipt["capture"], receipt["check"]):
         if incomplete(counts) or not counts.get("verifiedRevisions"):
             return {"incomplete": 1}
     return {"ok": 1}
@@ -381,29 +448,62 @@ def publish(path, receipt):
         staged.replace(path)
 
 
-def scheduled(action, folder, config):
-    validate_store(folder)
-    path = folder / "provider-archive-receipt.json"
+def skip_report(path, config, period, now):
+    """Return the previous status only when a complete run justifies waiting."""
+    try:
+        last = json.loads(path.read_bytes())
+        report = receipt_status(last, config["maxAgeSeconds"])
+        started = last["started"]
+        retry = os.name == "nt" and any(
+            last[phase].get("changedWhileRead") or last[phase].get("locked")
+            for phase in ("capture", "check")
+        )
+        if (
+            "failed" in report
+            or "stale" in report
+            or retry
+            or not 0 <= now - started < period
+        ):
+            return None
+        if not all("verifiedRevisions" in last[p] for p in ("capture", "check")):
+            return None
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if sources.new_prune_mark(config, started, now):
+        return None
+    return report
+
+
+def scheduled(action, target, config):
     max_age = config["maxAgeSeconds"]
     period = config.get("captureEverySeconds", min(86400, max_age))
     require(type(period) is int and type(max_age) is int and 0 < period <= max_age)
+    if action == "due":
+        due = skip_report(target, config, period, time.time()) is None
+        return {"due": int(due)}, int(not due)
+
+    folder = target
+    validate_store(folder)
+    path = folder / "provider-archive-receipt.json"
     if action == "status":
         report = receipt_status(json.loads(path.read_bytes()), max_age)
         return report, int("ok" not in report)
 
     # Serialize the due decision through publication, including the gap between
     # the two SQLite transactions. A process exit releases the lock.
-    with (folder / "inventory.key").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        started = int(time.time())
-        try:
-            last = json.loads(path.read_bytes())
-        except (FileNotFoundError, ValueError):
-            last = None
-        if last and not last.get("failed") and 0 <= started - last["started"] < period:
-            report = receipt_status(last, max_age)
-            if "stale" not in report:
-                return {"skipped": 1, **report}, int("ok" not in report)
+    lock_path = folder / ("schedule.lock" if os.name == "nt" else "inventory.key")
+    with lock_path.open("a+b" if os.name == "nt" else "rb") as lock:
+        if os.name == "nt":
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # T3 marks include milliseconds. Keep subsecond precision so another
+        # drain in the same second can tell which marks this run covered.
+        started = time.time()
+        report = skip_report(path, config, period, started)
+        if report is not None:
+            return {"skipped": 1, **report}, int("ok" not in report)
 
         receipt = {"started": started}
         try:
@@ -412,7 +512,7 @@ def scheduled(action, folder, config):
         except Exception:
             publish(path, {**receipt, "failed": 1})
             raise
-        receipt["finished"] = int(time.time())
+        receipt["finished"] = time.time()
         publish(path, receipt)
         return receipt, int("ok" not in receipt_status(receipt, max_age))
 
@@ -422,24 +522,37 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
-        choices=("init", "capture", "check", "verify", "restore", "after-drain", "status"),
+        choices=(
+            "init",
+            "accept-gaps",
+            "capture",
+            "check",
+            "verify",
+            "restore",
+            "due",
+            "after-drain",
+            "status",
+        ),
     )
-    parser.add_argument("folder", type=Path)
+    parser.add_argument(
+        "target", type=Path, help="receipt file for due, store otherwise"
+    )
     parser.add_argument("argument", nargs="?", type=Path)
     args = parser.parse_args()
     try:
         config = (
             json.loads(args.argument.read_bytes())
-            if args.action in ("capture", "check", "after-drain", "status")
+            if args.action
+            in ("accept-gaps", "capture", "check", "due", "after-drain", "status")
             else None
         )
-        if args.action in ("after-drain", "status"):
-            result, code = scheduled(args.action, args.folder, config)
+        if args.action in ("due", "after-drain", "status"):
+            result, code = scheduled(args.action, args.target, config)
             print(json.dumps(result, sort_keys=True))
             return code
         output = args.argument if args.action == "restore" else None
         require(args.action != "restore" or output)
-        counts = run(args.action, args.folder, config, output)
+        counts = run(args.action, args.target, config, output)
         print(json.dumps(dict(counts), sort_keys=True))
         return int(incomplete(counts))
     except Exception as exc:  # noqa: BLE001 - all input failures must be redacted

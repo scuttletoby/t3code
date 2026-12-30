@@ -29,8 +29,11 @@ An unreachable account is unknown. No credentials, names or log records belong i
 Apply during the normal server update, before starting the new writer. The installer
 copies the collector by content hash, redirects the existing Linux user service with a
 drop-in and enables its persistent three-minute timer. On macOS it loads a LaunchAgent
-in the signed-in user's GUI domain. It creates the private marker last. Reapply the same
-command after interruption or a kit update. No restart is performed by the installer.
+in the signed-in user's GUI domain. The last step creates the private marker directory
+and provisions its version-1 `producer.sqlite`. Reapply the same command after
+interruption or a kit update. A collector pass also initializes a missing or version-0
+file inside an existing private directory. Both paths preserve version-1 receipts.
+The installer leaves the server running.
 The first collection may report outage until both writers have started. Keep the old
 collector, archive and backup policy in place. The drop-in replaces the polling command
 while enabled. Check for local unit conditions that could skip the new command.
@@ -87,17 +90,30 @@ Both audit and collect take the collector lock and can publish and expire object
 
 ## When the archive is unavailable
 
-- If the archive cannot open, the affected writer warns once and uses ordinary
-  rotation and provider age and size limits until the next server start. Keeping
-  those limits protects the server disk. Files removed during that outage may
-  have no archive copy. A private per-stream outage marker overrides even a
+- The server opts in only if the private directory exists at startup. The writer
+  opens an existing version-1 database without waiting for a lock. A locked,
+  missing or unprovisioned file gets another attempt once a minute. A damaged
+  database or unsupported version stays off until server restart. While the
+  archive is closed, ordinary rotation and provider age and size limits still
+  protect the server disk. Files removed during that outage
+  may have no archive copy. A private per-stream outage marker overrides even a
   recent heartbeat. An unsafe directory fails health without writing into it.
+- Update the kit first. Both writer versions can use the same provisioned file.
+  An older collector can process existing receipts, but cannot prepare a missing
+  or empty file for the new writer. If the private directory was absent at server
+  startup, restart the server after provisioning.
 - Once open, the writer requires a durable handoff before deleting any provider
   base, parked backup or overflow file. If sealing fails, appends continue while
   the log disk allows. Rotation and removal can fall behind and files can exceed
   their usual limits. Restore space promptly. Failed startup seals retry every
-  minute. A gap that cannot be recorded is retried before the next heartbeat.
+  minute. A delayed seal does not count as lost data. The next seal starts
+  at the last committed offset. A gap that cannot be recorded is retried
+  before the next heartbeat.
   If even the marker cannot be created, the heartbeat expires after three minutes.
+- If SQLite stays busy during collection, the scheduled pass exits cleanly with
+  `busy: true`. The next pass resumes from committed copies and acknowledgements.
+  A busy pass leaves the last health report in place, so prolonged contention
+  still makes health stale. A manual audit needs a complete pass to succeed.
 - On the next successful open the writer records the outage and picks up surviving
   log tails. It cannot restore overwritten files. Check incomplete dates after
   recovery.

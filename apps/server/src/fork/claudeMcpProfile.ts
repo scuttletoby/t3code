@@ -1083,6 +1083,7 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
   const planFor = Effect.fn("ClaudeMcpProfile.planFor")(function* (
     thread: LineageThread,
     overrides: McpOverrides,
+    handsOn = false,
   ) {
     // Drawn before the read: a later turn's set stands over this one's, whichever finishes first.
     const turn = nextT3ToolSetTurn();
@@ -1115,6 +1116,7 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
         withAgentModelPolicy(plan, yield* agentPolicy),
         thread,
         overrides,
+        handsOn,
       ),
       thread,
       t3ServerNames.map((name) => `mcp__${toolNameServer(name)}__`),
@@ -1127,8 +1129,9 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
   return Effect.fn("ClaudeMcpProfile.plan")(function* (
     thread: LineageThread,
     overrides: McpOverrides,
+    handsOn = false,
   ) {
-    const plan = yield* planFor(thread, overrides);
+    const plan = yield* planFor(thread, overrides, handsOn);
     Object.defineProperty(overrides, PLAN_KEY, {
       value: { key: planKey(plan) },
       enumerable: true,

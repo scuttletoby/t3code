@@ -27,6 +27,7 @@ import {
   stepDoneSaved,
   stepsReadArrived,
 } from "./needsYouSteps.logic";
+import { StepInstructions } from "./StepInstructions";
 import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
 /** How often the page reads the steps again while it is open. */
@@ -139,8 +140,9 @@ export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof use
         <div key={row.id} className={NEEDS_YOU_ROW}>
           <MonitorSmartphoneIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
           <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
-            <p className="text-sm">{row.title}</p>
-            <p className="text-sm break-words">{row.step}</p>
+            <p className="text-sm font-medium wrap-anywhere">{row.step}</p>
+            <p className="text-xs text-muted-foreground">{row.title}</p>
+            <StepInstructions link={row.link} code={row.code} />
             {row.detail ? <p className="text-xs text-muted-foreground">{row.detail}</p> : null}
           </div>
           <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
@@ -164,7 +166,7 @@ export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof use
               disabled={pressing.has(row.id)}
               onClick={() => void done(row.id)}
             >
-              Mark step done
+              Done
             </Button>
           </div>
         </div>

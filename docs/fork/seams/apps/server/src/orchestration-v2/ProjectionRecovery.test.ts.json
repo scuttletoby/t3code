@@ -1,0 +1,7 @@
+{
+  "why": "#3231: Exercise startup recovery of lost subagent work with restart continuation enabled.",
+  "added": [
+    "import * as Restart from \"../fork/restart.testkit.ts\";",
+    "Layer.provide(Layer.effectDiscard(Restart.enableContinuation)),"
+  ]
+}

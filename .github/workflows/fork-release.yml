@@ -267,11 +267,8 @@ jobs:
           TAG: ${{ inputs.macos_for }}
         run: bash .github/scripts/fork-release.sh mac-state "$TAG"
 
-      # T3 has no down-migrations, so a fork migration would strand installs that return to upstream. Pull requests no
-      # longer run this check (owner 12-18) and the daily run checks main only once a day, so the release checks the
-      # whole fork itself: every fork change since the upstream release it is built on (base_tag, an ancestor of the
-      # commit it releases). The fork carries no schema change, so the whole range must pass; it never waits for the
-      # daily run. Same script as fork-checks.yml's "Refuse schema and migration changes".
+      # Pull requests check their own changes. Before publishing, check the whole fork again
+      # from the upstream release. A fork migration would strand installs returning to upstream.
       - name: Refuse schema and migration changes since the upstream release
         # A macOS follow-up adds to a release whose own run checked this.
         if: ${{ !inputs.macos_for }}
@@ -1128,20 +1125,11 @@ jobs:
           REF: ${{ needs.preflight.outputs.ref }}
         run: |
           set -euo pipefail
-          # Again after a connection error only (fork-git-retry.sh); the tag comes with its files, so a try may take minutes.
-          . .github/scripts/fork-git-retry.sh
-          GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$BASE_TAG:refs/upstream/$BASE_TAG"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           {
-            echo "## Install this fork"
+            echo "**[Download T3 Fleet for Windows, Mac or Linux]($repo/blob/main/docs/fork/download.md)**"
             echo
-            echo 'Under **Assets**, choose **-x64.exe** for Windows x64, **-arm64.dmg** for Apple silicon or **T3-Code-x86_64.AppImage** for Linux x64.'
-            echo "See the [install guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REF/docs/fork/README.md#install-the-fork-today) for checksums, security warnings, command-line downloads and how to keep existing data safe."
-            echo
-            echo "## Changes"
-            echo
-            echo "Upstream [$BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) with this fork's changes on top:"
-            echo
-            git log --reverse --format='- %s (%h)' "refs/upstream/$BASE_TAG..$REF"
+            echo "Assets below are for updates and servers. [Install guide]($repo/blob/$REF/docs/fork/README.md#install-the-fork-today) · [Upstream $BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) · [All fork changes]($repo/blob/$REF/FORK_CHANGES.md)"
           } > release-assets/release-notes.md
           cat release-assets/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -1308,6 +1296,18 @@ jobs:
           WORKFLOW_REF: ${{ github.workflow_ref }}
           REF: ${{ needs.preflight.outputs.ref }}
         run: bash .github/scripts/fork-release.sh on-main "$REF"
+
+      # Add fixed names only after checking the versioned files, without duplicating
+      # the large installers in the workflow artifact. Keep updater files intact.
+      - name: Add direct downloads
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ln -T T3-Code-*-x64.exe T3-Code-Windows.exe
+          ln -T T3-Code-*-arm64.dmg T3-Code-Mac.dmg
+          sha256sum -- T3-Code-Windows.exe T3-Code-Mac.dmg >> SHA256SUMS
+          sha256sum --check --quiet SHA256SUMS
 
       # Build provenance for the server archives and their checksums: signed for this workflow file
       # and ref by GitHub's OIDC token through Sigstore, and readable without a token. The PC agents
@@ -1542,3 +1542,51 @@ jobs:
           done
           echo "::error::fork-fleet.yml was not dispatched: no macOS follow-up pass for run $RUN_ID (re-run this job)" >&2
           exit 1
+
+  # Include every job of a main release so a failure before publication is visible even
+  # when the publish job skips. A dry run or a macOS follow-up cannot clear an alert.
+  release_alert:
+    name: Report a blocked release
+    needs:
+      [
+        preflight,
+        tests,
+        route,
+        release_watch,
+        build_bundle,
+        desktop_linux_x64,
+        desktop_win_x64,
+        desktop_mac_arm64,
+        verify_mac_signature,
+        assemble,
+        publish,
+      ]
+    if: >-
+      github.repository_id == '1455037189' && github.ref == 'refs/heads/main' &&
+      github.workflow == 'Fork release' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.macos_for)) &&
+      !cancelled() && (failure() || needs.publish.result == 'success')
+    concurrency: fork-release-alert
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # v107
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            /.github/scripts/fork-run-alert.sh
+            /.github/scripts/fork-gh-guard.sh
+          sparse-checkout-cone-mode: false
+      - name: Update release alerts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+        run: bash .github/scripts/fork-run-alert.sh --title "Fork release failed on main" --result "$RESULT" --by-step

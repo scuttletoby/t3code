@@ -1,0 +1,9 @@
+{
+  "why": "#3227: hide the update selector on the single fork track in desktop and hosted settings. Load the narrow About row styles.",
+  "added": [
+    "import { forkDownloadUrl } from \"@t3tools/shared/forkReleases\";",
+    "import \"./fork/about.css\";",
+    "hidden={forkDownloadUrl !== null}",
+    "hidden={forkDownloadUrl !== null}"
+  ]
+}

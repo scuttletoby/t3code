@@ -28,20 +28,20 @@ machine). Each row has a **Connections** button. The links come from each connec
 list, asked once when the page opens; a link that is only unreachable or failing is not listed, since
 no pairing step fixes it, and a machine whose list could not be read is named. No server change.
 
-The page also lists **Needs you at a machine**: steps only a person at that machine can take, such
-as an operating system's permission or password dialog, or a sign-in that opens only in that
-machine's own window ([#808](https://github.com/scuttletoby/t3code/issues/808) row 7, part 4). An
-agent records one with the T3 tool `needs_you_step` (the exact step and why; at most 5 open per
-thread and 20 per machine, the same open step from the same thread once). The tool's description is
-also the agents' guidance: avoid what makes the machine's OS ask a person, and use `request_secret`
-for a password or token. The tool does not wait: the agent checks the step later by its id, or
-withdraws it. Each row opens the thread that recorded it and has **Mark step done**; a step is settled once (done or withdrawn, whichever comes
-first), and a settled step is kept a week so its thread can still read that it was done. Every MCP
-profile keeps the tool, as `request_secret`. The steps live in `needs-you-steps.json` in the
-server's state folder; a file that cannot be read is named on the page, never shown as nothing
-waiting, and new steps are refused until it is fixed or removed. A Done the server could not write
-shows "Done was not saved" and the row stays. The step, why and id are at most 4000 characters each
-in the tool's input (what is stored is folded to one line of at most 300). The count line counts the
-sign-ins and the steps together, and Refresh reads the steps again too. The page reads the machine
-this app talks to (`GET /api/fork/needs-you-steps`, Done is `POST /api/fork/needs-you-steps/done`);
-steps recorded on its linked machines are not listed yet.
+**Waiting on you** also appears in the sidebar while chat requests or guard approvals wait.
+The count includes requests you put aside. The page lists requests across connected machines,
+even when the chat that started the work is gone. It tells you if some requests cannot be checked.
+
+A chat shows its own requests and those of helpers it started directly. Open a step to see why it
+is needed. **Not now** puts it aside in this chat on this device. A changed step appears again.
+**Done** tells the agent you completed it. A step disappears when done or withdrawn, or when
+its chat is archived or deleted. Stopping a run or restarting the server keeps open steps visible.
+A step belongs to a chat, so cancelling a helper task alone does not settle it. Supervisor alerts
+stay out of the list.
+
+Agents use `needs_you_step` for actions only a person can take. The title (`step`) can have up
+to 80 characters and the reason (`why`) up to 300. An HTTPS `link` opens with a button and
+`code` holds a command or sign-in code to copy. Use `request_secret` for passwords and tokens.
+An agent can check a step by id or withdraw it. The limit is five open steps per thread and
+twenty per machine. The server keeps settled steps for a week. If it cannot read
+`needs-you-steps.json`, the page reports the problem and the server refuses new steps.

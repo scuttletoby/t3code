@@ -18,6 +18,8 @@ export const NeedsYouStep = Schema.Struct({
   /** The exact step, in the agent's words. */
   step: Schema.String,
   /** Why it is needed, in the agent's words; empty when it gave none. */
+  link: Schema.optionalKey(Schema.String),
+  code: Schema.optionalKey(Schema.String),
   why: Schema.String,
   /** The thread that recorded it. */
   threadId: ThreadId,

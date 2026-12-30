@@ -167,6 +167,10 @@
       },
       "locked": true
     },
+    "proactiveDelegation": {
+      "value": false,
+      "locked": true
+    },
     "removedBuiltInProviderInstances": {
       "value": ["codex"],
       "locked": true

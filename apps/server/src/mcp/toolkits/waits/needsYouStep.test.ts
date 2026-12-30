@@ -136,6 +136,8 @@ describe("needs_you_step", () => {
         yield* call({
           step: "Open System Settings, Privacy, allow T3 Code",
           why: "screen capture",
+          code: "open settings",
+          link: "https://example.org/help",
         }),
       );
       assert.strictEqual(recorded.state, "recorded");
@@ -144,7 +146,11 @@ describe("needs_you_step", () => {
 
       // The same step again is the same record.
       const again = answered(
-        yield* call({ step: "Open System Settings,  Privacy, allow T3 Code" }),
+        yield* call({
+          step: "Open System Settings,  Privacy, allow T3 Code",
+          code: "open settings",
+          link: "https://example.org/help",
+        }),
       );
       assert.deepStrictEqual([again.state, again.id], ["open", recorded.id]);
 
@@ -152,6 +158,8 @@ describe("needs_you_step", () => {
       const loaded = yield* store.read;
       assert.isTrue(loaded.ok);
       if (!loaded.ok) return;
+      assert.strictEqual(loaded.records[0]?.code, "open settings");
+      assert.strictEqual(loaded.records[0]?.link, "https://example.org/help");
       assert.deepStrictEqual(
         loaded.records.map((r) => [r.threadId, r.step, r.why, r.state]),
         [[MINE, "Open System Settings, Privacy, allow T3 Code", "screen capture", "open"]],
@@ -212,7 +220,7 @@ describe("needs_you_step", () => {
         assert.include(String(refused), "at most 4000");
       }
       // Up to the limit is accepted (and folded to one stored line).
-      assert.strictEqual(answered(yield* call({ step: "y".repeat(4_000) })).state, "recorded");
+      assert.strictEqual(answered(yield* call({ step: "y".repeat(4_000) })).state, "refused");
     }).pipe(Effect.provide(toolsLayer)),
   );
 

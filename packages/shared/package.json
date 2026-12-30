@@ -258,10 +258,8 @@
       "types": "./src/agentTools.ts",
       "import": "./src/agentTools.ts"
     },
-    "./forkSettingsPatch": {
-      "types": "./src/forkSettingsPatch.ts",
-      "import": "./src/forkSettingsPatch.ts"
-    },
+    "./forkSettingsPatch": "./src/forkSettingsPatch.ts",
+    "./forkReleases": "./src/forkReleases.ts",
     "./waitFor": {
       "types": "./src/waitFor.ts",
       "import": "./src/waitFor.ts"

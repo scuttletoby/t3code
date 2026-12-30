@@ -67,10 +67,7 @@ def main():
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             subprocess.run(['launchctl', 'bootout', domain + '/' + label], check=True)
         subprocess.run(['launchctl', 'bootstrap', domain, agent], check=True)
-    marker = logs / '.archive-v1'
-    marker.mkdir(mode=0o700, exist_ok=True)
-    if marker.is_symlink() or marker.stat().st_mode & 0o077 or marker.stat().st_uid != os.getuid():
-        sys.exit('Unsafe writer directory')
+    subprocess.run([sys.executable, '-IB', str(dest), 'provision', '--logs', str(logs)], check=True)
     print('Collector configured. Start the matching writer release before checking health.')
     return 0
 

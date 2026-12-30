@@ -1,5 +1,5 @@
 /**
- * Fork (assistant): the `assistant` settings block. `enabled` (on by default) keeps the thread
+ * Fork (assistant): the `assistant` settings block. `enabled` (off by default) keeps the thread
  * `threadRoles.assistant` names; `home` names the environment it lives on (fork issue 1598; left
  * out: none named, each server keeps its own). Docs: docs/fork/assistant.md.
  */
@@ -10,15 +10,15 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const AssistantSettings = Schema.Struct({
-  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** The assistant's home environment id; `null` or left out: none named. */
   home: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type AssistantSettings = typeof AssistantSettings.Type;
 
-const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = { enabled: true };
+const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = { enabled: false };
 
-/** The settings file's `assistant`, read leniently: empty `{}` uses the default (`true`); bad values read as off. */
+/** The settings file's `assistant`, read leniently: empty `{}` uses the default (`false`); bad values read as off. */
 export const AssistantSettingsFromSettingsFile = Schema.Unknown.pipe(
   Schema.decodeTo(
     AssistantSettings,
@@ -29,7 +29,7 @@ export const AssistantSettingsFromSettingsFile = Schema.Unknown.pipe(
         }
         const { enabled, home } = raw as { enabled?: unknown; home?: unknown };
         const named = typeof home === "string" && home.trim() !== "" ? { home: home.trim() } : {};
-        return { enabled: enabled === undefined || enabled === true, ...named };
+        return { enabled: enabled === true, ...named };
       },
       encode: (settings: typeof AssistantSettings.Encoded): unknown => settings,
     }),

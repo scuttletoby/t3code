@@ -33,6 +33,9 @@ def newer_python():
                 continue
 
 
+if sys.platform == "win32" and sys.version_info < (3, 14):
+    sys.exit("provider-archive on Windows requires Python 3.14 or newer")
+
 if sys.version_info < (3, 11):
     if sys.platform == "darwin":
         newer_python()

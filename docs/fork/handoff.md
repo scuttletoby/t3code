@@ -449,16 +449,12 @@ runs. Such a message does not cancel the handoff; it runs after it, in the new s
   (`ThreadQueueGate.park`), so this is left for a restart, and for a send that has to wait for minutes
   (background work, a refusal). The service then counts the thread as handed off, keeps the account move and, if the
   messages behind it are held, resumes the queue.
-- **Old notes, newer message.** The text tells the new session that newer messages may follow. When
-  some already wait, part 1 lists them and the next one is in the text in full: the new session acts on
-  it in that same turn. The message itself stays queued and still comes as its own turn, so a handoff
-  that fails, is stopped or is sent again loses nothing; the text says not to do its work twice. This
-  works alike for a person's message, a child result and a wake, and upstream does not let the last two
-  be steered into a turn. A next message the text cannot stand in for (attachments or context, a slash
-  command, over 8,000 characters, a held queue) comes by itself first: the new session then starts none
-  of the open items in the handoff's turn.
-  The first text cannot know that yet: it tells the new session to list the queued messages
-  (`t3_queue`) before any open item.
+- **Old notes, newer message.** Part 1 lists the senders in delivery order. If a message waits,
+  the new session ends its handoff turn with one line. Each request comes through its original
+  queued run with its sender, attachments and context intact. A retry or interrupted handoff
+  leaves the queue in charge of delivery. New messages take precedence over open work in the
+  notes. If the provisional handoff starts before the edit, it asks the session to check
+  `t3_queue` for messages that arrived while the notes were being written.
 - **Background work** that began in the write turn is not waited for any more: the service ends it and
   the message names it. If the decision already went past such work, nothing is queued early.
 - **The old session stays** when the write turn was taken back: someone (not T3's own timeout) stopped
@@ -699,7 +695,10 @@ The new session's first message has these parts:
    person-only setting (no T3 tool's input may name it), and a repository's `t3.json` has no
    `handoff`.
 
-3. **The recent conversation**, chosen by upstream's handoff budget with a smaller cap (8,000).
+3. **Recent conversation** uses upstream's selection with an 8,000-character budget when notes
+   are missing, still being written, or a request stopped at a usage limit. With completed agent
+   or command notes, only a separate exchange steered into a write turn can appear here.
+   The full thread remains available through `t3_thread_read`.
 4. **The rules**: historical material is context, not a request; do the notes' open items that need
    no outside event now; for each other one, name the wake that brings it back (a child task, wait,
    watched PR or scheduled task) and set one only where none covers it; a list part 1 says is

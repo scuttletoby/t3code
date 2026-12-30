@@ -559,13 +559,16 @@ and age are printed), from its merge-base: commits, staged, unstaged and new fil
 formatted (vp fmt), then linted (vp lint), with the vp of the checkout's package.json `check` script, which CI runs:
 the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`); the lint, which
 type checks where the lint config has typeAware, runs as a heavy job (heavy --kind typecheck) where the machine file's
-ruleGuard.typecheckJobs is on (never bare: without `heavy` on PATH it fails). Then the fork checks behind most "Fork checks" reds run as that workflow
+ruleGuard.typecheckJobs is on (never bare: without `heavy` on PATH it fails). Changes to catalog inputs also run
+node scripts/i18n-check.ts, including with --push. Then the fork checks behind most "Fork checks" reds run as that workflow
 runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the schema check, the upstream-files check
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
 check's lines are printed. Their lists are REF's, as on a pull request, unless that workflow skips its checks on this
 branch's pull request (the open one, else one the gh user opens, pushed by the gh user), by the check job's if: or its
 light-lane step (the owner's or an owner's App bot's): then HEAD's, as Fork tests full judges it once merged. Then the test files the change touches (changed test files, and each changed source file's
-own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run, once the
+own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run. Changes to
+settings schemas include the fork report and docs tests. Changes to kit code or tests include all that kit's tests.
+Deletions and both sides of renames count for these checks. Tests run once the
 machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK, each as a heavy job (heavy
 --kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
 *.test.sh: bash;
@@ -946,29 +949,88 @@ def record_fast_parts(prog, top, base, run):
     return failed
 
 
-def changed_files(top, base, committed=False):
+def changed_paths(top, base, committed=False):
     """The files changed against base's merge-base: commits, staged, unstaged and new files; committed: the commits'
-    only (what a push sends). Deleted files and links (a formatter would rewrite their target) are left out."""
+    only (what a push sends). Keep deletions and both ends of a rename for checks of the affected source trees."""
     code, mb, err = _run([GIT, '-C', top, 'merge-base', base, 'HEAD'], timeout=30)
     if code != 0:
         return None, f'no merge-base with {base}: {err.strip()[:200]}'
     files = []
-    for cmd in ((['diff', '--name-only', '-z', '--diff-filter=ACMR', mb.strip(), 'HEAD'],) if committed else
-                (['diff', '--name-only', '-z', '--diff-filter=ACMR', mb.strip()],
-                 ['ls-files', '-z', '--others', '--exclude-standard'])):
+    diff = ['diff', '--name-only', '-z', '--no-renames', mb.strip()]
+    for cmd in [diff + ['HEAD']] if committed else [diff, ['ls-files', '-z', '--others', '--exclude-standard']]:
         code, out, err = _run([GIT, '-C', top, *cmd], timeout=60)
         if code != 0:
             return None, err.strip()[:200]
         files += [f for f in out.split('\0') if f]
-    seen, out, real_top = set(), [], os.path.realpath(top)
+    return list(dict.fromkeys(files)), None
+
+
+def regular_files(top, files):
+    out, real_top = [], os.path.realpath(top)
     for f in files:
         p = os.path.join(top, f)
         # never a link, nor a file under a linked folder: a formatter would rewrite what it points at (outside top)
-        if (f not in seen and os.path.isfile(p) and not os.path.islink(p)
-                and os.path.realpath(p) == os.path.join(real_top, os.path.normpath(f))):
-            seen.add(f)
+        if (
+            os.path.isfile(p)
+            and not os.path.islink(p)
+            and os.path.realpath(p) == os.path.join(real_top, os.path.normpath(f))
+        ):
             out.append(f)
-    return out, None
+    return out
+
+
+# The source globs and catalog destinations of apps/{web,mobile,desktop}/gt.config.json.
+CATALOG_CHECK = 'scripts/i18n-check.ts'
+CATALOG_INPUT = re.compile(
+    r'(?:apps/(?:web|mobile|desktop)/(?:gt\.config\.json|src/i18n/translations/[^/]+\.json)'
+    r'|(?:apps/(?:web|mobile|mobile-nitro)|packages/(?:client-runtime|shared))/src/.+\.tsx?'
+    r'|apps/desktop/src/.+\.ts)'
+)
+SETTINGS_SCHEMA = {'packages/contracts/src/' + name for name in ('settings.ts', 'forkSettings.ts', 'forkDefaults.ts')}
+SETTINGS_TESTS = ('apps/server/src/golive/forkReport.test.ts', 'packages/shared/src/forkDocs.test.ts')
+
+
+def changed_kits(paths):
+    kits = set()
+    for path in paths:
+        if path.startswith('fork-kit/') and path.count('/') >= 2:
+            _, kit, name = path.split('/', 2)
+            if (
+                name.startswith('tests/')
+                or name.endswith(SOURCE_EXT + ('.ps1', '.cs', '.jq'))
+                or not os.path.splitext(name)[1]
+            ):
+                kits.add(f'fork-kit/{kit}/')
+    return kits
+
+
+def kit_tests(prog, top, kits):
+    """Include new tests but never ignored build products or symlink targets."""
+    code, out, err = _run(
+        [
+            GIT,
+            '-C',
+            top,
+            '--literal-pathspecs',
+            'ls-files',
+            '-z',
+            '--cached',
+            '--others',
+            '--exclude-standard',
+            '--',
+            *sorted(kits),
+        ],
+        timeout=60,
+    )
+    if code != 0:
+        return None, f'cannot list tests in {", ".join(sorted(kits))}: {err.strip()[:200]}'
+    tests = []
+    for path in regular_files(top, sorted(t for t in out.split('\0') if '.test.' in os.path.basename(t))):
+        if TEST_FILE.search(path):
+            tests.append(path)
+        else:
+            _say(prog, f'note: skipped {path}: no runner for this test extension')
+    return tests, None
 
 
 def touched_tests(top, files):
@@ -1128,25 +1190,34 @@ def precheck(argv):
     code, when, _ = _run([GIT, '-C', top, 'log', '-1', '--format=%h, committed %cr', base, '--'], timeout=10)
     if code == 0 and when.strip():
         _say(prog, f'base {base}: {when.strip()}')
-    files, problem = changed_files(top, base, committed=push)
-    if files is None:
+    paths, problem = changed_paths(top, base, committed=push)
+    if paths is None:
         _say(prog, problem, err=True)
         return 2
-    if not files:
+    if not paths:
         _say(prog, f'no changed files against {base}: nothing to check')
         return 0
-    _say(prog, f'{len(files)} changed file(s) against {base}')
     run = Run()
     try:
-        return _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_on, run)
+        return _precheck_steps(prog, top, base, paths, fetched, push, tests_on, kind, fork_on, run)
     finally:
         run.end(prog, top)
 
 
-def _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_on, run):
+def _precheck_steps(prog, top, base, changed, fetched, push, tests_on, kind, fork_on, run):
+    files = regular_files(top, changed)
+    catalogs = any(CATALOG_INPUT.fullmatch(f) and not TEST_FILE.search(f) for f in changed) and os.path.isfile(
+        os.path.join(top, CATALOG_CHECK)
+    )
+    kits = changed_kits(changed) if tests_on else set()
+    settings = tests_on and not SETTINGS_SCHEMA.isdisjoint(changed)
+    if not (files or catalogs or kits or settings):
+        _say(prog, f'no files to check against {base}')
+        return 0
+    _say(prog, f'{len(changed)} changed file(s) against {base}')
     paths = [f if not f.startswith('-') else f'./{f}' for f in files]
     failed, differ = ([] if fetched else [f'base fetch ({base})']), []
-    if push:     # fmt and lint read the files on disk: a checked file that differs from HEAD is not what is pushed
+    if push and paths:     # fmt and lint read the files on disk, the push sends HEAD
         code, out, err = _run([GIT, '-C', top, 'diff', '--name-only', '-z', 'HEAD', '--', *paths], timeout=60)
         differ = [f for f in out.split('\0') if f] if code == 0 else None
         if differ is None:
@@ -1165,7 +1236,9 @@ def _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_
     vp_proj = vp_project(top)
     vp, why = vp_cmd(top) if vp_proj else (None, None)
     check_vp, check_why = check_vp_cmd(top, vp, why) if vp_proj and 'lint' not in own else (None, None)
-    if 'lint' in own:
+    if not paths:    # vp with no file arguments checks the whole tree
+        done = ['no files to format or lint']
+    elif 'lint' in own:
         done = [f'lint ({len(own["lint"])} project command(s))']
         if not own['lint']:
             _say(prog, f'note: no lint command configured (precheck.lint in {PROJECT_INDEX} is empty)')
@@ -1200,6 +1273,14 @@ def _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_
                 failed.append(f'{label} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is full; '
                                                          'run it again later' if label == 'lint' and lint_job
                                                          and code == 76 else '') + ')')
+    if catalogs:
+        cmd = ['node', CATALOG_CHECK]
+        _say(prog, shlex.join(cmd))
+        code, _, _ = _run(cmd, cwd=top, capture=False)
+        if code != 0:
+            failed.append(f'i18n catalogs (exit {code}): run `vp run i18n:generate` in the affected app')
+            run.failed(cmd)
+        done.append('i18n catalogs')
     code, dirty, _ = _run([GIT, '-C', top, 'status', '--porcelain', '--untracked-files=no'], timeout=60)
     if push and not differ and code == 0 and dirty.strip():
         _say(prog, 'note: uncommitted changes to other files are not in the push and not checked')
@@ -1216,6 +1297,14 @@ def _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_
         failed += record_fast_parts(prog, top, base, run)
         done.append('check record fast parts')
     tests = touched_tests(top, files) if tests_on else []
+    if settings:
+        tests.extend(t for t in regular_files(top, SETTINGS_TESTS) if t not in tests)
+    if kits:
+        suite, problem = kit_tests(prog, top, kits)
+        if suite is None:
+            failed.append(problem)
+        else:
+            tests.extend(t for t in suite if t not in tests)
     own_tests, skipped = own.get('test') if tests_on else None, []
     if own_tests is None and not vp_proj and any(_own_runner(t) is None for t in tests):
         skipped = [t for t in tests if _own_runner(t) is None]
@@ -1527,10 +1616,11 @@ def quickfix(argv):
         return 1
     if out.strip():
         _say(prog, 'note: the install changed tracked files: undone')
-    files, problem = changed_files(dest, f'refs/remotes/origin/{base}', committed=True)
-    if files is None:
+    changed, problem = changed_paths(dest, f'refs/remotes/origin/{base}', committed=True)
+    if changed is None:
         _say(prog, problem, err=True)
         return 2
+    files = regular_files(dest, changed)
     if not files:
         _say(prog, f'no changed files against {base}: nothing to format')
         return 0

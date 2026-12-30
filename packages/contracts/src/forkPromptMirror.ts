@@ -46,6 +46,8 @@ export const MirrorEntry = Schema.Struct({
   /** A secret's or pairing card's label, an approval's kind, a step's whole text; never a value. */
   label: Schema.NullOr(Schema.String),
   /** A step's reason, in the agent's words; absent when it gave none, and from older builds. */
+  link: Schema.optionalKey(Schema.String),
+  code: Schema.optionalKey(Schema.String),
   why: Schema.optionalKey(Schema.String),
   /** `offline`: open when its machine last answered; it cannot be answered until it is back. */
   status: Schema.Literals(["open", "unknown", "offline"]),
@@ -71,6 +73,7 @@ export const PromptIndexReading = Schema.NullOr(
 export type PromptIndexReading = typeof PromptIndexReading.Type;
 
 export const PromptIndex = Schema.Struct({
+  unavailable: Schema.optionalKey(Schema.Boolean),
   entries: Schema.Array(Schema.Struct({ entry: MirrorEntry, reading: PromptIndexReading })),
 });
 export type PromptIndex = typeof PromptIndex.Type;
