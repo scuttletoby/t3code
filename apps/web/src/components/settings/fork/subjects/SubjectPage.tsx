@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- English subjects only, gated by useSubject. */
+import { Link, useLocation } from "@tanstack/react-router";
 import { lazy, Suspense, type ReactNode } from "react";
 import { useTheme } from "../../../../hooks/useTheme";
 import { Button } from "../../../ui/button";
@@ -21,7 +22,7 @@ import { SettingsScopeContext, useSettingsScope } from "../../SettingsScopeConte
 import { ProjectDefaultsSettings } from "../../ProjectDefaultsSettings";
 import { NotificationSettings } from "../../NotificationSettings";
 import { Inside, Part } from "./selection";
-import type { Source, Subject } from "./places";
+import { unknownAnchor, type Source, type Subject } from "./places";
 import { useSubject } from "./navigation";
 
 const Fork = lazy(() =>
@@ -34,6 +35,7 @@ const panels = {
   general: GeneralSettingsPanel,
   threads: ThreadsSettingsPanel,
   maintenance: MaintenanceSettingsPanel,
+  about: AboutSettingsPanel,
   fork: Fork,
 };
 
@@ -49,7 +51,9 @@ function Panel({
   const scope = useSettingsScope();
   const PanelComponent = source === "labs" ? null : panels[source];
   const scoped =
-    source === "general" ? { ...scope, deviceOnly: true } : { ...scope, deviceOnly: false };
+    source === "general" || source === "about"
+      ? { ...scope, deviceOnly: true }
+      : { ...scope, deviceOnly: false };
   return (
     <SettingsScopeContext value={scoped}>
       <Part value={{ subject, source }}>{children ?? (PanelComponent && <PanelComponent />)}</Part>
@@ -104,47 +108,62 @@ function LookRow() {
 }
 
 function Start() {
-  const { connectedEnvironments, configPending } = useSettingsScope();
+  const context = useSettingsScope();
+  const { connectedEnvironments, configPending, scope } = context;
   return (
     <>
-      <div className="px-3 sm:px-4">
-        <h2 className="text-xl font-semibold tracking-tight">Settings</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Search for a setting or choose a subject.
-        </p>
-      </div>
-      <SettingsSection title="On this device">
+      <SettingsSection title="Everyday settings">
         <LookRow />
         <Panel source="general" subject="start" />
         <NotificationSettings />
       </SettingsSection>
-      <SettingsSection
-        title="New threads"
-        description={
-          connectedEnvironments.length
-            ? connectedEnvironments.map((e) => e.label).join(", ")
-            : undefined
-        }
-      >
-        {configPending ? (
-          <SettingsLoadingNotice />
-        ) : connectedEnvironments.length ? (
-          <Panel source="threads" subject="start">
-            <ProjectDefaultsSettings category="general" />
-          </Panel>
-        ) : (
-          <p className="p-4 text-sm text-muted-foreground">
-            Connect a computer to choose agent permissions and a default model.
-          </p>
-        )}
-      </SettingsSection>
+      <SettingsScopeContext value={{ ...context, deviceOnly: false }}>
+        <SettingsSection
+          title="New threads"
+          headerAction={
+            <Link
+              to="/settings/providers"
+              className="text-xs font-medium text-primary hover:underline"
+            >
+              Set up AI accounts
+            </Link>
+          }
+        >
+          {scope.kind === "unavailable" ? (
+            <p className="p-4 text-sm text-muted-foreground">{scope.message}</p>
+          ) : configPending ? (
+            <SettingsLoadingNotice />
+          ) : connectedEnvironments.length ? (
+            <Panel source="threads" subject="start">
+              <ProjectDefaultsSettings category="general" />
+            </Panel>
+          ) : (
+            <Connect />
+          )}
+        </SettingsSection>
+      </SettingsScopeContext>
     </>
   );
 }
 
+function Connect() {
+  return (
+    <p className="p-4 text-sm text-muted-foreground">
+      <Link to="/settings/connections" className="underline">
+        Connect a computer
+      </Link>{" "}
+      to choose agent permissions and a default model.
+    </p>
+  );
+}
+
 function Combined({ subject }: { subject: Subject }) {
-  const { connectedEnvironments, scope } = useSettingsScope();
-  const canShowServer = connectedEnvironments.length > 0;
+  const { connectedEnvironments, scope, configPending } = useSettingsScope();
+  const canShowServer =
+    scope.kind !== "unavailable" && !configPending && connectedEnvironments.length > 0;
+  if (!canShowServer && !["start", "look", "chat", "help", "alerts", "upkeep"].includes(subject)) {
+    return configPending ? <SettingsLoadingNotice /> : <Connect />;
+  }
   const project = scope.kind === "project" || scope.kind === "checkout";
   const fork = canShowServer &&
     (!project ||
@@ -201,6 +220,7 @@ function Combined({ subject }: { subject: Subject }) {
     case "upkeep":
       return (
         <>
+          <Panel subject={subject} source="about" />
           {maintenance}
           {fork}
         </>
@@ -208,7 +228,7 @@ function Combined({ subject }: { subject: Subject }) {
     case "help":
       return (
         <>
-          <AboutSettingsPanel />
+          <Panel subject={subject} source="about" />
           {fork}
           {maintenance}
         </>
@@ -221,7 +241,13 @@ function Combined({ subject }: { subject: Subject }) {
         </>
       );
     default:
-      return fork;
+      return (
+        fork || (
+          <p className="px-4 text-sm text-muted-foreground">
+            Select all projects to see these settings.
+          </p>
+        )
+      );
   }
 }
 
@@ -233,7 +259,11 @@ const combinedPaths = new Set(
 
 export function SubjectPage({ pathname, children }: { pathname: string; children: ReactNode }) {
   const subject = useSubject(pathname);
-  if (!subject) return children;
+  const hash = useLocation({ select: (location) => location.hash });
+  // A link from a newer build can point inside a block whose new row we do
+  // not know yet. Let the original route reveal it, including its own folds.
+  if (!subject || unknownAnchor(pathname, hash)) return children;
+  pathname = pathname.replace(/\/+$/, "");
   if (pathname === "/settings/labs")
     return <Part value={{ source: "labs", subject }}>{children}</Part>;
   if (!combinedPaths.has(pathname)) return children;

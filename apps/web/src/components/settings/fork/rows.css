@@ -45,6 +45,7 @@
     z-index: 1;
     top: 0;
     inset-inline-start: 0;
+    width: 7.5rem;
     height: 3rem;
     overflow: hidden;
     border: 0;
@@ -60,6 +61,20 @@
   }
 
   nav[data-subjects] + div > header {
-    padding-inline-start: 3.25rem;
+    padding-inline-start: 7.5rem;
   }
+}
+
+[data-new-setting] {
+  order: 1;
+}
+[data-new-setting] h3::before {
+  content: "New";
+  padding-inline-end: 0.5rem;
+  color: var(--primary);
+  font-size: 0.75rem;
+}
+[data-slot="settings-group"]:has(> [data-new-setting]) {
+  display: flex;
+  flex-direction: column;
 }

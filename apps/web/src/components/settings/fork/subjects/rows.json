@@ -1,0 +1,152 @@
+{
+  "about": {
+    "upkeep": ["app-version", "update-track"],
+    "help": ["welcome-page", "mobile-app", "cli-command", "privacy-policy", "open-source-licenses"]
+  },
+  "general": {
+    "start": ["restore-defaults"],
+    "alerts": [
+      "thread-notifications",
+      "notifications-only-when-needed",
+      "host-request-notifications",
+      "in-app-notifications"
+    ],
+    "chat": [
+      "unpin-confirmation",
+      "archive-confirmation",
+      "delete-confirmation",
+      "terminal-close-confirmation",
+      "quit-confirmation"
+    ],
+    "look": [
+      "language",
+      "time-format",
+      "working-shelf",
+      "project-order",
+      "project-grouping",
+      "navigation-entries"
+    ],
+    "limits": ["usage-limits-show-used"]
+  },
+  "threads": {
+    "agents": [
+      "project-defaults",
+      "default-permissions",
+      "new-threads",
+      "snooze-options",
+      "auto-settle-inactive-threads",
+      "auto-settle-merged-threads",
+      "keep-threads-with-pull-requests",
+      "days-before-auto-settle",
+      "thread-title-instructions",
+      "response-streaming"
+    ],
+    "accounts": ["default-model", "fallback-model", "text-generation-model", "prompt-suggestions"],
+    "projects": ["add-project-starts-in", "ghq-clone-layout"],
+    "limits": ["auto-resume-limited-threads", "snooze-limited-threads"]
+  },
+  "maintenance": {
+    "upkeep": [
+      "continue-threads-after-server-update",
+      "background-activity",
+      "keep-awake-while-agents-work",
+      "storage-delete-now",
+      "storage-artifacts",
+      "git-fetch-interval"
+    ],
+    "accounts": ["provider-update-checks"],
+    "help": ["diagnostics", "agent-feedback"]
+  },
+  "fork": {
+    "agents": [
+      "wait-for",
+      "wait-checks",
+      "agent-slots",
+      "model-policy",
+      "model-policy-allow",
+      "model-policy-picks",
+      "review-rules",
+      "handoff",
+      "handoff-roles",
+      "handoff-threads",
+      "handoff-size",
+      "handoff-idle",
+      "handoff-source",
+      "handoff-instructions",
+      "thread-roles",
+      "proactive-delegation",
+      "stop-finished-children",
+      "stop-finished-children-grace",
+      "armed-sweep",
+      "armed-sweep-scope",
+      "armed-sweep-interval",
+      "armed-sweep-stall",
+      "armed-sweep-rerun-grace",
+      "armed-sweep-cap",
+      "assistant",
+      "assistant-home",
+      "assistant-thread",
+      "assistant-look"
+    ],
+    "limits": [
+      "usage-pacing-gate",
+      "usage-pacing",
+      "usage-pacing-account-order",
+      "usage-pacing-exempt-lenses",
+      "usage-pacing-exempt-labels",
+      "usage-pacing-account-thread-rules",
+      "usage-pacing-lower-effort",
+      "usage-limits-hidden-windows",
+      "usage-limits-plan-labels"
+    ],
+    "look": ["calm-sidebar"],
+    "git": ["owner-questions-page", "unlink-finished-pull-requests"],
+    "tools": [
+      "host-tools",
+      "host-tools-projects",
+      "host-tools-computers",
+      "mcp-profiles",
+      "mcp-profile-default",
+      "mcp-thread-picks",
+      "mcp-subagent-profile"
+    ],
+    "projects": [
+      "playtest",
+      "playtest-steps",
+      "playtest-renew-minutes",
+      "playtest-idle-minutes",
+      "playtest-max-hours"
+    ],
+    "machines": [
+      "machine-drain",
+      "placement",
+      "placement-needs",
+      "placement-labels",
+      "placement-facts-command",
+      "placement-never",
+      "placement-weights"
+    ],
+    "upkeep": [
+      "automatic-updates",
+      "desktop-updates-daily",
+      "automatic-updates-quiet-command",
+      "update-command"
+    ],
+    "help": ["fork-status"]
+  },
+  "labs": {
+    "help": [
+      "boring-sidebar",
+      "boring-sidebar-multiline",
+      "thread-groups",
+      "thread-group-tint",
+      "broadcast-mode",
+      "thread-popout-windows",
+      "background-compaction-beta"
+    ],
+    "schedule": ["workflows-beta", "workflow-skipped-runs"],
+    "machines": ["guest-links"],
+    "git": ["worktree-fast-checkout"],
+    "tools": ["mcp-gateway-beta", "simlock-hosts"]
+  }
+}

@@ -1,4 +1,4 @@
-import { SubjectList, useSubject } from "./fork/subjects/navigation";
+import { BrowseSubjects, SubjectList, useSubject } from "./fork/subjects/navigation";
 import {
   lazy,
   Suspense,
@@ -452,17 +452,20 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
             ) : (
               <div className="flex flex-col gap-4">
                 {compactSearchOpen ? null : (
-                  <SidebarMenu className="md:hidden">
-                    <SidebarMenuItem>
-                      <SidebarMenuButton
-                        ref={compactSearchButtonRef}
-                        aria-label={gt`Search settings`}
-                        onClick={() => setCompactSearchOpen(true)}
-                      >
-                        <SearchIcon />
-                      </SidebarMenuButton>
-                    </SidebarMenuItem>
-                  </SidebarMenu>
+                  <div className="flex items-center md:hidden">
+                    {subject && <BrowseSubjects open={() => setCompactSearchOpen(true)} />}
+                    <SidebarMenu className="md:hidden">
+                      <SidebarMenuItem>
+                        <SidebarMenuButton
+                          ref={compactSearchButtonRef}
+                          aria-label={gt`Search settings`}
+                          onClick={() => setCompactSearchOpen(true)}
+                        >
+                          <SearchIcon />
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    </SidebarMenu>
+                  </div>
                 )}
                 <div onKeyDown={handleSettingsSectionKeyDown} className="flex flex-col gap-4">
                   {mcpIssues.map(({ environmentId, label, failures }) => {

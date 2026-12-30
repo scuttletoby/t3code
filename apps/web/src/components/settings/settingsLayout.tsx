@@ -245,9 +245,10 @@ export function SettingsSection({
   children: ReactNode;
 }) {
   const targetRef = useSettingsSearchTarget<HTMLElement>(sectionProps.id);
-  const block = useBlock(sectionProps.id);
+  const block = useBlock(sectionProps.id, children);
   if (block === "skip") return null;
   if (block === "rows") return children;
+  if (block !== "whole") children = block;
 
   return (
     <section
@@ -510,7 +511,8 @@ export function SettingsRow({
       />
     ) : null;
   const renderedStatus = status;
-  if (!useIncludeRow(rowProps.id)) return null;
+  const place = useIncludeRow(rowProps.id);
+  if (!place) return null;
   const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);
   const everywhere = rowProps.id === "assistant-home";
   const declared = devicePreference || serverScoped || settingKeys.length > 0;
@@ -521,6 +523,7 @@ export function SettingsRow({
       {...rowProps}
       ref={targetRef}
       tabIndex={rowProps.tabIndex ?? -1}
+      data-new-setting={place === "new" || undefined}
       data-slot="settings-row"
       className={cn(
         "group/settings-row @container/settings-row rounded-xl px-3 sm:px-4 aria-disabled:opacity-64 aria-disabled:[&_*]:text-muted-foreground",

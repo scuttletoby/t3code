@@ -1,5 +1,9 @@
 import { SubjectPage } from "../components/settings/fork/subjects/SubjectPage";
-import { SubjectLinks } from "../components/settings/fork/subjects/navigation";
+import {
+  SubjectLinks,
+  useRestoreTarget,
+  retainSubjectHash,
+} from "../components/settings/fork/subjects/navigation";
 import { onDevice } from "../components/settings/fork/deviceRestore";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { Outlet, createFileRoute, useLocation, useRouter } from "@tanstack/react-router";
@@ -36,9 +40,12 @@ import {
 } from "../components/settings/settingsSearch";
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
+  const focusRestore = useRestoreTarget();
   const { changedSettingLabels, restoreDefaults } = useSettingsRestore(onRestored);
   return (
     <Button
+      id="restore-defaults"
+      ref={focusRestore}
       size="xs"
       variant="ghost"
       disabled={changedSettingLabels.length === 0}
@@ -227,6 +234,7 @@ function SettingsRouteLayout() {
             checkout: next.checkout,
           }),
           hash: "",
+          ...retainSubjectHash(router.state.location.pathname, router.state.location.hash),
           resetScroll: false,
         });
       }}

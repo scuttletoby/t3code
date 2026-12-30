@@ -1,3 +1,4 @@
+import assignedRows from "./rows.json";
 import type { SettingsPath } from "../../settingsSearch";
 
 // URLs are also understood by older clients. A hash identifies the entry row when
@@ -24,7 +25,7 @@ export const subjects = {
 
 export type Subject = keyof typeof subjects;
 export const subjectIds = Object.keys(subjects) as Subject[];
-export type Source = "general" | "threads" | "fork" | "maintenance" | "labs";
+export type Source = "general" | "threads" | "fork" | "maintenance" | "labs" | "about";
 
 const pages: Record<SettingsPath | "/settings/open-source-licenses", Subject> = {
   "/settings/general": "start",
@@ -58,6 +59,7 @@ const pages: Record<SettingsPath | "/settings/open-source-licenses", Subject> = 
 // Keep dynamic and unnamed rows with their enclosing block. Only split blocks
 // whose children have independent anchors. Unknown rows stay on the owning page.
 const blocks: Record<Source, Partial<Record<Subject, readonly string[]>>> = {
+  about: { help: ["about", "legal"], upkeep: ["about"] },
   general: {
     alerts: ["notifications"],
     look: ["display", "sidebar"],
@@ -107,102 +109,10 @@ const blocks: Record<Source, Partial<Record<Subject, readonly string[]>>> = {
   labs: { help: ["beta"], machines: ["beta"], schedule: ["beta"], tools: ["beta"], git: ["beta"] },
 };
 
-const rows: Record<Source, Partial<Record<Subject, readonly string[]>>> = {
-  general: {
-    alerts: [
-      "thread-notifications",
-      "notifications-only-when-needed",
-      "host-request-notifications",
-      "in-app-notifications",
-    ],
-    chat: [
-      "unpin-confirmation",
-      "archive-confirmation",
-      "delete-confirmation",
-      "terminal-close-confirmation",
-      "quit-confirmation",
-    ],
-    look: [
-      "language",
-      "time-format",
-      "working-shelf",
-      "project-order",
-      "project-grouping",
-      "navigation-entries",
-    ],
-    limits: ["usage-limits-show-used"],
-  },
-  threads: {
-    accounts: [
-      "default-model",
-      "fallback-model",
-      "text-generation-model",
-      "prompt-suggestions",
-      "text-generators",
-    ],
-    projects: ["add-project-starts-in", "ghq-clone-layout"],
-    limits: ["auto-resume-limited-threads", "snooze-limited-threads"],
-  },
-  maintenance: {
-    accounts: ["provider-update-checks"],
-    help: ["diagnostics", "agent-feedback"],
-  },
-  fork: {
-    limits: [
-      "usage-pacing-gate",
-      "usage-pacing",
-      "usage-pacing-account-order",
-      "usage-pacing-exempt-lenses",
-      "usage-pacing-exempt-labels",
-      "usage-pacing-account-thread-rules",
-      "usage-pacing-lower-effort",
-      "usage-limits-hidden-windows",
-      "usage-limits-plan-labels",
-    ],
-    look: ["calm-sidebar"],
-    git: ["owner-questions-page"],
-    tools: [
-      "host-tools",
-      "host-tools-projects",
-      "host-tools-computers",
-      "mcp-profiles",
-      "mcp-profile-default",
-      "mcp-thread-picks",
-      "mcp-subagent-profile",
-    ],
-    projects: [
-      "playtest",
-      "playtest-steps",
-      "playtest-renew-minutes",
-      "playtest-idle-minutes",
-      "playtest-max-hours",
-    ],
-    machines: [
-      "machine-drain",
-      "placement",
-      "placement-needs",
-      "placement-labels",
-      "placement-facts-command",
-      "placement-never",
-      "placement-weights",
-    ],
-    upkeep: [
-      "automatic-updates",
-      "desktop-updates-daily",
-      "automatic-updates-quiet-command",
-      "update-command",
-    ],
-    help: ["fork-status"],
-  },
-  labs: {
-    schedule: ["workflows-beta", "workflow-skipped-runs"],
-    machines: ["guest-links"],
-    git: ["worktree-fast-checkout"],
-    tools: ["mcp-gateway-beta", "simlock-hosts"],
-  },
-};
+const rows: Record<Source, Partial<Record<Subject, readonly string[]>>> = assignedRows;
 
 const fallback: Record<Source, Subject> = {
+  about: "help",
   general: "look",
   threads: "agents",
   fork: "agents",
@@ -210,25 +120,34 @@ const fallback: Record<Source, Subject> = {
   labs: "help",
 };
 
-function owner(source: Source, id: string) {
+function assigned(source: Source, id: string) {
+  if (source === "fork" && /^(agentSlots-|waitFor-|agent-slots-account-)/.test(id)) return "agents";
   if (source === "fork" && id.startsWith("usage-pacing-account-")) return "limits";
   return (
     subjectIds.find((key) => rows[source][key]?.includes(id)) ??
-    subjectIds.find((key) => blocks[source][key]?.includes(id)) ??
-    fallback[source]
+    subjectIds.find((key) => blocks[source][key]?.includes(id))
   );
 }
 
 export function subjectFor(path: string, hash: string): Subject | null {
+  path = path.replace(/\/+$/, "");
   if (!Object.hasOwn(pages, path)) return null;
   const source = path.slice("/settings/".length);
   const id = hash.replace(/^#/, "");
   return id && Object.hasOwn(rows, source)
-    ? owner(source as Source, id)
+    ? (assigned(source as Source, id) ?? fallback[source as Source])
     : pages[path as keyof typeof pages];
 }
 
-export type Selection = { subject: Subject; source: Source };
+export type Selection = { subject: Subject; source: Source; block?: string | undefined };
+
+export function primaryBlockSubject(source: Source, block: string) {
+  const preferred = fallback[source];
+  return blocks[source][preferred]?.includes(block)
+    ? preferred
+    : (subjectIds.find((key) => blocks[source][key]?.includes(block)) ?? preferred);
+}
+
 export function showBlock({ subject, source }: Selection, id = "") {
   if (subject === "start")
     return source === "general" ? id === "display" : id === "project-defaults";
@@ -236,8 +155,16 @@ export function showBlock({ subject, source }: Selection, id = "") {
   return known ? blocks[source][subject]?.includes(id) : subject === fallback[source];
 }
 
-export function showRow({ subject, source }: Selection, id = "") {
+export function showRow({ subject, source, block = "" }: Selection, id = "") {
   if (subject === "start") return ["language", "default-model", "default-permissions"].includes(id);
-  if (!id) return true;
-  return owner(source, id) === subject;
+  // Unnamed controls follow their block exactly once. New anchors stay visible
+  // even when added inside a section that moved away from its old page.
+  const owner = assigned(source, id);
+  if (!owner && primaryBlockSubject(source, block) === subject) return id ? "new" : true;
+  return owner === subject;
+}
+
+export function unknownAnchor(path: string, hash: string) {
+  const source = path.split("/")[2] as Source;
+  return hash && Object.hasOwn(rows, source) && !assigned(source, hash);
 }

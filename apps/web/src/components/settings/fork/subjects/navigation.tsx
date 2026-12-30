@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- English subjects only. Other languages retain the translated navigation. */
+import { useOptionalSettingsScope } from "../../SettingsScopeContext";
 import { useLocale } from "gt-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
@@ -53,9 +54,10 @@ const icons = {
 
 export function useSubject(pathname?: string) {
   const locale = useLocale();
+  const scope = useOptionalSettingsScope();
   const path = useLocation({ select: (location) => location.pathname });
   const hash = useLocation({ select: (location) => location.hash });
-  return locale === "en"
+  return scope && locale === "en"
     ? subjectFor(pathname ?? path, pathname && pathname !== path ? "" : hash)
     : null;
 }
@@ -65,16 +67,31 @@ export function useSubject(pathname?: string) {
 export function useSubjectTarget(hash: string) {
   const subject = useSubject();
   const key = useLocation({ select: (location) => location.state.__TSR_key });
+  const split = useLocation({
+    select: (location) => subjectFor(location.pathname, "") !== subject,
+  });
   const token = key + ":" + hash;
   const [handled, mark] = useState("");
   return {
     handled: subject && hash && handled === token,
     consume: () => {
-      if (!subject) return false;
+      if (!subject || !split) return false;
       mark(token);
       return true;
     },
   };
+}
+
+export function BrowseSubjects({ open }: { open: () => void }) {
+  return (
+    <button
+      type="button"
+      className="flex h-9 items-center gap-1 rounded-md px-2 text-sm font-medium hover:bg-accent md:hidden"
+      onClick={open}
+    >
+      Subjects
+    </button>
+  );
 }
 
 export function SubjectList({ active, close }: { active: Subject; close: () => void }) {
@@ -106,7 +123,7 @@ export function SubjectList({ active, close }: { active: Subject; close: () => v
                       data-settings-section={to}
                       aria-current={active === id ? "page" : undefined}
                       isActive={active === id}
-                      className="max-md:h-10"
+                      className="max-md:h-11"
                       onClick={() => {
                         close();
                         void navigate({
@@ -166,15 +183,11 @@ const related: Partial<Record<Subject, readonly Destination[]>> = {
     ["Secrets", "/settings/secrets"],
     ["Early features", "/settings/labs", "guest-links"],
   ],
-  upkeep: [
-    ["Updates & storage", "/settings/maintenance"],
-    ["Version", "/settings/about", "app-version"],
-  ],
   help: [
     ["About", "/settings/about"],
-    ["Diagnostics", "/settings/maintenance", "diagnostics"],
+    ["Diagnostics", "/settings/diagnostics"],
     ["Early features", "/settings/labs"],
-    ["Restore defaults", "/settings/general"],
+    ["Restore defaults", "/settings/general", "restore-defaults"],
   ],
 };
 
@@ -193,7 +206,15 @@ export function SubjectLinks({ pathname }: { pathname: string }) {
       {links.map(([label, to, hash]) => {
         if ((!tools && to === "/settings/tools") || (!secrets && to === "/settings/secrets"))
           return null;
-        const current = to === pathname;
+        const current =
+          to === pathname ||
+          (subject === "accounts" &&
+            to === "/settings/threads" &&
+            pathname === "/settings/maintenance") ||
+          (subject === "projects" && to === "/settings/threads" && pathname === "/settings/fork") ||
+          (subject === "help" &&
+            to === "/settings/about" &&
+            (pathname === "/settings/fork" || pathname === "/settings/maintenance"));
         return (
           <button
             key={to}
@@ -218,6 +239,17 @@ export function SubjectLinks({ pathname }: { pathname: string }) {
       })}
     </nav>
   );
+}
+
+export function retainSubjectHash(path: string, hash: string) {
+  return subjectFor(path, hash) !== subjectFor(path, "") ? { hash } : {};
+}
+
+export function useRestoreTarget() {
+  const restoring = useLocation({ select: (location) => location.hash === "restore-defaults" });
+  return (button: HTMLButtonElement | null) => {
+    if (restoring && button) button.focus();
+  };
 }
 
 export function SubjectTitle({ subject }: { subject: Subject }) {

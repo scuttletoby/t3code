@@ -3,11 +3,19 @@ import { showBlock, showRow, type Selection, type Subject } from "./places";
 
 export const Inside = createContext(false);
 export const Part = createContext<Selection | null>(null);
-export function useBlock(id?: string) {
+export function useBlock(id: string | undefined, children: ReactNode) {
   const part = useContext(Part);
   if (!part) return "whole";
   if (!showBlock(part, id)) return "skip";
-  return part.subject === "start" ? "rows" : "whole";
+  if (part.subject === "start") return "rows";
+  if (part.subject === "accounts" && id === "text-generation") {
+    children = Children.map(children, (child) =>
+      isValidElement<{ targetIds?: readonly string[] }>(child) && child.props.targetIds
+        ? null
+        : child,
+    );
+  }
+  return <Part value={{ ...part, block: id }}>{children}</Part>;
 }
 export function useIncludeRow(id?: string) {
   const part = useContext(Part);
@@ -46,12 +54,22 @@ export function useNestedPanel(children: ReactNode, hash: string) {
       return child;
     if (!summary) return null;
     const open =
-      child.props.targetIds.includes(hash) ||
+      (hash !== "" &&
+        hash !== "usage-pacing-gate" &&
+        (child.props.targetIds.includes(hash) ||
+          hash.endsWith("-section") ||
+          hash.startsWith("usage-pacing-account-") ||
+          hash.startsWith("agent-slots-account-"))) ||
       Boolean(child.props.problems?.length) ||
       part.subject === "tools" ||
       part.subject === "machines";
     return (
-      <details key={hash} open={open} className="group rounded-xl border px-4 py-3">
+      <details
+        id="fork-advanced-section"
+        key={hash}
+        open={open}
+        className="group rounded-xl border px-4 py-3"
+      >
         <summary className="cursor-pointer text-sm font-medium">{summary}</summary>
         {child.props.problems?.map((message) => (
           <p role="status" className="mt-2 text-xs text-warning-foreground" key={message}>
