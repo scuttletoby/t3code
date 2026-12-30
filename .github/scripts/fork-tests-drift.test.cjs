@@ -15,6 +15,20 @@ const {
   GROUPS,
 } = require("./fork-tests-drift.cjs");
 
+const { missingPlaces } = require("./fork-settings-places.cjs");
+
+test("new rows need a place only on split settings pages, even if a name exists elsewhere", () => {
+  const registry = `[
+    {id: "shared", title: msg("Existing"), to: "/settings/general"},
+    {id: "shared", title: msg("Added"), to: "/settings/threads"},
+    {id: "voice", title: msg("Unsplit page"), to: "/settings/voice"}
+  ]`;
+  assert.deepEqual(
+    missingPlaces(registry, { general: { look: ["shared"] }, threads: { agents: [] } }),
+    ["/settings/threads#shared"],
+  );
+});
+
 const base = `name: CI
 on: push
 jobs:
