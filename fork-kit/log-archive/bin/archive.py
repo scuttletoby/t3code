@@ -18,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 
 DAY = 86400000
+HEARTBEAT_TOLERANCE = 180000
 RESERVE = 8 * 2**30
 KINDS = ('provider', 'trace')
 WAITING = 'waiting-for-first-writer'
@@ -168,7 +169,7 @@ def writer_problem(db, queue, kind, now):
     beat = db.execute('SELECT at,running FROM beats WHERE kind=?', (kind,)).fetchone()
     if beat is None:
         return WAITING
-    if not beat[1] or not 0 <= now - beat[0] <= 180000:
+    if not beat[1] or not 0 <= now - beat[0] <= HEARTBEAT_TOLERANCE:
         return 'outage'
     return None
 
@@ -208,25 +209,33 @@ def report(db, queue, now):
     gaps = set()
     states = {}
     for kind in KINDS:
-        days = {r['day']: r for r in db.execute(
-            'SELECT * FROM days WHERE kind=? AND day>=?', (kind, min(dates)))}
-        damaged = set()
-        for start, end in db.execute('SELECT since,until FROM gaps WHERE kind=? AND until>=?',
-                                     (kind, now - 30 * DAY)):
-            damaged.update(d for d in dates if date(start) <= d <= date(end))
+        days = {
+            r['day']: r
+            for r in db.execute('SELECT * FROM days WHERE kind=? AND day>=?', (kind, min(dates)))
+        }
+        for start, end in db.execute(
+            'SELECT since,until FROM gaps WHERE kind=? AND until>=?', (kind, now - 30 * DAY)
+        ):
+            gaps.update(d for d in dates if date(start) <= d <= date(end))
         for d in dates:
             r = days.get(d)
-            if (not r or d in damaged or r['first'] % DAY > 180000 or
-                    (d != today and r['last'] % DAY < DAY - 180000)):
+            # The first heartbeat after midnight creates today's row. Check it below.
+            if d == today and r is None:
+                continue
+            if (
+                not r
+                or r['first'] % DAY > HEARTBEAT_TOLERANCE
+                or (d != today and r['last'] % DAY < DAY - HEARTBEAT_TOLERANCE)
+            ):
                 gaps.add(d)
         state = writer_problem(db, queue, kind, now)
-        if state or today not in days:
+        if state or (today not in days and now % DAY > HEARTBEAT_TOLERANCE):
             states[kind] = state or 'outage'
             gaps.add(today)
         elif db.execute("SELECT 1 FROM receipts WHERE kind=? AND reason='rotate' AND at>=? LIMIT 1",
                         (kind, now - now % DAY)).fetchone():
             states[kind] = 'rotating'
-        elif days[today]['writes']:
+        elif today in days and days[today]['writes']:
             states[kind] = 'no-rotations'
         else:
             states[kind] = 'no-workload'
