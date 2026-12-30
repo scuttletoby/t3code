@@ -5,7 +5,7 @@
     "import { ScopeLabel, useRowReset, ResetLabel } from \"./fork/rowDetails\";",
     "<ScopeLabel />",
     "const reset = useRowReset(rowProps.id, settingKeys, settingField, source === \"project\");",
-    "resetAction ??= reset.action;",
+    "resetAction = resetAction ?? reset.action;",
     "const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);",
     "const everywhere = rowProps.id === \"assistant-home\";",
     "const declared = devicePreference || serverScoped || settingKeys.length > 0;",

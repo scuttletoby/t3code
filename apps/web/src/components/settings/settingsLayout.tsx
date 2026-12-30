@@ -428,7 +428,7 @@ export function SettingsRow({
     ? []
     : projectOverrides(context, scopedKeys, settingField);
   const reset = useRowReset(rowProps.id, settingKeys, settingField, source === "project");
-  resetAction ??= reset.action;
+  resetAction = resetAction ?? reset.action;
   const renderedReset = !writable ? null : isProjectScope && scopedKeys.length > 0 ? (
     source === "project" || source === "mixed" ? (
       <SettingResetButton
