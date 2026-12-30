@@ -335,6 +335,22 @@
     "packages/provider-core/src/server/orchestrationInstructions.ts": {
       "lines": 1,
       "gone": 1
+    },
+    "apps/mobile-nitro/src/features/settings/useEnvironmentUpdate.ts": {
+      "lines": 4,
+      "gone": 4
+    },
+    "apps/mobile/src/features/settings/useEnvironmentUpdate.ts": {
+      "lines": 2,
+      "gone": 2
+    },
+    "apps/web/src/components/settings/ProviderSettingsPanel.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "packages/client-runtime/src/scopedSettings.ts": {
+      "lines": 1,
+      "gone": 1
     }
   }
 }
