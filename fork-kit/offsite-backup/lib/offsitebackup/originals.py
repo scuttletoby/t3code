@@ -418,12 +418,13 @@ def run(action, folder, config=None, output=None):
             archive.begin_scan(config)
             sources.scan(config, archive)
             archive.reconcile()
-            if (archive.captured or not archive.busy) and not (
-                0 <= time.time() - archive.captured <= config["maxAgeSeconds"]
-            ):
-                counts["stale"] += 1
-        if not archive.captured and not (scan and archive.busy):
+        # A first Windows scan with only busy files has no capture timestamp yet.
+        waiting = os.name == "nt" and scan and (archive.busy or counts["pending"])
+        if not archive.captured and not waiting:
             counts["empty"] += 1
+        if scan and (archive.captured or not waiting):
+            if not 0 <= time.time() - archive.captured <= config["maxAgeSeconds"]:
+                counts["stale"] += 1
         archive.verify(output)
         if scan:
             archive.save_scan()
@@ -467,10 +468,11 @@ def skip_report(path, config, period, now):
         last = json.loads(path.read_bytes())
         report = receipt_status(last, config["maxAgeSeconds"])
         started = last["started"]
-        retry = os.name == "nt" and (last.get("retry") or any(
-            last[phase].get("changedWhileRead") or last[phase].get("locked")
+        retry = os.name == "nt" and any(
+            last[phase].get(key)
             for phase in ("capture", "check")
-        ))
+            for key in ("changedWhileRead", "locked", "pending")
+        )
         if (
             "failed" in report
             or "stale" in report
@@ -495,7 +497,7 @@ def windows_retry(path, receipt):
         return
     try:
         previous = json.loads(path.read_bytes())
-        attempts = int(previous.get("retry", 0))
+        attempts = max(0, int(previous.get("retry", 0)))
     except (FileNotFoundError, ValueError, TypeError, AttributeError):
         attempts = 0
     receipt["retry"] = attempts + 1

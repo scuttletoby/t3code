@@ -330,20 +330,34 @@ $config = Join-Path $env:LOCALAPPDATA 'agent-history\provider-archive.json'
 ```
 
 Install registers or updates two limited, below-normal Task Scheduler jobs for
-this user. Both start at logon and repeat while signed in. Capture checks every
-15 minutes using the same daily and prune-mark rules as macOS. Optionally list
-game process names without `.exe` in the config's `deferWhileRunning` array.
-A deferral leaves the receipt untouched. Monitor checks every five minutes.
-Missing, stale or incomplete coverage gives exit 1 and a timed RED popup.
-Run the same script with `Monitor` instead of `Install` for a console check.
-Disable both Provider archive tasks to pause them. Keep the private store.
+this user. Both start at logon and repeat while signed in. They launch through
+`conhost.exe --headless` to avoid a console flash. The host can return zero even
+when PowerShell fails. Check the receipt with `status` for actual coverage or run
+the script with `Monitor` instead of `Install` for a console check.
 
-Each Windows scan checks the relative path, size and modification time and
-hashes the content again. Neither inode nor creation time establishes identity
-on Windows. Python decodes zstd before hashing. Readers share read, write and
-delete access so the provider can append or rotate. An exclusive lock or a
-change during reading leaves coverage red and triggers a retry at the next
-wake. SQLite serializes a read-only transaction with committed WAL pages,
+Capture checks every 15 minutes using the same daily and prune-mark rules as
+macOS. A file that changes during a read, a sharing lock or new data found by
+check makes the next wake due. If these are the only gaps, `status` returns
+nonzero with the consecutive retry count. A lost pending file is a coverage
+failure. Optional `deferWhileRunning` process names (without `.exe`) in the
+config pause capture without refreshing the receipt and silence all popups.
+
+Monitor checks every five minutes. The scheduled monitor gives a missing or
+stale receipt one wake (15 minutes) to recover at logon. It reports PENDING
+for up to two hours with the capture lock held or 24 hours of deferred overdue
+coverage. Retries turn RED on the third consecutive incomplete attempt or
+after one hour, whichever comes first. A missing store, failed run or other
+loss is RED immediately. While a listed program runs, RED stays silent. The monitor
+records the current condition and last alert in `<config>.monitor.json` beside
+the private config. It shows a timed popup once per problem and clears the
+record on GREEN. Disable both Provider archive tasks to pause them.
+
+Windows short scans reuse a verified file at the same relative path, size and
+modification time. They apply the same two-second guard and seven-day full
+read as POSIX. A same-size edit with restored timestamps can go undetected
+until the full read. Python decodes zstd before hashing. Readers share read,
+write and delete access so the provider can append or rotate.
+SQLite serializes a read-only transaction with committed WAL pages,
 preserving the database header. Allow memory for one conversation database.
 The POSIX backup command and its mount jobs remain separate.
 

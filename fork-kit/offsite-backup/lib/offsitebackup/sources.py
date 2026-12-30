@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -250,10 +251,11 @@ def collect_file(directory, name, identity, path, archive):
     source = snapshot(directory, names, before) if database else opened(directory, name)
     compressed = kind == "codex" and name.endswith(".zst")
     with source as stream, decoded(stream, compressed) as data:
+        validation = Counter() if os.name == "nt" else archive.counts
         valid = (
             database
             or (category != "session" and kind != "codex")
-            or session_valid(data, kind, key.split("_", 1)[0], archive.counts)
+            or session_valid(data, kind, key.split("_", 1)[0], validation)
         )
         stage = os.name == "nt" and not database and not compressed
         with (stable_input(data, before[0][2]) if stage else nullcontext(data)) as ready:
@@ -262,6 +264,7 @@ def collect_file(directory, name, identity, path, archive):
                 if before != after:
                     archive.file_read(identity, before, after, False)
                     return
+                archive.counts.update(validation)
             matched = archive.add(identity, path, ready)
         archive.file_read(identity, before, read_stamps(stream), valid and matched)
 
