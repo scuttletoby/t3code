@@ -2,13 +2,13 @@
 import gzip
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
@@ -115,6 +115,24 @@ class Archive(unittest.TestCase):
         self.assertEqual(health['legacyMissing'], 1)
         self.assertEqual(health['streams']['trace'], 'outage')
         self.assertIn(self.day, health['incomplete'])
+
+    def test_busy_ack_resumes_from_published_copy(self):
+        pin = self.add()
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            self.assertTrue(self.collect()['busy'])
+            self.assertEqual(self.db.execute('SELECT ack FROM receipts').fetchone()[0], 0)
+            self.assertTrue(pin.exists())
+            out = self.root / 'provider/1.gz'
+            inode = out.stat().st_ino
+        finally:
+            self.db.rollback()
+        result = self.collect()
+        self.assertTrue(result['ok'])
+        self.assertNotIn(self.day, result['incomplete'])
+        self.assertEqual(self.db.execute('SELECT ack FROM receipts').fetchone()[0], 1)
+        self.assertEqual(self.collect()['bytes'], 8)
+        self.assertEqual(out.stat().st_ino, inode)
 
     def test_crash_after_link_and_after_index(self):
         self.add()

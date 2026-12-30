@@ -7,7 +7,7 @@
     "// With the archive, expired logs can require hundreds of durable handoffs.",
     "// Run that first sweep on the writer after returning the store.",
     "if (input.initial && input.archive) return { failures: [] };",
-    "input.archive?.evict(filePath);",
+    "if (input.archive && !input.archive.canRemove(filePath)) return false;",
     "readonly archive: Effect.Success<ReturnType<typeof ForkLogging.openLogArchive>>;",
     "archive: input.archive,",
     "const archive = yield* ForkLogging.openLogArchive(filePath, \"provider\");",

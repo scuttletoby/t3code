@@ -7,13 +7,14 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import stat
 import time
 import zlib
+from contextlib import closing
+from pathlib import Path
 
 DAY = 86400000
 RESERVE = 8 * 2**30
@@ -250,15 +251,25 @@ def run(home, queue, root, audit=False):
     private(root)
     with (root / 'collector.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return collect(home, queue, root, audit)
+        try:
+            with closing(producer(queue)) as db, closing(sqlite3.connect(root / 'inventory.sqlite')) as dst:
+                return collect(home, queue, root, audit, db, dst)
+        except sqlite3.OperationalError as error:
+            # Extended result codes keep the primary SQLite code in the low byte.
+            code = getattr(error, 'sqlite_errorcode', None)
+            if code is None:  # Python before 3.11
+                if str(error) not in ('database is locked', 'database table is locked'):
+                    raise
+            elif (code & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # Keep the last complete report. A scheduled pass can resume at
+            # either commit boundary, but a partial audit cannot certify health.
+            return {'ok': False, 'busy': True}
 
 
-def collect(home, queue, root, audit):
+def collect(home, queue, root, audit, db, dst):
     now = int(time.time() * 1000)
-    db = producer(queue)
-    db.row_factory = sqlite3.Row
-    dst = sqlite3.connect(root / 'inventory.sqlite')
-    dst.row_factory = sqlite3.Row
+    db.row_factory = dst.row_factory = sqlite3.Row
     version = dst.execute('PRAGMA user_version').fetchone()[0]
     if version not in (0, 1):
         raise ValueError('unknown inventory schema')
@@ -399,8 +410,6 @@ def collect(home, queue, root, audit):
                   bytes=total, errors=errors, pending=pending, pressure=pressure, **old)
     with dst:
         dst.execute('INSERT OR REPLACE INTO history VALUES(?,?)', (date(now), json.dumps(result)))
-    dst.close()
-    db.close()
     return result
 
 
@@ -429,6 +438,8 @@ def main():
     except (OSError, ValueError, sqlite3.Error, TypeError, KeyError) as e:
         result = dict(ok=False, outage=True, error=type(e).__name__)
     print(json.dumps(result, sort_keys=True))
+    if args.action == 'collect' and result.get('busy'):
+        return 0
     return 0 if result.get('ok', True) else 1
 
 
