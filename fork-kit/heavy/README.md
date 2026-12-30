@@ -1194,7 +1194,12 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
   user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
-  the slice reading is missing. Only this user's own agents teach the kit their costs. An incomplete reading
+  the slice reading is missing. Only this user's own agents teach the kit their costs. When one exceeds its
+  charge, `overshoots` lists up to eight of this user's agents by excess, with `tagged`, `demandMb`, `chargeMb`
+  and `top`. The latter lists up to three processes by anonymous, shared-memory and swapped MB combined.
+  Each has a short kernel name, `mb` and `child` (its parent was in the same scope). Shared pages can count
+  more than once. Exited or unreadable processes can leave an empty list. No arguments or paths are logged.
+  Older rows and samples without an overshoot omit the field. An incomplete reading
   has an `agentError` and null measurements, so it breaks the growth history until readings resume. A successful
   scan with no agents records zero. What agents start outside
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
