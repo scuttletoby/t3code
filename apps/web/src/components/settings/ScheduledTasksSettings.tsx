@@ -1759,7 +1759,7 @@ function ScheduledTaskEditorForm({
     setDraft,
     activeInstanceId,
     project: selectedProject?.id ?? null,
-    blank: !task && !template,
+    isNew: !task,
     disabled: !connected || saving,
   }); // The displayed permission and the saved value follow the same destination.
   const activeModel = activeSelection?.model ?? "";

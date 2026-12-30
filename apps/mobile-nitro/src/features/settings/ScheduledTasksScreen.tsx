@@ -498,8 +498,7 @@ function newTaskDraft(
 ): ScheduledTaskDraft {
   const draft = createDraft(project?.id ?? null, scheduledTaskDefaultModel(config, project));
   // Before the editor session mounts, the picker already needs the project default.
-  const initialMode = TaskMode.scheduledTaskRuntimeMode(config, draft.projectId, null);
-  if (!template && initialMode !== draft.runtimeMode) return { ...draft, runtimeMode: initialMode };
+  Object.assign(draft, TaskMode.taskDefault(config, draft.projectId, true));
   return template === undefined
     ? draft
     : {
@@ -572,7 +571,7 @@ function ScheduledTaskEditor(props: {
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const fallbackProject = defaultProjectForEnvironment(allProjects, environmentId);
   const [pickedPermission, setPickedPermission] = useState(false);
-  const followsDefault = !props.task && !props.template && !pickedPermission;
+  const followsDefault = !props.task && !pickedPermission;
   const draft: ScheduledTaskDraft =
     TaskMode.defaultDraft(config, activeSession?.draft, followsDefault) ??
     activeSession?.draft ??

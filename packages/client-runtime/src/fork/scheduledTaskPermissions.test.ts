@@ -2,6 +2,8 @@ import { describe, expect, it } from "@effect/vitest";
 import { DEFAULT_SERVER_SETTINGS, ProjectId, type ServerConfig } from "@t3tools/contracts";
 import { scheduledTaskRuntimeMode, taskDefault, defaultDraft } from "./scheduledTaskPermissions.ts";
 
+import { SCHEDULED_TASK_TEMPLATES } from "../scheduledTaskTemplates.ts";
+
 const projectId = ProjectId.make("project");
 
 describe("scheduledTaskRuntimeMode", () => {
@@ -30,6 +32,19 @@ describe("scheduledTaskRuntimeMode", () => {
     expect(scheduledTaskRuntimeMode(managed, projectId, "auto-accept-edits")).toBe(
       "auto-accept-edits",
     );
+  });
+
+  it("applies the same permission to a template draft and its save request", () => {
+    const source = { settings: DEFAULT_SERVER_SETTINGS };
+    for (const template of SCHEDULED_TASK_TEMPLATES) {
+      const draft = { ...template, projectId, runtimeMode: "full-access" };
+      const shown = defaultDraft(source, draft, true);
+      expect(shown).toEqual({ ...draft, runtimeMode: "approval-required" });
+      expect(taskDefault(source, projectId, true)).toEqual({ runtimeMode: shown?.runtimeMode });
+      const picked = { ...draft, runtimeMode: "auto" };
+      expect(defaultDraft(source, picked, false) ?? picked).toEqual(picked);
+      expect({ ...picked, ...taskDefault(source, projectId, false) }).toEqual(picked);
+    }
   });
 
   it("uses an older computer's default when known and falls back to Supervised otherwise", () => {

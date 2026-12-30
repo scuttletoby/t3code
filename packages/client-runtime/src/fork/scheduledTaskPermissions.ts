@@ -15,7 +15,7 @@ type Source = {
 
 export const SUPERVISED_TASK_HINT = msg("A supervised task may pause until you answer a question.");
 
-/** Only a blank task follows the destination until a permission is picked. */
+/** New tasks follow the destination until a permission is picked, including when using a template. */
 export function scheduledTaskRuntimeMode(
   source: Source,
   projectId: ProjectId | null,
@@ -31,7 +31,7 @@ export function scheduledTaskRuntimeMode(
   return clampManagedRuntimeMode(source?.managedPolicy, mode) ?? "approval-required";
 }
 
-/** The original editors already clamp saved tasks, templates and explicit picks on save. */
+/** The original editors already clamp saved tasks and explicit picks on save. */
 export function taskDefault(source: Source, projectId: ProjectId | null, follows: boolean) {
   return follows ? { runtimeMode: scheduledTaskRuntimeMode(source, projectId, null) } : {};
 }

@@ -281,6 +281,26 @@ describe("ScheduledTasksSettings", () => {
     );
   });
 
+  it.each(["approval-required", "auto-accept-edits"])(
+    "opens a template as Supervised and saves %s",
+    async (expected) => {
+      setupEffortTask();
+      state.tasks = [];
+      await using editor = await render(<ScheduledTasksSettings />);
+      await editor.getByRole("button", { name: "Use template" }).first().click();
+      const permission = page.getByLabelText("Permissions");
+      await expect.element(permission).toHaveTextContent("Supervised");
+      if (expected !== "approval-required") {
+        await permission.click();
+        await page.getByRole("option", { name: "Auto-accept edits", exact: true }).click();
+      } // Leave the first draft's permission untouched.
+      await page.getByLabelText("Workspace").click();
+      await page.getByRole("option", { name: /Use the project checkout/ }).click();
+      await page.getByRole("button", { name: "Create task" }).click();
+      await expect.poll(() => state.upsert.mock.lastCall?.[1].input.runtimeMode).toBe(expected);
+    }, // Save the prefilled prompt without replacing it.
+  ); // Templates create new tasks.
+
   it.each([false])(
     "keeps model options when the same model is reselected (existing task: %s)",
     async (editing) => {

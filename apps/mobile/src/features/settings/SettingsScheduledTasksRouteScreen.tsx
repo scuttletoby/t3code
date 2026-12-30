@@ -529,7 +529,6 @@ export function SettingsScheduledTasksRouteScreen() {
               }}
               onUseTemplate={(template) => {
                 startEditor({
-                  keepPermissions: true,
                   environmentId: environment.environmentId,
                   environmentLabel: environment.label,
                   draft: {

@@ -1,5 +1,5 @@
 {
-  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
+  "why": "New scheduled tasks (#3265), including templates, follow the selected project and computer until the user chooses a permission.",
   "added": [
     "import { useTaskPermissions } from \"./fork/TaskPermissions\";",
     "const permissions = useTaskPermissions({",
@@ -8,7 +8,7 @@
     "setDraft,",
     "activeInstanceId,",
     "project: selectedProject?.id ?? null,",
-    "blank: !task && !template,",
+    "isNew: !task,",
     "disabled: !connected || saving,",
     "}); // The displayed permission and the saved value follow the same destination.",
     "...permissions.override,",

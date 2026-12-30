@@ -20,14 +20,14 @@ export function useTaskPermissions(props: {
   readonly project: ProjectId | null;
   readonly draft: DraftState;
   readonly setDraft: Dispatch<SetStateAction<DraftState>>;
-  readonly blank: boolean;
+  readonly isNew: boolean;
   readonly activeInstanceId: string;
   readonly disabled: boolean;
 }) {
   const gt = useGT();
   const messages = useMessages();
   const [picked, setPicked] = useState(false);
-  const follows = props.blank && !picked;
+  const follows = props.isNew && !picked;
   const runtimeMode = scheduledTaskRuntimeMode(
     props.source,
     props.project,
