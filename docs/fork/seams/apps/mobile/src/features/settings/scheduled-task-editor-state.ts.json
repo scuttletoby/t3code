@@ -1,7 +1,6 @@
 {
   "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
   "added": [
-    "readonly runtimeMode: RuntimeMode | null;",
-    "runtimeMode: null,"
+    "readonly keepPermissions?: boolean;"
   ]
 }

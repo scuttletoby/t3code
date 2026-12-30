@@ -1,7 +1,0 @@
-{
-  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
-  "added": [
-    "it(\"defaults new drafts to a new worktree starting from origin with no permission override\", () => {",
-    "expect(draft.runtimeMode).toBeNull();"
-  ]
-}

@@ -1,8 +1,10 @@
 {
   "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
   "added": [
-    "import { scheduledTaskRuntimeMode } from \"@t3tools/client-runtime/scheduled-task-model\";",
-    "preserveRuntimeMode",
-    "runtimeMode={scheduledTaskRuntimeMode(config, projectId, editor.draft.runtimeMode)}"
+    "import * as TaskMode from \"@t3tools/client-runtime/fork/task-permissions\";",
+    "const permission = editor.keepPermissions || editor.draft.task ? editor.draft.runtimeMode : null;",
+    "const taskMode = TaskMode.scheduledTaskRuntimeMode(config, projectId, permission);",
+    "taskMode={taskMode}",
+    "keepPermissions: true,"
   ]
 }

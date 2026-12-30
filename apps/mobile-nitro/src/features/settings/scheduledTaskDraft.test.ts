@@ -55,12 +55,12 @@ function editorSession(saved: ScheduledTask) {
 }
 
 describe("scheduledTaskDraft", () => {
-  it("defaults new drafts to a new worktree starting from origin with no permission override", () => {
+  it("defaults new drafts to a new worktree starting from origin in full-access mode", () => {
     const draft = createDraft(projectA, selection);
     expect(draft.workspace).toBe("worktree");
     expect(draft.startFromOrigin).toBe(true);
     expect(draft.threadMode).toBe("new_thread");
-    expect(draft.runtimeMode).toBeNull();
+    expect(draft.runtimeMode).toBe("full-access");
   });
 
   it("unbinds a thread and moves root checkouts back to a fresh worktree", () => {

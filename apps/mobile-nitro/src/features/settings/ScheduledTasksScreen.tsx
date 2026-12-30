@@ -1,3 +1,4 @@
+import * as TaskMode from "@t3tools/client-runtime/fork/task-permissions";
 import { useAtomValue } from "@effect/atom-react";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import {
@@ -13,11 +14,7 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { nextLocalHour } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
-import {
-  scheduledTaskDefaultModel,
-  scheduledTaskRuntimeMode,
-  SUPERVISED_TASK_HINT,
-} from "@t3tools/client-runtime/scheduled-task-model";
+import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -37,6 +34,7 @@ import {
 import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
 import {
   AuthOrchestrationOperateScope,
+  clampManagedRuntimeMode,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   managedRuntimeModeDenial,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
@@ -499,11 +497,13 @@ function newTaskDraft(
   resolve: MessageResolver,
 ): ScheduledTaskDraft {
   const draft = createDraft(project?.id ?? null, scheduledTaskDefaultModel(config, project));
+  // Before the editor session mounts, the picker already needs the project default.
+  const initialMode = TaskMode.scheduledTaskRuntimeMode(config, draft.projectId, null);
+  if (!template && initialMode !== draft.runtimeMode) return { ...draft, runtimeMode: initialMode };
   return template === undefined
     ? draft
     : {
         ...draft,
-        runtimeMode: template.runtimeMode,
         title: resolve(template.title),
         // English on purpose: the prompt is sent to the agent.
         prompt: template.description,
@@ -571,7 +571,10 @@ function ScheduledTaskEditor(props: {
   const environmentId = activeSession?.environmentId ?? props.initialEnvironmentId;
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const fallbackProject = defaultProjectForEnvironment(allProjects, environmentId);
+  const [pickedPermission, setPickedPermission] = useState(false);
+  const followsDefault = !props.task && !props.template && !pickedPermission;
   const draft: ScheduledTaskDraft =
+    TaskMode.defaultDraft(config, activeSession?.draft, followsDefault) ??
     activeSession?.draft ??
     (props.task !== null
       ? editDraft(props.task)
@@ -620,9 +623,12 @@ function ScheduledTaskEditor(props: {
     (modelOptions.length > 0 ? m(msg("Choose model")) : m(msg("No models available")));
 
   const allowedRuntimeModes = RUNTIME_MODE_CHOICES.filter(
-    (choice) => managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined,
+    (choice) =>
+      managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined ||
+      choice.mode === draft.runtimeMode,
   );
-  const effectiveRuntimeMode = scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);
+  const effectiveRuntimeMode =
+    clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode;
   const runtimeModeLabel =
     RUNTIME_MODE_CHOICES.find((choice) => choice.mode === effectiveRuntimeMode)?.label ??
     effectiveRuntimeMode;
@@ -790,14 +796,13 @@ function ScheduledTaskEditor(props: {
                 baseRef: worktreeBaseRef,
                 startFromOrigin: currentDraft.startFromOrigin,
               },
-      runtimeMode: scheduledTaskRuntimeMode(
-        appAtomRegistry.get(serverEnvironment.configValueAtom(currentEnvId)),
-        currentDraft.projectId,
+      runtimeMode:
+        clampManagedRuntimeMode(config?.managedPolicy, currentDraft.runtimeMode) ??
         currentDraft.runtimeMode,
-      ),
       interactionMode: task?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(offersGateScripts ? { gateScript: currentDraft.gateScript.trim() || null } : {}),
       creationSource: task?.creationSource ?? "mobile",
+      ...TaskMode.taskDefault(config, currentDraft.projectId, followsDefault),
     };
     submissionPending.current = true;
     setSaving(true);
@@ -912,14 +917,7 @@ function ScheduledTaskEditor(props: {
           onChange={(prompt) => updateDraft((current) => ({ ...current, prompt }))}
         />
       </GroupedSection>
-      <GroupedSection
-        footer={
-          draft.threadId === null && effectiveRuntimeMode === "approval-required"
-            ? m(SUPERVISED_TASK_HINT)
-            : undefined
-        }
-        title={m(msg({ context: "section heading: project and model" })`Context`)}
-      >
+      <GroupedSection title={m(msg({ context: "section heading: project and model" })`Context`)}>
         <ValueRow
           label={m(msg("Project"))}
           value={
@@ -985,6 +983,7 @@ function ScheduledTaskEditor(props: {
               projectId: draft.projectId,
               selection: draft.modelSelection,
               runtimeMode: effectiveRuntimeMode,
+              onPickPermission: () => setPickedPermission(true),
               onSelectModel: (modelSelection) =>
                 updateDraft((current) => ({
                   ...current,
@@ -1011,6 +1010,8 @@ function ScheduledTaskEditor(props: {
               }))}
               onSelect={(id) => {
                 const match = allowedRuntimeModes.find((choice) => choice.mode === id);
+                if (!match || managedRuntimeModeDenial(config?.managedPolicy, match.mode)) return;
+                setPickedPermission(true);
                 if (match) updateDraft((current) => ({ ...current, runtimeMode: match.mode }));
               }}
             />

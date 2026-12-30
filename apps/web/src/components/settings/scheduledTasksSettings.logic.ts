@@ -143,7 +143,7 @@ export interface DraftState extends WebhookDedupeDraft {
   readonly startFromOrigin: boolean;
   readonly existingWorktreePath: string;
   readonly modelSelection: ModelSelection | null;
-  readonly runtimeMode: RuntimeMode | null;
+  readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly gateScript: string;
   readonly signatureEnabled: boolean;

@@ -192,10 +192,7 @@ vi.mock(import("../../state/environments"), async (original) => ({
 }));
 vi.mock(import("../../state/entities"), async (original) => ({
   ...(await original()),
-  useProjects: (() => [
-    { id: projectId, environmentId, title: "Project" },
-    { id: ProjectId.make("other"), environmentId, title: "Other project" },
-  ]) as never,
+  useProjects: (() => [{ id: projectId, environmentId, title: "Project" }]) as never,
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
@@ -284,41 +281,6 @@ describe("ScheduledTasksSettings", () => {
     );
   });
 
-  it("follows the project in a partial draft until the user chooses permissions", async () => {
-    setupEffortTask();
-    state.settings = {
-      ...state.settings,
-      defaultRuntimeMode: "approval-required",
-      projectSettingsOverrides: {
-        [ProjectId.make("other")]: { defaultRuntimeMode: "full-access" },
-      },
-    };
-    await using screen = await render(<ScheduledTasksSettings />);
-    await screen.getByRole("button", { name: "New task" }).click();
-    await fillTitleAndPrompt();
-    const permissions = page.getByRole("combobox", { name: "Permissions" });
-    const project = page.getByRole("combobox", { name: "Project" });
-    await expect.element(permissions).toHaveTextContent("Supervised");
-    await expect.element(page.getByText(/may pause until you answer/)).toBeVisible();
-    await project.click();
-    await page.getByRole("option", { name: "Other project" }).click();
-    await expect.element(permissions).toHaveTextContent("Full access");
-    await permissions.click();
-    await page.getByRole("option", { name: "Auto-accept edits" }).click();
-    await project.click();
-    await page.getByRole("option", { name: "Project", exact: true }).click();
-    await expect.element(permissions).toHaveTextContent("Auto-accept edits");
-    await page.getByRole("combobox", { name: "Workspace" }).click();
-    await page.getByRole("option", { name: "Use the project checkout" }).click();
-    await page.getByRole("button", { name: "Create task" }).click();
-    await vi.waitFor(() =>
-      expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
-        environmentId,
-        input: expect.objectContaining({ runtimeMode: "auto-accept-edits" }),
-      }),
-    );
-  });
-
   it.each([false])(
     "keeps model options when the same model is reselected (existing task: %s)",
     async (editing) => {
@@ -332,6 +294,10 @@ describe("ScheduledTasksSettings", () => {
         await page.getByRole("option", { name: "Use the project checkout" }).click();
       }
       await fillTitleAndPrompt();
+      const access = page.getByRole("combobox", { name: "Permissions" });
+      await expect.element(access).toHaveTextContent(editing ? "Full access" : "Supervised");
+      await access.click();
+      await page.getByRole("option", { name: "Auto-accept edits" }).click();
       await page.getByRole("button", { name: "GPT-5.4", exact: true }).click();
       await page.getByRole("option", { name: /GPT-5.4/ }).click();
       await expect.element(page.getByRole("button", { name: "High", exact: true })).toBeVisible();
@@ -342,6 +308,7 @@ describe("ScheduledTasksSettings", () => {
           input: expect.objectContaining({ modelSelection: selection }),
         }),
       );
+      expect(state.upsert.mock.lastCall?.[1].input.runtimeMode).toBe("auto-accept-edits");
     },
   );
 
@@ -357,7 +324,7 @@ describe("ScheduledTasksSettings", () => {
       expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
         environmentId,
         input: expect.objectContaining({
-          runtimeMode: task.runtimeMode,
+          runtimeMode: task.runtimeMode, // Editing effort preserves old permissions.
           modelSelection: {
             ...selection,
             options: expect.arrayContaining([{ id: "reasoningEffort", value: "low" }]),

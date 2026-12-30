@@ -1,25 +1,16 @@
 {
   "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
   "added": [
-    "import {",
-    "scheduledTaskDefaultModel,",
-    "scheduledTaskRuntimeMode,",
-    "SUPERVISED_TASK_HINT,",
-    "} from \"@t3tools/client-runtime/scheduled-task-model\";",
-    "}",
-    ">",
-    ": undefined",
-    "runtimeMode: template.runtimeMode,",
-    "),",
-    "(choice) => managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined,",
-    "const effectiveRuntimeMode = scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);",
-    "runtimeMode: scheduledTaskRuntimeMode(",
-    "appAtomRegistry.get(serverEnvironment.configValueAtom(currentEnvId)),",
-    "currentDraft.projectId,",
-    "<GroupedSection",
-    "footer={",
-    "draft.threadId === null && effectiveRuntimeMode === \"approval-required\"",
-    "? m(SUPERVISED_TASK_HINT)",
-    "title={m(msg({ context: \"section heading: project and model\" })`Context`)}"
+    "import * as TaskMode from \"@t3tools/client-runtime/fork/task-permissions\";",
+    "// Before the editor session mounts, the picker already needs the project default.",
+    "const initialMode = TaskMode.scheduledTaskRuntimeMode(config, draft.projectId, null);",
+    "if (!template && initialMode !== draft.runtimeMode) return { ...draft, runtimeMode: initialMode };",
+    "const [pickedPermission, setPickedPermission] = useState(false);",
+    "const followsDefault = !props.task && !props.template && !pickedPermission;",
+    "TaskMode.defaultDraft(config, activeSession?.draft, followsDefault) ??",
+    "...TaskMode.taskDefault(config, currentDraft.projectId, followsDefault),",
+    "onPickPermission: () => setPickedPermission(true),",
+    "if (!match || managedRuntimeModeDenial(config?.managedPolicy, match.mode)) return;",
+    "setPickedPermission(true);"
   ]
 }

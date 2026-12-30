@@ -1,9 +1,8 @@
-import type { RuntimeMode, ScheduledTask } from "@t3tools/contracts";
+import type { ScheduledTask } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
 
 export interface ScheduledTaskTemplate {
   readonly id: "dependency-check" | "triage-issues" | "flaky-tests";
-  readonly runtimeMode: RuntimeMode;
   readonly badge: string;
   readonly title: string;
   /** Shown translated; sent to the agent untranslated as the prompt. */
@@ -15,7 +14,6 @@ export interface ScheduledTaskTemplate {
 export const SCHEDULED_TASK_TEMPLATES: ReadonlyArray<ScheduledTaskTemplate> = [
   {
     id: "dependency-check",
-    runtimeMode: "full-access",
     badge: msg("Daily at 02:00"),
     title: msg("Nightly dependency check"),
     description: msg("Update outdated dependencies and open a PR if tests pass."),
@@ -23,7 +21,6 @@ export const SCHEDULED_TASK_TEMPLATES: ReadonlyArray<ScheduledTaskTemplate> = [
   },
   {
     id: "triage-issues",
-    runtimeMode: "full-access",
     badge: msg("Weekdays at 09:30"),
     title: msg("Triage new issues"),
     description: msg("Label and summarize issues opened since yesterday."),
@@ -31,7 +28,6 @@ export const SCHEDULED_TASK_TEMPLATES: ReadonlyArray<ScheduledTaskTemplate> = [
   },
   {
     id: "flaky-tests",
-    runtimeMode: "full-access",
     badge: msg("Every 6 hours"),
     title: msg("Watch flaky tests"),
     description: msg("Rerun the flaky suite and report tests that failed twice."),

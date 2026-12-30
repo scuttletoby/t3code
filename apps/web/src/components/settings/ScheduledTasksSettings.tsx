@@ -1,3 +1,4 @@
+import { useTaskPermissions } from "./fork/TaskPermissions";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { useAtomValue } from "@effect/atom-react";
@@ -51,11 +52,7 @@ import {
   nextLocalHour,
   scheduleTimeZoneLabel,
 } from "@t3tools/client-runtime/scheduled-task-time-zone";
-import {
-  scheduledTaskDefaultModel,
-  scheduledTaskRuntimeMode,
-  SUPERVISED_TASK_HINT,
-} from "@t3tools/client-runtime/scheduled-task-model";
+import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -124,12 +121,7 @@ import { WorktreeBaseBranchPicker } from "../WorktreeBaseBranchPicker";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { PageEmptyState, PageEmptyTile, PageEmptyTiles } from "../PageEmptyState";
 import { ConnectionStatusDot, connectionPhaseDotClassName } from "../ConnectionStatusDot";
-import {
-  resolveRuntimeModeOptions,
-  runtimeModeConfig,
-  runtimeModeOptions,
-} from "../chat/runtimeModeConfig";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, clampManagedRuntimeMode } from "@t3tools/contracts";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useManagedPolicy } from "~/state/managedPolicy";
@@ -249,7 +241,7 @@ const EMPTY_DRAFT: DraftState = {
   startFromOrigin: true,
   existingWorktreePath: "",
   modelSelection: null,
-  runtimeMode: null,
+  runtimeMode: "full-access",
   interactionMode: "default",
   gateScript: "",
   signatureEnabled: false,
@@ -873,7 +865,6 @@ function ScheduledTaskTemplates({
             onClick={() =>
               onUseTemplate({
                 ...templateDraft(template),
-                runtimeMode: template.runtimeMode,
                 title: messages(template.title),
                 prompt: template.description,
               })
@@ -1762,21 +1753,15 @@ function ScheduledTaskEditorForm({
       : scheduledTaskDefaultModel({ settings, providers, managedPolicy }, selectedProject ?? null);
   const activeInstanceId =
     activeSelection?.instanceId ?? firstInstance?.instanceId ?? ("" as ProviderInstanceId);
-  const runtimeMode = scheduledTaskRuntimeMode(
-    { settings, managedPolicy },
-    selectedProject?.id ?? null,
-    draft.runtimeMode,
-  );
-  const supportedModes = providers.find(
-    (provider) => provider.instanceId === activeInstanceId,
-  )?.supportedRuntimeModes;
-  const permissionOptions = resolveRuntimeModeOptions(
-    supportedModes?.length
-      ? runtimeModeOptions.filter((mode) => supportedModes.includes(mode))
-      : runtimeModeOptions,
-    managedPolicy,
-    messages,
-  );
+  const permissions = useTaskPermissions({
+    source: { settings, providers, managedPolicy },
+    draft,
+    setDraft,
+    activeInstanceId,
+    project: selectedProject?.id ?? null,
+    blank: !task && !template,
+    disabled: !connected || saving,
+  }); // The displayed permission and the saved value follow the same destination.
   const activeModel = activeSelection?.model ?? "";
   const boundModelSelection = useScheduledTaskThreadModelSelection(
     environmentId,
@@ -1902,10 +1887,14 @@ function ScheduledTaskEditorForm({
       ...(draft.sendMode === (task?.sendMode ?? "queue") ? {} : { sendMode: draft.sendMode }),
       workspaceStrategy,
       modelSelection: selection,
-      runtimeMode,
+      // Tasks have no mode picker; a mode above the administrator's ceiling would fail every run.
+      runtimeMode:
+        clampManagedRuntimeMode(environment?.serverConfig?.managedPolicy, draft.runtimeMode) ??
+        draft.runtimeMode,
       interactionMode: draft.interactionMode,
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: "web",
+      ...permissions.override,
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
     submissionPending.current = true;
@@ -2238,37 +2227,7 @@ function ScheduledTaskEditorForm({
             </div>
           </Field>
 
-          {!draft.threadId ? (
-            <Field label={gt`Permissions`} htmlFor="scheduled-task-permissions">
-              <Select
-                value={runtimeMode}
-                disabled={saving || !connected}
-                onValueChange={(mode) => {
-                  if (mode) setDraft((current) => ({ ...current, runtimeMode: mode }));
-                }}
-              >
-                <SelectTrigger size="sm" id="scheduled-task-permissions">
-                  <SelectValue>{messages(runtimeModeConfig[runtimeMode].label)}</SelectValue>
-                </SelectTrigger>
-                <SelectPopup>
-                  {permissionOptions.map((option) => (
-                    <SelectItem
-                      key={option.mode}
-                      value={option.mode}
-                      label={option.label}
-                      disabled={option.disabledReason !== undefined}
-                      title={option.disabledReason}
-                    >
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-              {runtimeMode === "approval-required" ? (
-                <p className="text-sm text-muted-foreground">{messages(SUPERVISED_TASK_HINT)}</p>
-              ) : null}
-            </Field>
-          ) : null}
+          {permissions.field}
 
           <div className="space-y-3">
             {task?.schedule.type === "interval" &&

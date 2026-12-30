@@ -1,8 +1,8 @@
+import * as TaskMode from "@t3tools/client-runtime/fork/task-permissions";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation } from "@react-navigation/native";
-import { scheduledTaskRuntimeMode } from "@t3tools/client-runtime/scheduled-task-model";
 import { scheduledTaskDestinationRows } from "@t3tools/client-runtime/scheduled-task-destination";
 import {
   scheduledTaskBaseBranches,
@@ -54,6 +54,8 @@ export function ScheduledTaskModelPickerRouteScreen() {
   const providerGroups = useMemo(() => groupByProvider(models), [models]);
 
   if (!editor) return <MissingTaskDraft />;
+  const permission = editor.keepPermissions || editor.draft.task ? editor.draft.runtimeMode : null;
+  const taskMode = TaskMode.scheduledTaskRuntimeMode(config, projectId, permission);
 
   return (
     <ThreadSettingsPickerScreen
@@ -96,13 +98,14 @@ export function ScheduledTaskModelPickerRouteScreen() {
             : current,
         )
       }
-      preserveRuntimeMode
-      runtimeMode={scheduledTaskRuntimeMode(config, projectId, editor.draft.runtimeMode)}
+      taskMode={taskMode}
+      runtimeMode={editor.draft.runtimeMode}
       onUpdateRuntimeMode={(runtimeMode) =>
         setEditor((current) =>
           current
             ? {
                 ...current,
+                keepPermissions: true,
                 draft: { ...current.draft, runtimeMode },
               }
             : current,

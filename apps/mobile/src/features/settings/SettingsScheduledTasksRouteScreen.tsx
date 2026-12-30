@@ -1,3 +1,4 @@
+import * as TaskMode from "@t3tools/client-runtime/fork/task-permissions";
 import { getMessages, msg, T, useGT, useLocale, useMessages, Var } from "gt-react-native";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
@@ -5,6 +6,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
+  clampManagedRuntimeMode,
   resolveProjectProviderInstanceEnabled,
   resolveReportedProviderEnabled,
 } from "@t3tools/contracts";
@@ -43,11 +45,7 @@ import {
   type WebhookFilterDraft,
   cannotInheritWebhookSettings,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
-import {
-  scheduledTaskDefaultModel,
-  scheduledTaskRuntimeMode,
-  SUPERVISED_TASK_HINT,
-} from "@t3tools/client-runtime/scheduled-task-model";
+import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
 import {
   SCHEDULED_TASK_TEMPLATES,
   type ScheduledTaskTemplate,
@@ -531,11 +529,11 @@ export function SettingsScheduledTasksRouteScreen() {
               }}
               onUseTemplate={(template) => {
                 startEditor({
+                  keepPermissions: true,
                   environmentId: environment.environmentId,
                   environmentLabel: environment.label,
                   draft: {
                     ...draftForEnvironment(environment.environmentId),
-                    runtimeMode: template.runtimeMode,
                     title: m(template.title),
                     // English on purpose: the prompt is sent to the agent.
                     prompt: template.description,
@@ -711,6 +709,7 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
                 !current || target.environmentId === current.environmentId
                   ? current
                   : {
+                      keepPermissions: current.keepPermissions ?? false,
                       environmentId: target.environmentId,
                       environmentLabel: target.label,
                       draft: {
@@ -803,7 +802,6 @@ function TaskForm({
   // Bound runs use the thread's current model, so the locked row shows that one.
   const shownSelection =
     draft.threadId === null ? draft.modelSelection : (boundThread?.modelSelection ?? null);
-  const effectiveRuntimeMode = scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode);
   const modelOptions = buildModelOptions(config, null, undefined, draft.projectId);
   // Existing webhook tasks keep the option so they can still switch to a timer.
   const webhookDenial = managedCapabilityDenial(config?.managedPolicy, "webhookTasks", m);
@@ -940,10 +938,13 @@ function TaskForm({
                 baseRef: worktreeBaseRef,
                 startFromOrigin: draft.startFromOrigin,
               },
-      runtimeMode: scheduledTaskRuntimeMode(config, draft.projectId, draft.runtimeMode),
+      // Tasks have no mode picker; a mode above the administrator's ceiling is refused.
+      runtimeMode:
+        clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode,
       interactionMode: draft.task?.interactionMode ?? "default",
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: draft.task?.creationSource ?? "mobile",
+      ...TaskMode.taskDefault(config, draft.projectId, !draft.task && !current.keepPermissions),
     };
     submissionPending.current = true;
     setSaving(true);
@@ -1017,14 +1018,7 @@ function TaskForm({
           {promptField}
         </SettingsSection>
 
-        <SettingsSection
-          footer={
-            draft.threadId === null && effectiveRuntimeMode === "approval-required"
-              ? m(SUPERVISED_TASK_HINT)
-              : undefined
-          }
-          title={gt({ context: "section heading: project and model" })`Context`}
-        >
+        <SettingsSection title={gt({ context: "section heading: project and model" })`Context`}>
           <SelectRow
             label={gt`Project`}
             value={

@@ -89,6 +89,7 @@ export type DraftModelPickerTarget = {
   readonly selection: ModelSelection | null;
   readonly runtimeMode: RuntimeMode;
   readonly onSelectModel: (selection: ModelSelection) => void;
+  readonly onPickPermission?: () => void;
   readonly onUpdateRuntimeMode: (runtimeMode: RuntimeMode) => void;
 };
 type PickerTarget = ThreadRef | DraftModelPickerTarget;
@@ -776,6 +777,7 @@ function ModelPickerContent() {
         if (target === null) return;
         if (isDraftTarget(target)) {
           appAtomRegistry.set(targetAtom, { ...target, runtimeMode: mode });
+          target.onPickPermission?.();
           target.onUpdateRuntimeMode(mode);
           return;
         }

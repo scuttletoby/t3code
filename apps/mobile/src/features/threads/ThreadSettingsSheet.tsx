@@ -111,7 +111,6 @@ import { useBarOverlap, useSearchToolbarInset } from "../../components/ui/useBar
 import type { AppBarSearch } from "../../components/ui/AppBar";
 import { ModelRow } from "./ThreadSettingsRows";
 import {
-  RUNTIME_MODE_CHOICES,
   compatibleRuntimeModeForChoices,
   runtimeModeChoicesForSupportedModes,
   withManagedRuntimeModeLimits,
@@ -307,8 +306,7 @@ type ThreadSettingsSessionProps = {
   readonly onClose: () => void;
   readonly restoreSelection?: (selection: ModelSelection) => ModelSelection;
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
-  /** A scheduled task keeps its own permission until the user explicitly changes it. */
-  readonly preserveRuntimeMode?: boolean;
+  readonly taskMode?: RuntimeMode;
   readonly runtimeMode: RuntimeMode;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
 };
@@ -517,9 +515,10 @@ function ThreadSettingsSessionProvider(
     appliedRuntimeModeLimits,
     messages,
   );
-  const compatibleRuntimeMode = props.preserveRuntimeMode
-    ? props.runtimeMode
-    : compatibleRuntimeModeForChoices(props.runtimeMode, runtimeModeChoices);
+  const compatibleRuntimeMode = compatibleRuntimeModeForChoices(
+    props.runtimeMode,
+    runtimeModeChoices,
+  );
 
   const applyOptionChange = (id: string, value: string | boolean) => {
     const descriptor = displayedDescriptors.find((entry) => entry.id === id);
@@ -568,11 +567,13 @@ function ThreadSettingsSessionProvider(
     void Haptics.selectionAsync();
     if (selection) {
       props.onSelectModel(selection);
+      // Changing a model must not pin or replace the task's permission.
+      if (props.taskMode) return props.onClose();
       const mode = compatibleRuntimeModeForChoices(
         props.runtimeMode,
         runtimeModeChoicesForSupportedModes(selection.supportedRuntimeModes),
       );
-      if (!props.preserveRuntimeMode && mode !== props.runtimeMode) props.onUpdateRuntimeMode(mode);
+      if (mode !== props.runtimeMode) props.onUpdateRuntimeMode(mode);
     }
     props.onClose();
   };
@@ -590,6 +591,7 @@ function ThreadSettingsSessionProvider(
     ...(providerInstanceId ? { providerInstanceId } : {}),
     providerGroups,
     runtimeMode: compatibleRuntimeMode,
+    ...(props.taskMode && { runtimeMode: props.taskMode }),
     runtimeModeChoices,
     onUpdateRuntimeMode: props.onUpdateRuntimeMode,
     displayedDescriptors,
@@ -922,9 +924,12 @@ function ThreadSettingsOptionsItem(props: {
             isLast
             label={gt({ context: "agent permission mode setting" })`Runtime`}
             value={(() => {
-              const label = RUNTIME_MODE_CHOICES.find(
+              const label = session.runtimeModeChoices.find(
                 (choice) => choice.mode === session.runtimeMode,
               )?.label;
+              const stored =
+                !label && runtimeModeChoicesForSupportedModes([session.runtimeMode])[0];
+              if (stored) return m(stored.label);
               return label === undefined ? undefined : m(label);
             })()}
             choices={session.runtimeModeChoices.map((choice) => ({

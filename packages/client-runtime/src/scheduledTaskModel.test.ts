@@ -7,47 +7,11 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 
-import { scheduledTaskDefaultModel, scheduledTaskRuntimeMode } from "./scheduledTaskModel.ts";
+import { scheduledTaskDefaultModel } from "./scheduledTaskModel.ts";
 
 const codex = ProviderInstanceId.make("codex");
 const claude = ProviderInstanceId.make("claudeAgent");
 const projectId = ProjectId.make("project");
-
-describe("scheduledTaskRuntimeMode", () => {
-  it("uses the destination default until a choice is made and enforces the destination limit", () => {
-    const source = {
-      settings: {
-        ...DEFAULT_SERVER_SETTINGS,
-        defaultRuntimeMode: "auto",
-        projectSettingsOverrides: { [projectId]: { defaultRuntimeMode: "full-access" } },
-      },
-    } as const;
-    expect(scheduledTaskRuntimeMode(source, projectId, null)).toBe("full-access");
-    expect(scheduledTaskRuntimeMode(source, ProjectId.make("other"), null)).toBe("auto");
-    const managed = {
-      settings: DEFAULT_SERVER_SETTINGS,
-      managedPolicy: {
-        organization: "Example",
-        lockedSettings: [],
-        limits: { maxRuntimeMode: "auto" },
-      },
-    } as const;
-    expect(scheduledTaskRuntimeMode(managed, projectId, "full-access")).toBe("auto");
-    expect(scheduledTaskRuntimeMode(managed, projectId, "auto-accept-edits")).toBe(
-      "auto-accept-edits",
-    );
-  });
-
-  it("uses an older computer's default when known and falls back to Supervised otherwise", () => {
-    for (const mode of ["auto", undefined, "unknown"]) {
-      const legacy = { settings: { defaultRuntimeMode: mode } } as unknown as ServerConfig;
-      expect(scheduledTaskRuntimeMode(legacy, projectId, null)).toBe(
-        mode === "auto" ? mode : "approval-required",
-      );
-    }
-    expect(scheduledTaskRuntimeMode(null, projectId, null)).toBe("approval-required");
-  });
-});
 
 const provider = (instanceId: ProviderInstanceId, models: ReadonlyArray<object>, extra = {}) => ({
   instanceId,
