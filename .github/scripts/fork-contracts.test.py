@@ -5075,6 +5075,9 @@ MAY_SKIP = {
     "fork-kit/heavy/tests/install.test.py": [
         "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",
         "Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity"],
+    # This schedule exercises native Windows archive behavior.
+    "fork-kit/offsite-backup/tests/originals.test.py": [
+        "Archive.test_windows_items_first_seen_by_check"],
     # Needs a btrfs disk and an unprivileged user (root passes the delete's permission check either way); CI's
     # hosted runner has no btrfs disk. It runs on btrfs hosts.
     "fork-kit/checkout-cleanup/tests/cleanup.test.py": [
