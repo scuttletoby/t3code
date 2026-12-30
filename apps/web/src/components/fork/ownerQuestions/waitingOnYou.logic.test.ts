@@ -1,4 +1,4 @@
-import { Cause } from "effect";
+import { Cause, Option } from "effect";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -32,8 +32,22 @@ describe("readOfDetail", () => {
     expect(readOfDetail(AsyncResult.failure(Cause.fail("offline"), { waiting: true }))).toBe(null);
   });
 
-  it("counts a read that failed as no answer, so the question shows rather than hides", () => {
+  it("keeps the last answer or lack of one when a refresh fails", () => {
+    for (const comments of [detail.comments, []]) {
+      const previous = AsyncResult.success({ ...detail, comments });
+      const result = AsyncResult.failure(Cause.fail("rate limited"), {
+        previousSuccess: Option.some(previous),
+      });
+      expect(readOfDetail(result)).toMatchObject({ comments, stale: true });
+    }
+  });
+
+  it("keeps a failed read distinct from an unanswered question", () => {
     const read = readOfDetail(AsyncResult.failure(Cause.fail("offline")));
-    expect(read).toEqual({ comments: [], labelEvents: [] });
+    expect(read).toBe("unavailable");
+    expect(readOfDetail(AsyncResult.success({ comments: [], events: [] }))).toEqual({
+      comments: [],
+      labelEvents: [],
+    });
   });
 });

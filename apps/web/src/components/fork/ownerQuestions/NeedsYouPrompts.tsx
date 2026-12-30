@@ -21,9 +21,9 @@ import { combinePrompts } from "./needsYou.logic";
 import { StepInstructions } from "./StepInstructions";
 import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
-const EMPTY: PromptIndex = { entries: [] };
+const EMPTY = { entries: [], loading: true } as const;
 
-export function usePromptIndexRows(interval = 15000): PromptIndex {
+export function usePromptIndexRows(interval = 15000): PromptIndex & { readonly loading?: boolean } {
   const primary = usePrimaryEnvironmentId();
   const ids = useConnectedEnvironmentIds();
   const { environments } = useEnvironments();

@@ -42,6 +42,7 @@ const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environme
 export interface GuardApprovalsState {
   readonly rows: ReadonlyArray<GuardApprovalRow>;
   readonly problem: string | null;
+  readonly loading: boolean;
   /** Rows a tap is being sent for, by `guardApprovalRowKey`. */
   readonly pressing: ReadonlySet<string>;
   readonly decide: (
@@ -74,12 +75,21 @@ export function useGuardApprovals(
   const controller = useRef<AbortController | null>(null);
   const machines = environmentIds.join("\u0000");
 
+  // Forget a disconnected machine before it can return with an old approval.
+  if (Array.from(reads.keys()).some((id) => !environmentIds.includes(id))) {
+    setReads(new Map(Array.from(reads).filter(([id]) => environmentIds.includes(id))));
+  }
+  const latest = useRef(new Map<EnvironmentId, symbol>());
   const readOnce = (only?: EnvironmentId) => {
     const signal = controller.current?.signal;
     if (signal === undefined || signal.aborted) return;
     for (const environmentId of only === undefined ? environmentIds : [only]) {
+      const request = Symbol();
+      latest.current.set(environmentId, request);
       void readGuardApprovals(environmentId, { signal }).then((answer) => {
-        if (!signal.aborted) setReads((current) => new Map(current).set(environmentId, answer));
+        if (signal.aborted || latest.current.get(environmentId) !== request) return;
+        latest.current.delete(environmentId);
+        setReads((current) => new Map(current).set(environmentId, answer));
       });
     }
   };
@@ -94,6 +104,7 @@ export function useGuardApprovals(
     const timer = window.setInterval(readNow, READ_EVERY_MS);
     return () => {
       reading.abort();
+      latest.current.clear();
       controller.current = null;
       window.clearInterval(timer);
     };
@@ -155,6 +166,7 @@ export function useGuardApprovals(
   ];
   return {
     rows,
+    loading: environmentIds.some((id) => !reads.has(id)),
     problem: problems.length === 0 ? null : problems.join("\n"),
     pressing,
     decide,

@@ -111,11 +111,12 @@ describe("needsYou", () => {
     expect(view).toEqual({ signedOut: [], unread: ["Server"] });
   });
 
-  it("lists nothing for a connected machine whose statuses have not arrived yet", () => {
+  it("distinguishes missing statuses from a machine with no providers", () => {
     expect(needsYou([machine(laptop, "Laptop")], () => undefined)).toEqual({
       signedOut: [],
-      unread: [],
+      unread: ["Laptop"],
     });
+    expect(needsYou([machine(laptop, "Laptop")], () => []).unread).toEqual([]);
   });
 });
 
@@ -137,7 +138,7 @@ describe("needsYouMachines", () => {
       [laptop, server],
     );
     expect(machines).toEqual([machine(laptop, "Laptop"), machine(server, "Server", false)]);
-    expect(needsYou(machines, () => undefined).unread).toEqual(["Server"]);
+    expect(needsYou(machines, () => []).unread).toEqual(["Server"]);
   });
 });
 
@@ -236,5 +237,7 @@ it("counts each request once across machines and trusts an answer on the source 
   expect(
     combinePrompts(server, [peer, { ...source, index: { entries: [] } }]).entries,
   ).toHaveLength(0);
-  expect(combinePrompts(server, [peer, { ...source, index: null }]).unavailable).toBe(true);
+  for (const reads of [[peer], [peer, { ...source, index: null }]]) {
+    expect(combinePrompts(server, reads)).toEqual({ entries: [], unavailable: true });
+  }
 });
