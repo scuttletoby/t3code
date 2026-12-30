@@ -26,21 +26,23 @@ uses):
   ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
   `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. A start sends
   the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
-  result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
-  run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
-  can take a child) T3 holds a parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  result. On a linked machine an idle parent's last ended run can take the task. If T3 automatically settled
+  a delegate, its next start first reopens it through the same silent wake used for local starts. T3 holds a
+  parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s
+  checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet, `orchestration_error` when
   the look-up itself failed), and never starts.
-  `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
-  its children, so their slots stay counted until each ends.
+  `GET` on a gone parent answers 404 `parent_missing` with `parentGone` set to `archived`, `deleted` or `missing`.
+  It still lists any children so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
   (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
-- `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
-  `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
-  was settled by hand.
+- `GET /api/fork/delegate?parentThreadId=...` lists the parent's `children` and reports whether settlement
+  blocks starts in `parentSettled`. This remains false for an automatically settled delegate, even for an old kit.
+  `parentSettlement` gives the reason (`explicit`, `automatic`, `automatic-delegate`, `unknown`, or null when open).
+  A settled flag without a reason on an older server still blocks starts.
 - `GET /api/fork/delegate/links` answers `{links: [{environmentId, label, status}]}`: each linked machine as
   `t3_environment_links` lists it (`reachable`, `unreachable` or `expired`). The filler asks it once per run when
   a machine has an `environmentId` (see [Offline machines](#offline-machines)).
@@ -262,11 +264,11 @@ per workstream, that each queue their own work and get their own children's resu
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
   has spaces around it is refused and kept too, never asked of T3. A left-over start (marker) whose parent left
   the list since is only looked up, never started.
-- **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
-  ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
-  parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
-  that run, so its other items are not asked. Archiving a parent frees no slot: T3 still lists its children, and
-  they count until each ends.
+- **A closed parent** holds only its own items. The filler logs why and tells the configured `parentThreadId`
+  once per held item and parent, grouping siblings. Failed notifications retry. A person settling a thread, a
+  handover, an archive or a deletion all block starts. Only a delegate with a matching automatic settlement can
+  reopen on start. A parent that answers `parent_missing` at a start is marked gone for the rest of that run.
+  Its children still count until each ends.
 - **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
   This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
   thread.
@@ -1577,7 +1579,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
   the thread that runs now"); every other parent's items go on in the same run. Its children still hold their
   slots until they end.
-- **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
+- **A parent explicitly settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
   parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
   and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
   log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds

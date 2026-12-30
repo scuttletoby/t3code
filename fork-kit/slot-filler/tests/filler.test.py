@@ -1141,7 +1141,7 @@ class Caps(Base):
             'stray': ({'parentThreadId': 'thread-x'}, None,
                       'refused stray.json: its parent thread thread-x is not in the config\'s "parents" list'),
             'held': ({'parentThreadId': 'thread-ops'}, None,
-                     'waiting held: its parent thread thread-ops was settled by hand'),
+                     'waiting held: its parent thread thread-ops was settled (source unknown)'),
             'lost': ({'parentThreadId': 'thread-old'}, None, 'waiting lost: its parent thread thread-old is gone'),
             'far': ({'parentThreadId': 'thread-reviews', 'parentEnvironmentId': 'env-north'}, None,
                     'refused far.json: its parent thread lives on environment env-north'),
@@ -1169,7 +1169,7 @@ class Caps(Base):
         self.assertEqual(self.run_filler(), 0)
         self.assertIn('mine2', self.started_ids())
         self.assertNotIn('plain2', self.started_ids())
-        self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled by hand' in l
+        self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled (source unknown)' in l
                             for l in self.log_lines()))
         # thread-reviews archived and off the list: known only from started/, its two live writers still hold the
         # writer slots (with plain's, all three) until T3 shows them ended.
@@ -1185,6 +1185,36 @@ class Caps(Base):
             c.update(status='completed', live=False)
         self.assertEqual(self.run_filler(), 0)
         self.assertIn('late', self.started_ids())
+
+    def test_closed_lead_alert_retries_then_names_all_held_jobs_once(self):
+        for iid in ('first', 'second'):
+            self.item(iid, parentThreadId='lead')
+        self.w.api.own = {'lead': []}
+        children = self.w.api.children
+
+        def listed(parent):
+            if parent == 'lead':
+                return {'parentSettled': True, 'parentSettlement': 'explicit', 'children': []}
+            return children(parent)
+
+        self.w.api.children = listed
+        self.w.api.notify_refuse = 'slots_full'
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])
+        self.w.api.notify_refuse = None
+        self.run_filler()
+        self.w.now = lambda: NOW + datetime.timedelta(hours=1)
+        self.run_filler()
+        [(to, _, text)] = self.w.api.notified
+        self.assertEqual(to, 'thread-orch')
+        self.assertIn('first, second', text)
+        self.assertIn('lead was explicitly settled', text)
+        self.assertEqual(self.w.api.starts, [])
+
+        self.w.api.children = lambda parent: (dict(children(parent), parentSettlement='automatic-delegate')
+                                             if parent == 'lead' else children(parent))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first', 'second'])
 
     def test_status_for_one_parent_lists_only_its_items_with_why_each_waits(self):
         self.cfg['parents'] = [{'id': 'thread-sub'}]
@@ -2703,6 +2733,8 @@ class StopsHalfWay(Base):
 
     def test_a_crash_after_the_start_never_starts_twice(self):
         self.item('w1')
+        children = self.w.api.children
+        self.w.api.children = lambda parent: dict(children(parent), parentSettlement='automatic-delegate')
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
