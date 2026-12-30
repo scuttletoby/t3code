@@ -1,18 +1,23 @@
 """Private temporary archives, including the two commit boundaries."""
 import gzip
+import io
 import json
 import os
+import plistlib
+import shlex
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
 import archive
+import install
 
 
 class Archive(unittest.TestCase):
@@ -57,6 +62,112 @@ class Archive(unittest.TestCase):
     def collect(self):
         return archive.run(self.home, self.queue, self.root)
 
+    def scheduled(self, command, status=0):
+        output = io.StringIO()
+        with (
+            patch.object(Path, 'home', return_value=self.home),
+            patch.object(sys, 'argv', command[2:]),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(archive.main(), status, output.getvalue())
+        return json.loads(output.getvalue())
+
+    def install_linux(self):
+        folder = self.home / '.config/systemd/user'
+        folder.mkdir(parents=True)
+        service = folder / 't3-log-archive.service'
+        service.write_text('[Service]\nType=oneshot\nExecStart=/bin/cp "%h/live" "%h/old copy"\n')
+        command = [sys.executable, '-IB', archive.__file__, 'collect', '--logs', str(self.home)]
+        with patch.object(subprocess, 'run'):
+            install.linux(self.home, command)
+            install.linux(self.home, command)
+        dropin = folder / 't3-log-archive.service.d/90-receipts.conf'
+        line = dropin.read_text().split('ExecStart=')[-1]
+        return shlex.split(line.replace('%h', str(self.home)))
+
+    def test_waiting_keeps_the_old_timer_command_across_reinstall(self):
+        with self.db:
+            self.db.execute('DELETE FROM beats')
+            self.db.execute('DELETE FROM days')
+        command = self.install_linux()
+        (self.home / 'live').write_bytes(b'before')
+        result = self.scheduled(command)
+        self.assertEqual((self.home / 'old copy').read_bytes(), b'before')
+        self.assertEqual(result['streams'], dict.fromkeys(archive.KINDS, 'waiting-for-first-writer'))
+        self.assertTrue(archive.health(self.queue, self.root)['ok'])
+        (self.home / 'live').unlink()
+        self.assertFalse(self.scheduled(command, 1)['legacyOk'])
+
+    def test_handoff_covers_partial_start_and_overlaps_once(self):
+        command = self.install_linux()
+        with self.db:
+            self.db.execute("DELETE FROM beats WHERE kind='provider'")
+        live = self.home / 'live'
+        live.write_bytes(b'partial')
+        self.add('trace')
+        self.assertFalse(self.scheduled(command)['handoff'])
+        self.assertEqual((self.home / 'old copy').read_bytes(), b'partial')
+        with self.db:
+            self.db.execute("INSERT INTO beats VALUES('provider',?,1)", (self.now,))
+        self.add('provider')
+        live.write_bytes(b'boundary')
+        self.assertTrue(self.scheduled(command)['handoff'])
+        live.write_bytes(b'after')
+        self.assertEqual(self.scheduled(command)['receipts'], 2)
+        self.assertEqual((self.home / 'old copy').read_bytes(), b'boundary')
+        for path in ('trace/1.gz', 'provider/2.gz'):
+            self.assertEqual(gzip.decompress((self.root / path).read_bytes()), b'original')
+
+    def test_stopped_writer_resumes_old_collection_but_fails_service(self):
+        command = self.install_linux()
+        live = self.home / 'live'
+        live.write_bytes(b'first')
+        self.assertTrue(self.scheduled(command)['handoff'])
+        with self.db:
+            self.db.execute("UPDATE beats SET running=0 WHERE kind='trace'")
+            self.db.execute("UPDATE beats SET at=at-180001 WHERE kind='provider'")
+        live.write_bytes(b'rollback')
+        self.assertFalse(archive.health(self.queue, self.root)['ok'])
+        result = self.scheduled(command, 1)
+        self.assertEqual(result['streams'], dict.fromkeys(archive.KINDS, 'outage'))
+        self.assertEqual((self.home / 'old copy').read_bytes(), b'rollback')
+
+    def test_launch_agent_retries_interrupted_switch_without_losing_old_command(self):
+        folder = self.home / 'Library/LaunchAgents'
+        folder.mkdir(parents=True)
+        label = 'local.t3-log-archive'
+        original = folder / (label + '.plist')
+        legacy = ['/bin/cp', str(self.home / 'live'), str(self.home / 'old copy')]
+        original.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': legacy}))
+        kit = self.home / '.local/share/fork-kit/log-archive'
+        kit.mkdir(parents=True)
+        command = [sys.executable, '-IB', archive.__file__, 'collect', '--logs', str(self.home)]
+        loaded = {label}
+
+        def launchctl(args, **kwargs):
+            action, target = args[1:3]
+            name = target.split('/')[-1]
+            if action == 'print':
+                return subprocess.CompletedProcess(args, int(name not in loaded))
+            if action == 'bootstrap':
+                loaded.add(args[3].stem)
+                raise InterruptedErrorForTest
+            self.assertEqual(action, 'bootout')
+            loaded.remove(name)
+            self.assertTrue(loaded)
+
+        with patch.object(subprocess, 'run', side_effect=launchctl):
+            with self.assertRaises(InterruptedErrorForTest):
+                install.mac(self.home, command)
+            self.assertTrue(original.exists())
+            install.mac(self.home, command)
+            install.mac(self.home, command)
+        (agent,) = folder.glob('*.plist')
+        self.assertEqual(loaded, {agent.stem})
+        self.assertEqual(
+            plistlib.loads(agent.read_bytes())['ProgramArguments'], [*command, '--legacy', *legacy]
+        )
+
     def test_collector_provisions_once_and_recovers_interrupted_setup(self):
         source = self.queue / 'producer.sqlite'
         self.db.close()
@@ -70,7 +181,7 @@ class Archive(unittest.TestCase):
         self.addCleanup(db.close)
         self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 0)
         self.assertFalse(db.execute('SELECT name FROM sqlite_master').fetchall())
-        self.assertFalse(self.collect()['ok'])  # No writer heartbeat yet.
+        self.assertTrue(self.collect()['ok'])  # No writer heartbeat yet.
         self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
         self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
         with db:
@@ -109,7 +220,7 @@ class Archive(unittest.TestCase):
         index.parent.mkdir(parents=True)
         index.write_text('a'*64)
         with self.db:
-            self.db.execute('DELETE FROM beats')
+            self.db.execute('UPDATE beats SET running=0')
         health = self.collect()
         self.assertFalse(health['ok'])
         self.assertEqual(health['legacyMissing'], 1)
