@@ -16,6 +16,8 @@ export interface NeedsYouStepRow {
   /** "Needs you at <machine>". */
   readonly title: string;
   readonly step: string;
+  readonly link?: string;
+  readonly code?: string;
   /** Why, and which thread asked, in one line; empty when neither is known. */
   readonly detail: string;
 }
@@ -43,6 +45,8 @@ const rowOf = (step: NeedsYouStep, machine: string): NeedsYouStepRow => {
     threadId: step.threadId,
     title: `Needs you at ${machine}`,
     step: step.step,
+    ...(step.link === undefined ? {} : { link: step.link }),
+    ...(step.code === undefined ? {} : { code: step.code }),
     detail: parts.map((part) => (/[.!?…]$/.test(part) ? part : `${part}.`)).join(" "),
   };
 };

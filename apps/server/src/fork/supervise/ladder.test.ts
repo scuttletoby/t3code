@@ -42,7 +42,7 @@ const tick = (extra: Partial<LadderTick> = {}): LadderTick => ({
   complete: true,
   thread: () => live("p-r1"),
   above: (id) => (id === "p" ? "top" : null),
-  openSteps: new Set(),
+
   ...extra,
 });
 
@@ -161,28 +161,20 @@ describe("supervisor ladder", () => {
     // The same key again (the condition came back in the same episode): not told again.
     assert.deepStrictEqual(shape(stepLadder(cleared, tick({ now: 6_000 }))), shape(cleared));
     assert.deepStrictEqual(stepLadder(cleared, tick({ now: 5_000 + KEEP_SETTLED_MS })), []);
-    // A person marked the step done: settled, also while the key is still given.
+    // The alert stays while the condition holds, independently of any legacy step.
     const listed: LedgerEntry = {
       ...stepLadder([], tick({ above: () => null, rows: [personal] }))[0]!,
       level: 3,
       state: "listed",
       step: "step_1",
     };
-    const given = { rows: [personal] };
     assert.deepStrictEqual(
-      shape(stepLadder([listed], tick({ ...given, openSteps: null }))),
+      shape(stepLadder([listed], tick({ rows: [personal] }))),
       shape([listed]),
     );
-    assert.deepStrictEqual(
-      shape(stepLadder([listed], tick({ ...given, openSteps: new Set(["step_1"]) }))),
-      [{ level: 3, state: "listed", told: ["p"] }],
-    );
-    assert.deepStrictEqual(shape(stepLadder([listed], tick(given))), [
-      { level: 3, state: "done", told: ["p"] },
-    ]);
     // A card already up for work an agent can handle (one from before this rule) is withdrawn.
     const { person: _person, ...older } = listed;
-    assert.deepStrictEqual(shape(stepLadder([older], tick({ openSteps: new Set(["step_1"]) }))), [
+    assert.deepStrictEqual(shape(stepLadder([older], tick({}))), [
       { level: 3, state: "cleared", told: ["p"] },
     ]);
   });

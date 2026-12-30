@@ -43,6 +43,7 @@ export interface GuardThread {
   readonly parentThreadId: string | null;
   /** Archived: a sub-orchestrator mark never leads to it. Absent: not archived. */
   readonly archived?: boolean;
+  readonly fork?: boolean;
   /**
    * The orchestrator a top thread works for: its sub-orchestrator mark (`threadRoles`, fork issue
    * 2714), the link the prompt mirror's walk reads too. Absent or `null`: none.
@@ -53,6 +54,7 @@ export interface GuardThread {
 export type GuardNotify = "sent" | "held" | "gone" | "failed";
 
 export interface GuardApprovalsWorld {
+  readonly startedBy?: (threadId: string) => Effect.Effect<string | null | undefined>;
   readonly shell: (threadId: string) => Effect.Effect<GuardThread | null>;
   /** One message to the thread through the slot filler's wake; "gone": deleted or archived. */
   readonly notify: (
@@ -136,7 +138,7 @@ const inLife = (request: GuardRequest, now: number) =>
 
 export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
   store: Pick<GuardApprovalsStore, "read">,
-  world: Pick<GuardApprovalsWorld, "shell">,
+  world: Pick<GuardApprovalsWorld, "shell" | "startedBy">,
   now: number,
 ) {
   const read = yield* store.read;
@@ -163,8 +165,21 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
   const shown = pending.slice(0, LIST_MAX);
   const shells = cachedShells(world);
   const approvals = yield* Effect.forEach(shown, (request) =>
-    topThreadOf(shells, request.threadId).pipe(
-      Effect.map(({ title, top }): GuardApproval => ({
+    Effect.gen(function* () {
+      const id = request.threadId;
+      const asking = id === null ? null : yield* shells.shell(id);
+      const starter = id === null || !world.startedBy ? undefined : yield* world.startedBy(id);
+      const parentId =
+        starter === undefined ? (asking?.fork ? null : asking?.parentThreadId) : starter;
+      const parent = parentId ? yield* shells.shell(parentId) : null;
+      const active = asking !== null && asking.title !== null && !asking.archived;
+      const top =
+        active && parentId && parent?.title != null && !parent.archived
+          ? { id: parentId, title: parent.title }
+          : active && id
+            ? { id, title: asking.title }
+            : null;
+      return {
         id: request.id,
         guard: request.guard,
         ...(request.kind === "override"
@@ -182,11 +197,11 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
         reason: request.reason,
         createdAt: request.createdAt,
         threadId: request.threadId,
-        threadTitle: title,
+        threadTitle: asking?.title ?? null,
         topThreadId: top?.id ?? null,
         topThreadTitle: top?.title ?? null,
-      })),
-    ),
+      } satisfies GuardApproval;
+    }),
   );
   return {
     state: "read",

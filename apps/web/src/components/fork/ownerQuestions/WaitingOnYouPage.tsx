@@ -217,7 +217,8 @@ export function WaitingOnYouPage() {
           pairing.unreadHosts.length +
           serverUpdates.rows.length +
           pairing.count +
-          promptRows.length +
+          promptRows.entries.length +
+          Number(promptRows.unavailable ?? false) +
           guardApprovals.rows.length,
         machineSteps.view,
       )}
@@ -286,7 +287,7 @@ export function WaitingOnYouPage() {
                 {error.projectTitle}: {error.message}
               </p>
             ))}
-            <NeedsYouPrompts rows={promptRows} />
+            <NeedsYouPrompts index={promptRows} />
             <NeedsYouOnMachines view={onMachines} />
             <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             <NeedsYouPairing view={pairing} />

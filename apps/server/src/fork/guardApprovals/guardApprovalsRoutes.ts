@@ -3,6 +3,8 @@
  * scope). Only a person's session reaches these, no MCP tool; an agent of the same user could still
  * write `decisions/` itself: the guard hook is what is trusted, and T3 relays only its own ledger.
  */
+import { ThreadStarters } from "../threadStarters.ts";
+import { inactiveThread } from "../needsYou/needsYouSteps.ts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -88,7 +90,8 @@ const shellOf =
               Effect.map((orchestratorThreadId): GuardThread => ({
                 title: shell.deletedAt === null ? shell.title : null,
                 parentThreadId: shell.lineage.parentThreadId ?? null,
-                archived: shell.archivedAt !== null,
+                fork: shell.lineage.relationshipToParent === "fork",
+                archived: inactiveThread(shell),
                 orchestratorThreadId,
               })),
             ),
@@ -191,7 +194,22 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
 }) {
   const store = yield* makeGuardApprovalsStore;
   const overrides = makeOverrideMemoryStore();
+  const starters = yield* Effect.serviceOption(ThreadStarters);
   const world: GuardApprovalsWorld = {
+    startedBy: (id) =>
+      Option.isNone(starters)
+        ? Effect.undefined
+        : starters.value
+            .startedBy(ThreadId.make(id))
+            .pipe(
+              Effect.map((starter) =>
+                starter === null
+                  ? undefined
+                  : starter.environmentId === null
+                    ? starter.threadId
+                    : null,
+              ),
+            ),
     shell: shellOf(input.threads, input.settings),
     notify: input.notify,
     textMax: input.textMax,

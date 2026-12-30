@@ -8,6 +8,7 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import type { PromptIndex } from "@t3tools/contracts/settings";
 
 import type { NeedsYouStepsView } from "./needsYouSteps.logic";
 
@@ -150,4 +151,28 @@ export function waitingEmptyTitle(otherWaits: number, steps: NeedsYouStepsView):
   return otherWaits === 0 && steps.nothingWaits
     ? "Nothing is waiting on you"
     : "No question is waiting";
+}
+/** Prefer a machine's own answer to a linked server's cached view of the same request. */
+export function combinePrompts(
+  primary: EnvironmentId,
+  reads: ReadonlyArray<{ id: EnvironmentId; label: string; index: PromptIndex | null }>,
+): PromptIndex {
+  const sources = new Set(reads.filter((r) => r.index !== null).map((r) => r.id));
+  const rows = new Map<string, PromptIndex["entries"][number]>();
+  let unavailable = false;
+  for (const { id, label, index } of reads) {
+    if (!index || index.unavailable) unavailable = true;
+    for (const { reading, entry } of index?.entries ?? []) {
+      if (entry.machine && sources.has(entry.machine.environmentId)) continue;
+      const origin = entry.machine?.environmentId ?? id;
+      if (entry.status !== "open" || !sources.has(origin)) unavailable = true;
+      if (entry.status !== "open") continue;
+      const machine = entry.machine ?? (id === primary ? null : { environmentId: id, label });
+      rows.set(JSON.stringify([origin, entry.childThreadId, entry.promptId]), {
+        reading,
+        entry: { ...entry, machine },
+      });
+    }
+  }
+  return { entries: [...rows.values()], unavailable };
 }

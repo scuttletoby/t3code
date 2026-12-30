@@ -1,7 +1,7 @@
 /**
  * Fork (supervisor steps 4-5, issue 1627): each tick reads the records, samples progress, judges,
  * and tells each event up the ladder (ladder.ts): the thread to wake, the thread a person reads for
- * it, then the owner. A source that cannot be read is named in `unread`; nothing is guessed for it.
+ * it, then the machine alert channel. A source that cannot be read is named in `unread`; nothing is guessed for it.
  * From its own files it takes the measured gaps and the ledger of told keys, once, at its first tick.
  */
 import { NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -40,7 +40,7 @@ import * as HeadLedger from "../budgets/headLedger.ts";
 import { REMINDER_MAX_AGE_MS, supervisorReportIds } from "../delegatedResults/delegatedResults.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
 import { makeNeedsYouStore } from "../needsYou/needsYouStore.ts";
-import { type RecordStepResult, recordStep, settleStep } from "../needsYou/needsYouSteps.ts";
+import { settleStep } from "../needsYou/needsYouSteps.ts";
 import * as PromptIndex from "../promptIndex.ts";
 import {
   DRY_RUN_FILE,
@@ -242,8 +242,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const reportsRead = new Map<string, SourceReport | null>();
   /** The ledger of told keys: read once; undefined until then. */
   let ledger: ReadonlyArray<LedgerEntry> | undefined;
-  /** Level 3 steps refused (too many open): logged once per key and process. */
-  const refusedSteps = new Set<string>();
+
   /** Each alarmed pull request as the forge showed it, and when; null: the read failed. */
   const confirmed = new Map<
     string,
@@ -321,49 +320,24 @@ export const make = Effect.fn("Supervisor.make")(function* (
     }
   });
 
-  /** Lists a level 3 entry on "Waiting on you"; a refused or failed record is tried next tick. */
-  const list = Effect.fn("Supervisor.list")(function* (entry: LedgerEntry, now: number) {
+  /** Older builds could stop after writing a step and before recording its id. Retry unreadable files without blocking agent wakes. */
+  const retireStep = Effect.fn("Supervisor.retireStep")(function* (
+    entry: LedgerEntry,
+    now: number,
+  ) {
+    if (entry.level !== 3 || (entry.step === undefined && entry.state !== "listing")) return entry;
     const threadId = stepThread(entry);
-    if (threadId === null) return { ...entry, state: "listed" } satisfies LedgerEntry;
-    const text = stepText(entry);
-    const result = yield* steps
-      .update<RecordStepResult>((records) => {
-        const recorded = recordStep(records, {
-          threadId,
-          ...text,
-          now,
-          newId: stepIdOf(entry.key),
-        });
-        return recorded.type === "recorded"
-          ? { records: recorded.records, answer: recorded }
-          : { records: null, answer: recorded };
-      })
-      .pipe(Effect.catch((reason) => Effect.succeed({ type: "refused", reason } as const)));
-    if (result.type === "refused") {
-      if (!refusedSteps.has(entry.key)) {
-        refusedSteps.add(entry.key);
-        yield* Effect.logWarning("supervisor: an event could not be listed on Waiting on you", {
-          key: entry.key,
-          reason: result.reason,
-        });
-      }
-      return entry;
-    }
-    return { ...entry, state: "listed", step: result.record.id } satisfies LedgerEntry;
-  });
-
-  /** A handled event's step leaves "Waiting on you"; one a person settled stays as it is. */
-  const unlist = (entry: LedgerEntry, now: number) => {
-    const threadId = stepThread(entry);
-    if (entry.step === undefined || threadId === null) return Effect.void;
-    const id = entry.step;
-    return steps
+    if (threadId === null) return entry;
+    const id = entry.step ?? stepIdOf(entry.key);
+    const retired = yield* steps
       .update((records) => {
         const settled = settleStep(records, { id, by: { kind: "thread", threadId }, now });
-        return { records: settled.type === "settled" ? settled.records : null, answer: undefined };
+        return { records: settled.type === "settled" ? settled.records : null, answer: true };
       })
-      .pipe(Effect.ignore);
-  };
+      .pipe(Effect.orElseSucceed(() => false));
+    const { step: _step, ...rest } = entry;
+    return retired ? rest : { ...rest, step: id };
+  });
 
   // Unreadable: no claim that it is dead.
   const liveSession = Effect.fn("Supervisor.liveSession")(function* (threadId: ThreadId) {
@@ -1246,20 +1220,13 @@ export const make = Effect.fn("Supervisor.make")(function* (
     ]);
     const aboveOf = new Map<string, string | null>();
     for (const id of climbFrom) aboveOf.set(id, yield* above(id));
-    const openSteps = yield* steps.read.pipe(
-      Effect.map((read) =>
-        read.ok
-          ? new Set(read.records.filter((step) => step.state === "open").map((step) => step.id))
-          : null,
-      ),
-    );
-    const stepped = stepLadder(entries, {
+    const migrated = yield* Effect.forEach(entries, (entry) => retireStep(entry, wall));
+    const stepped = stepLadder(migrated, {
       now: wall,
       rows: dry.rows,
       complete: unread.length === 0,
       thread: threadNow,
       above: (id) => aboveOf.get(id) ?? null,
-      openSteps,
       unconfirmed,
     });
     // The sends are in the file before they go: a restart sends them again with the same ids.
@@ -1271,12 +1238,9 @@ export const make = Effect.fn("Supervisor.make")(function* (
           const to = entry.told.at(-1)!;
           return afterSend(entry, yield* send(entry, threadNow(to)), wall);
         }
-        if (entry.state === "listing") return yield* list(entry, wall);
-        // A step recorded just before a stop, while the ledger still said `listing`, has the
-        // key's own id: it is withdrawn too.
-        const step = entry.step ?? stepIdOf(entry.key);
-        if (entry.state === "cleared" && entry.level === 3 && openSteps?.has(step)) {
-          yield* unlist({ ...entry, step }, wall);
+        if (entry.state === "listing") {
+          yield* Effect.logWarning("supervisor: alert", { kind: entry.kind, key: entry.key });
+          return { ...entry, state: "listed" } satisfies LedgerEntry;
         }
         return entry;
       }),

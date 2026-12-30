@@ -8,24 +8,25 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   MirrorEntry,
   MirrorKind,
-  MirrorUnknownReason,
   PromptIndex,
 } from "@t3tools/contracts/settings";
 import {
   CircleHelpIcon,
   HandIcon,
+  ChevronDownIcon,
   KeyRoundIcon,
   ShieldQuestionIcon,
-  WifiOffIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { Button } from "../../ui/button";
+import { StepInstructions } from "../ownerQuestions/StepInstructions";
 import { ComposerBanner } from "../../chat/ComposerBanner";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 
 /**
  * Cards shown one by one; the rest are counted in one more card, so the composer stays in view.
- * Steps are not counted here: they share one block of their own.
+ * Steps have their own compact rows.
  */
 export const PROMPT_MIRROR_CARDS_SHOWN = 3;
 
@@ -35,14 +36,6 @@ const KIND_TEXT: Record<MirrorKind, string> = {
   secret: "a secret",
   pairing: "a pairing code",
   step: "a step by you",
-};
-
-const UNKNOWN_TEXT: Record<MirrorUnknownReason, string> = {
-  unlinked: "its machine is no longer linked",
-  unreachable: "its machine cannot be reached now",
-  older: "its machine runs an older build that does not report prompts",
-  refused: "its machine refused the read",
-  unreadable: "its thread could not be read",
 };
 
 /** A task's card names the task; an index card (no task) names the asking thread. */
@@ -78,7 +71,7 @@ const OFFLINE_TEXT =
 export function promptIndexShownWhere(row: PromptIndex["entries"][number]): string {
   if (row.entry.status === "offline") return OFFLINE_TEXT;
   if (row.reading === null) {
-    return "No thread shows it: its chain broke and there is no orchestrator or assistant thread to fall back to. Answer it here or in its own thread.";
+    return "No thread shows it above the composer. Answer it here or in its own thread.";
   }
   return row.reading.title === null
     ? "Shown in the thread that reads for it, on another machine."
@@ -171,23 +164,9 @@ function entryItem(
 ): ComposerBannerStackItem {
   const id = `fork-prompt-mirror:${entryKey(entry)}`;
   const title = promptMirrorEntryTitle(entry);
-  // `isNotKnown`, written out so `entry.kind` narrows below.
-  if (entry.status === "unknown" || entry.kind === null) {
-    return {
-      id,
-      variant: "warning",
-      icon: <CircleHelpIcon />,
-      title,
-      description: `Not known because ${UNKNOWN_TEXT[entry.reason ?? "unreadable"]}. It may be waiting on you; look in its thread.`,
-    };
-  }
-  if (entry.status === "offline") {
-    return { id, variant: "warning", icon: <WifiOffIcon />, title, description: OFFLINE_TEXT };
-  }
   const secret = entry.kind === "secret" || entry.kind === "pairing";
   const own = entry.taskId === null ? "its own thread" : "the task's own thread";
-  // A task's question or approval is upstream's to answer (its child cards), never asked here.
-  const answer = secret || entry.taskId === null ? answerCard(entry) : null;
+  const answer = answerCard(entry);
   if (answer !== null) {
     return {
       id,
@@ -223,99 +202,79 @@ function entryItem(
   };
 }
 
-const isStep = (entry: MirrorEntry): boolean => entry.kind === "step" && entry.status !== "unknown";
-
-/** Who recorded a step, and what is done with it from here. */
-function stepSource(entry: MirrorEntry, answer: PromptMirrorAnswerHere | null): ReactNode {
-  const by = entry.task === null ? "a thread" : `“${entry.task}”`;
-  if (entry.status === "offline")
-    return `Recorded by ${by} on ${machineName(entry)}. ${OFFLINE_TEXT}`;
-  if (answer === null) {
-    return `Recorded by ${by} on ${machineName(entry)}. Only a person there can do it; mark it done on that machine's Waiting on you page.`;
-  }
-  return (
-    <>
-      Recorded by {by} on {answer.machine}. Only a person there can do it.
-    </>
-  );
+interface StepControls {
+  readonly expanded: string | null;
+  readonly toggle: (id: string) => void;
+  readonly later: (entry: MirrorEntry) => void;
 }
 
-/**
- * Every step in one low block that scrolls, each whole with its reason (issue 2434), as the guard
- * requests are (issue 2404): a long step is read here, not behind a hover.
- */
-function stepsItem(
-  steps: ReadonlyArray<MirrorEntry>,
+function stepItem(
+  entry: MirrorEntry,
   answerCard: PromptMirrorAnswerCard,
+  controls?: StepControls,
 ): ComposerBannerStackItem {
+  const id = entryKey(entry);
+  const expanded = controls?.expanded === id;
+  const answer = expanded ? answerCard(entry) : null;
   return {
-    id: "fork-prompt-mirror:steps",
+    id: `fork-prompt-mirror:${id}`,
     variant: "warning",
     icon: <HandIcon />,
-    title:
-      steps.length === 1 ? "A step only you can take" : `${steps.length} steps only you can take`,
-    children: (
-      <ComposerBanner.Scroll className="max-h-[min(9rem,25dvh)]">
-        <ul aria-label="Steps only you can take" className="flex flex-col gap-2 ps-8 sm:ps-7">
-          {steps.map((entry) => {
-            const answer = answerCard(entry);
-            return (
-              <li key={entryKey(entry)} className="flex min-w-0 flex-col gap-0.5 text-xs">
-                <p className="font-medium break-words text-foreground">{entry.label}</p>
-                {entry.why ? (
-                  <p className="break-words text-muted-foreground">{entry.why}</p>
-                ) : null}
-                <p className="text-muted-foreground">{stepSource(entry, answer)}</p>
-                {answer === null ? null : answer.card}
-              </li>
-            );
-          })}
-        </ul>
-      </ComposerBanner.Scroll>
+    title: (
+      <button
+        type="button"
+        aria-expanded={expanded}
+        className="flex max-w-full cursor-pointer items-center gap-1"
+        onClick={() => controls?.toggle(id)}
+      >
+        <span className={expanded ? "text-left whitespace-normal wrap-anywhere" : "truncate"}>
+          {entry.label}
+        </span>
+        <ChevronDownIcon className={expanded ? "size-3 shrink-0 rotate-180" : "size-3 shrink-0"} />
+      </button>
     ),
+    actions: (
+      <Button type="button" variant="ghost" size="xs" onClick={() => controls?.later(entry)}>
+        Not now
+      </Button>
+    ),
+    children: expanded ? (
+      <ComposerBanner.Scroll className="max-h-[min(18rem,40dvh)]">
+        <div className="flex min-w-0 flex-col gap-2 ps-7 pe-2 text-xs wrap-anywhere">
+          {entry.why ? <p>{entry.why}</p> : null}
+          <StepInstructions link={entry.link} code={entry.code} />
+          <p className="text-muted-foreground">
+            {entry.task ? `From ${entry.task} · ` : null}
+            {machineName(entry)}
+          </p>
+          {answer?.card}
+        </div>
+      </ComposerBanner.Scroll>
+    ) : null,
   };
 }
 
-/**
- * The banners for a parent's cards, oldest first as the server lists them; none for no cards.
- * `connected`: the environments this app is connected to now, where it could answer a prompt.
- */
 export function promptMirrorItems(
   entries: ReadonlyArray<MirrorEntry>,
   connected: ReadonlySet<EnvironmentId>,
   answerCard: PromptMirrorAnswerCard = NO_ANSWER,
+  controls?: StepControls,
 ): ReadonlyArray<ComposerBannerStackItem> {
-  const steps = entries.filter(isStep);
-  const prompts = steps.length === 0 ? entries : entries.filter((entry) => !isStep(entry));
+  // Older servers also send unanswerable entries.
+  const open = entries.filter((entry) => entry.status === "open" && entry.kind !== null);
+  const steps = open.filter((entry) => entry.kind === "step");
+  const prompts = open.filter((entry) => entry.kind !== "step");
   const shown = prompts
     .slice(0, PROMPT_MIRROR_CARDS_SHOWN)
     .map((entry) => entryItem(entry, connected, answerCard));
   const rest = prompts.slice(PROMPT_MIRROR_CARDS_SHOWN);
-  const block = steps.length === 0 ? [] : [stepsItem(steps, answerCard)];
-  if (rest.length === 0) return block.length === 0 ? shown : [...shown, ...block];
-  return [
-    ...shown,
-    {
+  if (rest.length)
+    shown.push({
       id: "fork-prompt-mirror:more",
       variant: "warning",
       icon: <CircleHelpIcon />,
-      title: moreTitle(
-        rest.filter((entry) => !isNotKnown(entry)).length,
-        rest.filter(isNotKnown).length,
-        rest.some((entry) => entry.taskId === null),
-      ),
-      description: "Each is answered in its own thread.",
-    },
-    ...block,
-  ];
-}
-
-/** The count card's text: prompts known to wait, and tasks whose prompts are not known, apart. */
-function moreTitle(waiting: number, notKnown: number, threads: boolean): string {
-  const prompts = `${waiting} more ${waiting === 1 ? "prompt waits" : "prompts wait"} in delegated tasks${threads ? " and other threads" : ""}`;
-  const tasks = `${notKnown} more ${notKnown === 1 ? "task" : "tasks"} may be waiting (not known)`;
-  if (notKnown === 0) return prompts;
-  if (waiting === 0)
-    return `${notKnown} more delegated ${notKnown === 1 ? "task" : "tasks"} may be waiting (not known)`;
-  return `${prompts}, and ${tasks}`;
+      title: `${rest.length} more ${rest.length === 1 ? "prompt waits" : "prompts wait"} in delegated tasks${rest.some((entry) => entry.taskId === null) ? " and other threads" : ""}`,
+      description: "See Waiting on you.",
+    });
+  return [...shown, ...steps.map((entry) => stepItem(entry, answerCard, controls))];
 }

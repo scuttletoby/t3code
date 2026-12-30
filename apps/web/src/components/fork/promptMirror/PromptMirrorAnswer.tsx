@@ -132,7 +132,7 @@ function StepDoneAnswer({
             );
           }}
         >
-          {state === "saved" ? "Marked done" : "Mark step done"}
+          {state === "saved" ? "Marked done" : "Done"}
         </Button>
       </div>
       {error !== null ? (
