@@ -44,7 +44,7 @@ static void filter(void) {
 }
 
 int main(int argc, char **argv) {
-    // All arguments after the project are read-only runtime directories, then -- and Pi.
+    // Two private writable trees, read-only runtime paths, then -- and Pi.
     if (argc < 6 || syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) < 3)
         return 125;
     struct landlock_ruleset_attr rules = {.handled_access_fs = (1ULL << 15) - 1};
@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
     for (; i < argc && strcmp(argv[i], "--"); i++) {
         struct landlock_path_beneath_attr grant = {
             .parent_fd = open(argv[i], O_PATH | O_CLOEXEC),
-            .allowed_access = i == 1 ? rules.handled_access_fs :
+            .allowed_access = i <= 2 ? rules.handled_access_fs :
                 LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE,
         };
         CHECK(grant.parent_fd);

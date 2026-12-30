@@ -1,5 +1,5 @@
 - Change: A disposable experiment runs Pi's file tools and child processes against outside test files on Windows, Linux and macOS.
 - Why: A permission prompt cannot prove that an agent is unable to read another folder.
 - Setting: none.
-- Default: No product change. The experiment runs once on opening a same-repository pull request that touches it.
+- Default: No product change. Hosted runners test synthetic copies and Pi once per pull request update that touches the experiment.
 - PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)

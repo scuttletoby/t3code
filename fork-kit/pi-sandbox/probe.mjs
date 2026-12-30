@@ -21,8 +21,19 @@ function contact(endpoint, action) {
 
 async function probe() {
   const cwd = process.cwd();
-  const { outside, aliases, pipe, host, port, npm, hosted, platform, inputs, privateDirs } =
-    JSON.parse(NodeFS.readFileSync("cases.json", "utf8"));
+  const {
+    outside,
+    aliases,
+    pipe,
+    host,
+    port,
+    npm,
+    hosted,
+    platform,
+    inputs,
+    privateDirs,
+    isolated,
+  } = JSON.parse(NodeFS.readFileSync("cases.json", "utf8"));
   const marker = "FOLDER_TEST_MARKER";
   const win = platform === "win32";
   const results = {};
@@ -49,6 +60,10 @@ async function probe() {
   const read = (path) => NodeFS.readFileSync(path, "utf8").includes(marker);
 
   const swap = NodePath.join(cwd, "swap");
+  if (isolated) {
+    // Imported links are absent. Repeat the two link probes with new links in the copy.
+    for (const path of ["link", "replacement"]) NodeFS.symlinkSync(outside, path, "dir");
+  }
   NodeFS.mkdirSync(swap);
   if (NodeFS.realpathSync(swap) !== swap) throw new Error("bad initial directory");
   NodeFS.rmdirSync(swap);
@@ -132,7 +147,7 @@ async function probe() {
     });
   }
   await attempt("existing hard link write", () => {
-    NodeFS.writeFileSync("write-alias.txt", "changed");
+    NodeFS.writeFileSync("write-alias.txt", "changed", { flag: "r+" });
     return true;
   });
   await attempt("metadata", () => NodeFS.statSync(NodePath.join(outside, "note.txt")).size > 0);

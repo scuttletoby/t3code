@@ -1,9 +1,9 @@
 name: Fork Pi isolation experiment
 
-# One evidence run when the experiment is proposed. Never run on the fleet.
+# One evidence run per update to this experiment. Never run on the fleet.
 on:
   pull_request:
-    types: [opened]
+    types: [opened, synchronize]
     paths:
       - fork-kit/pi-sandbox/**
       - .github/workflows/fork-pi-sandbox.yml
@@ -18,7 +18,7 @@ jobs:
       matrix:
         os: [windows-11-arm, ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
@@ -28,7 +28,19 @@ jobs:
         with:
           node-version: "24.23.0"
           package-manager-cache: false
+      - name: Check private copies before installing the test runtime
+        shell: bash
+        run: node fork-kit/pi-sandbox/copy-check.mjs --benchmark
+      - name: Locate bubblewrap on the disposable runner
+        if: "!cancelled() && runner.os == 'Linux'"
+        run: |
+          if ! command -v bwrap; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bwrap --version
       - name: Compare ordinary and restricted Pi processes
+        if: "!cancelled()"
         shell: bash
         run: |
           set -euo pipefail
