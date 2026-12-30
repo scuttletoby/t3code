@@ -190,7 +190,8 @@ export function WaitingOnYouPage() {
   const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
   const verified = candidates.filter((candidate) => readOf.get(candidate) !== "unavailable");
   const missingDetails = verified.length !== candidates.length;
-  const complete = readInFull(gaps) && !missingDetails;
+  const staleDetails = reads.some((read) => read !== "unavailable" && read?.stale);
+  const complete = readInFull(gaps) && !missingDetails && !staleDetails;
   const view = waitingOnYou(
     verified,
     (candidate) => {
@@ -306,6 +307,11 @@ export function WaitingOnYouPage() {
                 {cutText(cut)}
               </p>
             ))}
+            {staleDetails ? (
+              <p className="text-xs text-muted-foreground">
+                Some answers couldn’t be checked again. Those questions use the last known answers.
+              </p>
+            ) : null}
             {missingDetails ? (
               <p className="text-xs text-muted-foreground">
                 Some questions are hidden because their answers couldn’t be checked.
