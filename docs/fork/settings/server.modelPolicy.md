@@ -129,10 +129,10 @@ owner's client made with that key. A retry that names a model is checked again: 
 logged a second time (that model's picks count twice), and if the policy got stricter in between it
 is refused although the first call's thread exists. Each needs the key of an earlier launch.
 
-While the policy is on, a child that `delegate_task` (here or on a linked machine) or
-`create_threads` starts with a call that names its model also keeps only the options the call names,
-none of its parent's others (an agent, a session mode, a service tier, an effort). With `off` it
-keeps upstream's way: a call that names the parent's model takes the parent's options under its own.
+With built-in cost advice or `off`, a child that names the parent's model inherits the parent's
+options unless the call overrides or clears them. With a custom `advise` or `enforce` policy,
+`delegate_task` (here or on a linked machine) and `create_threads` keep only the options the call
+names when it specifies a model. This includes the agent, session mode, service tier and effort.
 
 Only the person can change it; agents cannot. A save must give both `mode` and `allow` (it replaces
 the stored value whole) and is refused for a bad row, a `defaultEffort` not in its row's `efforts`,
