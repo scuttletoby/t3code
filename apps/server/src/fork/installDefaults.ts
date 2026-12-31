@@ -1,4 +1,9 @@
-import { OFF_PLACEMENT_SETTINGS, ServerSettingsError } from "@t3tools/contracts";
+import {
+  OFF_HANDOFF_SETTINGS,
+  OFF_PLACEMENT_SETTINGS,
+  ServerSettingsError,
+} from "@t3tools/contracts";
+import { WaitForSettings } from "@t3tools/contracts/waitFor";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
@@ -23,6 +28,9 @@ const beforeHandsOn = {
 
 /** Never start automation or route work elsewhere on an unreadable file. */
 export const inactiveAutomation = {
+  proactiveDelegation: false,
+  waitFor: Schema.decodeSync(WaitForSettings)({ enabled: false }),
+  handoff: OFF_HANDOFF_SETTINGS,
   stopFinishedChildren: { enabled: false, graceSeconds: 60 },
   placement: OFF_PLACEMENT_SETTINGS,
   autoResumeLimitedThreads: false,
@@ -44,13 +52,18 @@ const beforeFriendDefaults = {
 
 export const supervisedMarker = (settingsPath: string) => settingsPath + ".defaults-2955";
 export const handsOnMarker = (settingsPath: string) => settingsPath + ".defaults-3231";
-export const defaultsMarker = (settingsPath: string) => settingsPath + ".defaults-3249";
+export const friendDefaultsMarker = (settingsPath: string) => settingsPath + ".defaults-3249";
+export const defaultsMarker = (settingsPath: string) => settingsPath + ".defaults-thread-start";
 
 /** Web CLI bootstraps the requested folder. New homes leave thread creation to the person. */
 export const skipWelcomeThread = Effect.fn("ForkSettings.skipWelcomeThread")(
   function* (settingsPath: string) {
     const fs = yield* FileSystem.FileSystem;
-    for (const marker of [handsOnMarker(settingsPath), defaultsMarker(settingsPath)]) {
+    for (const marker of [
+      handsOnMarker(settingsPath),
+      friendDefaultsMarker(settingsPath),
+      defaultsMarker(settingsPath),
+    ]) {
       if (yield* fs.exists(marker)) {
         return (yield* fs.readFileString(marker)) === "new\n";
       }
@@ -70,20 +83,36 @@ export function withPreviousDefaults(
   supervised: boolean,
   handsOn: boolean,
   recorded: string | undefined,
+  threadDefaultsRecorded: boolean,
 ) {
   if (!saved || typeof saved !== "object" || Array.isArray(saved)) return saved;
   // Older versions omit false defaults and drop the unknown accountFailover key on save.
   // On upgraded homes only re-pin after such a sparse rewrite. The read-only report agrees.
-  if (recorded !== undefined && Object.hasOwn(saved, "accountFailover")) return saved;
+  const previousRecorded =
+    recorded === "new\n" || (recorded !== undefined && Object.hasOwn(saved, "accountFailover"));
+  if (previousRecorded && threadDefaultsRecorded) return saved;
   const inherited = managed.withDefaults(saved) as Record<string, unknown>;
+  // A sparse save on a hands-on install could omit any of these off choices.
+  // Never replace a saved block, even when it contains only a single override.
+  const threadChoices = {
+    ...(supervised || recorded !== undefined
+      ? { handoff: { mode: "off", roles: "handoff", source: "none" } }
+      : {}),
+    ...(handsOn || recorded !== undefined
+      ? { proactiveDelegation: false, waitFor: { enabled: false } }
+      : {}),
+  };
   const previous =
     handsOn || recorded !== undefined
       ? beforeFriendDefaults
       : supervised
         ? { ...beforeHandsOn, ...beforeFriendDefaults }
         : { ...beforeSupervised, ...beforeHandsOn, ...beforeFriendDefaults };
-  const missing = Object.entries(previous).filter(([key]) => !Object.hasOwn(inherited, key));
+  const missing = Object.entries(
+    previousRecorded ? threadChoices : { ...previous, ...threadChoices },
+  ).filter(([key]) => !Object.hasOwn(inherited, key));
   const pinned: Record<string, unknown> = Object.fromEntries(missing);
+  if (previousRecorded) return missing.length === 0 ? saved : { ...saved, ...pinned };
   // Keep retired `autoUpdateServer` boolean choice so an existing install's explicit `true` survives.
   if (
     !Object.hasOwn(inherited, "automaticUpdates") &&
@@ -141,14 +170,24 @@ export const prepareDefaults = Effect.fn("ForkSettings.prepareDefaults")(functio
     );
   return Effect.fn("ForkSettings.preserveDefaults")(
     function* (valid: (raw: string) => boolean) {
-      const recorded = (yield* fs.exists(marker)) ? yield* fs.readFileString(marker) : undefined;
+      const previousMarker = friendDefaultsMarker(settingsPath);
+      const threadDefaultsRecorded = yield* fs.exists(marker);
+      const recorded = threadDefaultsRecorded
+        ? yield* fs.readFileString(marker)
+        : (yield* fs.exists(previousMarker))
+          ? yield* fs.readFileString(previousMarker)
+          : undefined;
       // Repair a first start interrupted after the current marker but before the compatibility markers.
       const finish = Effect.fnUntraced(function* (tag: string) {
-        for (const older of [handsOnMarker(settingsPath), supervisedMarker(settingsPath)]) {
+        for (const older of [
+          previousMarker,
+          handsOnMarker(settingsPath),
+          supervisedMarker(settingsPath),
+        ]) {
           if (!(yield* fs.exists(older))) yield* write(older, tag);
         }
       });
-      if (recorded === "new\n") return yield* finish(recorded);
+      if (threadDefaultsRecorded && recorded === "new\n") return yield* finish(recorded);
       const handsOn = yield* fs.exists(handsOnMarker(settingsPath));
       const supervised = handsOn || (yield* fs.exists(supervisedMarker(settingsPath)));
       const present = yield* fs.exists(settingsPath);
@@ -166,12 +205,19 @@ export const prepareDefaults = Effect.fn("ForkSettings.prepareDefaults")(functio
         const raw = present ? yield* fs.readFileString(settingsPath) : "{}";
         if (!valid(raw)) return;
         const saved = yield* parse(raw);
-        const pinned = withPreviousDefaults(saved, managed, supervised, handsOn, recorded);
+        const pinned = withPreviousDefaults(
+          saved,
+          managed,
+          supervised,
+          handsOn,
+          recorded,
+          threadDefaultsRecorded,
+        );
         if (pinned !== saved) yield* write(settingsPath, (yield* encode(pinned)) + "\n");
-        if (recorded !== undefined) return yield* finish(recorded);
+        if (threadDefaultsRecorded && recorded !== undefined) return yield* finish(recorded);
       }
       // A crash before this rename repeats only missing-key fills. No normal save can run until it lands.
-      const tag = existing ? "upgraded\n" : "new\n";
+      const tag = recorded ?? (existing ? "upgraded\n" : "new\n");
       yield* write(marker, tag);
       yield* finish(tag);
     },

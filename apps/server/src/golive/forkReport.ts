@@ -29,6 +29,7 @@ import {
 } from "../serverSettings.ts";
 import {
   defaultsMarker,
+  friendDefaultsMarker,
   handsOnMarker,
   inactiveAutomation,
   supervisedMarker,
@@ -476,10 +477,13 @@ function readSettings(
   // A file that is there, even empty, goes through the load’s own decode.
   let raw: string | undefined;
   let recorded: string | undefined;
+  let threadDefaultsRecorded = false;
   let readError: string | null = null;
   try {
     const marker = defaultsMarker(settingsPath);
-    if (statOf(marker) !== undefined) recorded = NodeFS.readFileSync(marker, "utf8");
+    threadDefaultsRecorded = statOf(marker) !== undefined;
+    const latest = threadDefaultsRecorded ? marker : friendDefaultsMarker(settingsPath);
+    if (statOf(latest) !== undefined) recorded = NodeFS.readFileSync(latest, "utf8");
     if (statOf(settingsPath) !== undefined) {
       raw = NodeFS.readFileSync(settingsPath, "utf8");
     }
@@ -498,7 +502,7 @@ function readSettings(
   const upgrade =
     readError === null &&
     !legacyUnreadable &&
-    recorded !== "new\n" &&
+    (!threadDefaultsRecorded || recorded !== "new\n") &&
     (recorded !== undefined || supervised || raw !== undefined || hasSavedWork);
   const input = raw ?? (upgrade ? "{}" : undefined);
   const decoded =
@@ -509,7 +513,14 @@ function readSettings(
           (parsed) =>
             managed.withDefaults(
               upgrade
-                ? withPreviousDefaults(parsed, managed, supervised, handsOn, recorded)
+                ? withPreviousDefaults(
+                    parsed,
+                    managed,
+                    supervised,
+                    handsOn,
+                    recorded,
+                    threadDefaultsRecorded,
+                  )
                 : parsed,
             ),
           decodePersistedSettings,

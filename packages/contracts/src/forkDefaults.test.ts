@@ -57,6 +57,8 @@ describe("fork setting defaults", () => {
       "server.automaticUpdates",
       "server.usagePacingGate",
       "server.accountFailover",
+      "server.proactiveDelegation",
+      "server.waitFor",
       "server.handoff",
       "server.modelPolicy",
       "server.placement",
@@ -73,7 +75,7 @@ describe("fork setting defaults", () => {
     ]);
   });
 
-  it("starts with hands-on assistance and keeps advanced automation off", () => {
+  it("allows delegation and waits while keeping review rules off", () => {
     const server = decoded.server;
     const client = decoded.client;
     expect(server.autoResumeLimitedThreads).toBe(true);
@@ -97,6 +99,7 @@ describe("fork setting defaults", () => {
     expect(server.workflowsEnabled).toBe(false);
     expect(server.threadGroupsEnabled).toBe(false);
     expect(server.activityProbe).toBe(false);
+    expect(server.proactiveDelegation).toBe(true);
     expect(server.reviewRules).toEqual({ preset: "off" });
     expect(server.hostTools).toEqual({ computers: {}, projects: [] });
     expect(server.playtest.enabled).toBe(false);

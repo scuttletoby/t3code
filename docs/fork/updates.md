@@ -9,7 +9,7 @@ Every fork setting, its default, the reason and where it was decided are listed 
 [`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). New installs use the
 chosen defaults from [#3249](https://github.com/scuttletoby/t3code/issues/3249) on top of the
 [safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955) and [#3231](https://github.com/scuttletoby/t3code/issues/3231).
-Upgrades preserve every earlier default (through `settings.json.defaults-3249`, `client-settings.json.defaults-3249`, and `t3code:fork:client-defaults-3249:v1`).
+Upgrades preserve every earlier default (through `settings.json.defaults-thread-start`, `settings.json.defaults-3249`, `client-settings.json.defaults-3249`, and `t3code:fork:client-defaults-3249:v1`).
 Personal and machine-specific settings stay unset. `automaticUpdates` defaults to `true` on new
 installs, runs only when no agent or terminal command is busy, and never runs when `updateCommand`
 is set.
@@ -372,6 +372,11 @@ Policy defaults and locks still apply. The server writes the settings atomically
 `settings.json.defaults-3231` beside them. A new install writes the marker before ordinary saves
 or thread creation. Keep that file with the data folder. A stop before the marker leaves the
 decision repeatable. Once it exists, changing a setting back to the new default sticks.
+
+The next upgrade records `settings.json.defaults-thread-start` after preserving ordinary handoff,
+delegation and agent waits. Older saves could omit switches that were off. The server keeps
+those choices and any existing per-thread limits. New installs and resets enable all three
+without enabling a paid handoff writer or review rules.
 
 An empty, truncated or invalid settings file stays untouched. The server uses its safe fallback
 and retries the upgrade after repair. Restore the file from a backup or use `{}` to accept the

@@ -6,7 +6,7 @@ its running child tasks, its watched pull requests and its waits: they all deliv
 session, because T3 sends them to the thread's active session, and the fresh start makes the new one
 active. Upstream's compaction rewrites the old session's context instead.
 
-Ordinary threads start with handoffs off. Role threads hand off without a paid writing turn. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
+On new installs, ordinary and role threads hand off without a paid writing turn. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
 have its own ([`projectOverride.handoff`](settings/projectOverride.handoff.md)). Only the person can
 change it; agents cannot.
 

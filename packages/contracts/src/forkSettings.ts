@@ -197,10 +197,12 @@ export const ForkServerSettingsFields = {
   /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
   accountThreadRules: AccountThreadRulesFromSettingsFile,
   /** Tell agents they may delegate without an explicit request. */
-  proactiveDelegation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Waits (`wait_for`); off by default. */
+  proactiveDelegation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Waits are on for fresh installs. Saved sparse blocks keep their old field defaults. */
   waitFor: WaitForSettings.pipe(
-    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
+    Schema.withDecodingDefault(
+      Effect.succeed(Schema.decodeSync(WaitForSettings)({ enabled: true })),
+    ),
   ),
   /** Named check commands for waits; only settings can add one. Bad entries are dropped on read. */
   waitChecks: WaitChecksFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
@@ -232,7 +234,7 @@ export const ForkServerSettingsFields = {
   ),
   /** Playtest sessions and their adapter's steps; off by default. A bad value reads as off. */
   playtest: PlaytestSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Handoff instead of compaction for long threads; ordinary threads off, role threads hand off without a writing turn on fresh installs. A bad value reads as off. */
+  /** Handoff instead of compaction for long threads; ordinary and role threads hand off without a writing turn on fresh installs. A bad value reads as off. */
   handoff: HandoffSettingsFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_HANDOFF_SETTINGS)),
   ),

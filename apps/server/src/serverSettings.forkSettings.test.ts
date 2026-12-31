@@ -126,13 +126,11 @@ const without = (file: Record<string, unknown>, ...keys: ReadonlyArray<string>) 
 
 const UPGRADED = {
   assistant: { enabled: true },
-  waitFor: { enabled: true },
-  proactiveDelegation: true,
   continueThreadsAfterServerUpdate: true,
   defaultRuntimeMode: "full-access",
   activityProbe: true,
   reviewRules: { preset: "recommended" },
-  handoff: { roles: "handoff", source: "agent" },
+  handoff: { mode: "off", roles: "handoff", source: "agent" },
   autoResumeLimitedThreads: false,
   autoUpdateProviders: false,
   accountFailover: false,
@@ -191,7 +189,8 @@ const CASES: ReadonlyArray<{
     start: {},
     patch: { waitFor: { enabled: false }, usagePacing: { "claude-a": { reservePercent: 10 } } },
     file: {
-      ...without(UPGRADED, "waitFor"),
+      ...UPGRADED,
+      waitFor: { enabled: false },
       automaticUpdates: false,
       usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
       idleCompaction: "onReturn",
@@ -608,8 +607,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
       );
       assert.strictEqual(settings.waitFor.maxPerThread, 7);
       yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: true }));
-      // Keeping the empty block prevents the role default from coming back on reload.
-      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {});
+      // The explicit off mode also keeps role threads off on reload.
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {
+        mode: "off",
+      });
       assert.strictEqual((yield* service.getSettings).handoff.source, "none");
     }).pipe(Effect.provide(layerServerSettings())),
   );

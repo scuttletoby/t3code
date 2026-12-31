@@ -152,6 +152,14 @@ describe("sidebar header new thread", () => {
       modifiers: scenario.shift ? ["Shift"] : [],
     });
 
+    // Fork: check the global action first, then the current-project shortcut.
+    if (!scenario.picker && !scenario.shift) {
+      expect(openCommandPalette).toHaveBeenCalledWith({ open: "new-thread-in" });
+      expect(startThread).toHaveBeenCalledTimes(0);
+      vi.mocked(openCommandPalette).mockClear(); // Check Shift-click independently.
+      const button = screen.getByRole("button", { name: "New thread", exact: true });
+      await userEvent.click(button, { modifiers: ["Shift"] });
+    } // End the global action check.
     if (scenario.picker) {
       expect(openCommandPalette).toHaveBeenCalledExactlyOnceWith({ open: "new-thread-in" });
       expect(startThread).not.toHaveBeenCalled();

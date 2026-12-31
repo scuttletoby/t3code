@@ -1,14 +1,14 @@
 # `server.handoff`
 
-Default: `{"mode":"off","roles":"handoff","source":"none"}`, which differs from upstream's. Decided in [#2955](https://github.com/scuttletoby/t3code/issues/2955).
+Default: `{"mode":"handoff","roles":"handoff","source":"none"}`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 Handoff instead of compaction: when a long thread gets big, or sits idle while its prompt cache is
 about to run out, T3 starts a fresh session in the same thread with a written handoff, so the
 thread's children, watched pull requests and waits keep working. How and when:
 [handoff.md](../handoff.md).
 
-Only the person can change it; agents cannot. `mode` is `off` (the default: upstream's compaction
-settings apply as they are), `handoff` (upstream's idle compaction then skips the thread, so
+Only the person can change it; agents cannot. `mode` is `off` (upstream's compaction
+settings apply as they are), `handoff` (the default, where idle compaction skips the thread so
 only the handoff acts on it), or `compact` (the same as `off`, so one thread can opt out
 of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
 500). `roles` (`handoff` on fresh installs; omitted on a saved profile falls back to `mode`) is the
@@ -19,8 +19,7 @@ over `mode`; a thread's own entry in `threads` wins over it. `source` says who w
 session spends one extra model turn, possibly while idle, using the built-in prompt or `instructions`) or `command` (a program given as
 `command`, run without a shell in the project folder; it must only read and be safe to run twice;
 its output is the handoff). Saved profiles without `source` still read as `none`, so existing
-configurations start no write turns until `agent` is chosen. An upgrade without a handoff block
-keeps the previous agent writer. To change it, go to **Settings → Fork → Advanced → Who writes
+configurations start no write turns until `agent` is chosen. Upgrades keep the previous writer and mode, including when a previous save omitted them. To change it, go to **Settings → Fork → Advanced → Who writes
 the handoff note**. Choose **Agent (paid turn)** to enable it or **No one** to stop.
 The Assistant always skips the paid turn.
 `sizeTokens` (150,000) is the size backstop, `idleTokens` (75,000; `0` never) the

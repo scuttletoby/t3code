@@ -159,7 +159,7 @@ function HandoffRowsPanel() {
 
 describe("HandoffSettings", () => {
   it("writes the whole value with the new mode, and adds a thread by id", async () => {
-    setup({});
+    setup({ handoff: { mode: "off", roles: "handoff" } });
     await using screen = await render(<HandoffRowsPanel />);
     const empty = state.settings.handoff;
 
@@ -305,7 +305,7 @@ describe("ForkSettingsPanel", () => {
   it("saves and resets handoff controls on the Fork page while preserving other handoff fields", async () => {
     setup({
       handoff: {
-        mode: "handoff",
+        mode: "off",
         roles: "compact",
         source: "none",
         sizeTokens: 100_000,
@@ -325,7 +325,7 @@ describe("ForkSettingsPanel", () => {
     // Resetting mode restores only mode to default, keeping roles, source, sizeTokens, and threads.
     await userEvent.click(screen.getByRole("button", { name: "Reset handoff mode to default" }));
     expect(state.update.mock.calls[1]![0]).toEqual({
-      handoff: { ...initial, mode: "off" },
+      handoff: { ...initial, mode: "handoff" },
     });
 
     // Resetting roles restores only roles to default, keeping mode, source, sizeTokens, and threads.

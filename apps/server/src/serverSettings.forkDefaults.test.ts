@@ -24,6 +24,7 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ServerConfig from "./config.ts";
 import {
   defaultsMarker,
+  friendDefaultsMarker,
   handsOnMarker,
   skipWelcomeThread,
   supervisedMarker,
@@ -86,6 +87,9 @@ const LEGACY = {
 /** As PINNED, but automaticUpdates stays off and modelPolicy fails closed on an unparseable file. */
 const INACTIVE = {
   ...PINNED,
+  proactiveDelegation: false,
+  waitFor: { enabled: false },
+  handoff: { mode: "off", roles: undefined, source: "none" },
   modelPolicy: { mode: "off" },
   automaticUpdates: false,
   accountFailover: false,
@@ -178,8 +182,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
           handsOn,
         );
         for (const prompt of [codex.t3_code_orchestration_01!.value, claude]) {
-          assert.strictEqual(prompt.includes("Do the requested task yourself"), !prior);
-          assert.strictEqual(prompt.includes("by default for reviews"), prior);
+          assert.isFalse(prompt.includes("Do the requested task yourself"));
+          assert.isTrue(prompt.includes("by default for reviews"));
         }
         const marker = defaultsMarker(settingsPath);
         assert.isTrue(yield* fs.exists(marker));
@@ -216,6 +220,43 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
       }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("keeps sparse off choices through upgrade and honors a reset with custom limits", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      yield* fs.writeFileString(friendDefaultsMarker(settingsPath), "new\n");
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const orchestrators = { "project-1": "thread-top" };
+      yield* loadedForkSettings(
+        JSON.stringify({ waitFor: { maxPerThread: 7 }, threadRoles: { orchestrators } }),
+      );
+      const previous = yield* service.getSettings;
+      assert.isTrue(handsOnForThread(previous, ThreadId.make("ordinary")));
+      assert.isFalse(previous.waitFor.enabled);
+      assert.strictEqual(previous.handoff.mode, "off");
+      assert.strictEqual(previous.handoff.roles, "handoff");
+      yield* service.updateSettings({
+        proactiveDelegation: DEFAULT_SERVER_SETTINGS.proactiveDelegation,
+        waitFor: { enabled: DEFAULT_SERVER_SETTINGS.waitFor.enabled },
+        handoff: { ...DEFAULT_SERVER_SETTINGS.handoff, idleTokens: 0 },
+      });
+      yield* service.updateSettings({});
+      const decoded = ServerSettingsModule.decodeSettingsFileText(
+        yield* fs.readFileString(settingsPath),
+      );
+      assert.isTrue(Exit.isSuccess(decoded));
+      if (Exit.isFailure(decoded)) return;
+      const restarted = decoded.value;
+      assert.deepStrictEqual<unknown>(restarted.threadRoles.orchestrators, orchestrators);
+      assert.isTrue(restarted.proactiveDelegation);
+      assert.isTrue(restarted.waitFor.enabled);
+      assert.strictEqual(restarted.waitFor.maxPerThread, 7);
+      assert.strictEqual(restarted.handoff.mode, "handoff");
+      assert.strictEqual(restarted.handoff.idleTokens, 0);
+      assert.deepStrictEqual(restarted.reviewRules, { preset: "off" });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("keeps supervised installs and sparse choices across an interrupted upgrade", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -232,6 +273,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
       );
       assert.deepStrictEqual(before, {
         ...PINNED,
+        handoff: { mode: "off", roles: "handoff", source: "none" },
         waitFor: { enabled: true },
         proactiveDelegation: true,
         automaticUpdates: true,
@@ -274,6 +316,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
         // (aside from upstream's own startup migrations for idleCompaction / display names).
         assert.deepStrictEqual(settings, {
           ...DEFAULT_SERVER_SETTINGS,
+          handoff: { ...DEFAULT_SERVER_SETTINGS.handoff, mode: "off" },
+          proactiveDelegation: false,
+          waitFor: { ...DEFAULT_SERVER_SETTINGS.waitFor, enabled: false },
           idleCompaction: "onReturn",
           providerDisplayNamesMigrated: true,
           autoResumeLimitedThreads: false,

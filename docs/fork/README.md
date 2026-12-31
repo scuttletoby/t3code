@@ -76,7 +76,7 @@ the Mac's Welcome page.
 
 See [all fork changes](../../FORK_CHANGES.md) or [browse settings](settings/README.md).
 
-New installs start with one agent working on the task you ask for. Supervised mode asks before commands and file changes. Local activity reporting, GitHub review
+New installs let agents delegate and wait for results. Supervised mode asks before commands and file changes. Local activity reporting, GitHub review
 tools and extra model turns for handoff notes start off. Existing installs keep their settings.
 Each [setting](settings/README.md) lists its default and where it was decided.
 
@@ -472,7 +472,9 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
 
 On the Welcome page, choose **Set up** next to one provider and sign in with your own account.
 To look around first, choose **Start without an agent** and set one up later in **Settings → Providers**.
-Open a local folder. One computer and a provider account are enough. GitHub is optional.
+Choose **New thread** to see project sources and existing projects. Choose **Local folder**
+to work in a folder on your computer. Shift-click **New thread** to stay in the current project.
+One computer and a provider account are enough. GitHub is optional.
 
 Choose a provider and model for each thread. Before sending, open **Supervised** under the message
 box to choose what the agent may do. Supervised asks before commands and file changes.
@@ -480,10 +482,11 @@ Full access allows both without prompting. Change the default for future threads
 **Settings → Threads → New threads → Permissions**. The [permission modes guide](../user/permission-modes.md)
 describes each mode and lists the upstream default.
 
-T3 asks the agent to work alone, including reviews, and stop after your request. You can ask
-for another agent in your message. **Settings → Fork → Let agents delegate without asking**
-restores the earlier guidance. This is an instruction to the model. The tools remain available.
-Agent waits and the permanent Assistant have separate switches and start off. If enabled, the Assistant
+New sessions suggest delegating reviews and re-checks. To ask agents to work alone unless you
+request help, turn off **Settings → Fork → Let agents delegate without asking**. This changes
+the instructions for new sessions. Automatic review rules stay off. [Agent waits](settings/server.waitFor.md)
+start on and can wake a thread when work finishes. The permanent Assistant starts off.
+If enabled, the Assistant
 waits for a usable Claude or Codex account and uses the same server permission setting when
 created. It prefers Claude, keeps its model and sends no prompt on creation. Check the model
 before sending your first message. The provider's built-in tools remain available.
@@ -492,10 +495,10 @@ before sending your first message. The provider's built-in tools remain availabl
   programs read active thread titles and command descriptions without signing in.
 - [Review tools](settings/server.reviewRules.md) start off. After setting up GitHub, choose
   **Use recommended review rules** in **Settings → Fork** and check the reviewer models.
-- Long role threads keep recent messages and state across a [handoff](settings/server.handoff.md).
+- Long ordinary and role threads keep recent messages and state across a [handoff](settings/server.handoff.md).
   **Settings → Fork → Advanced → Who writes the handoff note** starts at **No one**.
   **Agent (paid turn)** spends an extra model turn, even while idle. Select **No one** to stop.
-  The Assistant skips the writing turn. Ordinary threads have handoffs off.
+  The Assistant skips the writing turn.
 - [Agent limits](settings/server.agentSlots.md) still apply and can delay scheduled work or refuse
   new agents. You still choose when to restart the desktop app.
 
