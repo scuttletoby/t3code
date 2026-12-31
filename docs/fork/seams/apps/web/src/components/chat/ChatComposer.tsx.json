@@ -1,5 +1,5 @@
 {
-  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Include the stable ref in the effect dependencies. #3227: Explain setup before sending and keep the draft when the user presses Enter without an agent.",
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Include the stable ref in the effect dependencies. #3227: Explain setup before sending and keep the draft when the user presses Enter without an agent. #3229: Manage the active project's folders from the composer.",
   "added": [
     "}, [submitComposerRef, submitComposerStable]);",
     "import { showSetupHint } from \"../fork/firstStart/setupHint\";",
@@ -23,6 +23,8 @@
     "return showSetupHint(event, setupHint, gt`Set up`, openSetup);",
     ") : setupHint ? (",
     "setupHint",
-    "{...(showSetupPlaceholder ? { placeholder: setupHint } : {})}"
+    "{...(showSetupPlaceholder ? { placeholder: setupHint } : {})}",
+    "import { ProjectFoldersButton } from \"../fork/ProjectFoldersButton\";",
+    "<ProjectFoldersButton env={environmentId} id={activeProjectId} cwd={gitCwd} />"
   ]
 }

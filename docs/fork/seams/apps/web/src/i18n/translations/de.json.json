@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
   "added": [
     "\"a135458db20815f8\": \"Lokales Modell\",",
     "\"2ff1149c36eb04b0\": \"Auf diesem Computer ausführen\",",
@@ -50,6 +50,9 @@
     "\"4603c6f7308ad3a8\": \"Den Hintergrunddienst nur aktualisieren, wenn keine Agenten oder Terminalbefehle laufen. Ein eigenes Updateprogramm deaktiviert automatische Updates.\",",
     "\"32c11c5169b43b3a\": \"Gib den vollständigen Pfad eines Programms ein, das manuelle Updates übernimmt und automatische Updates deaktiviert.\",",
     "\"0efb4454314fd41a\": \"Beim Erreichen des Nutzungslimits zu einem anderen Konto desselben Anbieters wechseln. Eine eigene Kontoreihenfolge hat Vorrang.\",",
-    "\"1815b06d5c649004\": \"Automatischen Kontowechsel zurücksetzen\","
+    "\"1815b06d5c649004\": \"Automatischen Kontowechsel zurücksetzen\",",
+    "\"f809f708e9efd0d7\": \"Projektordner\",",
+    "\"48fd40460fa6204f\": \"Änderungen gelten für alle Threads in diesem Projekt. Agenten können auch auf andere Ordner zugreifen.\",",
+    "\"e9500a8df9584e76\": \"Aktueller Ordner\","
   ]
 }
