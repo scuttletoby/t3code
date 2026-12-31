@@ -1,6 +1,6 @@
 # `server.stopFinishedChildren`
 
-Default: `{"enabled":false}`, which leaves the machine as upstream's. Decided in [#925](https://github.com/scuttletoby/t3code/issues/925).
+Default: `{"enabled":true}`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 Stops a finished delegated child's provider process (a Claude process holds about 150-300 MB) once
 its thread has been idle for `graceSeconds` (default 60), instead of keeping it until upstream's own

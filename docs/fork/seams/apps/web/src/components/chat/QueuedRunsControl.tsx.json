@@ -1,5 +1,5 @@
 {
-  "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble. Also #2689 (part of #2333 list-only seam sync): offers Send now when workflow.promoteEndsFinishedRun is true so a queued message can close a running run whose attempt already ended (lost counts 3/3). #2931: Show pending Send now feedback and distinguish an enabled button from a disabled one.",
+  "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble. Also #2689 (part of #2333 list-only seam sync): offers Send now when workflow.promoteEndsFinishedRun is true so a queued message can close a running run whose attempt already ended (lost counts 3/3). #2931: Show pending Send now feedback and distinguish an enabled button from a disabled one. #3288: Explain the wait and keep Send now out of a session handoff.",
   "added": [
     "import { ForkQueuedDeliveryNote } from \"./forkQueuedDeliveryNote\"; // Fork (steer in)",
     "(!startsOwnTurn ||",
@@ -13,7 +13,9 @@
     "const sending = sendingId !== null && sendingId === item.runId;",
     "const entry = queued[item.serverIndex ?? -1];",
     "aria-busy={sending}",
-    "<ForkQueuedDeliveryNote entry={entry} sending={sending} />"
+    "const handoffWait = workflow?.handoffWait;",
+    "{handoffWait && <small role=\"status\">{handoffWait}</small>}",
+    "{!handoffWait && <ForkQueuedDeliveryNote entry={entry} sending={sending} />}"
   ],
   "announced": {
     "since": "2026-12-27",

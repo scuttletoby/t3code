@@ -25,6 +25,7 @@ import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
+import * as AgentMemory from "./agentMemory.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
 import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
 import * as PrSteps from "./armedSweep/prStepsRoute.ts";
@@ -172,7 +173,7 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   // fork.ownerRead / fork.ownerAct: each owner view's route layer registers its read and act here,
   // so /ws answers them with the same stores and locks (fork issue 2269).
-  OwnerViews.layer,
+  AgentMemory.layer.pipe(Layer.provideMerge(OwnerViews.layer)),
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
   // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
@@ -228,8 +229,10 @@ export const layerRoutes = Layer.mergeAll(
       yield* SlotGate.SlotGate;
     }).pipe(Effect.withSpan("ForkLayers.mcpGatesPresent")),
   ),
-  // Off unless automaticUpdates is on; shares the Update button's ServerSelfUpdate in server.ts.
-  ServerAutoUpdate.layer.pipe(Layer.provide(layerUpdateBarrier)),
+  // Runs when nothing is busy and no updateCommand is set; shares ServerSelfUpdate in server.ts.
+  ServerAutoUpdate.layer.pipe(
+    Layer.provide(Layer.merge(layerUpdateBarrier, ProjectionStore.layer)),
+  ),
   // GET /api/fork/activity: 404 unless activityProbe is on; local programs on this machine only.
   ActivityProbe.layer,
   // GET /api/fork/update-barrier and POST .../raise, .../lift, .../ended: the update pause barrier (issue 886);

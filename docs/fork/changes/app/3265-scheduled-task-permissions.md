@@ -1,0 +1,5 @@
+- Change: New scheduled tasks, including those started from templates, start with the permissions for a new thread in the selected project and on the selected computer. Web and desktop show the choice and warn when a supervised run may pause.
+- Why: Scheduling a prompt should not silently grant more access than starting a thread.
+- Setting: The existing default permissions for new threads.
+- Default: Supervised on a new installation. Saved tasks and explicit choices keep their permissions within managed limits.
+- PR: [#3273](https://github.com/scuttletoby/t3code/pull/3273)

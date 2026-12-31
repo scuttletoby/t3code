@@ -1,0 +1,4 @@
+{
+  "why": "Ignore legacy helper marks and their timestamps when presenting a shell from an older server. (#3268)",
+  "added": ["normalizeHelperWaits,", "thread = normalizeHelperWaits(thread);"]
+}

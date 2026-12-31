@@ -1,0 +1,8 @@
+{
+  "why": "Exercise the optional agent memory bar in the existing panel fixture with a simulated fleet.",
+  "added": [
+    "import { memoryFixture, testAgentMemory } from \"../fork/fleetLoad/agentMemoryPanel.testkit\";",
+    "vi.mock(import(\"../fork/fleetLoad/agentMemoryState\"), () => memoryFixture());",
+    "testAgentMemory(setup, Panel);"
+  ]
+}

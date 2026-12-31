@@ -1,63 +1,80 @@
-/**
- * Fork (issue 808): the "Waiting on you" page's open prompts of every thread (the prompt index):
- * each with the thread that shows it, or none when its chain broke past every fallback, and an
- * answer here when this app can reach the machine that asked. Read from this app's own server,
- * which reads its linked machines; nothing is kept but the last read.
- */
+/** Open requests from connected machines. Each answer goes to the machine that asked. */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { PromptIndex } from "@t3tools/contracts";
+import type { EnvironmentId, PromptIndex } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { KeyRoundIcon, ShieldQuestionIcon, WifiOffIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { KeyRoundIcon, ShieldQuestionIcon, HandIcon } from "lucide-react";
 
 import { Button } from "~/components/ui/button";
-import { readPrimaryEnvironmentId, useConnectedEnvironmentIds } from "~/state/environments";
+import {
+  useEnvironments,
+  usePrimaryEnvironmentId,
+  useConnectedEnvironmentIds,
+} from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
+import { watchOwnerMachines } from "../ownerViews/ownerViewsApi";
+import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { PromptMirrorAnswer } from "../promptMirror/PromptMirrorAnswer";
 import { answerHere } from "../promptMirror/promptMirrorAnswer.logic";
 import { readPromptIndex } from "../promptMirror/promptMirrorApi";
-import { promptIndexShownWhere, promptMirrorEntryTitle } from "../promptMirror/promptMirrorItems";
+import {
+  promptIndexShownWhere,
+  promptMirrorEntryTitle,
+  promptStepTitle,
+} from "../promptMirror/promptMirrorItems";
+import { combinePrompts } from "./needsYou.logic";
+import { StepInstructions } from "./StepInstructions";
 import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
 
-/** How often the rows are read again while the page is open. */
-const PROMPT_INDEX_POLL_MS = 15_000;
+const EMPTY = { entries: [], loading: true } as const;
 
-type Row = PromptIndex["entries"][number];
-const NO_ROWS: ReadonlyArray<Row> = [];
+const prompts = ownerViewCache(async (environmentId, { signal }) => {
+  const result = await readPromptIndex({ environmentId, signal });
+  return result.type === "read" ? result.index : null;
+}, watchOwnerMachines);
 
-/** The open prompts, read now and again while the page is open; a failed read shows none. */
-export function usePromptIndexRows(): ReadonlyArray<Row> {
-  const [rows, setRows] = useState<ReadonlyArray<Row>>(NO_ROWS);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls this app's server for the open prompts while the page is open
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const readOnce = async () => {
-      const read = await readPromptIndex({ signal: controller.signal });
-      if (controller.signal.aborted) return;
-      setRows(read.type === "read" ? read.index.entries : NO_ROWS);
-      timer = setTimeout(() => void readOnce(), PROMPT_INDEX_POLL_MS);
-    };
-    void readOnce();
-    return () => {
-      controller.abort();
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, []);
-  return rows;
+export function refreshPromptIndex(ids: ReadonlyArray<EnvironmentId>) {
+  for (const id of ids) void prompts.refresh(id);
 }
 
-export function NeedsYouPrompts({ rows }: { readonly rows: ReadonlyArray<Row> }) {
+export function usePromptIndexRows(interval = 15000): PromptIndex & { readonly loading: boolean } {
+  const primary = usePrimaryEnvironmentId();
+  const ids = useConnectedEnvironmentIds();
+  const { environments } = useEnvironments();
+  const rows = prompts.useRows(primary ? ids : [], interval);
+  if (!primary) return EMPTY;
+  const index = combinePrompts(
+    primary,
+    ids.flatMap((id) => {
+      const index = rows.get(id);
+      return index === undefined
+        ? []
+        : [
+            {
+              id,
+              label: environments.find((e) => e.environmentId === id)?.label ?? id,
+              index,
+            },
+          ];
+    }),
+  );
+  return { ...index, loading: ids.some((id) => !rows.has(id)) };
+}
+
+export function NeedsYouPrompts({ index }: { readonly index: PromptIndex }) {
   const navigate = useNavigate();
   const connected = useConnectedEnvironmentIds();
-  const primary = readPrimaryEnvironmentId();
-  // This machine's steps have their own list with its Done (NeedsYouSteps); a linked one's show here.
-  const shown = rows.filter((row) => !(row.entry.kind === "step" && row.entry.machine === null));
-  if (shown.length === 0 || primary === null) return null;
+  const primary = usePrimaryEnvironmentId();
+  const shown = index.entries;
+  if ((shown.length === 0 && !index.unavailable) || primary === null) return null;
   return (
     <section aria-label="Prompts waiting in threads" className="flex flex-col gap-1">
       <h2 className="px-3 text-xs font-medium text-muted-foreground">Prompts waiting in threads</h2>
+      {index.unavailable ? (
+        <p className="px-3 text-xs text-muted-foreground">
+          Some requests can’t be checked or answered right now.
+        </p>
+      ) : null}
       {shown.map((row) => {
         const { entry, reading } = row;
         const answer = answerHere(
@@ -66,8 +83,7 @@ export function NeedsYouPrompts({ rows }: { readonly rows: ReadonlyArray<Row> })
           connected,
         );
         const secret = entry.kind === "secret" || entry.kind === "pairing";
-        const Icon =
-          entry.status === "offline" ? WifiOffIcon : secret ? KeyRoundIcon : ShieldQuestionIcon;
+        const Icon = entry.kind === "step" ? HandIcon : secret ? KeyRoundIcon : ShieldQuestionIcon;
         return (
           <div
             key={`${entry.machine?.environmentId ?? ""}\u0000${entry.childThreadId}\u0000${entry.promptId ?? ""}`}
@@ -75,7 +91,15 @@ export function NeedsYouPrompts({ rows }: { readonly rows: ReadonlyArray<Row> })
           >
             <Icon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
             <div className={`${NEEDS_YOU_ROW_TEXT} gap-1`}>
-              <p className="text-sm">{promptMirrorEntryTitle(entry)}</p>
+              <p className="text-sm">
+                {entry.kind === "step" ? entry.label : promptMirrorEntryTitle(entry)}
+              </p>
+              {entry.kind === "step" ? (
+                <>
+                  <p className="text-xs text-muted-foreground">{promptStepTitle(entry)}</p>
+                  <StepInstructions link={entry.link} code={entry.code} />
+                </>
+              ) : null}
               {entry.why ? <p className="text-xs text-muted-foreground">{entry.why}</p> : null}
               <p className="text-xs text-muted-foreground">{promptIndexShownWhere(row)}</p>
               {answer === null ? null : <PromptMirrorAnswer answer={answer} />}

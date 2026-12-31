@@ -3231,6 +3231,32 @@ class AgentCosts(Case):
             self.assertEqual(x['usedMb'], self.cost(WRITER) + 3 * usual + 140)
             self.assertIsInstance(x['availableMb'], int)
 
+    def test_overshoot_shows_only_the_largest_processes_in_each_over_budget_agent(self):
+        cost = self.cost(WRITER)
+        self.m.agent(None, cost, pids=(10,), unit=self.unit(1))
+        self.m.agent(None, cost + 100, pids=(20, 21, 22, 23, 24), unit=self.unit(2))
+        self.m.agent(None, cost + 200, pids=(30,), unit='t3code-codex-00000003.scope')
+        other = AGENTS.replace(MANAGER, OTHER) + '/' + self.unit(4)
+        self.m.write(other + '/memory.stat', f'anon {(cost + 300) * MB}\nshmem 0\n')
+        self.m.write(other + '/cgroup.procs', '40\n')
+        # 24 and 30 exited before the process read. A file-backed mapping should not win.
+        for pid, parent, name, anon, swap in ((10, 1, 'at-cost', cost, 0), (40, 1, 'private', cost + 300, 0),
+                                              (20, 1, 'provider', 80, 0), (21, 20, 'shell', 1, 0),
+                                              (22, 21, 'compiler', cost - 10, 20), (23, 21, 'worker', 9, 0)):
+            self.m.write(f'/proc/{pid}/status', f'Name:\t{name}\nPPid:\t{parent}\nRssAnon:\t{anon * 1024} kB\n'
+                         f'VmSwap:\t{swap * 1024} kB\nRssFile:\t9999999 kB\n')
+        self.facts('--kind', WRITER, '--fresh')
+        row = read_json(os.path.join(os.path.dirname(self.state()), hf.AGENT_GROWTH_FILE))
+        self.assertEqual(row['usedMb'], 4 * cost)
+        self.assertEqual(row['overshoots'], [
+            {'tagged': False, 'demandMb': cost + 200, 'chargeMb': cost, 'top': []},
+            {'tagged': True, 'demandMb': cost + 100, 'chargeMb': cost, 'top': [
+                {'name': 'compiler', 'mb': cost + 10, 'child': True},
+                {'name': 'provider', 'mb': 80, 'child': False},
+                {'name': 'worker', 'mb': 9, 'child': True},
+            ]},
+        ])
+
     def test_growth_sees_the_same_other_users_agents_as_capacity_without_learning_their_costs(self):
         folder = AGENTS.replace(MANAGER, OTHER)
         usual = RULE['kinds'][WRITER]['usualMb']
@@ -5069,8 +5095,8 @@ class MacOS(Case):
           f"  106 {UID} 3000 grep -o T3CODE_THREAD_ID=[^ ]*\n"                  # names it only: not an agent
           '  garbled line\n')
 
-    def mac(self, **answers):
-        """In-process heavy facts on a fake Mac whose tools give `answers` (None: no answer)."""
+    def mac(self, load=(1.5, 1.0, 0.5), cores=8, **answers):
+        """In-process heavy facts on a fake Mac (no /proc, no /sys) whose tools give `answers` (None: no answer)."""
         tools = dict({'/usr/bin/vm_stat': self.VM_STAT, '/usr/sbin/sysctl': '1\n', hf.PS: self.PS}, **answers)
 
         class Mac(hf.rd.RealHost):
@@ -5078,12 +5104,23 @@ class MacOS(Case):
                 super().__init__(root)
                 self.platform = 'darwin'
 
+            def read_file(self, path, limit=1 << 20):
+                if path.startswith(('/proc/', '/sys/')):
+                    return {'error': 'missing'}
+                return super().read_file(path, limit)
+
             def run(self, file, args):
                 return tools[file]
 
             @staticmethod
             def total_mem_bytes():
                 return 16 << 30
+
+            def cpu_count(self):
+                return cores
+
+            def load_avg(self):
+                return load
         with mock.patch.object(hf.rd, 'RealHost', Mac):
             return self.facts('--kind', WRITER, '--fresh')
 
@@ -5093,7 +5130,17 @@ class MacOS(Case):
         self.assertEqual(d['memory']['availableMb'], 310000 * 16384 // MB)
         self.assertEqual(d['queue']['agents'], 2)                   # one per thread, this user's only
         self.assertEqual(d['memory']['owedMb'], self.owed(300, 50))
+        self.assertEqual((d['cpu']['cores'], d['cpu']['load1']), (8, 1.5))
         self.assertIn(hf.MACOS_WHY, d['notes'])
+        code, d = self.mac(load=(0.0, 0.0, 0.0))                    # real zero load is calm, not missing
+        self.assertEqual((code, d['free'], d['cpu']['load1']), (0, True, 0.0), d)
+        brake = 8 * RULE['cpu']['loadPerCorePercent'] / 100
+        code, d = self.mac(load=(brake - 0.5, 1.0, 0.5))
+        self.assertEqual((code, d['free'], d['cpu']['load1']), (0, True, brake - 0.5), d)
+        code, d = self.mac(load=(brake, 1.0, 0.5))                  # CPU brake fires on macOS (#2661)
+        self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())), (75, False, 'macos', {0}), d)
+        self.assertEqual(d['cpu']['load1'], brake)
+        self.assertIn(f'cpu load {brake:g} on 8 cores', d['reason'])
         code, d = self.mac(**{'/usr/sbin/sysctl': '4\n'})           # the OS says critical
         self.assertEqual((code, d['tier'], d['level']), (75, 'macos', 'severe'))
 
@@ -5103,6 +5150,47 @@ class MacOS(Case):
             code, d = self.mac(**{tool: answer})
             self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())), (75, False, 'basic', {0}),
                              f'{tool}: {answer!r}')
+        for bad_load in (None, (), (float('nan'), 0.0, 0.0), (float('inf'), 0.0, 0.0), (-1.0, 0.0, 0.0),
+                         (True, 0.0, 0.0), ('1.5', 0.0, 0.0)):
+            code, d = self.mac(load=bad_load)
+            self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values()), d['cpu']['load1']),
+                             (75, False, 'basic', {0}, None), f'load: {bad_load!r}')
+        for bad_cores in (None, 0, -4, True):
+            code, d = self.mac(cores=bad_cores)
+            self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())),
+                             (75, False, 'basic', {0}), f'cores: {bad_cores!r}')
+
+    def test_without_proc_loadavg_uses_os_getloadavg_and_host_cores(self):
+        # #2661: a machine without /proc/loadavg or /sys/devices/system/cpu/online reads os.getloadavg() and
+        # host.cpu_count(); unreadable or broken /proc/loadavg never falls back and failed os.getloadavg() is None.
+        host = hf.rd.RealHost('')
+        host.read_file = lambda path, limit=1 << 20: {'error': 'missing'}
+        host.cpu_count = lambda: 6
+        with mock.patch.object(os, 'getloadavg', return_value=(3.25, 2.0, 1.0)) as mocked:
+            self.assertEqual(hf.load1(host), 3.25)
+            self.assertEqual(hf.cpu_reading(host), {'pressureSome10': None, 'pressureSome60': None, 'hostCores': 6})
+            self.assertEqual(mocked.call_count, 1)
+        with mock.patch.object(os, 'getloadavg', side_effect=OSError('unavailable')):
+            self.assertIsNone(hf.load1(host))
+        host.platform = 'linux'
+        for bad in ({'error': 'unreadable'}, {'text': 'broken\n'}, {'text': 'nan 1.0 0.5\n'}, {'text': '-1.0 1.0 0.5\n'}):
+            host.read_file = lambda path, limit=1 << 20, b=bad: b
+            with mock.patch.object(os, 'getloadavg', return_value=(0.5, 0.5, 0.5)) as mocked:
+                self.assertIsNone(hf.load1(host), bad)
+                self.assertEqual(mocked.call_count, 0, bad)
+        # Old kit cache (v-1, macOS with load1=None, hostCores=None) is never reused as fresh and carries elevated.
+        code, d = self.mac(load=(2.0, 1.0, 0.5))
+        self.assertEqual(code, 0)
+        old_cache = os.path.join(os.path.dirname(self.m.cache), f'heavy-facts-v{hf.CACHE_VERSION - 1}-0123456789abcdef.json')
+        for f in os.listdir(os.path.dirname(self.m.cache)):
+            os.unlink(os.path.join(os.path.dirname(self.m.cache), f))
+        with open(old_cache, 'w') as f:
+            json.dump({'v': hf.CACHE_VERSION - 1, 'tier': 'macos', 'load1': None,
+                       'cpu': {'pressureSome10': None, 'pressureSome60': None, 'hostCores': None},
+                       'atMs': int(NOW.timestamp() * 1000)}, f)
+        os.chmod(old_cache, 0o600)
+        code, d = self.mac(load=(12.0, 1.0, 0.5))
+        self.assertEqual((code, d['free'], d['level'], d['cpu']['load1']), (75, False, 'elevated', 12.0), d)
 
     def test_heavy_facts_starts_on_a_c_library_without_sigtimedwait(self):
         # #2656: heavy_signals bound libc sigtimedwait at load, and macOS has none: every heavy command died there
@@ -5432,6 +5520,8 @@ class RedCheck(Case):
                  'test_its_own_tools_answer_in_the_macos_tier'),
                 ("    return 'macos' if whole else 'basic'\n", "    return 'macos'\n", MacOS,
                  'test_a_tool_without_an_answer_is_never_free'),
+                ("    if tier == 'macos' and (load is None or cpu.get('hostCores') is None):\n", "    if False:\n",
+                 MacOS, 'test_a_tool_without_an_answer_is_never_free'),
                 ("    if private and (st.st_uid != os.getuid() or st.st_mode & 0o077):\n", "    if False:\n", State,
                  'test_without_run_user_the_cache_is_a_private_temporary_folder'),
                 ("    else:\n        whys = []\n", "    else:\n        return None, 'no cache'\n", State,

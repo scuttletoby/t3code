@@ -21,7 +21,13 @@ import { issueEnvironment, refreshIssueLists } from "~/state/issues";
 import { useEnvironmentQuery } from "~/state/query";
 import { useAtomCommand } from "~/state/use-atom-command";
 
-import { ownerDecisionBody, postOwnerAnswer, recommendationOf } from "./ownerAnswer.logic";
+import {
+  ownerAnswerWarning,
+  ownerDecisionBody,
+  postOwnerAnswer,
+  recommendationOf,
+  shouldHideAfterPost,
+} from "./ownerAnswer.logic";
 
 /** A failed comment or label write, as upstream's toast reads it. */
 type CommandFailure = { readonly _tag: "Failure"; readonly cause: Cause.Cause<unknown> };
@@ -29,9 +35,11 @@ type CommandFailure = { readonly _tag: "Failure"; readonly cause: Cause.Cause<un
 export function OwnerQuestionAnswer({
   entry,
   rule,
+  onAnswered,
 }: {
   readonly entry: EnvironmentIssueEntry;
   readonly rule: OwnerQuestionRule;
+  readonly onAnswered: () => void;
 }) {
   const { environmentId } = entry;
   const reference = {
@@ -56,6 +64,7 @@ export function OwnerQuestionAnswer({
   const recommendation = recommendationOf(detail.body);
   const access = issueWriteAccess(detail, canWrite);
   const body = ownerDecisionBody(answer, rule);
+  const warning = ownerAnswerWarning(body, rule);
 
   const post = async () => {
     if (body === null || posting || !access.comment) return;
@@ -65,7 +74,11 @@ export function OwnerQuestionAnswer({
       labels: detail.labels,
       rule,
       mayChangeLabels: access.labels,
-      comment: (text) => comment({ environmentId, input: { ...reference, body: text } }),
+      comment: async (text) => {
+        const result = await comment({ environmentId, input: { ...reference, body: text } });
+        if (shouldHideAfterPost(result._tag === "Success", warning)) onAnswered();
+        return result;
+      },
       setLabels: (labels) => update({ environmentId, input: { ...reference, labels } }),
     });
     if (outcome.kind === "not-posted") {
@@ -96,8 +109,7 @@ export function OwnerQuestionAnswer({
     setPosting(false);
     setAnswer("");
     setOpen(false);
-    // The fresh read carries the decision, so the rule takes the question off the list.
-    detailQuery.refresh();
+    // The write already refreshes the shared detail.
     refreshIssueLists(environmentId);
   };
 
@@ -143,6 +155,13 @@ export function OwnerQuestionAnswer({
               ? `Posts a comment starting "${rule.decisionPrefix}:" as the account this server signs in with.`
               : `Posts "${body.length > 120 ? `${body.slice(0, 120)}…` : body}" as the account this server signs in with.`}
           </p>
+          {warning !== null && (
+            <p role="status">
+              {warning === "when"
+                ? "This will post, but the question stays on the list until you say when to ask again."
+                : "This will post, but the question stays on the list because it needs a clear decision."}
+            </p>
+          )}
           <div className="flex gap-2">
             <Button size="compact" type="submit" disabled={body === null || posting}>
               {posting ? "Posting…" : "Post answer"}

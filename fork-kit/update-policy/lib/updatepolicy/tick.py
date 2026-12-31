@@ -264,7 +264,7 @@ class Machine:
             code, _out, err = self.host.run(command, timeout=timeout, stdin=text + '\n', env=env)
         finally:
             self.alert_left -= max(self.monotonic() - start, 0)
-        return None if code == 0 else (err.strip() or f'exit {code}')[:300]
+        return None if code == 0 else settings_mod.one_line(alert_channel.redact(err.strip()) or f'exit {code}')
 
     # state: state.json (tick, booted, baseline), logins.json (the failed-login follower, its only writer)
 
@@ -317,13 +317,21 @@ def run_actions(m, s, acts, st):
     """Carries out decide()'s actions: logs, alerts (recorded in the state), then the state, then a restart."""
     code = 0
     restart = None
+
+    def deliver(event, text):
+        nonlocal code
+        err = send_alert(m, s, event, text)
+        # A later success in the same tick must not hide a failure. Journal-only is no delivery.
+        if err or (not code and s and s['alertCommand']):
+            st['lastAlertError'] = err
+        if err:
+            code = 1
+
     for act in acts:
         if act[0] == 'log':
             m.log(act[1], act[2])
         elif act[0] == 'alert':
-            err = send_alert(m, s, act[1], act[2])
-            st['lastAlertError'] = err
-            code = code or (1 if err else 0)
+            deliver(act[1], act[2])
         else:
             restart = act[1]
     m.write_state(st)
@@ -337,7 +345,7 @@ def run_actions(m, s, acts, st):
         if err:
             m.log('err', f'the restart failed: {err}')
             st['restartMissed'] = st.get('restartAt')      # one restart-failed alert per window, not a second one
-            st['lastAlertError'] = send_alert(m, s, 'restart-failed', f'the restart failed ({err}): {restart}')
+            deliver('restart-failed', f'the restart failed ({err}): {restart}')
             m.write_state(st)
             code = 1
     return code
@@ -355,6 +363,12 @@ def send_alert(m, s, event, text):
     err = m.alert(s['alertCommand'], event, text, timeout=s.get('alertTimeout') or alert_channel.TIMEOUT)
     if err:
         m.log('err', f'the alert command failed: {err}')
+    if event in ('test', 'exposure'):
+        # Independent senders must not overwrite restart decisions in a concurrent tick.
+        try:
+            m.write_state({'lastAlertError': err}, event)
+        except OSError as e:
+            m.log('warning', f'cannot save {event} alert status: {e}')
     return err
 
 

@@ -315,6 +315,7 @@ export function QueuedRunsControl({
     }
   };
 
+  const handoffWait = workflow?.handoffWait;
   return (
     <section
       aria-label={gt`${plural(
@@ -337,6 +338,7 @@ export function QueuedRunsControl({
           },
         )}`}
       </span>
+      {handoffWait && <small role="status">{handoffWait}</small>}
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
@@ -538,7 +540,7 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
-              <ForkQueuedDeliveryNote entry={entry} sending={sending} />
+              {!handoffWait && <ForkQueuedDeliveryNote entry={entry} sending={sending} />}
             </li>
           );
         })}

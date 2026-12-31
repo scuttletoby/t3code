@@ -8,10 +8,13 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  combinePrompts,
   isSignedOut,
   needsYou,
   needsYouCountText,
   needsYouMachines,
+  pagePromptIndex,
+  waitingRequestCount,
   type NeedsYouMachine,
   waitingEmptyTitle,
 } from "./needsYou.logic";
@@ -110,11 +113,12 @@ describe("needsYou", () => {
     expect(view).toEqual({ signedOut: [], unread: ["Server"] });
   });
 
-  it("lists nothing for a connected machine whose statuses have not arrived yet", () => {
+  it("distinguishes missing statuses from a machine with no providers", () => {
     expect(needsYou([machine(laptop, "Laptop")], () => undefined)).toEqual({
       signedOut: [],
-      unread: [],
+      unread: ["Laptop"],
     });
+    expect(needsYou([machine(laptop, "Laptop")], () => []).unread).toEqual([]);
   });
 });
 
@@ -136,45 +140,30 @@ describe("needsYouMachines", () => {
       [laptop, server],
     );
     expect(machines).toEqual([machine(laptop, "Laptop"), machine(server, "Server", false)]);
-    expect(needsYou(machines, () => undefined).unread).toEqual(["Server"]);
+    expect(needsYou(machines, () => []).unread).toEqual(["Server"]);
   });
 });
 
+const empty = {
+  prompts: { entries: [] },
+  guards: 0,
+  localSteps: 0,
+  questions: 0,
+  signIns: 0,
+  updates: 0,
+  pairings: 0,
+};
+
 describe("needsYouCountText", () => {
-  it("keeps the owner-question line when nothing waits on a machine", () => {
-    expect(needsYouCountText(1, 0, 0)).toBe("1 open question across your projects.");
-    expect(needsYouCountText(0, 0, 0)).toBe("No open questions across your projects.");
+  it("leaves room for the loading or empty state only when no rows are shown", () => {
+    expect(needsYouCountText(empty)).toBe("");
+    expect(needsYouCountText({ ...empty, guards: 1 })).toBe("1 approval");
+    expect(needsYouCountText({ ...empty, localSteps: 1 })).toBe("1 step");
   });
 
-  it("adds the sign-ins that wait on the owner's machines", () => {
-    expect(needsYouCountText(0, 1, 0)).toBe(
-      "No open questions across your projects, and 1 sign-in on your machines.",
-    );
-    expect(needsYouCountText(2, 3, 0)).toBe(
-      "2 open questions across your projects, and 3 sign-ins on your machines.",
-    );
-  });
-
-  it("gives only what waits on the machines when this server cannot read issues", () => {
-    expect(needsYouCountText(0, 0, 0, false)).toBe("No sign-in waits on your machines.");
-    expect(needsYouCountText(0, 1, 0, false)).toBe("1 sign-in waits on your machines.");
-    expect(needsYouCountText(0, 2, 0, false)).toBe("2 sign-ins wait on your machines.");
-    expect(needsYouCountText(0, 0, 1, false)).toBe("1 step waits on your machines.");
-    expect(needsYouCountText(0, 1, 1, false)).toBe("1 sign-in and 1 step wait on your machines.");
-  });
-
-  it("adds the steps a person must take at a machine", () => {
-    expect(needsYouCountText(0, 0, 1)).toBe(
-      "No open questions across your projects, and 1 step on your machines.",
-    );
-  });
-
-  it("counts sign-ins and machine steps in one line, so neither drops the other", () => {
-    expect(needsYouCountText(1, 1, 1)).toBe(
-      "1 open question across your projects, and 1 sign-in and 1 step on your machines.",
-    );
-    expect(needsYouCountText(2, 3, 4)).toBe(
-      "2 open questions across your projects, and 3 sign-ins and 4 steps on your machines.",
+  it("keeps all page-only rows separate from the sidebar requests", () => {
+    expect(needsYouCountText({ ...empty, questions: 1, signIns: 2, updates: 1, pairings: 3 })).toBe(
+      "1 open question · 2 sign-ins · 1 update · 3 pairings",
     );
   });
 });
@@ -207,4 +196,59 @@ describe("waitingEmptyTitle", () => {
     );
     expect(waitingEmptyTitle(0, steps(false))).toBe("No question is waiting");
   });
+});
+
+it("counts each request once across machines and trusts an answer on the source machine", () => {
+  const entry = {
+    taskId: null,
+    task: "Sign in",
+    childThreadId: ThreadId.make("helper"),
+    kind: "step" as const,
+    promptId: "sign-in",
+    machine: null,
+    status: "open" as const,
+    label: "Enter the code",
+    reason: null,
+  };
+  const source = { id: laptop, label: "Laptop", index: { entries: [{ entry, reading: null }] } };
+  const peer = {
+    id: server,
+    label: "Server",
+    index: {
+      entries: [
+        { entry: { ...entry, machine: { environmentId: laptop, label: "Laptop" } }, reading: null },
+      ],
+    },
+  };
+  const linked = combinePrompts(server, [source, peer]);
+  expect(linked.entries.map(({ entry }) => entry.machine)).toEqual([
+    { environmentId: laptop, label: "Laptop" },
+  ]);
+  const local = {
+    ...peer,
+    index: {
+      entries: [
+        ...peer.index.entries,
+        { entry, reading: null },
+        { entry: { ...entry, promptId: "another" }, reading: null },
+        { entry: { ...entry, kind: "approval" as const, promptId: "approve" }, reading: null },
+      ],
+    },
+  };
+  const index = combinePrompts(server, [local, source]);
+  expect(waitingRequestCount(index, 1)).toBe(5);
+  const prompts = pagePromptIndex(index);
+  expect(needsYouCountText({ ...empty, prompts, guards: 1, localSteps: 2, updates: 1 })).toBe(
+    "5 requests (2 approvals, 3 steps) · 1 update",
+  );
+  // A local Done can reach the step list before the next index refresh.
+  expect(needsYouCountText({ ...empty, prompts, localSteps: 1 })).toBe(
+    "3 requests (1 approval, 2 steps)",
+  );
+  expect(
+    combinePrompts(server, [peer, { ...source, index: { entries: [] } }]).entries,
+  ).toHaveLength(0);
+  for (const reads of [[peer], [peer, { ...source, index: null }]]) {
+    expect(combinePrompts(server, reads)).toEqual({ entries: [], unavailable: true });
+  }
 });

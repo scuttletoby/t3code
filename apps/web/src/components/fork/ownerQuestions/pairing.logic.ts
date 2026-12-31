@@ -50,6 +50,7 @@ export interface PairingView {
   readonly links: ReadonlyArray<LinkWait>;
   /** Labels of connected machines whose link list could not be read. */
   readonly unreadHosts: ReadonlyArray<string>;
+  readonly loading: boolean;
   readonly count: number;
 }
 
@@ -165,6 +166,7 @@ export function pairingWaits(input: {
     approvals,
     links,
     unreadHosts: unreadHosts.toSorted(byText),
+    loading: input.hosts.some((host) => host.links === "loading"),
     count: approvals.length + links.length,
   };
 }

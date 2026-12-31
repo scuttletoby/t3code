@@ -14,14 +14,15 @@ import {
   listingGaps,
   OWNER_QUESTION_LIST_LIMIT,
   ownerQuestionCandidates,
-  type OwnerQuestionRead,
   ownerQuestionTargets,
+  ownerQuestionStatus,
   readInFull,
   waitingOnYou,
 } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { Option } from "effect";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 
 import { useOpenLink } from "~/browser/useOpenLink";
 import { IssueRow, type IssueRowTarget } from "~/components/issue/IssueRow";
@@ -49,62 +50,74 @@ import {
   useEnvironments,
   useIssuesSupported,
 } from "~/state/environments";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
-import { needsYou, needsYouCountText, needsYouMachines, waitingEmptyTitle } from "./needsYou.logic";
+import {
+  needsYou,
+  needsYouCountText,
+  needsYouMachines,
+  pagePromptIndex,
+  waitingEmptyTitle,
+} from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
-import { NeedsYouPrompts, usePromptIndexRows } from "./NeedsYouPrompts";
+import { NeedsYouPrompts, refreshPromptIndex, usePromptIndexRows } from "./NeedsYouPrompts";
 import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
 import { GuardApprovalsSection, useGuardApprovals } from "../guardApprovals/GuardApprovals";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
-import { readOfDetail } from "./waitingOnYou.logic";
+import {
+  issueVersion,
+  needsDetailRead,
+  needsLabelledList,
+  readOfDetail,
+  hideAnswered,
+  verdictKey,
+  saveVerdicts,
+  savedVerdicts,
+} from "./waitingOnYou.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
 
-type ReadsByCandidate = ReadonlyArray<OwnerQuestionRead | null>;
 type CandidateRef = Pick<
   EnvironmentIssueEntry,
   "environmentId" | "projectId" | "tracker" | "host" | "scope" | "key"
 >;
 
-// The comments and label events of each candidate, read through the detail query the issue panel
-// shares, in one atom per candidate list: React cannot subscribe to a list of atoms whose length
-// changes. A read that failed counts as no answer (readOfDetail), so the question shows.
+function detailOf({ environmentId, projectId, tracker, host, scope, key }: CandidateRef) {
+  return issueEnvironment.detail({
+    environmentId,
+    input: { projectId, tracker, host, scope, key },
+  });
+}
+
+// Keep the shared detail subscription warm across navigation. The list tells us which
+// details changed, even for an issue whose identity stayed the same throughout a refresh.
+const warmDetail = Atom.family((key: string) => {
+  const detail = detailOf(JSON.parse(key) as CandidateRef);
+  return Atom.make((get) => get(detail)).pipe(Atom.setIdleTTL(5 * 60_000));
+});
 const candidateReads = Atom.family((key: string) =>
-  Atom.make((get): ReadsByCandidate =>
-    (JSON.parse(key) as ReadonlyArray<CandidateRef>).map((candidate) =>
-      readOfDetail(
-        get(
-          issueEnvironment.detail({
-            environmentId: candidate.environmentId,
-            input: {
-              projectId: candidate.projectId,
-              tracker: candidate.tracker,
-              host: candidate.host,
-              scope: candidate.scope,
-              key: candidate.key,
-            },
-          }),
-        ),
-      ),
-    ),
-  ).pipe(Atom.withLabel(`fork:owner-questions:reads:${key}`)),
+  Atom.make((get) => (JSON.parse(key) as string[]).map((id) => get(warmDetail(id)))),
 );
 
 function candidatesKey(candidates: ReadonlyArray<EnvironmentIssueEntry>): string {
   return JSON.stringify(
-    candidates.map(({ environmentId, projectId, tracker, host, scope, key }): CandidateRef => ({
-      environmentId,
-      projectId,
-      tracker,
-      host,
-      scope,
-      key,
-    })),
+    candidates.map(({ environmentId, projectId, tracker, host, scope, key }) =>
+      JSON.stringify({ environmentId, projectId, tracker, host, scope, key }),
+    ),
   );
+}
+
+const verdicts = Atom.make(savedVerdicts()).pipe(Atom.keepAlive);
+
+function answered(issue: EnvironmentIssueEntry) {
+  const next = new Map(appAtomRegistry.get(verdicts));
+  next.delete(verdictKey(issue));
+  next.set(verdictKey(issue), "posted");
+  appAtomRegistry.set(verdicts, saveVerdicts(next));
 }
 
 function uniqueErrors<E extends { readonly projectId: string; readonly message: string }>(
@@ -142,29 +155,49 @@ export function WaitingOnYouPage() {
     (environmentId) => providersByEnvironment.get(environmentId),
   );
   const pairing = usePairingWaits();
-  const promptRows = usePromptIndexRows();
+  const index = usePromptIndexRows();
+  const promptRows = pagePromptIndex(index);
 
   const targets = ownerQuestionTargets(
     environments
-      .filter((environment) => environment.serverConfig?.environment.capabilities.issues === true)
+      .filter(
+        (environment) =>
+          connectedMachines.includes(environment.environmentId) &&
+          environment.serverConfig?.environment.capabilities.issues === true,
+      )
       .map((environment) => environment.environmentId),
     RULE,
   );
   const allList = useIssueList(targets.all);
-  const labelledList = useIssueList(targets.labelled);
+  const byMachine = new Map(allList.answers);
+  const labelled = targets.labelled.filter((target, index) =>
+    needsLabelledList(
+      byMachine.get(target.environmentId),
+      allList.error !== null &&
+        appAtomRegistry.get(issueEnvironment.list(targets.all[index]!))._tag === "Failure",
+    ),
+  );
+  const labelledList = useIssueList(labelled);
   const isPending = allList.isPending || labelledList.isPending;
   const listError = allList.error ?? labelledList.error;
-  // Refreshing a list still loading would cancel it and start over, losing the scopes already read.
-  useLiveRefresh(
-    () => {
-      if (!allList.isPending) allList.reload();
-      if (!labelledList.isPending) labelledList.reload();
-    },
-    { key: JSON.stringify(targets) },
-  );
+  // Check each machine independently. Mount already revalidates stale list atoms.
+  const reload = (mode: "manual" | "background") => {
+    for (const target of [...targets.all, ...labelled]) {
+      const current = appAtomRegistry.get(issueEnvironment.list(target));
+      if (current.waiting) continue;
+      if (
+        mode === "background" &&
+        current._tag === "Success" &&
+        Date.now() - current.timestamp < 30_000
+      )
+        continue;
+      issueEnvironment.refreshList(appAtomRegistry, target, mode);
+    }
+  };
+  useLiveRefresh(() => reload("background"), { key: JSON.stringify(targets.all) });
   const refresh = () => {
-    allList.refresh();
-    labelledList.refresh();
+    reload("manual");
+    refreshPromptIndex(connectedMachines);
     machineSteps.refresh();
     guardApprovals.refresh();
   };
@@ -177,16 +210,94 @@ export function WaitingOnYouPage() {
   const gaps = listingGaps({
     all: { targets: targets.all, answers: allList.answers, error: allList.error },
     labelled: {
-      targets: targets.labelled,
+      targets: labelled,
       answers: labelledList.answers,
       error: labelledList.error,
     },
   });
-  const complete = readInFull(gaps);
   const candidates = ownerQuestionCandidates(answers, RULE);
   const reads = useAtomValue(candidateReads(candidatesKey(candidates)));
-  const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
-  const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
+  const decisions = useAtomValue(verdicts);
+  const checked = useRef(new WeakMap<object, string>());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a new search result may overtake an older detail read
+  useEffect(() => {
+    for (const [index, row] of candidates.entries()) {
+      const current = reads[index]!;
+      if (current.waiting || current._tag !== "Success") continue;
+      const atom = detailOf(row);
+      const version = issueVersion(row);
+      if (needsDetailRead(row, current.value) && checked.current.get(atom) !== version) {
+        checked.current.set(atom, version);
+        issueEnvironment.oweDetailRefresh(appAtomRegistry, atom);
+        appAtomRegistry.refresh(atom);
+      }
+    }
+  }, [candidates, reads, checked]);
+
+  // Failed details get a retry on the next list read, never in a loop on their own result.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retry transient detail errors with the list
+  useEffect(() => {
+    for (const row of ownerQuestionCandidates(
+      [...allList.answers, ...labelledList.answers],
+      RULE,
+    )) {
+      const atom = detailOf(row);
+      const current = appAtomRegistry.get(atom);
+      if (!current.waiting && current._tag === "Failure") appAtomRegistry.refresh(atom);
+    }
+  }, [allList.answers, labelledList.answers]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retain the last verified status alongside the persisted list across a tab reload
+  useEffect(() => {
+    const current = appAtomRegistry.get(verdicts);
+    let next: typeof current | undefined;
+    for (const [index, row] of candidates.entries()) {
+      const result = reads[index]!;
+      if (result._tag !== "Success" || result.waiting || needsDetailRead(row, result.value))
+        continue;
+      const key = verdictKey(row);
+      const read = readOfDetail(result);
+      if (!read || read === "unavailable") continue;
+      const status = ownerQuestionStatus(row, read.comments, RULE, read.labelEvents);
+      if (status === "answered" || (status === "waiting" && current.get(key) !== "posted")) {
+        if (status === current.get(key)) continue;
+        if (!next) next = new Map(current);
+        next.set(key, status);
+      }
+    }
+    if (next) appAtomRegistry.set(verdicts, saveVerdicts(next));
+  }, [candidates, reads]);
+
+  const readOf = new Map(
+    candidates.map((candidate, index) => {
+      const result = reads[index]!;
+      const detail = Option.getOrNull(AsyncResult.value(result));
+      const verdict = decisions.get(verdictKey(candidate));
+      const read = readOfDetail(result, verdict);
+      const hidden = hideAnswered(verdict, candidate, detail);
+      const missing = !hidden && read === "unavailable";
+      const stale = (hidden && !detail) || (read !== "unavailable" && read?.stale);
+      return [
+        candidate,
+        { read: read === "unavailable" ? null : read, hidden, missing, stale },
+      ] as const;
+    }),
+  );
+  const missingDetails = [...readOf.values()].some((row) => row.missing);
+  const staleDetails = [...readOf.values()].some((row) => row.stale);
+  const complete =
+    readInFull(gaps) &&
+    !missingDetails &&
+    !staleDetails &&
+    !answers.some(([, answer]) => "saved" in answer);
+  const view = waitingOnYou(
+    candidates.filter((candidate) => {
+      const row = readOf.get(candidate);
+      return !row?.hidden && !row?.missing;
+    }),
+    (candidate) => readOf.get(candidate)?.read ?? undefined,
+    RULE,
+  );
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
   const serverUpdates = useServerUpdatesNeedingYou(environments);
   const showEnvironment = targets.all.length > 1;
@@ -198,6 +309,34 @@ export function WaitingOnYouPage() {
   };
 
   const noneAnswered = answers.length === 0;
+  const checking =
+    guardApprovals.loading ||
+    pairing.loading ||
+    index.loading ||
+    (!machineSteps.view.nothingWaits &&
+      machineSteps.view.rows.length === 0 &&
+      !machineSteps.view.problem);
+  const incomplete =
+    guardApprovals.problem !== null ||
+    promptRows.unavailable ||
+    machineSteps.view.problem !== null ||
+    onMachines.unread.length > 0 ||
+    pairing.unreadHosts.length > 0;
+  const summary = needsYouCountText({
+    prompts: promptRows,
+    guards: guardApprovals.rows.length,
+    localSteps: machineSteps.view.rows.length,
+    questions: view.waiting.length,
+    signIns: onMachines.signedOut.length,
+    updates: serverUpdates.rows.length,
+    pairings: pairing.count,
+  });
+  const status =
+    checking || view.checking > 0 || (isPending && noneAnswered)
+      ? "Checking what’s waiting on you…"
+      : incomplete || (issuesSupported && !complete)
+        ? "Some requests couldn’t be checked."
+        : null;
   const body: ReactNode = !issuesSupported ? (
     <PullRequestsUnavailableState
       title="Issues unavailable"
@@ -207,20 +346,11 @@ export function WaitingOnYouPage() {
     <PullRequestListGhost />
   ) : noneAnswered && listError ? (
     <PullRequestsUnavailableState error={listError} onRetry={retry} refreshing={isPending} />
-  ) : (
+  ) : summary && view.waiting.length === 0 && view.checking === 0 ? null : (
     <WaitingQuestions
       view={view}
       complete={complete}
-      emptyTitle={waitingEmptyTitle(
-        onMachines.signedOut.length +
-          onMachines.unread.length +
-          pairing.unreadHosts.length +
-          serverUpdates.rows.length +
-          pairing.count +
-          promptRows.length +
-          guardApprovals.rows.length,
-        machineSteps.view,
-      )}
+      emptyTitle={waitingEmptyTitle(Number(status !== null), machineSteps.view)}
       environmentLabels={showEnvironment ? environmentLabels : undefined}
       open={open}
     />
@@ -241,12 +371,10 @@ export function WaitingOnYouPage() {
           <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
             <div className="flex items-center gap-2">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                {needsYouCountText(
-                  view.waiting.length,
-                  onMachines.signedOut.length,
-                  machineSteps.view.rows.length,
-                  issuesSupported,
-                )}
+                {[summary, status].filter(Boolean).join(" · ") ||
+                  (issuesSupported
+                    ? "Nothing is waiting on you."
+                    : "No requests on your machines.")}
                 {view.waiting.length > 0 ? " Select a question to open the issue." : null}
               </p>
               <Button
@@ -278,6 +406,16 @@ export function WaitingOnYouPage() {
                 {cutText(cut)}
               </p>
             ))}
+            {staleDetails ? (
+              <p className="text-xs text-muted-foreground">
+                Some answers couldn’t be checked again. Those questions use the last known answers.
+              </p>
+            ) : null}
+            {missingDetails ? (
+              <p className="text-xs text-muted-foreground">
+                Some questions are hidden because their answers couldn’t be checked.
+              </p>
+            ) : null}
             {errors.map((error) => (
               <p
                 key={`${error.projectId}\u0000${error.message}`}
@@ -286,7 +424,7 @@ export function WaitingOnYouPage() {
                 {error.projectTitle}: {error.message}
               </p>
             ))}
-            <NeedsYouPrompts rows={promptRows} />
+            <NeedsYouPrompts index={promptRows} />
             <NeedsYouOnMachines view={onMachines} />
             <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             <NeedsYouPairing view={pairing} />
@@ -357,7 +495,7 @@ export function WaitingQuestions({
               environmentLabel={environmentLabels?.get(entry.environmentId)}
               onSelect={open}
             />
-            <OwnerQuestionAnswer entry={entry} rule={RULE} />
+            <OwnerQuestionAnswer entry={issue} rule={RULE} onAnswered={() => answered(issue)} />
           </div>
         );
       })}

@@ -5,7 +5,12 @@
  * named as not read: its last statuses may be stale, so none of them is listed.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ProviderInstanceId,
+  ServerProvider,
+  PromptIndex,
+} from "@t3tools/contracts";
 
 import type { NeedsYouStepsView } from "./needsYouSteps.logic";
 
@@ -26,7 +31,7 @@ export interface SignedOutProvider {
 
 export interface NeedsYouView {
   readonly signedOut: ReadonlyArray<SignedOutProvider>;
-  /** Labels of the machines whose providers were not read because they are not connected. */
+  /** Labels of the machines whose current provider statuses are unknown. */
   readonly unread: ReadonlyArray<string>;
 }
 
@@ -85,11 +90,12 @@ export function needsYou(
   const signedOut: SignedOutProvider[] = [];
   const unread: string[] = [];
   for (const machine of machines) {
-    if (!machine.connected) {
+    const providers = machine.connected ? providersOf(machine.environmentId) : undefined;
+    if (!providers) {
       unread.push(machine.label);
       continue;
     }
-    for (const provider of providersOf(machine.environmentId) ?? []) {
+    for (const provider of providers) {
       if (!isSignedOut(provider)) continue;
       signedOut.push({
         environmentId: machine.environmentId,
@@ -110,33 +116,51 @@ export function needsYou(
   return { signedOut, unread: unread.toSorted(byText) };
 }
 
-/**
- * The page's first line: owner questions, and the sign-ins and steps that wait on a machine, in one
- * line, so it never reads "nothing" beside either of them. When this server cannot read issues, it
- * gives only what waits on the machines.
- */
-export function needsYouCountText(
-  questions: number,
-  signIns: number,
-  steps: number,
-  issuesSupported = true,
-): string {
-  const onMachines = [
-    signIns === 0 ? null : signIns === 1 ? "1 sign-in" : `${signIns} sign-ins`,
-    steps === 0 ? null : steps === 1 ? "1 step" : `${steps} steps`,
-  ].filter((part): part is string => part !== null);
-  if (!issuesSupported) {
-    if (onMachines.length === 0) return "No sign-in waits on your machines.";
-    return `${onMachines.join(" and ")} ${signIns + steps === 1 ? "waits" : "wait"} on your machines.`;
-  }
-  const questionText =
-    questions === 0
-      ? "No open questions"
-      : questions === 1
-        ? "1 open question"
-        : `${questions} open questions`;
-  if (onMachines.length === 0) return `${questionText} across your projects.`;
-  return `${questionText} across your projects, and ${onMachines.join(" and ")} on your machines.`;
+/** Local steps have their own section and Done action. The index supplies linked steps only. */
+export function pagePromptIndex(index: PromptIndex): PromptIndex {
+  return {
+    ...index,
+    entries: index.entries.filter(({ entry }) => entry.kind !== "step" || entry.machine !== null),
+  };
+}
+
+/** The sidebar counts indexed requests plus guards. The page substitutes its live local steps. */
+export function waitingRequestCount(index: PromptIndex, guards: number, localSteps = 0): number {
+  return index.entries.length + guards + localSteps;
+}
+
+const countText = (count: number, noun: string) =>
+  count ? `${count} ${noun}${count === 1 ? "" : "s"}` : null;
+
+/** Keep the sidebar subtotal distinct from the other rows that only the page lists. */
+export function needsYouCountText(input: {
+  readonly prompts: PromptIndex;
+  readonly guards: number;
+  readonly localSteps: number;
+  readonly questions: number;
+  readonly signIns: number;
+  readonly updates: number;
+  readonly pairings: number;
+}): string {
+  const { prompts, guards, localSteps } = input;
+  const requests = waitingRequestCount(prompts, guards, localSteps);
+  const approvals =
+    guards + prompts.entries.filter(({ entry }) => entry.kind === "approval").length;
+  const steps = localSteps + prompts.entries.filter(({ entry }) => entry.kind === "step").length;
+  const kinds = [
+    countText(approvals, "approval"),
+    countText(steps, "step"),
+    countText(requests - approvals - steps, approvals || steps ? "other request" : "request"),
+  ].filter(Boolean);
+  return [
+    kinds.length > 1 ? `${requests} requests (${kinds.join(", ")})` : kinds[0],
+    countText(input.questions, "open question"),
+    countText(input.signIns, "sign-in"),
+    countText(input.updates, "update"),
+    countText(input.pairings, "pairing"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /**
@@ -148,4 +172,37 @@ export function waitingEmptyTitle(otherWaits: number, steps: NeedsYouStepsView):
   return otherWaits === 0 && steps.nothingWaits
     ? "Nothing is waiting on you"
     : "No question is waiting";
+}
+/** Prefer a machine's own answer to a linked server's cached view of the same request. */
+export function combinePrompts(
+  primary: EnvironmentId,
+  reads: ReadonlyArray<{ id: EnvironmentId; label: string; index: PromptIndex | null }>,
+): PromptIndex {
+  const sources = new Set(reads.filter((r) => r.index !== null).map((r) => r.id));
+  const rows = new Map<string, PromptIndex["entries"][number]>();
+  let unavailable = false;
+  for (const { id, label, index } of reads) {
+    if (!index || index.unavailable) unavailable = true;
+    for (const { reading, entry } of index?.entries ?? []) {
+      const origin = entry.machine?.environmentId ?? id;
+      if (origin !== id) {
+        if (!sources.has(origin)) unavailable = true;
+        continue;
+      }
+      if (entry.status !== "open") {
+        unavailable = true;
+        continue;
+      }
+      // Older indexes need not name their own machine. Use the connected source's label.
+      const machine =
+        id === primary
+          ? null
+          : { environmentId: id, label: label.trim() || entry.machine?.label || id };
+      rows.set(JSON.stringify([origin, entry.childThreadId, entry.promptId]), {
+        reading,
+        entry: { ...entry, machine },
+      });
+    }
+  }
+  return { entries: [...rows.values()], unavailable };
 }

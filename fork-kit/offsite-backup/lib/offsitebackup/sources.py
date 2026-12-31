@@ -1,19 +1,24 @@
 """Read-only adapters for explicitly registered roots. Never recurse into an entire provider profile."""
 
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
-from contextlib import closing, contextmanager
+from collections import Counter
+from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
 
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 CLAUDE = re.compile(rf"[^/]+/({UUID})\.jsonl")
 CODEX = re.compile(
-    rf"(?:sessions/\d{{4}}/\d{{2}}/\d{{2}}|archived_sessions)/rollout-[0-9T:-]+-({UUID})\.jsonl"
+    rf"(?:sessions/\d{{4}}/\d{{2}}/\d{{2}}|archived_sessions)/"
+    rf"rollout-[0-9T:-]+-({UUID})(?:_({UUID}))?\.jsonl(?:\.zst)?"
 )
 CONVERSATION = re.compile(rf"conversations/({UUID})\.db")
 MEDIA = re.compile(
@@ -32,15 +37,38 @@ DRIVERS = {"claudeAgent": "claude", "codex": "codex", "antigravity": "neon"}
 ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 
 
+def reparse(s):
+    return os.name == "nt" and s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
 def signature(s):
-    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or reparse(s):
         raise ValueError("unsafe file")
+    if os.name == "nt":
+        return [None, None, s.st_size, None, s.st_mtime_ns]
     return [s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns]
 
 
 @contextmanager
 def opened(directory, name):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    if os.name == "nt":
+        import _winapi
+        import msvcrt
+
+        path = directory / name
+        if path.resolve(strict=True) != path.absolute():
+            raise ValueError("link")
+        # SHARE_READ | SHARE_WRITE | SHARE_DELETE, OPEN_REPARSE_POINT.
+        handle = _winapi.CreateFile(
+            str(path), _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING, 0x00200000, 0
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+    else:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         signature(os.fstat(fd))
         yield stream
@@ -48,6 +76,8 @@ def opened(directory, name):
 
 def stamp(directory, name):
     try:
+        if os.name == "nt":
+            return signature((directory / name).lstat())
         return signature(os.stat(name, dir_fd=directory, follow_symlinks=False))
     except FileNotFoundError:
         return None
@@ -55,6 +85,15 @@ def stamp(directory, name):
 
 @contextmanager
 def snapshot(directory, names, before):
+    if os.name == "nt":
+        # A read transaction pins one committed view including WAL pages.
+        with closing(readonly(directory / names[0], timeout=0)) as src:
+            check_conversation(src)
+            # SQLite serialization preserves the schema cookie that backup() rewrites.
+            data = src.serialize()
+        with io.BytesIO(data) as result:
+            yield result
+        return
     # Stage a stable pair before SQLite opens it. No checkpoint, recovery, shm creation or
     # symlink following on the source. A concurrent write/checkpoint invalidates the pair.
     with tempfile.TemporaryDirectory() as tmp:
@@ -73,14 +112,7 @@ def snapshot(directory, names, before):
             closing(sqlite3.connect(target)) as dst,
         ):
             src.execute("PRAGMA trusted_schema=OFF")
-            tables = {
-                r[0]
-                for r in src.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            if not {"steps", "trajectory_metadata_blob"} <= tables:
-                raise ValueError("unknown conversation")
+            check_conversation(src)
             src.backup(dst)
             if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ValueError("integrity")
@@ -88,9 +120,31 @@ def snapshot(directory, names, before):
             yield result
 
 
+def check_conversation(db):
+    tables = {
+        r[0]
+        for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if not {"steps", "trajectory_metadata_blob"} <= tables:
+        raise ValueError("unknown conversation")
+    if os.name == "nt" and db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        raise ValueError("integrity")
+
+
 def files(root, counts):
     def failed(_):
         counts["unverified"] += 1
+
+    if os.name == "nt":
+        for folder, dirs, names in os.walk(root, onerror=failed):
+            directory = Path(folder)
+            for d in dirs.copy():
+                if reparse((directory / d).lstat()):
+                    dirs.remove(d)
+                    counts["skipped"] += 1
+            for name in sorted(names):
+                yield directory, name, (directory / name).relative_to(root).as_posix()
+        return
 
     for folder, dirs, names, fd in os.fwalk(
         root, onerror=failed, follow_symlinks=False
@@ -124,6 +178,57 @@ def session_valid(stream, kind, key, counts):
     return valid
 
 
+@contextmanager
+def decoded(stream, compressed):
+    if not compressed:
+        yield stream
+        return
+    if os.name == "nt":
+        from compression import zstd
+
+        with tempfile.TemporaryFile() as output:
+            try:
+                with zstd.open(stream, "rb") as reader:
+                    shutil.copyfileobj(reader, output)
+            except (EOFError, zstd.ZstdError) as exc:
+                raise ValueError("invalid zstd") from exc
+            output.seek(0)
+            yield output
+        return
+    # launchd omits Homebrew from PATH. Feed the already checked descriptor to zstd.
+    paths = [p for p in os.get_exec_path() if os.path.isabs(p)]
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    zstd = shutil.which("zstd", path=os.pathsep.join(paths))
+    if not zstd:
+        raise ValueError("missing zstd")
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(
+            [zstd, "-qdc"],
+            stdin=stream,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if result.returncode:
+            raise ValueError("invalid zstd")
+        output.seek(0)
+        yield output
+
+
+@contextmanager
+def stable_input(data, size):
+    # Bound a growing input. Never pass a partial revision to the inventory.
+    with tempfile.SpooledTemporaryFile(max_size=2**20) as staged:
+        remaining = size
+        while remaining and (block := data.read(min(remaining, 256 * 1024))):
+            staged.write(block)
+            remaining -= len(block)
+        if remaining:
+            raise ValueError("short read")
+        staged.seek(0)
+        yield staged
+
+
 def collect_file(directory, name, identity, path, archive):
     kind, _, _, _, category, key = identity
     database = kind == "neon" and category == "session"
@@ -135,26 +240,45 @@ def collect_file(directory, name, identity, path, archive):
     if archive.unchanged(identity, path, before):
         return
 
-    source = snapshot(directory, names, before) if database else opened(directory, name)
-    with source as stream:
-        valid = (
-            database
-            or category != "session"
-            or session_valid(stream, kind, key, archive.counts)
-        )
-        matched = archive.add(identity, path, stream)
+    def read_stamps(stream):
         after = [stamp(directory, n) for n in names]
         if not database and before == after:
             after = [signature(os.fstat(stream.fileno()))]
             if before == after and stream.tell() != before[0][2]:
                 raise ValueError("incomplete read")
-        archive.file_read(identity, before, after, valid and matched)
+        return after
+
+    source = snapshot(directory, names, before) if database else opened(directory, name)
+    compressed = kind == "codex" and name.endswith(".zst")
+    with source as stream, decoded(stream, compressed) as data:
+        validation = Counter() if os.name == "nt" else archive.counts
+        valid = (
+            database
+            or (category != "session" and kind != "codex")
+            or session_valid(data, kind, key.split("_", 1)[0], validation)
+        )
+        stage = os.name == "nt" and not database and not compressed
+        with (stable_input(data, before[0][2]) if stage else nullcontext(data)) as ready:
+            if os.name == "nt":
+                after = read_stamps(stream)
+                if before != after:
+                    archive.file_read(identity, before, after, False)
+                    return
+                archive.counts.update(validation)
+            matched = archive.add(identity, path, ready)
+        archive.file_read(identity, before, read_stamps(stream), valid and matched)
 
 
 def collect(root, sub, scope, archive):
     kind, origin, owner, account = scope
     counts = archive.counts
-    if not stat.S_ISDIR((root / sub).lstat().st_mode):
+    try:
+        info = (root / sub).lstat()
+    except FileNotFoundError:
+        if kind == "neon" and sub == "media_cas":
+            return 0
+        raise
+    if not stat.S_ISDIR(info.st_mode) or reparse(info):
         raise ValueError("link")
     sessions = 0
     for directory, name, relative in files(root / sub, counts):
@@ -164,6 +288,14 @@ def collect(root, sub, scope, archive):
         ].fullmatch(path)
         if match:
             category, key = "session", match[1]
+            if kind == "codex":
+                path = path.removesuffix(".zst")
+                if match[2]:
+                    # A second UUID names a separate rollout sharing the session ID.
+                    category, key = "sidecar", f"{key}_{match[2]}"
+        elif kind == "claude" and re.fullmatch(r"[^/]+/memory/[^/]+\.md", path):
+            stamp(directory, name)
+            continue
         elif kind == "claude" and SIDECAR.fullmatch(path) and not SECRET.search(name):
             category, key = "sidecar", path
         elif kind == "neon" and MEDIA.fullmatch(path):
@@ -180,25 +312,54 @@ def collect(root, sub, scope, archive):
         identity = (*scope, category, key)
         try:
             collect_file(directory, name, identity, path, archive)
-            if match:
-                sessions += 1
-                archive.native.add((kind, origin, owner, account, key))
-        except ERRORS:
-            archive.failed.add(identity)
+        except ERRORS as exc:
+            if getattr(exc, "winerror", None) not in (32, 33):
+                archive.failed.add(identity)
+                continue
+            counts["locked"] += 1
+            archive.retry_file(identity)
+        if category == "session":
+            sessions += 1
+            archive.native.add((kind, origin, owner, account, key))
     return sessions
 
 
-def readonly(path):
+def readonly(path, *, timeout=5.0):
     for suffix in ("", "-wal", "-shm", "-journal"):
         try:
             signature(Path(str(path) + suffix).lstat())
         except FileNotFoundError:
             if not suffix:
                 raise
-    db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    db = sqlite3.connect(
+        path.absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout
+    )
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("BEGIN")
     return db
+
+
+def new_prune_mark(config, started, now):
+    # A mark schedules the next deletion. A busy or old source must not
+    # delay a drain or hide a newer mark on another registered source.
+    for source in config["sources"]:
+        if source["kind"] != "t3" or not source.get("root"):
+            continue
+        try:
+            root = Path(source["root"]).expanduser()
+            if root.resolve(strict=True) != root.absolute():
+                continue
+            with closing(readonly(root / "statev2.sqlite", timeout=0)) as db:
+                row = db.execute("""
+                    SELECT updated_at FROM orchestration_v2_projection_metadata
+                    WHERE projection_name='event-log-prune-mark'""").fetchone()
+            if row:
+                mark = datetime.fromisoformat(row[0])
+                if mark.tzinfo is not None and started < mark.timestamp() <= now:
+                    return True
+        except ERRORS:
+            continue
+    return False
 
 
 def prune_candidates(db, scope, archive, fingerprint):
@@ -309,22 +470,30 @@ def prompts(db, scope, accounts, archive):
         if msg.get("runId"):
             message_runs.add(msg["runId"])
         # Compare the newest update even when only part of a prune has run.
-        archive.row((*scope, "prompt", mid), msg)
+        identity = (*scope, "prompt", mid)
+        archive.row(identity, msg)
         updates = candidates.get((thread, mid), [])
         latest = events.get(mid, (0, None))
         for _, seq, digest in updates:
             if seq > latest[0]:
                 latest = (seq, digest)
         if (
-            latest[1] != fingerprint(msg)
-            or not isinstance(msg.get("text"), str)
+            not isinstance(msg.get("text"), str)
             or msg.get("id") != mid
             or msg.get("threadId") != thread
             or msg.get("role") != "user"
         ):
             counts["promptGaps"] += 1
-        else:
+        elif latest[1] == fingerprint(msg):
             archive.pruned.update(name for name, _, _ in updates)
+        elif (
+            latest[1] is None
+            and archive.accepted.get(identity, {}).get("digest")
+            == archive.observed[identity]["digest"]
+        ):
+            counts["acceptedPromptGaps"] += 1
+        else:
+            counts["promptGaps"] += 1
     counts["prompts"] += len(projected)
     counts["eventOnly"] += len(events.keys() - projected.keys())
     if not projected:
@@ -390,7 +559,11 @@ def scan(config, archive):
                 info.st_mode
             ):
                 raise ValueError("link")
-            identity = (kind, info.st_dev, info.st_ino)
+            identity = (
+                (kind, root.absolute())
+                if os.name == "nt"
+                else (kind, info.st_dev, info.st_ino)
+            )
             if identity in roots:
                 counts["duplicates" if scope == roots[identity] else "conflicts"] += 1
                 continue
@@ -409,6 +582,7 @@ def scan(config, archive):
                 if len(archive.expected) == before:
                     counts["empty"] += 1
             else:
+                archive.provider_scopes.add(scope)
                 found = 0
                 for sub in {
                     "claude": [""],

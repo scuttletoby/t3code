@@ -3,9 +3,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   labelsAfterAnswer,
+  ownerAnswerWarning,
   ownerDecisionBody,
   postOwnerAnswer,
   recommendationOf,
+  shouldHideAfterPost,
 } from "./ownerAnswer.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
@@ -79,6 +81,7 @@ describe("postOwnerAnswer", () => {
   const ok = { _tag: "Success" } as const;
   const refused = { _tag: "Failure", why: "refused" } as const;
   const run = (options: {
+    readonly body?: string;
     readonly labels?: ReadonlyArray<string>;
     readonly mayChangeLabels?: boolean;
     readonly comment?: typeof ok | typeof refused;
@@ -86,7 +89,7 @@ describe("postOwnerAnswer", () => {
   }) => {
     const writes: string[] = [];
     const outcome = postOwnerAnswer({
-      body: "Owner decision: yes",
+      body: options.body ?? "Owner decision: yes",
       labels: (options.labels ?? ["bug", RULE.label]).map((name) => ({ name })),
       rule: RULE,
       mayChangeLabels: options.mayChangeLabels ?? true,
@@ -102,7 +105,24 @@ describe("postOwnerAnswer", () => {
     return outcome.then((result) => ({ result, writes }));
   };
 
-  it("posts the decision, then takes the waiting label off", async () => {
+  it.each([
+    ["later", "when"],
+    ["Owner decision: parked", "when"],
+    ["not sure, you decide", "decision"],
+    ["Replace X with Y?", "decision"],
+  ])("warns before posting %s and keeps the question labelled", async (text, reason) => {
+    const body = ownerDecisionBody(text, RULE)!;
+    expect(ownerAnswerWarning(body, RULE)).toBe(reason);
+    const { writes } = await run({ body });
+    expect(writes).toEqual([`comment ${body}`]);
+  });
+
+  it("hides only a posted decision and takes the waiting label off after posting", async () => {
+    const clear = ownerAnswerWarning("Owner decision: yes. What about the rest?", RULE);
+    const unclear = ownerAnswerWarning("Owner decision: later", RULE);
+    expect(shouldHideAfterPost(true, unclear)).toBe(false);
+    expect(shouldHideAfterPost(true, clear)).toBe(true);
+    expect(shouldHideAfterPost(false, clear)).toBe(false);
     const { result, writes } = await run({});
     expect(writes).toEqual(["comment Owner decision: yes", "labels bug"]);
     expect(result).toEqual({ kind: "posted", labelLeft: null });

@@ -1,12 +1,82 @@
 # The fork: settings and install
 
-[Download and install the fork](#install-the-fork-today)
+## Install the fork today
 
-This fork is T3 Code with a thin set of changes on top; every change is listed in
-[FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
-its own page in [settings/](settings/README.md)), then how to install the fork today.
+Choose your computer on the [download page](download.md) or use a direct link below. You don't need stock T3 Code.
 
-New installs ask before agents run commands or edit files. Local activity reporting, GitHub review
+- [Windows x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Windows.exe) — Open the installer.
+- [Mac with Apple silicon](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-Mac.dmg) — Open the disk image and drag the app to Applications.
+- [Linux x64](https://github.com/scuttletoby/t3code/releases/latest/download/T3-Code-x86_64.AppImage) — Make the file executable and open it.
+
+Before opening, [check the download and read about security warnings](#choose-a-desktop-app).
+If a link is unavailable, expand **Assets** on the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest)
+and use the versioned files below. The download site, package managers, `npx t3` and the installers
+in the upstream [installation guide](../user/install.md) give you stock T3 Code.
+
+**Already using T3 Code?** Quit it and stop any background service first. Both use the same data
+folder (`~/.t3` by default, including `userdata`). Make a private backup of the whole folder while
+T3 is stopped. Opening it can upgrade the database and resume unfinished work. To keep server data
+separate, set `T3CODE_HOME` to a new absolute folder before every launch. To go back,
+quit the fork and use the original folder with the original build. If you shared the folder, keep
+the newer data aside and restore the backup first. Work since the backup won't be in that copy.
+
+**On Windows, the installer can replace your existing app.** Both builds use the same install
+folder and uninstall entry. Even with a separate `T3CODE_HOME`, they share the desktop profile,
+single-instance lock and `t3code://` links. First launch can also add `t3` to your PATH.
+To keep your installed app, try the [standalone ZIP](#command-line-and-services) with a separate
+data folder.
+
+### Choose a desktop app
+
+Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
+release. This checks the download, not the publisher. Only proceed if you trust the source and the
+hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
+
+- **Windows x64** — Use `T3-Code-Windows.exe` or the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
+  in PowerShell, using the downloaded filename. `Get-AuthenticodeSignature .\filename.exe`
+  reports `NotSigned`. When you run the installer,
+  [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
+  may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
+- **Mac with Apple silicon** — Use `T3-Code-Mac.dmg` or the file ending in `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
+  by a space, drag the downloaded disk image into Terminal and press Return. After checking the
+  hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
+  and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
+  The disk image is unsigned and the app uses a self-signed certificate.
+  macOS may say **“T3 Code (Beta)” Not Opened**
+  because Apple could not verify the app is free of malware. For that warning only, if you
+  trust the download, choose **Done**. Within about an hour, go to
+  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
+  for **T3 Code (Beta)** and confirm when prompted.
+- **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
+  then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
+  for updates.
+
+There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
+blockmaps, YAML files and Mac updater ZIP.
+
+### Trying the fork on a Mac
+
+Both desktop builds share a profile and allow only one running copy per macOS account,
+even with separate `T3CODE_HOME` folders. Opening a second copy can bring the first window
+forward. For an isolated trial, use a separate macOS account and copy the app to a folder
+in that account's home. Open the copy from there.
+
+The Mac app includes its own server. You can open it and
+[connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
+Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
+the Mac's Welcome page.
+
+## Next steps
+
+- [Start your first thread](#first-start) and check what agents can do.
+- [Check for updates](#updates) or [run the standalone server](#command-line-and-services).
+- [Connect another device](#reach-a-server-from-other-devices) or [pair a phone](#pair-a-phone).
+
+## Fork settings and reference
+
+See [all fork changes](../../FORK_CHANGES.md) or [browse settings](settings/README.md).
+
+New installs start with one agent working on the task you ask for. Supervised mode asks before commands and file changes. Local activity reporting, GitHub review
 tools and extra model turns for handoff notes start off. Existing installs keep their settings.
 Each [setting](settings/README.md) lists its default and where it was decided.
 
@@ -72,9 +142,12 @@ browser request (one with `Origin`) gets a plain `404`.
   the next server lets it go once it is active (not under `--hold-work`). It answers `200` `{state: "started", taskId,
   childThreadId}`, or `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (any
   other refusal, such as `slots_full`) or `400` (a bad body).
-- `GET /api/fork/delegate?parentThreadId=...` (`orchestration:read`) answers `{children,
-  parentSettled}`: the parent's children (`taskId, title, status, live, environmentId, childThreadId,
-  providerInstanceId, model`) and whether it was settled by hand.
+- `GET /api/fork/delegate?parentThreadId=...` (`orchestration:read`) lists the parent's children
+  (`taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model`). `parentSettled`
+  tells old and new kits whether settlement blocks starts. `parentSettlement` explains the decision.
+  Only a delegate whose last accepted settlement was automatic reopens on its next start. Even a linked
+  start uses a held wake in that case. An explicit settle or missing history keeps the thread closed.
+  A missing, archived or deleted parent returns 404 with `parentGone` and any children still counted.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` (`orchestration:operate`) sends the
   parent one message the way the wake is sent: queued after its active run, through the slot gate, once per
   parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
@@ -239,8 +312,8 @@ machine's guard hooks), so their turns pause only once they end.
 
 Drain this machine before it goes away ([#884](https://github.com/scuttletoby/t3code/issues/884) S3).
 Callers and answers follow the update barrier's rules above, with its own token,
-`secrets/machine-drain-token.bin`. The app's **Settings → Fork → Drain this machine** row drains and
-undrains the selected machine over `fork.ownerAct` (an owner's drain; its Undrain ends a sleep's
+`secrets/machine-drain-token.bin`. **Settings → Fork → Drain this machine** appears when the selected
+computer has a linked computer or an active drain. It drains and undrains the selected machine over `fork.ownerAct` (an owner's drain; its Undrain ends a sleep's
 too). The desktop sends its own machine's sleep (`start {trigger: "sleep"}`) and wake
 (`end {onlyTrigger: "sleep"}`) in order, and its start counts as a wake, so a sleep's drain whose
 wake never came (the app quit or crashed asleep) ends then. A desktop with a WSL backend sends
@@ -393,64 +466,7 @@ once each. Without a linked machine nothing is added and the tab is upstream's.
   every reader for a minute; the tab asks once a minute while it shows. Nothing is stored: the
   last answers live in memory until the server stops.
 
-## Install the fork today
-
-Open the [latest fork release](https://github.com/scuttletoby/t3code/releases/latest) and expand
-**Assets**. Use the files below. The download site, package managers, `npx t3` and the installers
-in the upstream [installation guide](../user/install.md) give you stock T3 Code.
-
-**Already using T3 Code?** Quit it and stop any background service first. Both use the same data
-folder (`~/.t3` by default, including `userdata`). Make a private backup of the whole folder while
-T3 is stopped. Opening it can upgrade the database and resume unfinished work. To keep server data
-separate, set `T3CODE_HOME` to a new absolute folder before every launch. To go back,
-quit the fork and use the original folder with the original build. If you shared the folder, keep
-the newer data aside and restore the backup first. Work since the backup won't be in that copy.
-
-**On Windows, the installer can replace your existing app.** Both builds use the same install
-folder and uninstall entry. Even with a separate `T3CODE_HOME`, they share the desktop profile,
-single-instance lock and `t3code://` links. First launch can also add `t3` to your PATH.
-To keep your installed app, try the [standalone ZIP](#command-line-and-services) with a separate
-data folder.
-
-### Choose a desktop app
-
-Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
-release. This checks the download, not the publisher. Only proceed if you trust the source and the
-hash matches. Stop if your computer reports malware or damage, or your administrator blocks the app.
-
-- **Windows x64** — Choose the file ending in `-x64.exe`. Check with `Get-FileHash .\filename.exe`
-  in PowerShell, using the downloaded filename. `Get-AuthenticodeSignature .\filename.exe`
-  reports `NotSigned`. When you run the installer,
-  [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
-  may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
-- **Mac with Apple silicon** — Choose `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
-  by a space, drag the downloaded disk image into Terminal and press Return. After checking the
-  hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
-  and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
-  The disk image is unsigned and the app uses a self-signed certificate.
-  macOS may say **“T3 Code (Beta)” Not Opened**
-  because Apple could not verify the app is free of malware. For that warning only, if you
-  trust the download, choose **Done**. Within about an hour, go to
-  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
-  for **T3 Code (Beta)** and confirm when prompted.
-- **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
-  then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
-  for updates.
-
-There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
-blockmaps, YAML files and Mac updater ZIP.
-
-### Trying the fork on a Mac
-
-Both desktop builds share a profile and allow only one running copy per macOS account,
-even with separate `T3CODE_HOME` folders. Opening a second copy can bring the first window
-forward. For an isolated trial, use a separate macOS account and copy the app to a folder
-in that account's home. Open the copy from there.
-
-The Mac app includes its own server. You can open it and
-[connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
-Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
-the Mac's Welcome page.
+## Using the fork
 
 ### First start
 
@@ -458,9 +474,16 @@ On the Welcome page, choose **Set up** next to one provider and sign in with you
 To look around first, choose **Start without an agent** and set one up later in **Settings → Providers**.
 Open a local folder. One computer and a provider account are enough. GitHub is optional.
 
-On a new install, threads start in **Supervised** mode. Change it for future threads in
+Choose a provider and model for each thread. Before sending, open **Supervised** under the message
+box to choose what the agent may do. Supervised asks before commands and file changes.
+Full access allows both without prompting. Change the default for future threads in
 **Settings → Threads → New threads → Permissions**. The [permission modes guide](../user/permission-modes.md)
-describes each mode and lists the upstream default. The Assistant
+describes each mode and lists the upstream default.
+
+T3 asks the agent to work alone, including reviews, and stop after your request. You can ask
+for another agent in your message. **Settings → Fork → Let agents delegate without asking**
+restores the earlier guidance. This is an instruction to the model. The tools remain available.
+Agent waits and the permanent Assistant have separate switches and start off. If enabled, the Assistant
 waits for a usable Claude or Codex account and uses the same server permission setting when
 created. It prefers Claude, keeps its model and sends no prompt on creation. Check the model
 before sending your first message. The provider's built-in tools remain available.
@@ -481,14 +504,13 @@ and explicit choices. Check permissions before sending a message in an existing 
 
 ### Updates
 
-This fork has one update track, shown as Stable in **Settings → About**. Nightly belongs to stock
-T3 Code. The fork publishes many builds a day. A new install's desktop app
-offers you at most one in 24 hours, downloads it and lets you choose when to install and restart.
-**Settings → About → Check for Updates** always looks at once. To be offered every build, turn off
-[**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md). An app
-that already ran a fork build before this setting existed keeps being offered every build. To disable
-desktop checks, launch with `T3CODE_DISABLE_AUTO_UPDATE=true` in the app's environment.
-**Settings → Fork → Automatic updates** controls a separate background service and starts off.
+New desktop installations offer every new release and let you choose when to restart.
+To limit offers to one in 24 hours, turn on
+[**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md).
+**Settings → About → Check for Updates** always checks immediately. To disable desktop checks,
+launch with `T3CODE_DISABLE_AUTO_UPDATE=true` in the app's environment.
+**Settings → Fork → Automatic updates** controls a separate background service. On new installations
+it updates when idle unless another program handles updates. Existing installations keep their choices.
 To opt out of product analytics, set `T3CODE_TELEMETRY_ENABLED=false` before launch.
 
 ### Command line and services
@@ -519,8 +541,18 @@ For a machine that already runs a boot service, use the [switch and rollback gui
 
 ### Reach a server from other devices
 
-[Pair a phone](#pair-a-phone) or another computer directly. Fork releases ship without T3 Connect
-sign-in or its managed tunnel. Keep the host awake and set up your provider on the machine that runs the agents.
+[Pair a phone](#pair-a-phone) or another computer directly. LAN and Tailscale work without an
+account, even when the relay is down. Keep the host awake and set up your provider there.
+
+Desktop and standalone releases also offer [T3 Connect](../user/remote-access.md). It is off by
+default. Sign in separately in the fork, even if you used the stock app. You can publish agent
+activity for phone alerts, open a managed tunnel for remote access, or both. The tunnel carries
+your app traffic through Cloudflare. For alerts alone, keep your direct pairing and follow the
+steps below.
+
+Use the CLI that came with the running server. To use Connect independently in both stock and
+fork builds, give them separate, fresh homes. A shared or copied home has the same environment
+ID, so signing into the same account lets either build revoke that account’s relay record.
 
 1. On a **trusted private network**, run `./t3 serve --lan` on Linux or `.\t3.exe serve --lan`
    on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
@@ -536,8 +568,7 @@ sign-in or its managed tunnel. Keep the host awake and set up your provider on t
    server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
    systemd user services and lingering to stay up after logout. On Windows, `up --lan` sets up
    a scheduled task for your account. It starts at sign-in and checks every minute to restart
-   a stopped server. Lock the session instead of signing out. Windows Server editions
-   haven't been verified here.
+   a stopped server. To run while signed out, follow the [Windows Server walkthrough](windows-server.md).
 
 Pairing lets **you** use the server's projects and threads. Only if **agents** on one machine
 should reach another, use [Settings → Environments → Linked environments → Link](../user/remote-access.md#link-another-environment)
@@ -578,9 +609,24 @@ and choose that address when creating the link.
 On a running standalone server, use `./t3 pair --tailscale` or `.\t3.exe pair --tailscale`.
 This sets up Tailscale Serve, which stays on after pairing. No router port forwarding is needed.
 
-Direct connections, including Tailscale, do not deliver [background push notifications](../user/mobile-notifications.md).
-Those require T3 Connect on both ends. The store apps show the host's threads without the fork's
-custom assistant face, calm view or thread role controls.
+**Optional [background alerts](../user/mobile-notifications.md) with direct chats**
+
+1. On desktop, choose **Sign in to T3 Connect** at the bottom of Settings. In setup, turn off
+   **Publish this environment**, leave **Publish agent activity** on and choose **Continue**.
+   You can also change these under **Sharing & access**. On a standalone host, run
+   `./t3 connect link --publish-only` (Windows `.\t3.exe connect link --publish-only`), sign in,
+   then start or restart the server.
+2. Sign in to the same account in the store app. Enable **Settings → Notifications → Device
+   Notifications** and allow system alerts. Keep your LAN or Tailscale route for chats.
+
+Clerk handles sign-in. T3’s relay gets the host identity and connection details, device and push
+registration, notification preferences, project and thread titles, IDs, model, status, time and a
+link to the thread. Activity updates omit chat messages and files. Titles can still reveal private
+information. To stop sharing, turn off both switches before signing out or run `./t3 connect logout`
+on a CLI host. Signing out of a client alone leaves the host link in place.
+
+The store apps show the host's threads without the fork's custom assistant face, calm view or
+thread role controls.
 
 ## Other fork pages
 

@@ -96,7 +96,9 @@ def run(m, read_settings):
                     continue
                 m.alert_left = m.alert_budget           # each alert is a run of its own: this one never ends
                 err = tick.send_alert(m, s, 'login-failures', text)
-                st.update(alertAt=tick.iso(spikes.last), lastAlertError=err)
+                st['alertAt'] = tick.iso(spikes.last)
+                if s['alertCommand']:
+                    st['lastAlertError'] = err
                 m.write_state(st, 'logins')
         except OSError as e:
             m.log('err', f'cannot follow the journal ({argv[0]}: {e.strerror or e})')

@@ -146,6 +146,7 @@ const makeLaptop = Effect.gen(function* () {
   const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(PeerLinkRequests.layer),
+    Layer.provide(layerDatabase),
     Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(Layer.succeedContext(linking)),

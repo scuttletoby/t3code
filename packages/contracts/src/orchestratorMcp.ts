@@ -766,6 +766,7 @@ export const OrchestratorMcpModelOption = Schema.Struct({
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 
 export const OrchestratorMcpProviderCapability = Schema.Struct({
+  accentColor: Schema.optional(Schema.String),
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
@@ -1130,6 +1131,7 @@ export const OrchestratorMcpRequestSecretResult = Schema.Union([
 export type OrchestratorMcpRequestSecretResult = typeof OrchestratorMcpRequestSecretResult.Type;
 
 export const OrchestratorMcpEnvironmentLinkInput = Schema.Struct({
+  withdraw: Schema.optional(TurnItemId).annotate({ description: "Your turnItemId to withdraw." }),
   environmentId: Schema.optional(EnvironmentId).annotate({
     description:
       "The machine, when known, e.g. from a mentioned machine. Otherwise the user picks it in the card.",

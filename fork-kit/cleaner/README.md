@@ -821,8 +821,8 @@ filesystem (a bind mount, a btrfs subvolume) has folders above it there that the
 `.git` in one of them still makes it part of a work tree. Those folders are read where another mount of the same
 filesystem shows them (`/proc/self/mountinfo`), and so on up to that filesystem's top. When no mount here shows
 them, the folder is kept ("could not read"). One exception: a whole btrfs subvolume (its mount's root is its
-`subvol=`) that sits directly in the btrfs top folder, one level down (`/@`, `/@home`), needs no view of the top
-folder, which holds the subvolumes, not files; so btrfs systems with `/@` on `/` still work. A subvolume deeper
+`subvol=`) directly in the top folder (`/@`, `/@home`) can proceed if that folder is unmounted or denies
+permission to look up its markers. A readable top folder is still checked for KEEP and git. A subvolume deeper
 down (`/@/home`, or `/projects/repo/data` made inside a work tree) has ordinary folders above it: they are read
 like any other, and when no mount shows them, it is kept. A place the mount list names must still be a folder (not
 a link) when it is read; when it is gone or is something else (the list is older than an unmount), it is kept.
@@ -1200,7 +1200,8 @@ start day. A failed scheduled whole run tries at most once more that day (`faile
 total), then stops repeating full reads for the rest of the window while keeping the existing alert. When
 [heavy](../heavy/README.md) is installed and configured (`/usr/local/libexec/heavy/current/bin/heavy` and
 `/etc/heavy/config.json`) and the command is not already in a `heavy` scope, a scheduled healthy-disk whole run runs
-through `heavy --kind cleaner --mb 512 --wait 300`; if `heavy` gives up waiting (exit 76), the start exits 0 without
+through `heavy --kind server.cleaner --mb 512 --wait 300`. This counts the declared 512 MB plus the server
+kind's overhead. If `heavy` gives up waiting (exit 76), the start exits 0 without
 alerting or spending a try so the next hourly tick tries again.
 
 On other healthy-disk starts in `run` mode, the first successful pass each UTC day runs just the

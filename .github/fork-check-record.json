@@ -30,6 +30,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/log-archive/bin/archive\\.py$",
         "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
@@ -42,6 +43,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/log-archive/bin/archive\\.py$",
         "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
@@ -54,6 +56,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/log-archive/bin/archive\\.py$",
         "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
@@ -66,6 +69,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/log-archive/bin/archive\\.py$",
         "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
@@ -78,6 +82,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/log-archive/bin/archive\\.py$",
         "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",

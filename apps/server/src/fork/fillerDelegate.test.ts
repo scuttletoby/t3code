@@ -24,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -441,6 +442,7 @@ const wakesOf = (store: Store) => store.dispatched.filter((c) => c.type === "mes
 
 const layerStore = (store: Store) =>
   Layer.mergeAll(
+    NodeSqliteClient.layer({ filename: ":memory:" }).pipe(Layer.orDie),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: () =>
         Effect.succeed(
@@ -1343,13 +1345,19 @@ describe("the slot filler routes in the server's router", () => {
         expect(JSON.parse(listed.text).parentSettled).toBe(false);
         store.shell = { activeRunId: null, settled: true };
         const settled = yield* server.get({ authorization: "Bearer reader" });
-        expect(JSON.parse(settled.text).parentSettled).toBe(true);
+        expect(JSON.parse(settled.text)).toMatchObject({
+          parentSettled: true,
+          parentSettlement: "unknown",
+        });
         expect((yield* server.get({ authorization: "Bearer reader" }, "")).status).toBe(400);
         expect((yield* server.get({})).status).toBe(401);
         store.shell = { activeRunId: null, archived: true };
         const archived = yield* server.get({ authorization: "Bearer reader" });
         expect(archived.status).toBe(404);
-        expect(JSON.parse(archived.text)).toMatchObject({ code: "parent_missing" });
+        expect(JSON.parse(archived.text)).toMatchObject({
+          code: "parent_missing",
+          parentGone: "archived",
+        });
         expect(JSON.parse(archived.text).children).toEqual(JSON.parse(listed.text).children);
         store.shell = null;
         const gone = yield* server.get({ authorization: "Bearer reader" });
@@ -1734,6 +1742,7 @@ describe("a slot filler start on the real orchestrator", () => {
   type Projections = ProjectionStore.ProjectionStoreV2["Service"];
   const layerRealWith = (wrapProjectionStore?: (store: Projections) => Projections) =>
     Layer.mergeAll(
+      SqlitePersistence.layerMemory,
       CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
       ProjectionStore.layer.pipe(
         Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
@@ -1760,6 +1769,7 @@ describe("a slot filler start on the real orchestrator", () => {
   const idleThread = Effect.fn("test.idleThread")(function* (
     threadId: ThreadId,
     during?: (run: OrchestrationV2Run) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error>,
+    delegated = false,
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -1770,6 +1780,20 @@ describe("a slot filler start on the real orchestrator", () => {
       threadId,
       projectId: ProjectId.make("project:filler"),
       title: "Parent",
+      ...(delegated
+        ? {
+            linkOrigin: {
+              sessionId: "session:link",
+              label: "link",
+              access: "full-access" as const,
+            },
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("env:link"),
+              threadId: ThreadId.make("thread:lead"),
+              title: "Lead",
+            },
+          }
+        : {}),
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -1814,7 +1838,9 @@ describe("a slot filler start on the real orchestrator", () => {
     return yield* serveWith(
       Layer.mergeAll(
         gate,
+        Layer.succeed(SqlClient.SqlClient, yield* SqlClient.SqlClient),
         Layer.mock(ThreadManagement.ThreadManagementService)({
+          readShellSnapshot: orchestrator.readShellSnapshot,
           getThreadShell: orchestrator.getThreadShell,
           getThreadRecords: orchestrator.getThreadRecords,
           dispatch: (command) => {
@@ -1838,6 +1864,7 @@ describe("a slot filler start on the real orchestrator", () => {
     id: NodeId,
     threadId = parentId,
     origin: "app_owned" | "provider_native" = "app_owned",
+    linked?: EnvironmentId,
   ) {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const now = yield* DateTime.now;
@@ -1865,14 +1892,56 @@ describe("a slot filler start on the real orchestrator", () => {
         prompt: "Read the brief.",
         title: null,
         model: modelSelection.model,
-        status: "cancelled",
+        status: linked ? "running" : "cancelled",
+        ...(linked
+          ? {
+              remoteChild: {
+                environmentId: linked,
+                threadId: ThreadId.make("thread:linked"),
+                label: "linked",
+              },
+            }
+          : {}),
         result: null,
         startedAt: null,
-        completedAt: now,
+        completedAt: linked ? null : now,
         updatedAt: now,
       },
     });
   });
+
+  it.effect("counts local runs and linked children of other parents only on request", () =>
+    provided(
+      Effect.gen(function* () {
+        yield* idleThread(parentId);
+        const other = ThreadId.make("thread:other");
+        yield* recordTask(
+          NodeId.make("node:linked"),
+          other,
+          "app_owned",
+          EnvironmentId.make("env:other"),
+        );
+        yield* recordTask(NodeId.make("node:ended"), other);
+        const server = yield* serveReal([], fakeMcp({ shell: null, dispatched: [], calls: [] }));
+        expect(JSON.parse((yield* server.get(operate)).text)).not.toHaveProperty("accountAgents");
+        const read = server
+          .get(operate, `?parentThreadId=${parentId}&accountAgents=1`)
+          .pipe(Effect.orDie);
+        const remote = { providerInstanceId: instanceId, environmentId: "env:other" };
+        yield* idleThread(other, () =>
+          Effect.gen(function* () {
+            const answer = JSON.parse((yield* read).text);
+            expect(answer.children).toEqual([]);
+            expect(answer.accountAgents).toEqual([
+              remote,
+              { providerInstanceId: instanceId, environmentId: null },
+            ]);
+          }),
+        );
+        expect(JSON.parse((yield* read).text).accountAgents).toEqual([remote]);
+      }).pipe(Effect.provide(Layer.merge(layerReal, SqlitePersistence.layerMemory))),
+    ),
+  );
 
   it.effect("replays a cancelled remote start without a receipt despite a damaged sibling", () =>
     provided(
@@ -1964,12 +2033,49 @@ describe("a slot filler start on the real orchestrator", () => {
     ),
   );
 
-  it.effect("the default start records the child without a parent turn", () =>
+  const autoSettleLead = Effect.fn("test.autoSettleLead")(function* () {
+    yield* idleThread(parentId, undefined, true);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "thread.auto-settle",
+      threadId: parentId,
+      commandId: CommandId.make(`server:auto-settle:${parentId}:first`),
+      snapshotAt: yield* DateTime.now,
+    });
+  });
+
+  it.effect(
+    "an explicit settle after an automatic one blocks even a start using an earlier list",
+    () =>
+      provided(
+        Effect.gen(function* () {
+          yield* autoSettleLead();
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const server = yield* serveReal([], { callTool: () => Effect.die("unexpected start") });
+          expect(JSON.parse((yield* server.get(operate)).text).parentSettled).toBe(false);
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            threadId: parentId,
+            commandId: CommandId.make("command:handover"),
+          });
+          expect(JSON.parse((yield* server.get(operate)).text)).toMatchObject({
+            parentSettled: true,
+            parentSettlement: "explicit",
+          });
+          expect(JSON.parse((yield* server.post(operate, input)).text).code).toBe(
+            "thread_not_sendable",
+          );
+          expect(yield* runsOf(parentId)).toHaveLength(1);
+        }).pipe(Effect.provide(layerReal)),
+      ),
+  );
+
+  it.effect("reopens an auto-settled lead without a parent turn", () =>
     provided(
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        yield* idleThread(parentId);
+        yield* autoSettleLead();
         const runs = runsOf(parentId);
         const sent: Array<OrchestrationV2ServerCommand> = [];
         const turnStarts = (runId: RunId) =>
@@ -2014,7 +2120,9 @@ describe("a slot filler start on the real orchestrator", () => {
         };
         const server = yield* serveReal(sent, mcp);
         expect((yield* server.post(operate, input)).status).toBe(200);
-        expect(seen).toEqual(["idle", "preparing"]);
+        expect((yield* orchestrator.getThreadShell(parentId))?.settledOverride).toBeNull();
+        expect((yield* server.post(operate, input)).status).toBe(200);
+        expect(seen).toEqual(["preparing"]);
         expect(sent.map((command) => command.type)).toEqual([
           "message.dispatch",
           "prepared-run.release",

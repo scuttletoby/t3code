@@ -267,11 +267,8 @@ jobs:
           TAG: ${{ inputs.macos_for }}
         run: bash .github/scripts/fork-release.sh mac-state "$TAG"
 
-      # T3 has no down-migrations, so a fork migration would strand installs that return to upstream. Pull requests no
-      # longer run this check (owner 12-18) and the daily run checks main only once a day, so the release checks the
-      # whole fork itself: every fork change since the upstream release it is built on (base_tag, an ancestor of the
-      # commit it releases). The fork carries no schema change, so the whole range must pass; it never waits for the
-      # daily run. Same script as fork-checks.yml's "Refuse schema and migration changes".
+      # Pull requests check their own changes. Before publishing, check the whole fork again
+      # from the upstream release. A fork migration would strand installs returning to upstream.
       - name: Refuse schema and migration changes since the upstream release
         # A macOS follow-up adds to a release whose own run checked this.
         if: ${{ !inputs.macos_for }}
@@ -527,6 +524,11 @@ jobs:
 
   build_bundle:
     name: Build JS bundle
+    outputs:
+      clerk_publishable_key: ${{ steps.connect.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ steps.connect.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ steps.connect.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ steps.connect.outputs.relay_url }}
     needs: [preflight]
     if: (github.event_name != 'push' || needs.preflight.outputs.already_released != 'true') && (!inputs.macos_for || needs.preflight.outputs.macos == 'build')
     runs-on: ubuntu-24.04
@@ -636,6 +638,21 @@ jobs:
         shell: bash
         run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y libsecret-1-dev pkg-config
 
+      - name: Read public Connect settings for the bundle and CLI archives
+        id: connect
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in CLERK_PUBLISHABLE_KEY CLERK_JWT_TEMPLATE CLERK_CLI_OAUTH_CLIENT_ID RELAY_URL; do
+            value="$(sed -n "s/^T3CODE_${key}=//p" .env.example)"
+            if [[ -z "$value" || "$value" =~ [[:space:]] ]]; then
+              echo "::error::Expected one nonempty T3CODE_$key in .env.example"
+              exit 1
+            fi
+            echo "T3CODE_$key=$value" >> "$GITHUB_ENV"
+            echo "${key,,}=$value" >> "$GITHUB_OUTPUT"
+          done
+
       - name: Build JS bundle
         shell: bash
         env:
@@ -701,10 +718,10 @@ jobs:
       ref: ${{ needs.preflight.outputs.ref }}
       release_channel: stable
       relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
+      clerk_publishable_key: ${{ needs.build_bundle.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.build_bundle.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: Linux x64
       runner: ubuntu-24.04
       platform: linux
@@ -739,10 +756,10 @@ jobs:
       ref: ${{ needs.preflight.outputs.ref }}
       release_channel: stable
       relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
+      clerk_publishable_key: ${{ needs.build_bundle.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.build_bundle.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: Windows x64
       runner: ubuntu-24.04
       verify_runner: windows-2025
@@ -781,10 +798,10 @@ jobs:
       ref: ${{ needs.preflight.outputs.ref }}
       release_channel: stable
       relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
+      clerk_publishable_key: ${{ needs.build_bundle.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.build_bundle.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: macOS arm64
       # The Mac (route's JSON labels) for route's own attempt; GitHub-hosted otherwise.
       runner: ${{ needs.route.outputs.attempt == github.run_attempt && needs.route.outputs.mac_build || vars.FORK_MACOS_RUNNER || 'macos-26' }}
@@ -1128,20 +1145,11 @@ jobs:
           REF: ${{ needs.preflight.outputs.ref }}
         run: |
           set -euo pipefail
-          # Again after a connection error only (fork-git-retry.sh); the tag comes with its files, so a try may take minutes.
-          . .github/scripts/fork-git-retry.sh
-          GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$BASE_TAG:refs/upstream/$BASE_TAG"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           {
-            echo "## Install this fork"
+            echo "**[Download T3 Fleet for Windows, Mac or Linux]($repo/blob/main/docs/fork/download.md)**"
             echo
-            echo 'Under **Assets**, choose **-x64.exe** for Windows x64, **-arm64.dmg** for Apple silicon or **T3-Code-x86_64.AppImage** for Linux x64.'
-            echo "See the [install guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$REF/docs/fork/README.md#install-the-fork-today) for checksums, security warnings, command-line downloads and how to keep existing data safe."
-            echo
-            echo "## Changes"
-            echo
-            echo "Upstream [$BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) with this fork's changes on top:"
-            echo
-            git log --reverse --format='- %s (%h)' "refs/upstream/$BASE_TAG..$REF"
+            echo "Assets below are for updates and servers. [Install guide]($repo/blob/$REF/docs/fork/README.md#install-the-fork-today) · [Upstream $BASE_TAG](https://github.com/$UPSTREAM/releases/tag/$BASE_TAG) · [All fork changes]($repo/blob/$REF/FORK_CHANGES.md)"
           } > release-assets/release-notes.md
           cat release-assets/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -1308,6 +1316,18 @@ jobs:
           WORKFLOW_REF: ${{ github.workflow_ref }}
           REF: ${{ needs.preflight.outputs.ref }}
         run: bash .github/scripts/fork-release.sh on-main "$REF"
+
+      # Add fixed names only after checking the versioned files, without duplicating
+      # the large installers in the workflow artifact. Keep updater files intact.
+      - name: Add direct downloads
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ln -T T3-Code-*-x64.exe T3-Code-Windows.exe
+          ln -T T3-Code-*-arm64.dmg T3-Code-Mac.dmg
+          sha256sum -- T3-Code-Windows.exe T3-Code-Mac.dmg >> SHA256SUMS
+          sha256sum --check --quiet SHA256SUMS
 
       # Build provenance for the server archives and their checksums: signed for this workflow file
       # and ref by GitHub's OIDC token through Sigstore, and readable without a token. The PC agents
@@ -1542,3 +1562,51 @@ jobs:
           done
           echo "::error::fork-fleet.yml was not dispatched: no macOS follow-up pass for run $RUN_ID (re-run this job)" >&2
           exit 1
+
+  # Include every job of a main release so a failure before publication is visible even
+  # when the publish job skips. A dry run or a macOS follow-up cannot clear an alert.
+  release_alert:
+    name: Report a blocked release
+    needs:
+      [
+        preflight,
+        tests,
+        route,
+        release_watch,
+        build_bundle,
+        desktop_linux_x64,
+        desktop_win_x64,
+        desktop_mac_arm64,
+        verify_mac_signature,
+        assemble,
+        publish,
+      ]
+    if: >-
+      github.repository_id == '1455037189' && github.ref == 'refs/heads/main' &&
+      github.workflow == 'Fork release' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.macos_for)) &&
+      !cancelled() && (failure() || needs.publish.result == 'success')
+    concurrency: fork-release-alert
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # v107
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            /.github/scripts/fork-run-alert.sh
+            /.github/scripts/fork-gh-guard.sh
+          sparse-checkout-cone-mode: false
+      - name: Update release alerts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+        run: bash .github/scripts/fork-run-alert.sh --title "Fork release failed on main" --result "$RESULT" --by-step

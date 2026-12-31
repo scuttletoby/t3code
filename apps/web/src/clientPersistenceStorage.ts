@@ -1,3 +1,4 @@
+import { preserveBrowserDefaults } from "./components/fork/typedSteer/browserDefaults";
 import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
@@ -13,6 +14,7 @@ export function readBrowserClientSettings(): ClientSettings | null {
     return null;
   }
 
+  preserveBrowserDefaults(CLIENT_SETTINGS_STORAGE_KEY);
   return getLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, ClientSettingsSchema);
 }
 

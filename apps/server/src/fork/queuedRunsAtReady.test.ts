@@ -214,7 +214,11 @@ const NOTICE_QUEUED = "y grouped notice";
 const NOTICE = {
   source: {
     kind: "monitor" as const,
-    queuedWaits: ["[wait a] first: ended.", "[wait b] second: failed."],
+    queuedWaits: [
+      "[wait a] first: ended.",
+      "[wait b] second: failed.",
+      "[wait c] slot: free. Call delegate_task or t3_thread_send within 120 s; the slot is held for this thread. Keep this note.",
+    ],
   },
   summary: "Wait ended",
   outcome: "completed" as const,
@@ -384,7 +388,10 @@ describe("QueuedRunsAtReady", () => {
             const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
             const notices = messages.filter((message) => message.notification !== undefined);
             expect(notices.map((message) => message.text)).toEqual([
-              NOTICE.source.queuedWaits.join("\n"),
+              [
+                ...NOTICE.source.queuedWaits.slice(0, 2),
+                "[wait c] slot: free. The earlier hold may have expired. Try delegate_task or t3_thread_send again. Keep this note.",
+              ].join("\n"),
             ]);
             expect(run.status).toBe("starting");
           }

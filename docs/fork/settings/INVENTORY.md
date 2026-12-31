@@ -14,6 +14,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 
 | Setting                                     | Sync            | Safety   | Agent path                          |
 | ------------------------------------------- | --------------- | -------- | ----------------------------------- |
+| `server.accountFailover`                    | fleet           | harmless | none (#2400)                        |
 | `server.accountOrder`                       | fleet           | harmless | none (#2400)                        |
 | `server.accountThreadRules`                 | fleet           | harmless | none (#2400)                        |
 | `server.activityProbe`                      | fleet           | harmless | none (#2400)                        |
@@ -99,6 +100,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.placementNeeds`                     | fleet           | harmless | none (#2400)                        |
 | `server.playtest`                           | machine-meaning | risky    | none (#2400)                        |
 | `server.previousWorktreesDirectories`       | state           | harmless | T3 itself                           |
+| `server.proactiveDelegation`                | fleet           | person   | none (#2400)                        |
 | `server.projectAgentBrowserAccessOverrides` | fleet           | guard    | none (#2400)                        |
 | `server.projectAutoPullOverrides`           | fleet           | harmless | none (#2400)                        |
 | `server.projectScriptOverrides`             | fleet           | harmless | none (#2400)                        |
@@ -281,7 +283,6 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.sharedPanelWidth`                 | fleet  | harmless | none (#2400)   |
 | `client.showSkillsInSlashMenu`            | fleet  | harmless | none (#2400)   |
 | `client.sideThreadOpenTarget`             | fleet  | harmless | none (#2400)   |
-| `client.sidebarMemoryEnabled`             | fleet  | harmless | none (#2400)   |
 | `client.sidebarProjectGroupingMode`       | fleet  | harmless | none (#2400)   |
 | `client.sidebarProjectGroupingOverrides`  | fleet  | harmless | none (#2400)   |
 | `client.sidebarProjectSortOrder`          | fleet  | harmless | none (#2400)   |

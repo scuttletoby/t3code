@@ -10,7 +10,7 @@ import type { M } from "gt-i18n";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
 import type { ThreadStructure } from "./models.ts";
-import { addMachineSentMessageIds } from "./forkThreadQueue.ts"; // Fork (queued list)
+import { addMachineSentMessageIds, handoffQueueState } from "./forkThreadQueue.ts"; // Fork (queued list)
 import { steersWithoutStopping } from "./forkTypedSteer.ts"; // Fork (typed steer)
 
 export * from "./forkTypedSteer.ts"; // Fork (typed steer)
@@ -62,6 +62,7 @@ export interface ThreadQueueWorkflowState {
   /** The active run's attempt already ended, so promoting closes the run and starts the message. */
   readonly promoteEndsFinishedRun: boolean;
   readonly canSendNow: boolean;
+  readonly handoffWait?: string; // Fork: fresh session
 }
 
 export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Run | null {
@@ -283,6 +284,7 @@ export function deriveThreadQueueWorkflowState(
     steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork
     promoteSkipsCompaction,
     promoteEndsFinishedRun,
+    ...(queuedRuns.length > 0 && !stopRequested && handoffQueueState(projection, activeRun)),
   };
 }
 

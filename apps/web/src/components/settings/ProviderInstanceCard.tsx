@@ -86,6 +86,7 @@ import {
   getProviderVersionAdvisoryPresentation,
   PROVIDER_STATUS_STYLES,
   getProviderStatusKey,
+  needsInstallation,
   getProviderSummary,
   getProviderVersionLabel,
   providerAuthLabel,
@@ -874,6 +875,8 @@ export function ProviderInstanceCard({
   const enabled = projectOverride?.effectiveEnabled ?? resolveProviderInstanceEnabled(instance);
   const effectiveProvider = liveProvider && { ...liveProvider, enabled };
   const compatibility = enabled ? liveProvider?.compatibilityAdvisory : undefined;
+  const installation = needsInstallation(effectiveProvider) ? setup : null;
+  if (installation) setup = undefined;
   const statusKey = enabled ? getProviderStatusKey(effectiveProvider) : "disabled";
   const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
   const summary = enabled
@@ -1442,6 +1445,7 @@ export function ProviderInstanceCard({
     <>
       <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
         <SettingsRow title={gt`Status`} status={statusContent} />
+        {installation}
         <SettingsRow
           title={gt`Display name`}
           control={

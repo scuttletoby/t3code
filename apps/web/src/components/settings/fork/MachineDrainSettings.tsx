@@ -5,8 +5,9 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useState } from "react";
 
+import { useLinkedEnvironments } from "../../../state/peerLinks";
 import { pressMachineDrain, readMachineDrain } from "../../fork/machineDrain/machineDrainApi";
 import {
   type MachineDrainRead,
@@ -16,6 +17,7 @@ import {
 import { Button } from "../../ui/button";
 import { toastManager } from "../../ui/toast";
 import { useSettingsScope } from "../SettingsScopeContext";
+import { useIncludeRow } from "./subjects/selection";
 import { SettingsRow } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 
@@ -26,6 +28,7 @@ const LEAD =
 export function MachineDrainRow() {
   const searchableSetting = useSearchableSetting();
   const { targets } = useSettingsScope();
+  if (!useIncludeRow("machine-drain")) return null;
   const environmentId = targets.length === 1 ? (targets[0]!.environmentId as EnvironmentId) : null;
   if (environmentId === null) {
     return (
@@ -40,26 +43,27 @@ export function MachineDrainRow() {
 
 function MachineDrainControls({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const searchableSetting = useSearchableSetting();
+  const linked = useLinkedEnvironments(environmentId);
   const [read, setRead] = useState<MachineDrainRead>(undefined);
   const [pressing, setPressing] = useState(false);
-  const readNow = useEffectEvent((signal: AbortSignal) => {
-    void readMachineDrain(environmentId, { signal }).then((answer) => {
-      if (!signal.aborted) setRead(answer);
-    });
-  });
-
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the machine's drain when shown and every 10 s while shown, so the row says when its threads reach a safe point
   useEffect(() => {
     const reading = new AbortController();
-    readNow(reading.signal);
-    const timer = window.setInterval(() => readNow(reading.signal), READ_EVERY_MS);
+    const readNow = () => {
+      void readMachineDrain(environmentId, { signal: reading.signal }).then((answer) => {
+        if (!reading.signal.aborted) setRead(answer);
+      });
+    };
+    readNow();
+    const timer = window.setInterval(readNow, READ_EVERY_MS);
     return () => {
       reading.abort();
       window.clearInterval(timer);
     };
-  }, []);
+  }, [environmentId]);
 
-  const view = machineDrainRowView(read);
+  const view = machineDrainRowView(read, linked.size);
+  if (view === null) return null;
   const press = async (act: "drain" | "undrain") => {
     setPressing(true);
     const notice = await pressMachineDrain(environmentId, act).then(

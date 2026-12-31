@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { forkConnectStore } from "./forkConnectStore.ts";
 import { pruneExpiredReplayMarkers, REPLAY_MARKER_MAX_AGE } from "./replayMarkers.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
@@ -60,6 +61,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
         "cloud-health-nonce-old",
       ];
       for (const name of expiredMarkers) yield* writeAged(name, justExpired);
+      const fork = forkConnectStore(secretsDir, secretStore);
+      yield* fork.create("cloud-mint-jti-old", Uint8Array.of(1));
+      yield* setAge("fork-cloud-mint-jti-old.bin", justExpired);
+      yield* fork.create("cloud-health-nonce-live", Uint8Array.of(1));
+      yield* setAge("fork-cloud-health-nonce-live.bin", Duration.seconds(1));
       yield* writeAged("dpop-proof-at-max-age", REPLAY_MARKER_MAX_AGE);
       for (const name of REAL_SECRET_NAMES) yield* writeAged(name, Duration.days(30));
       const pendingSetFile = "dpop-proof-pending.bin.0000.tmp";
@@ -74,6 +80,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
         remaining.toSorted(),
         [
           ...REAL_SECRET_NAMES.map((name) => `${name}.bin`),
+          "fork-cloud-health-nonce-live.bin",
           "dpop-proof-at-max-age.bin",
           pendingSetFile,
         ].toSorted(),

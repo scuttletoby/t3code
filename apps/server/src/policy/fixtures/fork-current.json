@@ -2,6 +2,10 @@
   "schemaVersion": 1,
   "organization": "Example Corp",
   "settings": {
+    "accountFailover": {
+      "value": false,
+      "locked": true
+    },
     "accountOrder": {
       "value": [],
       "locked": true
@@ -165,6 +169,10 @@
         "idleMinutes": 90,
         "maxHours": 6
       },
+      "locked": true
+    },
+    "proactiveDelegation": {
+      "value": false,
       "locked": true
     },
     "removedBuiltInProviderInstances": {

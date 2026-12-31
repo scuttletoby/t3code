@@ -38,8 +38,13 @@ import {
   McpThreadProfiles,
   McpThreadProfilesPatch,
 } from "./mcpProfile.ts";
-import { ModelPolicyFromSettingsFile, ModelPolicyPatch } from "./modelPolicy.ts";
 import {
+  DEFAULT_MODEL_POLICY,
+  ModelPolicyFromSettingsFile,
+  ModelPolicyPatch,
+} from "./modelPolicy.ts";
+import {
+  DEFAULT_PLACEMENT_SETTINGS,
   PlacementNeedsFromSettingsFile,
   PlacementNeedsPatch,
   PlacementNeedsProjectPatch,
@@ -120,6 +125,7 @@ export * from "./forkArmedSweep.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
+export * from "./forkRemoteTaskProvider.ts";
 export * from "./forkGuardApprovals.ts";
 export * from "./forkHostTools.ts";
 export * from "./forkIssuesConfig.ts";
@@ -184,11 +190,15 @@ export const ForkServerSettingsFields = {
   usagePacingExempt: UsagePacingExempt.pipe(
     Schema.withDecodingDefault(Effect.succeed({ lenses: false, issueLabels: [] })),
   ),
-  /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
+  /** Automatically move to another account of the same provider when one is spent and no hand-written order is set. */
+  accountFailover: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Accounts new delegated work moves through when its own is spent; empty uses accountFailover when on. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
   accountThreadRules: AccountThreadRulesFromSettingsFile,
-  /** Waits (`wait_for`); on by default. */
+  /** Tell agents they may delegate without an explicit request. */
+  proactiveDelegation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Waits (`wait_for`); off by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
   ),
@@ -230,10 +240,14 @@ export const ForkServerSettingsFields = {
   reviewRules: ReviewRulesFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_REVIEW_RULES)),
   ),
-  /** Which models agents may pick; off by default. A bad value reads as enforce, nothing allowed. */
-  modelPolicy: ModelPolicyFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** What this machine has and how it places work on linked machines; off. A bad value reads as off, kept as written. */
-  placement: PlacementSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Which models agents may pick; `advise` with general defaults on fresh installs. A bad value reads as enforce, nothing allowed. */
+  modelPolicy: ModelPolicyFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_MODEL_POLICY)),
+  ),
+  /** What this machine has and how it places work on linked machines; `enforce` on fresh installs (does nothing until a machine is linked). A bad value reads as off, kept as written. */
+  placement: PlacementSettingsFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_PLACEMENT_SETTINGS)),
+  ),
   /**
    * Labels a machine must have to take a project's work, for projects without their own; none. A bad
    * value fits no machine, kept as written.
@@ -243,21 +257,21 @@ export const ForkServerSettingsFields = {
   ),
   /** Which thread is the assistant and each project's orchestrator; none. A bad entry drops alone. */
   threadRoles: ThreadRolesFromSettingsFile,
-  /** T3 makes and keeps the assistant's thread; on by default. A bad value reads as off. */
+  /** T3 makes and keeps the assistant's thread; off by default. A bad value reads as off. */
   assistant: AssistantSettingsFromSettingsFile,
-  /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
+  /** Stops a finished delegated child's provider session after a grace time; on for fresh installs. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
   autoUnlinkFinishedPullRequests: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),
-  /** A pull request a delegated child links is watched for its parent (issue 851); off. */
-  childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** A pull request a delegated child links is watched for its parent (issue 851); on for fresh installs. */
+  childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Commands whose output state_now and the handoff add under their names (issue 851); none. A bad value reads as none. */
   orchestratorState: OrchestratorStateSettingsFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_ORCHESTRATOR_STATE_SETTINGS)),
   ),
-  /** A delegated task's usage-limit stop is reported to its parent once per account and window (issue 881); off. */
-  limitReportOnce: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** A delegated task's usage-limit stop is reported to its parent once per account and window (issue 881); on for fresh installs. */
+  limitReportOnce: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** A delegated child stopped on a usage limit longer ago than this asks its parent instead of resuming (issue 2542); 0 resumes all. */
   limitResumeChildMaxAge: Schema.DurationFromMillis.pipe(
     Schema.withDecodingDefault(
@@ -310,10 +324,12 @@ export const ForkServerSettingsPatchFields = {
   usagePacingGate: Schema.optionalKey(UsagePacingGateMode),
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
   usagePacingExempt: Schema.optionalKey(UsagePacingExemptPatch),
+  accountFailover: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
   /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
   accountThreadRules: Schema.optionalKey(AccountThreadRulesPatch),
+  proactiveDelegation: Schema.optionalKey(Schema.Boolean),
   waitFor: Schema.optionalKey(WaitForSettingsPatch),
   /** Strict: a save refuses a bad check (reading the file drops it with a warning). */
   waitChecks: Schema.optionalKey(WaitChecks),
@@ -396,10 +412,12 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingLowerEffort: "replace",
   // A field left out keeps its value; the label list is one field, replaced whole.
   usagePacingExempt: "merge-fields",
+  accountFailover: "replace",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
   // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
   accountThreadRules: { replaceEntries: { maxEntries: ACCOUNT_THREAD_RULES_MAX } },
+  proactiveDelegation: "replace",
   waitFor: "merge-fields",
   // A check left out of the patch is removed.
   waitChecks: "replace",
@@ -474,8 +492,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
  * of them: upstream's `ClientSettingsPatch` is part of the settings these are spread into.
  */
 export const ForkClientSettingsFields = {
-  /** Calm sidebar: role threads on top, every other thread folded into one group; off. */
-  calmSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Calm sidebar: role threads on top, every other thread folded into one group; on for fresh installs. */
+  calmSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * Issues opens the fork's "Waiting on you" page (owner questions of every project); off gives
    * upstream's Issues page back. On (owner decision, fork issue 828).
@@ -483,13 +501,11 @@ export const ForkClientSettingsFields = {
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
   assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  /** Sidebar Memory section: memory used on each connected machine and in total; off. */
-  sidebarMemoryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
-   * Desktop app: automatic checks offer at most one update in 24 hours; on for a new install. The
-   * desktop app saves it off for an install that already ran a fork build (forkUpdatePace.ts).
+   * Desktop app: automatic checks offer at most one update in 24 hours; off for a new install
+   * (every new version is offered at once).
    */
-  desktopUpdatesOncePerDay: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  desktopUpdatesOncePerDay: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */
@@ -640,6 +656,28 @@ export const ForkProjectOverridePatchFields = {
    */
   pullRequestHold: Schema.optionalKey(Schema.NullOr(PullRequestHoldProjectPatch)),
 } satisfies Record<keyof typeof ForkProjectOverrideFields, unknown>;
+
+/**
+ * Upstream server boolean settings whose fork new-install default differs. Spread after
+ * upstream's fields in `ServerSettings` so upstream's single-line declarations stay untouched.
+ */
+const enabledByDefault = Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true)));
+// Only override fields that upstream already defines. Its declarations determine the field types.
+type DefaultOn<K extends string> = Partial<Record<K, typeof enabledByDefault>>;
+export const ForkServerDefaultOverrides: DefaultOn<
+  "autoUpdateProviders" | "autoResumeLimitedThreads"
+> = {
+  autoUpdateProviders: enabledByDefault,
+  autoResumeLimitedThreads: enabledByDefault,
+};
+
+/**
+ * Upstream client boolean settings whose fork new-install default differs. Spread after
+ * upstream's fields in `ClientSettingsSchema` so upstream's single-line declarations stay untouched.
+ */
+export const ForkClientDefaultOverrides: DefaultOn<"inAppNotificationsEnabled"> = {
+  inAppNotificationsEnabled: enabledByDefault,
+};
 
 /**
  * Fork settings an agent's tool may write. Empty: every fork setting is the person's to change.

@@ -16,6 +16,11 @@ head -n 1 fork-kit/*/README.md
 
 ## Host kits vs checkout tools
 
+On hosts without full sudo, the root timer (`fork-align-kits.timer`) installs configured kit upgrades. Agents must
+not run `*-install` or `fork-align kits` with sudo. The owner does the first install, configures the
+[gardener timer](gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) and enables it.
+User-only installers still run as their user.
+
 - **Host kits** (folders with `sbin/` and either a `bootstrap.sh` of their own or an arm in
   [`common/bootstrap.sh`](common/bootstrap.sh)):
   - installed only from a commit on the fork's protected release branch (`ci-release`), by a small bootstrap that

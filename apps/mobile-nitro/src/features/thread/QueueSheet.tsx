@@ -193,6 +193,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     }
   };
 
+  const handoffWait = workflow?.handoffWait;
   return (
     <ScrollPage paddingHorizontal={20} paddingTop={8} paddingBottom={24} background={theme.sheet}>
       {workflow?.isHeld && queuedRuns.length > 0 ? (
@@ -235,6 +236,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           {editBlockedReason}
         </Text>
       ) : null}
+      {handoffWait && <Text color={theme.muted}>{handoffWait}</Text>}
       {queuedRuns.length === 0 ? (
         <Text
           key="empty"

@@ -8,19 +8,20 @@ import {
   type EnvironmentId,
   type GuardApproval,
   type GuardApprovalDecision,
-  type GuardApprovals as GuardApprovalsRead,
   ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ShieldAlertIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
-import { useEnvironments } from "~/state/environments";
+import { useConnectedEnvironmentIds, useEnvironments } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { ComposerBanner } from "../../chat/ComposerBanner";
+import { watchOwnerMachines } from "../ownerViews/ownerViewsApi";
+import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { decideGuardApproval, readGuardApprovals } from "./guardApprovalsApi";
 import { commandSize, guardApprovalsProblem, shownParts, tapEnd } from "./guardApprovals.logic";
 
@@ -42,6 +43,7 @@ const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environme
 export interface GuardApprovalsState {
   readonly rows: ReadonlyArray<GuardApprovalRow>;
   readonly problem: string | null;
+  readonly loading: boolean;
   /** Rows a tap is being sent for, by `guardApprovalRowKey`. */
   readonly pressing: ReadonlySet<string>;
   readonly decide: (
@@ -53,53 +55,34 @@ export interface GuardApprovalsState {
   readonly refresh: () => void;
 }
 
-type MachineRead = GuardApprovalsRead | "not_run" | null;
+const guards = ownerViewCache(readGuardApprovals, watchOwnerMachines);
+export const resetGuardApprovalsCache = guards.reset;
 
 /**
  * The pending requests of each machine in `environmentIds` (fork issue 2269: every connected one,
  * each over its own RPC), read now and every 30 s while any is given. A machine that keeps none
  * shows nothing; one not read says so.
  */
-export function useGuardApprovals(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-): GuardApprovalsState {
+export function useGuardApprovals(requested: ReadonlyArray<EnvironmentId>): GuardApprovalsState {
   const { environments } = useEnvironments();
-  const [reads, setReads] = useState<ReadonlyMap<EnvironmentId, MachineRead>>(() => new Map());
+  // A chat requests just its machine. Only the full connected set can evict shared rows.
+  const connected = useConnectedEnvironmentIds();
+  const environmentIds = requested.filter((id) => connected.includes(id));
+  const reads = guards.useRows(environmentIds, READ_EVERY_MS, connected);
   // Requests decided here, by key: hidden (`null`) whatever a read sent before the tap still
   // lists, or shown while their thread could not be told.
   const [decided, setDecided] = useState<ReadonlyMap<string, GuardApprovalRow | null>>(
     () => new Map(),
   );
   const [pressing, setPressing] = useState<ReadonlySet<string>>(() => new Set());
-  const controller = useRef<AbortController | null>(null);
-  const machines = environmentIds.join("\u0000");
-
-  const readOnce = (only?: EnvironmentId) => {
-    const signal = controller.current?.signal;
-    if (signal === undefined || signal.aborted) return;
-    for (const environmentId of only === undefined ? environmentIds : [only]) {
-      void readGuardApprovals(environmentId, { signal }).then((answer) => {
-        if (!signal.aborted) setReads((current) => new Map(current).set(environmentId, answer));
-      });
-    }
-  };
-  const readNow = useEffectEvent(() => readOnce());
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads each machine's pending guard approvals when shown and every 30 s while shown
-  useEffect(() => {
-    if (machines === "") return;
-    const reading = new AbortController();
-    controller.current = reading;
-    readNow();
-    const timer = window.setInterval(readNow, READ_EVERY_MS);
-    return () => {
-      reading.abort();
-      controller.current = null;
-      window.clearInterval(timer);
-    };
-  }, [machines]);
-
+  const activeKey = (key: string) => connected.some((id) => key.startsWith(id + "\u0000"));
+  if ([...pressing].some((key) => !activeKey(key)))
+    setPressing(new Set([...pressing].filter(activeKey)));
+  if ([...decided.keys()].some((key) => !activeKey(key)))
+    setDecided(new Map([...decided].filter(([key]) => activeKey(key))));
   const decide: GuardApprovalsState["decide"] = async ({ approval, environmentId }, decision) => {
+    const connection = guards.connection(environmentId);
+    if (!connection) return;
     const key = guardApprovalRowKey({ approval, environmentId });
     setPressing((current) => new Set(current).add(key));
     const { end, text } = await decideGuardApproval(environmentId, approval, decision).then(
@@ -109,6 +92,7 @@ export function useGuardApprovals(
         text: `Not sent: ${error instanceof Error ? error.message : String(error)}`,
       }),
     );
+    if (connection !== guards.connection(environmentId)) return;
     if (end !== "open") {
       const unwoken = end === "unwoken" ? { decision, text } : null;
       setDecided((current) =>
@@ -127,7 +111,13 @@ export function useGuardApprovals(
       next.delete(key);
       return next;
     });
-    readOnce(environmentId);
+    if (end === "open") void guards.refresh(environmentId);
+    else
+      guards.saved(environmentId, (read) =>
+        read && read !== "not_run" && read.state === "read"
+          ? { ...read, approvals: read.approvals.filter((item) => item.id !== approval.id) }
+          : read,
+      );
   };
 
   const labelOf = (environmentId: EnvironmentId) =>
@@ -155,11 +145,14 @@ export function useGuardApprovals(
   ];
   return {
     rows,
+    loading: environmentIds.some((id) => !reads.has(id)),
     problem: problems.length === 0 ? null : problems.join("\n"),
     pressing,
     decide,
     dismiss: (row) => setDecided((current) => new Map(current).set(guardApprovalRowKey(row), null)),
-    refresh: () => readOnce(),
+    refresh: () => {
+      for (const id of environmentIds) void guards.refresh(id);
+    },
   };
 }
 

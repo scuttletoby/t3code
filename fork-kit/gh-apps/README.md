@@ -114,6 +114,10 @@ What it does **not** stop:
 
 ## Owner steps
 
+A host check that restricts sudoers files must allow the kit's `/etc/sudoers.d/gh-apps` drop-in, including its
+command-specific Defaults. Check the installed file with `gh-apps-install self-check` as root. The agent can run
+the wrapper as `ghrun`, and only that service account can call the token helper as `ghkeys`.
+
 Placeholders in CAPITALS. As root, in a shell no agent sees.
 
 1. **Install** (gate-trust design, owner step 4). `RELEASE_SHA` is a commit on the fork's protected

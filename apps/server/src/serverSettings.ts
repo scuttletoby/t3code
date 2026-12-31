@@ -464,7 +464,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const merged = deepMerge(DEFAULT_SERVER_SETTINGS, overridesForMerge);
   const initialSettings = yield* normalizeServerSettings({
     ...merged,
-    ...ForkSettingsWrite.wholeDurations(overrides), // Fork: a Duration override stays whole
+    ...ForkSettingsWrite.wholeTestOverrides(overrides), // Fork: keep Durations and model policies whole
     ...(automaticGitFetchInterval !== undefined
       ? { automaticGitFetchInterval: automaticGitFetchInterval as Duration.Duration }
       : {}),
@@ -734,6 +734,7 @@ function decodeSettingsFile(
           ...managed.defaults,
           continueThreadsAfterServerUpdate: false,
           automaticUpdates: false, // Fork: never update on a guess.
+          ...ForkSettingsWrite.inactiveAutomation,
           usageHistoryRetentionDays: "unlimited",
           requireConnectDeviceApproval: true,
           enablePreviewTunnel: false,
@@ -742,7 +743,7 @@ function decodeSettingsFile(
           sidebarAutoSettleAfterDays: null,
           sidebarAutoSettleOnMerge: false,
           promptSuggestionsEnabled: false,
-          modelPolicy: ForkPolicy.afterLoadFailure(decoded, raw, managed.defaults), // Fork: model policy
+          modelPolicy: ForkPolicy.afterLoadFailure(decoded, raw, managed), // Fork: model policy
         };
   return { settings, legacy: Exit.isSuccess(legacy) ? legacy.value : undefined, failure };
 }

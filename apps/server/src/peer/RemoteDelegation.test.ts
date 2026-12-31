@@ -75,6 +75,7 @@ import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMoc
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import * as PeerThreadRelay from "./PeerThreadRelay.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
@@ -835,6 +836,8 @@ const mcpClient = McpSchema.McpServerClient.of({
 /** The box's only provider: a Claude instance, under its own id. */
 const boxClaude: ServerProvider = {
   instanceId: ProviderInstanceId.make("claude-box"),
+  displayName: "C1",
+  accentColor: "#336699",
   driver: ProviderDriverKind.make("claudeAgent"),
   enabled: true,
   installed: true,
@@ -963,6 +966,7 @@ const makeLaptop = (
         ),
       ),
       Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
+      Layer.provideMerge(PeerThreadRelay.layer),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(Layer.succeedContext(linking)),
       Layer.provide(NodeCrypto.layer),
@@ -979,6 +983,8 @@ const makeLaptop = (
     const server = Context.get(here, McpServer.McpServer);
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
+      relay: Context.get(here, PeerThreadRelay.PeerThreadRelay),
+      settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
@@ -1494,6 +1500,13 @@ it.effect("a task naming another driver there never runs its model on the parent
       expect((yield* Ref.get(thread.launchedWith))?.modelSelection.instanceId).toBe(
         boxClaude.instanceId,
       );
+      const parent = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"]);
+      const { providers } = yield* a.relay.providers({ environmentId: box.environmentId });
+      const account = parent.subagents[0]?.remoteChild?.provider;
+      expect(account?.displayName).toBe("C1");
+      expect(account?.accentColor).toBe("#336699");
+      expect(account?.driver).toBe(boxClaude.driver);
+      expect(providers).toContainEqual(account);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -2718,6 +2731,8 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
         model: "gpt-5.4",
       };
 
+      // Fork: with placement off after upgrade, worktrees start from the peer's default branch.
+      yield* a.settings.updateSettings({ placement: { mode: "off" } });
       const shared = yield* a.call("delegate_task", {
         task: "Inspect the repo in place.",
         target,

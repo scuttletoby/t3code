@@ -6,7 +6,7 @@ questions go (the issue, the label, the answer comment) is the owner-question ru
 
 ## Owner question
 
-One issue per question, titled `Owner question: <the question>`. The body has these parts, in this order, each a line
+Ask a direct question ending in a question mark. Use one issue per question, titled `Owner question: <the question>?`. The body has these parts, in this order, each a line
 that starts with its label and a colon (bold or a heading is fine):
 
 - **Recommendation:** the option you would pick, and how sure you are (sure, fairly sure, a guess). It comes first,
@@ -18,7 +18,21 @@ that starts with its label and a colon (bold or a heading is fine):
 - **If no answer:** what happens when the owner never answers, and from when (the default, or that the work waits).
 - **Not checked:** what you did not check, and what would change the recommendation.
 
-The owner answers with a comment that starts `Owner decision:`.
+### Keeping the waiting list current
+
+- For a reversible technical choice, the orchestrator decides and writes the choice on the work issue. Leave the
+  owner label off. If already listed, mark the issue as a `Reversible technical choice` for triage. Once settled,
+  record e.g. `Waiting list: no open question. Orchestrator decision: keep one queue.`
+- When the owner answers in chat, immediately record the actual answer on the issue, e.g.
+  `Owner decision (in chat): yes, use the smaller plan.` The issue event runs the label action.
+- When the owner defers, include the event that will bring it back, e.g.
+  `Owner decision: parked until #42 ships.` The orchestrator restores the label at that event. A pause grants no
+  permission to build. A bare “later” needs clarification and stays visible. The answer box warns before
+  posting a comment that will leave a question on the list.
+- After verifying that no question remains on a roadmap or duplicate, write `Waiting list: no open question.`
+  A missing question mark, a checked box, or the word “approved” alone only calls for a check.
+- Restore the label to ask again. Reopen a closed issue first. The daily
+  [gardener](../../fork-kit/gardener/README.md) can flag changed premises and old machine prompts for review.
 
 <!-- example -->
 

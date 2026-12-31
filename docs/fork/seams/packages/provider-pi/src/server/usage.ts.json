@@ -1,0 +1,4 @@
+{
+  "why": "#3226: Keep managed Pi away from personal usage files.",
+  "added": ["if (config?.managedLocal) return [];"]
+}

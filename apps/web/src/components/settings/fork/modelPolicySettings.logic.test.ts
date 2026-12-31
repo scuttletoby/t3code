@@ -226,6 +226,11 @@ describe("personModelPickMarks: the outside policy mark (#125)", () => {
     sourceControlWriterModelSelection: null,
   } as never;
 
+  it("only marks known expensive picks on a new install", () => {
+    const marks = personModelPickMarks(fromFile({}).modelPolicy, picks, providers);
+    expect(marks.map((mark) => mark.outside !== null)).toEqual([false, false, true]);
+  });
+
   it("marks each set pick inside or outside the rows, in the settings' order", () => {
     expect(personModelPickMarks(policy("enforce"), picks, providers)).toEqual([
       {
@@ -634,23 +639,23 @@ describe("oldClaudeUnderModelPolicy (#987 item 4)", () => {
     ...extra,
   });
 
-  it("names a Claude Code older than 2.1.295 while the policy is on, Advise too", () => {
-    for (const mode of ["advise", "enforce"]) {
-      expect(oldClaudeUnderModelPolicy(policy(mode), [claude("2.1.294")])).toEqual([
-        { key: JSON.stringify([null, "claudeAgent"]), name: "claudeAgent", version: "2.1.294" },
-      ]);
-    }
+  it("names a Claude Code older than 2.1.295 only while enforce is on (advise does not block)", () => {
+    expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.1.294")])).toEqual([
+      { key: JSON.stringify([null, "claudeAgent"]), name: "claudeAgent", version: "2.1.294" },
+    ]);
     expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.0.9")])).toHaveLength(1);
+    expect(oldClaudeUnderModelPolicy(policy("advise"), [claude("2.1.294")])).toEqual([]);
   });
 
-  it("names nothing when the policy is off, or for 2.1.295 and newer", () => {
+  it("names nothing when the policy is off, advise, or for 2.1.295 and newer", () => {
     expect(oldClaudeUnderModelPolicy(policy("off"), [claude("2.1.0")])).toEqual([]);
+    expect(oldClaudeUnderModelPolicy(policy("advise"), [claude("2.1.0")])).toEqual([]);
     expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.1.295")])).toEqual([]);
     expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("2.1.326")])).toEqual([]);
     expect(oldClaudeUnderModelPolicy(policy("enforce"), [claude("3.0.0")])).toEqual([]);
   });
 
-  it("reads an unreadable policy as the server does: on", () => {
+  it("reads an unreadable policy as the server does: enforce", () => {
     const unreadable = fromFile({ modelPolicy: { mode: "sometimes" } }).modelPolicy;
     expect("unreadable" in unreadable).toBe(true);
     expect(oldClaudeUnderModelPolicy(unreadable, [claude("2.1.100")])).toHaveLength(1);
@@ -668,7 +673,7 @@ describe("oldClaudeUnderModelPolicy (#987 item 4)", () => {
   it("names each instance on each machine once, by its display name", () => {
     const here = claude("2.1.200", { environmentId: "here", displayName: "Claude work" });
     const there = claude("2.1.201", { environmentId: "there" });
-    const named = oldClaudeUnderModelPolicy(policy("advise"), [here, there, here]);
+    const named = oldClaudeUnderModelPolicy(policy("enforce"), [here, there, here]);
     expect(named.map(({ name, version }) => [name, version])).toEqual([
       ["Claude work", "2.1.200"],
       ["claudeAgent", "2.1.201"],

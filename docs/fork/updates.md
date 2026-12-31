@@ -7,12 +7,12 @@ anything, how a test keeps it that way, and the steps for the upstream sync that
 
 Every fork setting, its default, the reason and where it was decided are listed in one place:
 [`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). New installs use the
-[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955).
-Upgrades keep the earlier defaults from [#1556](https://github.com/scuttletoby/t3code/issues/1556).
-Personal and machine-specific settings stay unset. In particular, `automaticUpdates` stays
-`false` unless its owner turned it on (owner decision [#41](https://github.com/scuttletoby/t3code/issues/41);
-upstream's pending updater uses the same setting name with default `true`, and changing it requires a
-separate seam announcement on `packages/contracts/src/settings.ts`).
+chosen defaults from [#3249](https://github.com/scuttletoby/t3code/issues/3249) on top of the
+[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955) and [#3231](https://github.com/scuttletoby/t3code/issues/3231).
+Upgrades preserve every earlier default (through `settings.json.defaults-3249`, `client-settings.json.defaults-3249`, and `t3code:fork:client-defaults-3249:v1`).
+Personal and machine-specific settings stay unset. `automaticUpdates` defaults to `true` on new
+installs, runs only when no agent or terminal command is busy, and never runs when `updateCommand`
+is set.
 
 ### What guards it
 
@@ -362,10 +362,14 @@ in the database, including imported, archived and deleted records. Any of these 
 An empty folder or database alone counts as new. A first start can create the database and stop
 before it saves anything.
 
-On upgrade the server fills only missing choices with Full access, activity on, recommended reviews
+Installations with the earlier `settings.json.defaults-2955` marker keep their Supervised-era
+choices, even if they have no settings file. On older installations only, the server fills
+missing choices with Full access, activity on, recommended reviews
 and role handoffs with an agent writer. A saved handoff block without a writer keeps **No one**.
+Both groups keep their prior settings for delegation, the Assistant, agent waits and resuming
+threads after an update. A saved off switch stays off, even in a block with other settings.
 Policy defaults and locks still apply. The server writes the settings atomically, then records
-`settings.json.defaults-2955` beside them. A new install writes the marker before ordinary saves
+`settings.json.defaults-3231` beside them. A new install writes the marker before ordinary saves
 or thread creation. Keep that file with the data folder. A stop before the marker leaves the
 decision repeatable. Once it exists, changing a setting back to the new default sticks.
 
@@ -386,6 +390,29 @@ previous defaults on an unmarked installation.
 
 An admin policy with `limits.updates.mode: "off"` (upstream's) refuses updates on a machine whatever
 its settings say; that is the hard "never update this machine" switch.
+
+### The Windows installer: again, half-way, over stock
+
+The fork and stock T3 Code share an app id, an install folder, a data folder (`~/.t3`, or `T3CODE_HOME`)
+and a desktop profile. [`forkInstaller.nsh`](../../apps/desktop/resources/forkInstaller.nsh) decides by
+the `app-update.yml` of the installed app, before anything is closed, removed or written:
+
+- **A fork build is installed** (any version, app open or closed), or the app updates itself: no
+  question. Threads and settings stay. An app that was open opens again.
+- **Stock T3 Code is installed:** it names the version and the data folder and asks. Cancel is the
+  default. A silent install (`/S`) stops with exit code 3.
+- **No app, but data is there** (after an uninstall, or an install that was killed half-way): it says the
+  fork will use that data and asks. A silent install goes on.
+- **No app and no data:** no question.
+
+The fork upgrades the database of an older stock version at its first start, and that stock version
+cannot open it afterwards. It refuses the database of a stock version newer than its upstream base and
+leaves it unchanged; that stock version still opens it. An installer killed half-way leaves no app but does
+not touch the data, and installing again repairs it.
+
+[`fork-windows-install.yml`](../../.github/workflows/fork-windows-install.yml) checks this with the published
+files after each release. Hosted runners are Windows Server with an administrator account, so SmartScreen,
+Windows 10 and 11 and a standard account are not covered.
 
 ## Nightly sync runbook
 
@@ -586,7 +613,7 @@ Still runs:
   names the real worktrees, so the script runs there;
 - storage cleanup, on the real paths too: the worktree cleanup rules that are on, checkpoint refs of
   deleted threads, and git metadata an earlier cleanup could not delete;
-- the assistant's keeper (`assistant.enabled`, on by default), which makes its project and thread in
+- the assistant's keeper (`assistant.enabled`, off on new installs), which makes its project and thread in
   the copy, and a role thread's handoff, whose `command` source runs in the project folder.
   The go-live kit's rehearsal switches settle scripts, the worktree cleanup rules, the keeper and
   handoff off in its clone first (`fork-kit/golive/README.md`, "Features off"). Do the same in a

@@ -1,0 +1,8 @@
+{
+  "why": "#3239: Show the English subject navigation, scope and rows at the original settings addresses.",
+  "added": [
+    "import { SubjectTitle, useSubject } from \"./fork/subjects/navigation\";",
+    "const subject = useSubject(pathname);",
+    "if (subject) return <SubjectTitle subject={subject} />;"
+  ]
+}

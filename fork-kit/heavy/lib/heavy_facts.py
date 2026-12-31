@@ -88,11 +88,12 @@ import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 11                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 12                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 #                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
 #                                                 10: verified empty job slice and idle recovery timer (#2850)
 #                                                 11: agents marked `starting` (#2523)
+#                                                 12: macOS CPU load and core count (#2661)
 AGENT_SETTLE_SECONDS = 600                      # #2523: how long a new agent counts as `starting` (README.md there, as
 #                                                 `AGENT_SETTLE_MS` in slotObserve.ts): the time the shared amount covers
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
@@ -146,31 +147,59 @@ def _read_names(path, limit):
     return os.fsdecode(raw[:limit]), len(raw) > limit
 
 
-def load1():
+def _valid_load(value):
+    return float(value) if cr.is_num(value) and value >= 0 else None
+
+
+def load1(host=None):
+    """The 1-minute load average, or None when it cannot be read (never 0). Reads /proc/loadavg on Linux; on macOS
+    or where /proc/loadavg does not exist, asks the host (os.getloadavg()). An unreadable or broken /proc/loadavg
+    never falls back."""
+    host = host or rd.RealHost(ROOT)
+    if host.platform == 'darwin':
+        read = {'error': 'missing'}
+    else:
+        read = rd._read_text(host, '/proc/loadavg')
+        if 'text' in read:
+            try:
+                return _valid_load(float(read['text'].split()[0]))
+            except (ValueError, IndexError):
+                return None
+    if read['error'] != 'missing':
+        return None
     try:
-        return float(_read('/proc/loadavg').split()[0])
-    except (OSError, ValueError, IndexError):
+        avg = host.load_avg() if hasattr(host, 'load_avg') else None
+        return _valid_load(avg[0]) if isinstance(avg, (tuple, list)) and avg else None
+    except (OSError, TypeError, ValueError, IndexError):
         return None
 
 
 def cpu_reading(host):
     """The CPU readings of the brake (#1047): {'pressureSome10': the "some avg10" CPU pressure in percent (the share
-    of time some runnable task waited for a CPU) or None, 'hostCores': the CPUs the kernel has online (what
-    /proc/loadavg is a load of) or None}. In a container with a CPU limit (the cgroup root's cpu.max), its own
-    cpu.pressure, not the host's /proc/pressure/cpu: the host can be busy while the container's share is free. Only
-    the some line: a kernel before 5.13 writes no full line for the CPU. None: missing, turned off or unreadable."""
+    of time some runnable task waited for a CPU) or None, 'pressureSome60': "some avg60" or None, 'hostCores': the
+    CPUs the machine has online (what load1 is a load of; /sys/devices/system/cpu/online on Linux, host.cpu_count()
+    where that file does not exist) or None}. In a Linux container with a CPU limit (the cgroup root's cpu.max), its
+    own cpu.pressure, not the host's /proc/pressure/cpu: the host can be busy while the container's share is free.
+    Only the some line: a kernel before 5.13 writes no full line for the CPU. None: missing, turned off or unreadable."""
+    if host.platform == 'darwin':
+        return {'pressureSome10': None, 'pressureSome60': None, 'hostCores': rd._node_number(host.cpu_count)}
     capped = cr.is_num(rd._container_cpus(host, 'v2'))
     read = rd._read_text(host, rd.CGROUP + '/cpu.pressure' if capped else '/proc/pressure/cpu')
     some = rd._psi_line('some', read['text']) if 'text' in read else None
     m = re.search(r'^some avg10=[0-9]+\.[0-9]+ avg60=([0-9]+\.[0-9]+) ', read['text'], re.M | re.A) \
         if some is not None else None
     online = rd._read_text(host, '/sys/devices/system/cpu/online')
-    cores = 0
-    for part in online.get('text', '').strip().split(',') if 'text' in online else ():
-        lo, _, hi = part.partition('-')
-        cores = cores + int(hi or lo) - int(lo) + 1 if lo.isdigit() and (hi or lo).isdigit() else None
-        if cores is None:
-            break
+    cores = None
+    if 'text' in online:
+        cores = 0
+        for part in online['text'].strip().split(','):
+            lo, _, hi = part.partition('-')
+            if not (lo.isdigit() and (hi or lo).isdigit()) or int(hi or lo) < int(lo):
+                cores = None
+                break
+            cores += int(hi or lo) - int(lo) + 1
+    elif online['error'] == 'missing':
+        cores = rd._node_number(host.cpu_count)
     return {'pressureSome10': float(some) if some is not None and float(some) <= 100 else None,
             'pressureSome60': float(m.group(1)) if m and float(m.group(1)) <= 100 else None,
             'hostCores': cores or None}
@@ -789,6 +818,12 @@ def best(res, uid, cwd):
     return found
 
 
+def process_memory(pid):
+    status = dict(line.split(':', 1) for line in _read(f'/proc/{pid}/status').splitlines() if ':' in line)
+    kb = sum(int(status.get(k, '0 kB').split()[0]) for k in ('RssAnon', 'RssShmem', 'VmSwap'))
+    return status, kb
+
+
 def count_in_reservations(res, owners, debts):
     """Each reservation's useMb (what its user's processes working in it use: RssAnon + RssShmem + VmSwap) and
     owedMb (#923: what counted pieces with a process working in it still owe). Every process counts toward one
@@ -807,8 +842,7 @@ def count_in_reservations(res, owners, debts):
             uid = os.stat(f'{ROOT}/proc/{pid}').st_uid
             if uid not in uids and pid not in owners:
                 continue
-            st = dict(line.split(':', 1) for line in _read(f'/proc/{pid}/status').splitlines() if ':' in line)
-            kb = sum(int(st.get(k, '0 kB').split()[0]) for k in ('RssAnon', 'RssShmem', 'VmSwap'))
+            _, kb = process_memory(pid)
         except (OSError, ValueError, IndexError):
             continue                                # gone meanwhile, or not readable
         try:
@@ -1601,8 +1635,8 @@ def machine_tier(host, m, uid):
     kern.memorystatus_vm_pressure_level), else 'basic': a reading that failed is never free."""
     if host.platform != 'darwin':
         return cgroup_tier(m['cgroup'], uid)
-    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('osLevel') in DARWIN_LEVELS \
-        and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
+    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('cpuCores') is not None \
+        and m.get('osLevel') in DARWIN_LEVELS and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
     return 'macos' if whole else 'basic'
 
 
@@ -2026,7 +2060,8 @@ def record_sample(path, record, now_s=None, *, make_state=False):
             # Only a job check can initialize state. A periodic facts sample may use an existing folder.
             if make_state:
                 hfold.private_folders(os.path.dirname(path))
-        hist.append(path, record)
+        # Defer the growth sample's process reads until the sample is due.
+        hist.append(path, record() if callable(record) else record)
     except (OSError, ValueError):
         pass
 
@@ -2066,17 +2101,45 @@ def record_decision(state_dir, kind, d):
     return growth.get('on') is True and growth.get('otherAdmit') is False
 
 
-def used_to_charge(rule, facts, learned):
+def top_processes(scope):
+    """#2840: distinguish the provider from its tools without recording arguments, paths or scope names."""
+    pids = scope_pids(scope)
+    largest = []
+    for pid in pids:
+        try:
+            if not pid.isdigit() or os.stat(f'{ROOT}/proc/{pid}').st_uid != os.getuid():
+                continue
+            status, kb = process_memory(pid)
+            name = status['Name'].strip()
+            if kb > 0:
+                largest.append((kb, name if re.fullmatch(r'[\w.+-]{1,32}', name) else '?',
+                                status['PPid'].strip() in pids))
+        except (OSError, KeyError, ValueError, IndexError):
+            continue  # exited or unreadable between the cgroup and process reads
+    return [{'name': name, 'mb': (kb + 1023) // 1024, 'child': child}
+            for kb, name, child in sorted(largest, reverse=True)[:3]]
+
+
+def agent_usage(rule, facts, learned, own_scopes):
     """#2850: the MB all agents of the reading use, each counted up to what it is charged: how far this rises is what
     the rule's one amount for all agents has to cover. Past its charge an agent was never held room."""
     facts, agent_costs, _on = per_project(rule, facts, learned)
     used = 0
-    for p in facts['pieces']:
+    over = []
+    for i, p in enumerate(facts['pieces']):
         kind = cr.capacity_kind(rule, p['kind'])
         if rule['kinds'][kind]['group'] == 'agent' and cr.is_num(p.get('demandMb')):
             learned_cost = None if p.get('unlearned') is True else agent_costs
-            used += min(p['demandMb'], cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb'])
-    return math.ceil(used)
+            charge = cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb']
+            used += min(p['demandMb'], charge)
+            if p['demandMb'] > charge and i in own_scopes:
+                over.append((p['demandMb'] - charge, i, charge))
+    details = []
+    for excess, i, charge in sorted(over, reverse=True)[:AGENT_GROWTH_TOP]:
+        scope, tagged = own_scopes[i]
+        details.append({'tagged': tagged, 'demandMb': math.ceil(excess + charge), 'chargeMb': charge,
+                        'top': top_processes(scope)})
+    return math.ceil(used), details
 
 
 def growth_amounts(rule, rows, now_s):
@@ -2310,11 +2373,12 @@ def asker(kind, mb):
     return named if JOB_ID_RE.match(named) else f'ask:{caller_id()}:{kind or ""}:{mb}'
 
 
-def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level, waiting, used_mb):
+def growth_sample(rule, host, scopes, complete, now_s, readings, own_scopes):
     """#1816, #2841: record the growth of every user's live scopes counted by capacity. Only this user's
     agents enter learn_agents. Never store another user's scope name or project in the log."""
+    available_mb = readings['facts'].get('availableMb')
     row = {'atS': math.floor(now_s), 'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
-           'level': level, 'waiting': waiting}
+           'level': readings['pressure']['job']['level'], 'waiting': readings['queue']['waiting']}
     units = agent_units()
     if not complete or units.get('problem') or any(mb is None for _, mb, _ in scopes.values()):
         row.update(agents=len(scopes) if complete else None, tagged=None, untagged=None, growMb=None,
@@ -2336,9 +2400,12 @@ def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level
         def largest(values):
             return sorted((v for v in values if v > 0), reverse=True)[:AGENT_GROWTH_TOP]
 
+        used_mb, over = agent_usage(rule, readings['facts'], readings['learned'], own_scopes)
+        if over:
+            row['overshoots'] = over
         row.update(agents=len(scopes), tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
                    otherGrowMb=largest(untagged), agentsMb=math.ceil(total), usedMb=used_mb)
-    record_sample(path, row, now_s)
+    return row
 
 
 def owes_of(where, ticket, demand, now, heavy_box, scope):
@@ -2448,7 +2515,7 @@ def read_machine(rule, where, carry, now):
                 running += 1
     own_jobs = running
     agent_box, seen, seen_other, untagged = None, {}, {}, []
-    growth, errors = {}, []
+    growth, own_scopes, errors = {}, {}, []
     if mine:
         scopes, agent_box, more = agent_scopes(manager, errors)
         notes += more
@@ -2463,6 +2530,8 @@ def read_machine(rule, where, carry, now):
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
                 growth[s] = (unit, demand, agent_box)
+                if unit and unit[0] in agent_units()['agents']:
+                    own_scopes[len(pieces)] = (s, bool(unit[1]))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 project = agent_project(s)
                 pieces.append(dict({'kind': kind, 'demandMb': demand, 'agentScope': s},
@@ -2573,6 +2642,11 @@ def read_machine(rule, where, carry, now):
     res += held
     notes += more
     notes += [f'{g["reading"]}: {g["instead"]}' for g in m['gaps']]
+    load = load1(host)
+    cpu = cpu_reading(host)
+    if tier == 'macos' and (load is None or cpu.get('hostCores') is None):
+        tier = 'basic'
+        notes.append('CPU load or core count gave no answer: CPU brake cannot be checked, never free')
     if tier == 'basic':
         notes.append(BASIC_WHY)
     elif tier == 'machine':
@@ -2593,7 +2667,7 @@ def read_machine(rule, where, carry, now):
                           'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
                           'capPsi': cap, 'pieces': pieces},
                 'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
-                'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
+                'notes': notes, 'load1': load, 'cpu': cpu,
                 'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
     readings['pressure'] = {}
     for group in ('agent', 'job'):
@@ -2605,9 +2679,9 @@ def read_machine(rule, where, carry, now):
             record_sample(os.path.join(where['stateDir'], 'pressure.jsonl'),
                           {'atMs': at_ms, 'group': group, 'from': old, 'to': level, 'signal': signal}, make_state=True)
     if write_history:
-        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), host, growth,
-                      full and not unreadable, now.timestamp(), m.get('availableMb'),
-                      readings['pressure']['job']['level'], waiting, used_to_charge(rule, readings['facts'], learned))
+        record_sample(os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE),
+                      lambda: growth_sample(rule, host, growth, full and not unreadable, now.timestamp(), readings,
+                                            own_scopes), now.timestamp())
     return readings
 
 
@@ -3903,7 +3977,7 @@ def ready(hq, slice_name=None):
     cgroup = m['cgroup']
     tier = machine_tier(host, m, uid)
     if tier == 'basic':
-        what = 'vm_stat or the memory pressure level cannot be read' if host.platform == 'darwin' else \
+        what = 'vm_stat, the memory pressure level or CPU cores cannot be read' if host.platform == 'darwin' else \
             'no cgroup v2' if cgroup != 'v2' else 'neither a systemd user manager for this user nor user.slice'
         return f'basic tier ({what}): heavy facts is never free on this machine'
     # #998 item 2: a caller outside its cgroup namespace (`0::/..`, the machine tier) is busy for every kind, and

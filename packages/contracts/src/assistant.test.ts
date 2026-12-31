@@ -10,10 +10,10 @@ const decodeServer = Schema.decodeUnknownSync(ServerSettings);
 const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 describe("assistant settings", () => {
-  it("defaults to on for a missing or empty block, and reads bad values as off; keeps the other settings", () => {
+  it("defaults to off for a missing or empty block, and reads bad values as off; keeps the other settings", () => {
     for (const assistant of [undefined, {}]) {
       const settings = decodeServer({ assistant, enableAgentBrowserAccess: false });
-      expect(settings.assistant).toEqual({ enabled: true });
+      expect(settings.assistant).toEqual({ enabled: false });
       expect(settings.enableAgentBrowserAccess).toBe(false);
     }
     for (const assistant of [null, { enabled: false }, { enabled: "yes" }, [true], true]) {

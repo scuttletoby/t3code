@@ -238,7 +238,7 @@ describe("the Agent tool under the model policy (#128)", () => {
       assert.isUndefined(decision(inside));
       assert.strictEqual(
         context(inside),
-        "Model policy: claude-opus-5-6 is for most work: building, routine work, review lenses.",
+        "Model policy: claude-opus-5-6 is for general coding, planning, and reviews.",
       );
       // The full id reads the same as its alias; an older id the alias no longer runs stays its own row.
       assert.isUndefined(
@@ -341,22 +341,24 @@ describe("the Agent tool under the model policy (#128)", () => {
     }),
   );
 
-  it.effect("a hook that fails or times out refuses while a policy is on (onFailure block)", () =>
-    Effect.gen(function* () {
-      for (const settings of [ENFORCE, ADVISE, "unreadable"] as const) {
-        assert.strictEqual((yield* matcherFor(settings)).onFailure, "block", String(settings));
-        const expansion = yield* expansionMatcherFor(settings);
-        assert.strictEqual(expansion.onFailure, "block", String(settings));
-      }
-      // Off: left out, so a Claude Code too old to know the option still opens its queries.
-      for (const settings of [OFF, "no-settings"] as const) {
-        assert.isUndefined((yield* matcherFor(settings)).onFailure, String(settings));
-        assert.notProperty(yield* expansionMatcherFor(settings), "onFailure", String(settings));
-      }
-      assert.strictEqual((yield* matcherFor(ENFORCE)).matcher, "^(Agent|Task|Skill)$");
-      // Every command: a matcher there would be read against the command's name.
-      assert.notProperty(yield* expansionMatcherFor(ENFORCE), "matcher");
-    }),
+  it.effect(
+    "a hook that fails or times out refuses only under enforce or unreadable (onFailure block), never under advise",
+    () =>
+      Effect.gen(function* () {
+        for (const settings of [ENFORCE, "unreadable"] as const) {
+          assert.strictEqual((yield* matcherFor(settings)).onFailure, "block", String(settings));
+          const expansion = yield* expansionMatcherFor(settings);
+          assert.strictEqual(expansion.onFailure, "block", String(settings));
+        }
+        // Advise and off: never block, so advise warns without refusing and older Claude Code still runs.
+        for (const settings of [ADVISE, OFF, "no-settings"] as const) {
+          assert.isUndefined((yield* matcherFor(settings)).onFailure, String(settings));
+          assert.notProperty(yield* expansionMatcherFor(settings), "onFailure", String(settings));
+        }
+        assert.strictEqual((yield* matcherFor(ENFORCE)).matcher, "^(Agent|Task|Skill)$");
+        // Every command: a matcher there would be read against the command's name.
+        assert.notProperty(yield* expansionMatcherFor(ENFORCE), "matcher");
+      }),
   );
 });
 

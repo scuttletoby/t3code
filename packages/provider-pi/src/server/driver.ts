@@ -1,4 +1,7 @@
 // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
+import * as LocalPi from "./fork/provider.ts";
+export { localModelCommand } from "./fork/provider.ts";
+import { LOCAL_MODEL_INSTANCE } from "@t3tools/contracts";
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
@@ -90,6 +93,12 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     enabled,
     config,
   }) {
+    if (instanceId === LOCAL_MODEL_INSTANCE && config.managedLocal) {
+      return yield* LocalPi.makeLocalPi(
+        { instanceId, displayName, accentColor, enabled, config, environment },
+        config.managedLocal,
+      ); // Fork (local model)
+    }
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const fileSystem = yield* FileSystem.FileSystem;
     const pathService = yield* Path.Path;

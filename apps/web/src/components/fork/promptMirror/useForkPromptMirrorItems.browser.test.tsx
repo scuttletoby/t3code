@@ -86,6 +86,7 @@ vi.mock(import("../guardApprovals/guardApprovalsApi"), () => ({
 }));
 
 const { useForkPromptMirrorItems } = await import("./useForkPromptMirrorItems");
+const { resetGuardApprovalsCache } = await import("../guardApprovals/GuardApprovals");
 
 /** Well under the polls: a card must go on the re-read, not on the next poll. */
 const QUICKER_THAN_POLL = 2_000;
@@ -114,13 +115,11 @@ const question = {
   label: null,
 } as unknown as MirrorEntry;
 const QUESTION_TITLE = "Task “fix the login test” on Build box waits on a question";
-const NOT_CONNECTED =
-  "This app is not connected to Build box, so it is answered there, in the task's own thread. Connect Build box to this app to answer it here.";
-
 /** Each test starts with no children, no connections, no parent prompt and no run stop. */
 function resetStubs() {
+  resetGuardApprovalsCache();
   state.children = [];
-  state.connected = [];
+  state.connected = ["env-a", "env-b"];
   state.parentAsks = false;
   state.runStop = null;
   state.guards = [];
@@ -135,10 +134,8 @@ describe("prompt mirror banners", () => {
     resetStubs();
     state.updatedAt = "2026-11-28T10:00:00.000Z";
     state.mirror = { threadId: "thread-parent", entries: [approval] } as unknown as PromptMirror;
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    await using screen = await render(<Banners threadRef={REF} />);
     await expect.element(screen.getByText(TITLE)).toBeVisible();
-    // Upstream's banner keeps a description for screen readers only on a narrow composer.
-    await expect.element(screen.getByText(NOT_CONNECTED)).toBeInTheDocument();
 
     // Answered in the child's thread; the parent's next change reads the mirror again.
     state.mirror = { threadId: "thread-parent", entries: [] } as unknown as PromptMirror;
@@ -153,7 +150,7 @@ describe("prompt mirror banners", () => {
     resetStubs();
     state.updatedAt = "2026-11-28T11:00:00.000Z";
     state.mirror = { threadId: "thread-parent", entries: [approval] } as unknown as PromptMirror;
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    await using screen = await render(<Banners threadRef={REF} />);
     await expect.element(screen.getByText(TITLE)).toBeVisible();
 
     state.mirror = null;
@@ -168,7 +165,7 @@ describe("prompt mirror banners", () => {
     resetStubs();
     state.updatedAt = "2026-11-28T12:00:00.000Z";
     state.mirror = { threadId: "thread-parent", entries: [approval] } as unknown as PromptMirror;
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    await using screen = await render(<Banners threadRef={REF} />);
     await expect.element(screen.getByText(TITLE)).toBeVisible();
 
     // This app connects to Build box: upstream's child card shows the approval with its buttons.
@@ -178,28 +175,15 @@ describe("prompt mirror banners", () => {
     await expect.element(screen.getByText(TITLE)).not.toBeInTheDocument();
   });
 
-  it("a machine upstream still lists but this app is not connected to keeps its card", async () => {
+  it("loses a remote card when the app can no longer answer it", async () => {
     resetStubs();
     state.updatedAt = "2026-11-28T13:00:00.000Z";
-    state.mirror = { threadId: "thread-parent", entries: [approval] } as unknown as PromptMirror;
-    // Start-up: Build box's cached thread list names the child before this app connects to it.
-    state.children = [{ environmentId: "env-b", id: "thread-child" }];
-    state.connected = [];
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
-    // On the round-0 head: dropped, so only upstream's stale card showed.
+    state.mirror = { threadId: REF.threadId, entries: [approval] };
+    await using screen = await render(<Banners threadRef={REF} />);
     await expect.element(screen.getByText(TITLE)).toBeVisible();
-    await expect.element(screen.getByText(NOT_CONNECTED)).toBeInTheDocument();
-
-    // Connected: upstream's card answers it.
-    state.connected = ["env-b"];
+    state.connected = [];
     await screen.rerender(<Banners threadRef={REF} />);
     await expect.element(screen.getByText(TITLE)).not.toBeInTheDocument();
-
-    // The connection drops while the page is open: upstream keeps the old list, the card returns.
-    state.connected = [];
-    await screen.rerender(<Banners threadRef={REF} />);
-    await expect.element(screen.getByText(TITLE)).toBeVisible();
-    await expect.element(screen.getByText(NOT_CONNECTED)).toBeInTheDocument();
   });
 
   it("keeps a child's question while upstream hides its banner for it", async () => {
@@ -213,7 +197,7 @@ describe("prompt mirror banners", () => {
     state.connected = ["env-b"];
     // The parent itself waits on the owner: upstream shows no "Subagent waiting" banner.
     state.parentAsks = true;
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    await using screen = await render(<Banners threadRef={REF} />);
     // On the round-0 head: the question showed nowhere in the parent.
     await expect.element(screen.getByText(QUESTION_TITLE)).toBeVisible();
     // Upstream's child approval cards still show, so the approval stays with them.
@@ -238,7 +222,7 @@ describe("prompt mirror banners", () => {
     state.updatedAt = null;
     state.mirror = { threadId: "thread-parent", entries: [approval] } as unknown as PromptMirror;
     state.read.mockClear();
-    await using draft = await render(<Banners threadRef={REF} />, { router: false });
+    await using draft = await render(<Banners threadRef={REF} />);
     await using none = await render(<Banners threadRef={null} />, { router: false });
     expect(draft.container.textContent).not.toContain("waits on");
     expect(none.container.textContent).not.toContain("waits on");
@@ -248,8 +232,6 @@ describe("prompt mirror banners", () => {
 
 // Issue 2404: guard requests share this stack (`useGuardApprovalItems`).
 describe("steps only the owner can take above the composer", () => {
-  const long = (n: number) =>
-    `Step ${n}: ${"open System Settings, then Privacy and Security, and allow screen recording for the helper. ".repeat(3)}`.trim();
   const step = (n: number) =>
     ({
       taskId: null,
@@ -258,32 +240,57 @@ describe("steps only the owner can take above the composer", () => {
       childThreadId: `thread-${n}`,
       promptId: `step-${n}`,
       kind: "step",
-      label: long(n),
+      label: `Step ${n}`,
       why: `The release for box ${n} waits on it.`,
       status: "open",
       reason: null,
     }) as unknown as MirrorEntry;
 
-  it("three long steps are read whole in one low block, each with its thread and its Done", async () => {
+  it("keeps a chat's own step, puts another aside and restores it when the code changes", async () => {
     resetStubs();
-    await page.viewport(1024, 600);
+    await page.viewport(375, 700);
     state.updatedAt = "2026-11-28T12:00:00.000Z";
     state.connected = ["env-a"];
-    state.mirror = { threadId: "thread-parent", entries: [1, 2, 3].map(step) } as never;
-    await using screen = await render(<Banners threadRef={REF} />);
-    await expect.element(screen.getByText("3 steps only you can take")).toBeVisible();
-    expect(screen.getByRole("alert").elements()).toHaveLength(1);
-    const first = screen.getByText(long(1));
-    await expect.element(first).toBeVisible();
-    // Wrapped, not cut off: the whole step takes more than one line.
-    expect(first.element().getBoundingClientRect().height).toBeGreaterThan(20);
-    await expect.element(screen.getByText("The release for box 1 waits on it.")).toBeVisible();
-    await expect.element(screen.getByText(long(3))).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Show/ }).elements()).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "Open its thread" }).elements()).toHaveLength(3);
-    expect(screen.getByRole("button", { name: "Mark step done" }).elements()).toHaveLength(3);
-    const block = screen.getByRole("alert").element().getBoundingClientRect();
-    expect(block.height).toBeLessThan(window.innerHeight / 3);
+    const own = {
+      ...step(1),
+      childThreadId: REF.threadId,
+      label: "Enter the sign-in code",
+      link: "https://example.org/login",
+      code: "ZXCV-1234",
+    };
+    localStorage.removeItem("fork:steps:later");
+    const other = { ...step(2), label: "Allow screen recording" };
+    const unrelated = { ...step(3), label: "Connect a different account" };
+    const setChat = (entries: MirrorEntry[]) => {
+      state.mirror = { threadId: REF.threadId, entries };
+      state.updatedAt += "1";
+    };
+    setChat([unrelated]);
+    await using screen = await render(
+      <Banners threadRef={{ ...REF, threadId: unrelated.childThreadId }} />,
+    );
+    await expect.element(screen.getByText(unrelated.label)).toBeVisible();
+    setChat([own, other]);
+    await screen.rerender(<Banners threadRef={REF} />);
+    await expect.element(screen.getByText(own.label)).toBeVisible();
+    expect(screen.getByText(unrelated.label).elements()).toHaveLength(0);
+    await screen.getByRole("button", { name: "Not now" }).last().click();
+    expect(screen.getByText(other.label).elements()).toHaveLength(0);
+    await screen.getByText(own.label).click();
+    await expect.element(screen.getByText(own.code)).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Done", exact: true })).toBeVisible();
+    const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    try {
+      await screen.getByRole("button", { name: "Copy", exact: true }).click();
+      await expect.element(screen.getByRole("button", { name: "Copied" })).toBeVisible();
+      expect(copy).toHaveBeenCalledWith(own.code);
+    } finally {
+      copy.mockRestore();
+    }
+    setChat([own, { ...other, code: "ABCD-5678" }]);
+    await screen.rerender(<Banners threadRef={REF} />);
+    await expect.element(screen.getByText(other.label)).toBeVisible();
+    localStorage.removeItem("fork:steps:later");
   });
 });
 
@@ -306,12 +313,30 @@ describe("guard requests above the composer", () => {
     topThreadTitle: "Root",
   });
 
+  it("drops a disconnected machine’s approvals and reads again on reconnect", async () => {
+    resetStubs();
+    state.mirror = null;
+    state.guards = [guardRequest(1)];
+    await using screen = await render(<Banners threadRef={REF} />);
+    const request = (n: number) =>
+      screen.getByRole("listitem").filter({ hasText: `Start task ${n}` });
+    await expect.element(request(1)).toBeVisible();
+    state.connected = ["env-b"];
+    await screen.rerender(<Banners threadRef={REF} />);
+    expect(request(1).elements()).toHaveLength(0);
+    state.guards = [guardRequest(2)];
+    state.connected = ["env-a", "env-b"];
+    await screen.rerender(<Banners threadRef={REF} />);
+    await expect.element(request(2), { timeout: QUICKER_THAN_POLL }).toBeVisible();
+    expect(request(1).elements()).toHaveLength(0);
+  });
+
   it("a decided request goes at once, also while the machine still lists it", async () => {
     resetStubs();
     state.mirror = { threadId: "thread-parent", entries: [] } as unknown as PromptMirror;
     state.guards = [guardRequest(1), guardRequest(2), guardRequest(3)];
     const woken = { type: "woken", threadId: "thread-child", top: false, held: false } as const;
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    await using screen = await render(<Banners threadRef={REF} />);
 
     state.guardAnswer = { state: "decided", decision: "approved", wake: woken };
     const line = (n: number) => screen.getByRole("listitem").filter({ hasText: `Start task ${n}` });
@@ -347,7 +372,7 @@ describe("guard requests above the composer", () => {
     await page.viewport(1024, 600);
     state.mirror = { threadId: "thread-parent", entries: [] } as unknown as PromptMirror;
     state.guards = [1, 2, 3, 4, 5].map(guardRequest);
-    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    await using screen = await render(<Banners threadRef={REF} />);
     const block = screen.getByRole("alert");
     await expect.element(screen.getByText("Allow these once? 5 requests")).toBeVisible();
     const height = () => block.element().getBoundingClientRect().height;

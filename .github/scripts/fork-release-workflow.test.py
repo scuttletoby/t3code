@@ -346,7 +346,7 @@ check("publish checks out only its guard scripts, at github.workflow_sha",
       len(guard) == 1 and guard[0].get("env") == {"REF": "${{ github.workflow_sha }}", "HISTORY": "tip",
                                                   "SPARSE": "/.github/scripts/"})
 
-# The release checks the whole fork for schema and migration changes (pull requests no longer do, owner 12-18):
+# The release checks the whole fork for schema and migration changes (pull requests check their own changes):
 # preflight, which every build and the publish job need, runs it over every commit since the upstream release it
 # is built on, with nothing that could let it pass silently (no if:, no continue-on-error, no narrower range).
 pre = steps(jobs["preflight"])
@@ -479,7 +479,8 @@ def eval_release_dag(event_name, *, ref="refs/heads/main", inputs=None, prefligh
                 continue
             ctx = {
                 "status": status,
-                "github": {"event_name": event_name, "ref": ref, "repository_id": "1455037189"},
+                "github": {"event_name": event_name, "ref": ref, "repository_id": "1455037189",
+                           "workflow": wf["name"]},
                 "inputs": inputs,
                 "needs": {n: {"result": results[n], "outputs": preflight_outputs if n == "preflight"
                               else route_outputs or {} if n == "route" else {}} for n in dn},
@@ -540,8 +541,103 @@ check("job graph: push to main publishes despite skipped tests; already_released
       f"push={push_run['publish']} done={push_done['publish']} fail={push_fail['publish']} "
       f"cancel={push_cancel['publish']} disp={disp_pub['publish']}/{disp_nopub['publish']}/{disp_test_fail['publish']} "
       f"call={call_pub['publish']}/{call_nopub['publish']}")
+alert = jobs.get("release_alert", {})
+
+
+def alert_result(run):
+    if run.get("release_alert") != "success":
+        return None
+    ctx = {"needs": {j: {"result": run[j]} for j in alert["needs"]}}
+    return gh_eval(steps(alert)[-1]["env"]["RESULT"].strip()[3:-2], ctx, raw=True)
+
+
+check("job graph: main release failures including preflight alert, only publication clears them",
+      all(alert_result(r) == "failure" for r in (
+          eval_release_dag("push", outcomes={"preflight": "failure"}), push_fail, disp_test_fail, push_mac_red))
+      and all(alert_result(r) == "success" for r in (push_run, disp_pub))
+      and all(r.get("release_alert") == "skipped" for r in (
+          push_done, push_cancel, disp_nopub, f_red, call_pub,
+          eval_release_dag("workflow_dispatch", ref="refs/heads/topic", inputs={"publish": True})))
+      and "fork-run-alert.sh" in steps(alert)[-1]["run"] and "--by-step" in steps(alert)[-1]["run"]
+      and alert["permissions"].get("issues") == "write")
 # The release pool's hand-off (#2696): the build job's keep step and the check's take step, run as written.
 import os, subprocess, tempfile
+
+
+# Run the allowlist against a synthetic checkout, including a value the build must never copy.
+bundle = jobs["build_bundle"]
+connect = next(step for step in steps(bundle) if step.get("id") == "connect")
+keys = ("clerk_publishable_key", "clerk_jwt_template", "clerk_cli_oauth_client_id", "relay_url")
+public = {"T3CODE_" + k.upper(): "value-" + k for k in keys}
+with tempfile.TemporaryDirectory() as tmp:
+    env_file, outputs = (pathlib.Path(tmp, name) for name in ("env", "outputs"))
+
+    def read_connect(settings):
+        pathlib.Path(tmp, ".env.example").write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+        return subprocess.run(["bash", "-c", connect["run"]], cwd=tmp, capture_output=True,
+                              env=dict(os.environ, GITHUB_ENV=str(env_file), GITHUB_OUTPUT=str(outputs)))
+
+    platforms = [j["with"] for j in jobs.values() if j.get("uses") == "./.github/workflows/release-desktop.yml"]
+    check("only the four public Connect values reach the JS bundle and all desktop and CLI builds",
+          steps(bundle).index(connect) < steps(bundle).index(build)
+          and read_connect(dict(public, PRIVATE_VALUE="excluded")).returncode == 0
+          and set(env_file.read_text().splitlines()) == {f"{k}={v}" for k, v in public.items()}
+          and set(outputs.read_text().splitlines()) == {f"{k}=value-{k}" for k in keys}
+          and all(bundle["outputs"][k] == "${{ steps.connect.outputs.%s }}" % k for k in keys)
+          and {job["platform"] for job in platforms} == {"linux", "win", "mac"}
+          and all(job["relay_client_tracing"] is False
+                  and all(job[k] == "${{ needs.build_bundle.outputs.%s }}" % k for k in keys)
+                  for job in platforms))
+    check("missing or blank Connect values fail the build",
+          all(read_connect({k: v for k, v in public.items() if k != key}).returncode != 0
+              and read_connect({**public, key: " "}).returncode != 0 for key in public))
+
+# Run the real steps with a carried Mac version and a newer Windows build.
+with tempfile.TemporaryDirectory() as tmp:
+    assets = pathlib.Path(tmp, "release-assets")
+    assets.mkdir()
+    downloads = {"T3-Code-Windows.exe": "T3-Code-2-x64.exe", "T3-Code-Mac.dmg": "T3-Code-1-arm64.dmg",
+                 "T3-Code-x86_64.AppImage": "T3-Code-x86_64.AppImage"}
+    for name in downloads.values():
+        (assets / name).write_text(name)
+    direct = next(s for s in steps(jobs["publish"]) if s.get("name") == "Add direct downloads")
+    notes = next(s for s in steps(jobs["assemble"]) if s.get("name") == "Write release notes")
+    subprocess.run(["bash", "-c", direct["run"]], cwd=pathlib.Path(tmp, direct["working-directory"]), check=True)
+    env = dict(os.environ, GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="me/app",
+               GITHUB_STEP_SUMMARY=os.devnull, REF="abc", UPSTREAM="up/app", BASE_TAG="v1")
+    subprocess.run(["bash", "-c", notes["run"]], cwd=tmp, env=env, check=True)
+    release = (assets / "release-notes.md").read_text()
+    page = (root / "docs/fork/download.md").read_text()
+    latest = "https://github.com/scuttletoby/t3code/releases/latest"
+    # A cached page must work across versions. Only the single Latest publication changes.
+    links = re.findall(r"\]\((https://[^)]+)\)", page)
+    check("visitors get one fixed link per system and one link to the update files",
+          sorted(links) == sorted([latest, *(f"{latest}/download/{name}" for name in downloads)])
+          and "../docs/fork/download.md" in (root / ".github/README.md").read_text()
+          and "https://github.com/me/app/blob/main/docs/fork/download.md" in release
+          and "/download/" not in release)
+    check("direct links use the verified installers and both aliases have checksums before attestation",
+          all((assets / name).read_text() == (assets / source).read_text() == source
+              for name, source in downloads.items())
+          and {line.split()[1] for line in (assets / "SHA256SUMS").read_text().splitlines()} == set(downloads) - {"T3-Code-x86_64.AppImage"}
+          and steps(jobs["publish"]).index(direct) < attest)
+
+    # Resolve the publish job's actual globs, including a carried Mac manifest.
+    feeds = {"latest.yml": downloads["T3-Code-Windows.exe"], "latest-mac.yml": "T3-Code-1-arm64.zip",
+             "latest-linux.yml": "T3-Code-x86_64.AppImage"}
+    for manifest, payload in feeds.items():
+        (assets / manifest).write_text(f"path: {payload}")
+        (assets / payload).touch()
+    server = {"t3-2-linux-x64.tar.gz", "t3-2-win32-x64.zip", "runtime.sha256", "SHA256SUMS"}
+    maps = {"T3-Code-2-x64.exe.blockmap", "T3-Code-1-arm64.zip.blockmap"}
+    for name in server | maps:
+        (assets / name).touch()
+    shipped = {f.name for pattern in jobs["publish"]["env"]["RELEASE_FILES"].split()
+               for f in pathlib.Path(tmp).glob(pattern)}
+    check("older clients can still fetch every platform feed, payload, blockmap and server file by name",
+          set(feeds) | set(feeds.values()) | server | maps | set(downloads) | set(downloads.values()) <= shipped)
+
+
 keep = next(st for st in desktop["jobs"]["build"]["steps"] if st.get("name") == "Keep the build for the Mac's own signature check")
 take = next(st for st in steps(jobs["verify_mac_signature"]) if st.get("name") == "Take the Mac's own build")
 download = next(st for st in steps(jobs["verify_mac_signature"]) if st.get("name") == "Download macOS builds")

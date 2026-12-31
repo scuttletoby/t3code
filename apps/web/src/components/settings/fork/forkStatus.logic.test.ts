@@ -20,16 +20,16 @@ describe("forkFeatureStatuses", () => {
       "Plan usage pacing: On: advise",
       "Account order: Off",
       "Limit on running agents: On",
-      "Stop finished sub-agents: Off",
-      "Watch sub-agents' pull requests (settings file only): Off",
-      "Report a sub-agent's usage limit once (settings file only): Off",
-      "Agent waits: On",
+      "Stop finished sub-agents: On",
+      "Watch sub-agents' pull requests (settings file only): On",
+      "Report a sub-agent's usage limit once (settings file only): On",
+      "Agent waits: Off",
       "Watch pull requests with auto-merge: Off",
-      "Models agents may use: Off",
+      "Models agents may use: On: advise",
       "Fresh session instead of compaction: Off",
       "Review rules: Off",
       "Playtest sessions: Off",
-      "Automatic updates: Off",
+      "Automatic updates: On",
       "Tell local programs what is running (settings file only): Off",
     ]);
   });
@@ -99,7 +99,7 @@ describe("forkFeatureStatuses", () => {
     expect(
       lines(server({ waitFor: { enabled: true } }), server({ waitFor: { enabled: false } })),
     ).toContain("Agent waits: Mixed: on for 1 of 2");
-    expect(lines(server({}), server({}))).toContain("Agent waits: On");
+    expect(lines(server({}), server({}))).toContain("Agent waits: Off");
   });
 
   it("reads an unreadable hand-edited value as the load does, never half on", () => {

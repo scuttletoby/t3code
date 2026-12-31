@@ -1,6 +1,6 @@
 /**
  * Fork (model policy): the composer banner for a thread whose next turn names no effort
- * while the model policy is on (`noEffortWarning`). One ChatView line calls it with the route's
+ * under an effort policy (`noEffortWarning`). One ChatView line calls it with the route's
  * thread; its item joins both banner lists (.github/fork-seams.json).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this banner is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
@@ -138,16 +138,16 @@ function useNextTurnSelections(threadRef: ScopedThreadRef): {
   return { selections, providers, known: thread !== null };
 }
 
-/** Zero or one banner: the thread's next turn names no effort while the model policy is on. */
+/** Zero or one banner: the thread's next turn names no effort under an effort policy. */
 export function useForkNoEffortItems(
   threadRef: ScopedThreadRef,
 ): ReadonlyArray<ComposerBannerStackItem> {
-  const mode = useEnvironmentSettings(
+  const policy = useEnvironmentSettings(
     threadRef.environmentId,
-    (settings) => settings.modelPolicy.mode,
+    (settings) => settings.modelPolicy,
   );
   const { selections, providers, known } = useNextTurnSelections(threadRef);
-  const warning = known ? noEffortWarning({ mode, selections, providers }) : null;
+  const warning = known ? noEffortWarning({ ...policy, selections, providers }) : null;
   if (warning === null) return NO_ITEMS;
   return [
     {

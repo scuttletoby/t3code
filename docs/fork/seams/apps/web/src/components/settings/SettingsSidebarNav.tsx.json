@@ -1,4 +1,16 @@
 {
-  "why": "The fork's Settings page \"Fork\" (/settings/fork) needs its icon in the nav's icon table, which every SettingsPath must have.",
-  "added": ["GitForkIcon,", "\"/settings/fork\": GitForkIcon, // Fork"]
+  "why": "The fork's Settings page \"Fork\" (/settings/fork) needs its icon in the nav's icon table, which every SettingsPath must have. #3239: Show the English subject navigation, scope and rows at the original settings addresses.",
+  "added": [
+    "import { BrowseSubjects, SubjectList, useSubject } from \"./fork/subjects/navigation\";",
+    "GitForkIcon,",
+    "\"/settings/fork\": GitForkIcon, // Fork",
+    "const subject = useSubject(pathname);",
+    "const showSubjects = () => setCompactSearchOpen(true);",
+    "const closeSubjects = () => setCompactSearchOpen(false);",
+    "data-subjects={subject ?? undefined}",
+    "data-compact-open={compactSearchOpen || undefined}",
+    "{subject && <BrowseSubjects open={showSubjects} />}",
+    "{subject && <SubjectList active={subject} close={closeSubjects} />}",
+    "hidden={Boolean(subject)}"
+  ]
 }

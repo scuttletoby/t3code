@@ -10,7 +10,7 @@ tools ([#879](https://github.com/scuttletoby/t3code/issues/879)).
 
 ## Making it
 
-**Keep an assistant thread** is on by default in **Settings → Fork → Assistant**.
+**Keep an assistant thread** starts off on new installs in **Settings → Fork → Assistant**.
 T3 makes the thread itself ([#1528](https://github.com/scuttletoby/t3code/issues/1528)); there is no
 button. The server's keeper (`apps/server/src/fork/assistantKeep.ts`) runs at start, after every
 settings change, when a provider becomes usable and every 5 minutes. When no thread holds the role, it:

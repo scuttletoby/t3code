@@ -1,0 +1,15 @@
+{
+  "why": "Offer sign-in before loading Clerk and open the requested prompt when the auth shell is ready.",
+  "added": [
+    "import { useEffect } from \"react\";",
+    "import { forkConnectOff, requestForkSignIn, takeForkSignInPrompt } from \"../../cloud/forkConnect\";",
+    "if (forkConnectOff && window.desktopBridge?.connectConfig) return <ForkSignInButton />;",
+    "// oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Open the requested Clerk modal once its provider finishes loading.",
+    "useEffect(() => {",
+    "if (isLoaded && !isSignedIn && takeForkSignInPrompt()) openAuthPrompt();",
+    "}, [isLoaded, isSignedIn, openAuthPrompt]);",
+    "return <ForkSignInButton openAuthPrompt={openAuthPrompt} />;",
+    "} // Fork: share the same button before and after the provider loads.",
+    "function ForkSignInButton({ openAuthPrompt = requestForkSignIn }: { openAuthPrompt?: () => void }) {"
+  ]
+}

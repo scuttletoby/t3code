@@ -1,0 +1,15 @@
+{
+  "why": "New scheduled tasks (#3265), including templates, follow the selected project and computer until the user chooses a permission.",
+  "added": [
+    "import * as TaskMode from \"@t3tools/client-runtime/fork/task-permissions\";",
+    "// Before the editor session mounts, the picker already needs the project default.",
+    "Object.assign(draft, TaskMode.taskDefault(config, draft.projectId, true));",
+    "const [pickedPermission, setPickedPermission] = useState(false);",
+    "const followsDefault = !props.task && !pickedPermission;",
+    "TaskMode.defaultDraft(config, activeSession?.draft, followsDefault) ??",
+    "...TaskMode.taskDefault(config, currentDraft.projectId, followsDefault),",
+    "onPickPermission: () => setPickedPermission(true),",
+    "if (!match || managedRuntimeModeDenial(config?.managedPolicy, match.mode)) return;",
+    "setPickedPermission(true);"
+  ]
+}

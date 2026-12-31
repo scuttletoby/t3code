@@ -1,3 +1,4 @@
+import { checkLocalSetup } from "./fork/localModelSettings.testkit";
 import { RegistryContext } from "@effect/atom-react";
 import {
   DEFAULT_UNIFIED_SETTINGS,
@@ -35,6 +36,7 @@ const state = vi.hoisted(() => ({
   updateModelPreferences: vi.fn(),
   toggleFavorite: vi.fn(),
   mutateProviderInstance: vi.fn(),
+  localModel: vi.fn(),
   confirm: vi.fn<() => Promise<boolean>>(),
 }));
 
@@ -75,6 +77,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
   useAtomCommand: ((command: { label?: string }) =>
     ({
       refresh: state.refresh,
+      "environment-data:fork:local-model": state.localModel,
       update: state.updateProvider,
       uninstall: state.uninstall,
       "accept-url-auth": state.acceptUrlAuth,
@@ -249,6 +252,9 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it("offers a local model without a sign-in and saves only the chosen profile", () =>
+    checkLocalSetup(setup, panel, environmentId, state));
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);
@@ -448,10 +454,19 @@ describe("EnvironmentProviderSettings instance removal", () => {
   it("lets a provider manager without settings access turn on automatic CLI updates", async () => {
     await setup();
     state.canWriteSettings = false;
+    state.settings = { ...state.settings, autoUpdateProviders: false };
     await using _screen = await render(panel());
+    const toggle = page.getByRole("switch", { name: "Automatically update provider CLIs" });
+    await expect.element(toggle).not.toBeChecked();
     await userEvent.click(page.getByRole("switch", { name: "Automatically update provider CLIs" }));
 
     expect(state.updateSettings).toHaveBeenCalledWith({ autoUpdateProviders: true });
+
+    state.settings = { ...DEFAULT_UNIFIED_SETTINGS };
+    await _screen.rerender(panel());
+    await expect.element(toggle).toBeChecked();
+    await userEvent.click(toggle);
+    expect(state.updateSettings).toHaveBeenCalledWith({ autoUpdateProviders: false });
   });
 
   it("records the latest server checkedAt on refresh completion after a concurrent provider push", async () => {

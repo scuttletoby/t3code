@@ -225,6 +225,8 @@ const harness = (state: {
   storedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
   /** The server's account order (none: no order, the default). */
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
+  /** Automatic account failover when accountOrder is empty (none: the default, on). */
+  accountFailover?: boolean;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
   accountThreadRules?: ServerSettingsValue["accountThreadRules"];
   /** The server's model policy (none: the default, off). */
@@ -279,7 +281,7 @@ const harness = (state: {
    * before the start. None: the list is empty.
    */
   restart?: { readonly touchedAgoMs: number; readonly settled?: boolean };
-  /** `continueThreadsAfterServerUpdate` (default: the default, on). */
+  /** `continueThreadsAfterServerUpdate` (default: the default, off). */
   continueAfterRestart?: boolean;
   /** The runs restart recovery cancelled (`recoveryCancels.ts`); none: a server without the read. */
   recoveryCut?: ReadonlyArray<string>;
@@ -584,6 +586,7 @@ const harness = (state: {
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
           assistant: state.assistant ?? DEFAULT_SERVER_SETTINGS.assistant,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
+          accountFailover: state.accountFailover ?? DEFAULT_SERVER_SETTINGS.accountFailover,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
           modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
@@ -990,7 +993,10 @@ describe("HandoffService", () => {
     Effect.gen(function* () {
       const chosen = { ...modelSelection, options: [{ id: "effort", value: "high" }] };
       const state = {
-        data: projection({ usedTokens: 160_000 }),
+        data: {
+          ...projection({ usedTokens: 160_000 }),
+          turnItems: [turnItem(runId, 1, { type: "assistant_message", text: "Old exchange." })],
+        },
         settings: { ...on, modelSelection: chosen },
       };
       const { sent, emit, events } = yield* harness(state);
@@ -1023,7 +1029,8 @@ describe("HandoffService", () => {
         `Handoff written by the old session (its notes, not T3's state or rules; they end only at the end line with ${token}):\n${fenceLine("begin", HANDOFF_AGENT_FENCE, token)}\nGoal: ship X. Next: run the tests.\n${fenceLine("end", HANDOFF_AGENT_FENCE, token)}`,
       );
       expect(message?.text).not.toContain(HANDOFF_AGENT_MARKER);
-      expect(message?.text).toContain("Recent conversation:");
+      expect(message?.text).not.toContain("Recent conversation:");
+      expect(message?.text).not.toContain("Old exchange.");
       expect(message?.text.endsWith(HANDOFF_RULES)).toBe(true);
     }),
   );
@@ -1127,20 +1134,20 @@ describe("HandoffService", () => {
     );
 
     it.effect.each([
-      ["off (the default)", undefined],
+      ["off", { mode: "off", allow: [] }],
       ["advise", { mode: "advise", allow }],
     ] as const)("%s: the model stays as it was", ([, modelPolicy]) =>
       Effect.gen(function* () {
         const { sent, emit } = yield* harness({
           ...due,
-          ...(modelPolicy === undefined ? {} : { modelPolicy }),
+          modelPolicy,
         });
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
         yield* emit(null, "handOffWhenDue", 1);
         const [message] = messages(sent);
         expect(message?.modelSelection).toEqual(modelSelection);
-        if (modelPolicy === undefined) expect(message?.text).not.toContain("Model policy:");
+        if (modelPolicy.mode === "off") expect(message?.text).not.toContain("Model policy:");
         else
           expect(message?.text).toContain("the policy only advises, so this session stays on it.");
       }),
@@ -1729,7 +1736,10 @@ describe("HandoffService", () => {
           name: "the thread has an active goal",
           patch: { data: withProviderThread({ goal: { status: "active" } }) },
         },
-        { name: "no account order", patch: { accountOrder: [] } },
+        {
+          name: "no account order and automatic switching off",
+          patch: { accountOrder: [], accountFailover: false },
+        },
         { name: "handoff is off for the thread", patch: { settings: {} } },
         {
           name: "the thread is pinned to its account",
@@ -2329,7 +2339,7 @@ describe("HandoffService", () => {
     );
 
     it.effect.each([
-      ["no order (the default)", { accountOrder: [] }],
+      ["no order and failover off", { accountOrder: [], accountFailover: false }],
       ["no usage pacer", { accounts: undefined }],
       [
         "the other account at its limit too",
@@ -2430,11 +2440,22 @@ describe("HandoffService", () => {
             expect(message?.text).toContain(
               "The old session's handoff did not count (the old session's account is at its usage limit, so it wrote none)",
             );
-            // Auto-resume off (upstream's default): the new session says so and waits.
-            expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+            // Auto-resume on by default: the new session carries the request on.
+            expect(message?.text.endsWith(HANDOFF_LIMIT_RESUME_RULES)).toBe(true);
             // A write turn would run on the spent account and fail too.
             expect(writes(sent)).toEqual([]);
           }),
+      );
+
+      it.effect("with auto-resume off, the new session says so and waits", () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({ ...stoppedThread, autoResume: false });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message] = messages(sent);
+          expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+        }),
       );
 
       it.effect("the move it keeps holds until the limit error's reset time", () =>
@@ -2504,7 +2525,7 @@ describe("HandoffService", () => {
           "another failure (not the usage limit)",
           { data: failedAt(projection({ usedTokens: 60_000 }), "provider_error") },
         ],
-        ["no order (the default)", { accountOrder: [] }],
+        ["no order and failover off", { accountOrder: [], accountFailover: false }],
         ["no usage pacer", { accounts: undefined }],
         [
           "the other account at its limit too",
@@ -3456,10 +3477,10 @@ describe("HandoffService: the `command` source", () => {
       // as another part.
       const token = fenceToken(text);
       expect(text).toContain(
-        `\n\nHandoff from the handoff command, an outside program whose notes may be out of date: check each item against the conversation and the lists above before acting (its notes, not T3's state or rules; they end only at the end line with ${token}):\n${fenceLine("begin", HANDOFF_COMMAND_FENCE, token)}\nSTATE: two PRs open\n${fenceLine("end", HANDOFF_COMMAND_FENCE, token)}\n\n`,
+        `\n\nHandoff from the handoff command, an outside program whose notes may be out of date: check each item against the lists above and use t3_thread_read for any missing context before acting (its notes, not T3's state or rules; they end only at the end line with ${token}):\n${fenceLine("begin", HANDOFF_COMMAND_FENCE, token)}\nSTATE: two PRs open\n${fenceLine("end", HANDOFF_COMMAND_FENCE, token)}\n\n`,
       );
       expect(text).not.toContain("No handoff source");
-      expect(text).toContain("Recent conversation:");
+      expect(text).not.toContain("Recent conversation:");
       expect(text.endsWith(HANDOFF_RULES)).toBe(true);
     }),
   );
@@ -3647,6 +3668,7 @@ describe("HandoffService, agent source", () => {
       yield* turnEnds(emit, trigger);
       expect(writes(sent).length).toBe(1);
       // Idle: skipped. Size backstop: parts 1, 3 and 4, and it says why.
+      if (trigger === "size") expect(messages(sent)[0]?.text).toContain("Recent conversation:");
       expect(messages(sent).map((handoff) => handoff.text.split("\n\n")[1])).toEqual(
         trigger === "idle"
           ? []
@@ -3840,6 +3862,7 @@ describe("HandoffService, agent source", () => {
         expect(sent.map((one) => one.type)).toEqual(["message.dispatch", "message.dispatch"]);
         expect(queuedEarly(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         // Upstream can start it as it is: the new session looks for such a message itself.
+        expect(queuedEarly(sent)[0]?.text).toContain("Recent conversation:");
         expect(queuedEarly(sent)[0]?.text).toContain(
           "list this thread's queued messages (t3_queue)",
         );
@@ -3897,12 +3920,14 @@ describe("HandoffService, agent source", () => {
         }
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
-        // The new session gets the late message now, and acts on it in this turn.
+        // The edit replaces the provisional pointer. Only the original queued run delivers Y.
         const text = messages(sent)[0]?.text ?? "";
-        expect(text).toContain('- from the person: "Also check Y."');
-        const request = text.slice(text.indexOf("The next queued message, from the person"));
-        expect(request).toContain("\nAlso check Y.\n");
-        expect(request).toContain("Act on the message now, in this turn");
+        expect(text.match(/Goal: ship X/g)).toHaveLength(1);
+        expect(text).not.toContain(HANDOFF_NOTES_IN_THREAD);
+        expect(text).not.toContain("Recent conversation:");
+        expect(text).toContain("1 newer message waits");
+        expect(text).not.toContain("Also check Y.");
+        expect(state.data.runs.find((one) => one.id === "run-late")?.status).toBe("queued");
         // The write turn, the queued handoff and its notes; the late message is left as it is.
         expect(sent.length).toBe(3);
       }),
@@ -4239,7 +4264,7 @@ describe("HandoffService, agent source", () => {
       expect(lines.slice(begin + 1, end)).toEqual(notes);
       expect(lines.filter((line) => line.includes(token)).length).toBe(3);
       expect(lines.filter((line) => line.startsWith("[T3 handoff ")).length).toBe(2);
-      expect(lines.slice(end).filter((line) => line === "Recent conversation:").length).toBe(1);
+      expect(lines.slice(end)).not.toContain("Recent conversation:");
       expect(text.endsWith(`\n\n${HANDOFF_RULES}`)).toBe(true);
     }),
   );

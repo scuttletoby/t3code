@@ -403,7 +403,7 @@ const StateNowTool = Tool.make("state_now", {
 // may meet an operating system's prompt. Its description is also the guidance to avoid them.
 const NeedsYouStepTool = Tool.make("needs_you_step", {
   description:
-    "Only if a person at this machine must act (OS permission or password dialog, local sign-in window): record `step`; it shows to the owner. Avoid causing such prompts; use request_secret for passwords/tokens. Never waits: read later with `id`; `withdraw` removes it.",
+    "Run what you can yourself. Human-only action: step (title, max 80), link (HTTPS), code (command or sign-in code). Secrets: request_secret. Read by id, withdraw when obsolete.",
   parameters: NeedsYouStepToolInput,
   success: NeedsYouStepToolResult,
   failure: OrchestratorMcpFailure,

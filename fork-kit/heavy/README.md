@@ -61,12 +61,27 @@ The command gets the same folder, environment, stdin, stdout, stderr and open fi
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
 environment is exactly the caller's (Python's own locale change is not passed on), plus `HEAVY_SCOPE`, the name of
 the scope (a test can label what it starts with it), and `HEAVY_MARKS`, which folders heavy reads the notes of
-`heavy docker-label` from (as device:inode). **pnpm's store off tmpfs:** for a command started in a folder on tmpfs
-(a worktree in `/dev/shm`), heavy also sets `pnpm_config_store_dir` to pnpm's usual store on disk
+`heavy docker-label` from (as device:inode).
+For commands started on tmpfs or btrfs, heavy sets `pnpm_config_store_dir` to pnpm's usual store on disk
 (`$PNPM_HOME/store`, else `$XDG_DATA_HOME/pnpm/store`, else `~/.local/share/pnpm/store`), unless the caller chose a
-store. Without it pnpm puts its store at the root of that filesystem (`/dev/shm/.pnpm-store`, gigabytes of memory
+store in the environment. Without it pnpm can put its store at the root of a tmpfs (`/dev/shm/.pnpm-store`, gigabytes of memory
 that removing the worktree leaves behind, later swapped out); with it pnpm copies into the worktree's
 `node_modules`, which go with the worktree. A stray store that is already there is the leftover sweep's (below).
+
+On btrfs, pnpm's hard link probe can put a separate store inside each checkout's `node_modules`. Heavy also sets
+`pnpm_config_package_import_method=clone-or-copy` there unless the caller chose a store or import method in the
+environment. Reflinks work across subvolumes on the same filesystem. A failed clone falls back to copying.
+Heavy only passes settings. The installer creates a missing store and can rebuild `node_modules` on a store change.
+
+For installs outside heavy (including automatic worktree setup and `fork-clone`), set the same defaults once per
+btrfs user with pnpm 11 or later. Check existing settings first. To keep a different shared store, export
+`pnpm_config_store_dir` with that absolute path in the environment that starts both kinds of installs.
+
+```sh
+pnpm config set --global store-dir "${PNPM_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/pnpm}/store"
+pnpm config set --global package-import-method clone-or-copy
+```
+
 Signal settings are the caller's too: SIGPIPE and SIGXFSZ are
 back to the default, so a writer into a closed pipe ends as before. Only `HEAVY_KEEP=1` makes a `heavy-keep-*`
 scope (a command named `keep` gets `heavy-keep_-<random>.scope`), so the leftover sweep can tell kept ones apart.
@@ -1142,8 +1157,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `sysctl kern.memorystatus_vm_pressure_level` (normal ok, warn elevated, critical severe), swap not counted (its
   files grow on demand). This user's T3 agents come from `ps -A -E` (T3 starts each agent with `T3CODE_THREAD_ID`
   and all it starts inherit it): one writer per thread id, its demand the RSS of its processes added up. Other
-  users' work and reservations cannot be seen there (a single-user Mac has none). When `vm_stat`, the pressure
-  level or `ps` gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
+  users' work and reservations cannot be seen there (a single-user Mac has none). CPU load comes from
+  `os.getloadavg()` and the core count from `os.cpu_count()`. When `vm_stat`, the pressure level, `ps`, CPU load
+  or core count gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
   without root ([macOS, per user](#macos-per-user-install-user)); heavy jobs need systemd and do not run there.
 
   Without cgroup v2, or without both a user manager and `user.slice` (Basic), agents and other users' work cannot
@@ -1179,7 +1195,12 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
   user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
-  the slice reading is missing. Only this user's own agents teach the kit their costs. An incomplete reading
+  the slice reading is missing. Only this user's own agents teach the kit their costs. When one exceeds its
+  charge, `overshoots` lists up to eight of this user's agents by excess, with `tagged`, `demandMb`, `chargeMb`
+  and `top`. The latter lists up to three processes by anonymous, shared-memory and swapped MB combined.
+  Each has a short kernel name, `mb` and `child` (its parent was in the same scope). Shared pages can count
+  more than once. Exited or unreadable processes can leave an empty list. No arguments or paths are logged.
+  Older rows and samples without an overshoot omit the field. An incomplete reading
   has an `agentError` and null measurements, so it breaks the growth history until readings resume. A successful
   scan with no agents records zero. What agents start outside
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
@@ -1370,13 +1391,16 @@ either caller.
 CPU pressure (`some avg10`) is at least `pressureSomeAvg10Pct` (80). The pressure is the machine's
 (`/proc/pressure/cpu`), or in a container with a CPU limit (the cgroup root's `cpu.max`) the container's own
 (`cpu.pressure` there): the host can be busy while the container's share is free. Only where no pressure is read
-does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (the load is the host's; it
-counts tasks waiting for I/O too, so it never overrides a pressure reading). A hold-down keeps it on while the
+does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (from `/proc/loadavg` and
+`/sys/devices/system/cpu/online` on Linux, or `os.getloadavg()` and the machine's CPU count where those files do not
+exist, as on macOS; the load is the host's; it counts tasks waiting for I/O too, so it never overrides a pressure
+reading). A hold-down keeps it on while the
 slower `some avg60` stands at `pressureSomeAvg60Pct` (60) or more, so one calm moment in a busy minute does not
 release it (stateless: both averages come from the same read). It brakes every start (#882 S7: CPU is its own
 signal, and the busy part of this machine was its CPU, not memory): jobs, MB alone and agents; every `fits` is then 0,
 and the reason names the reading (`NOT OK: cpu pressure 93% (some avg10; the brake is 80%)`). A missing or
-broken CPU PSI or load brakes nothing (the memory rule still decides). The shared TypeScript evaluator does not read
+broken CPU PSI or load brakes nothing on Linux (the memory rule still decides); on macOS a missing or unreadable CPU
+load or core count drops the tier to Basic (never free). The shared TypeScript evaluator does not read
 `cpu`: it brakes the kit's callers (`heavy`, `t3-capacity`) only. A cache from an older
 kit is not read (cache version 5), so the first call after an update starts "elevated", as after any update.
 

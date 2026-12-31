@@ -168,6 +168,7 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
       now: NOW,
     });
     expect(view.unreadHosts).toEqual(["Laptop"]);
+    expect(view.loading).toBe(true);
     expect(view.links.map((row) => row.hostLabel)).toEqual(["Desktop"]);
   });
 

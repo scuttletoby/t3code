@@ -1,0 +1,7 @@
+{
+  "why": "Reject an unlink from the other build’s CLI even if it shares the local session store.",
+  "added": [
+    "import { checkUnlinkSubject } from \"./forkConnectOwner.ts\";",
+    "Effect.tap(checkUnlinkSubject),"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "why": "Keep Connect opt-in on a new machine, including up --yes. Use headless managed Connect and check the service and provider on every explicit Windows boot setup.",
+  "added": [
+    "import { isForkRelease } from \"@t3tools/shared/forkReleases\";",
+    "import * as Windows from \"./forkWindowsHost.ts\";",
+    "readonly windows?: Windows.HostChecks;",
+    "readonly alwaysOn?: boolean;",
+    "const checks = connectHooks.windows ?? Windows.hostChecks(waitForReachability);",
+    "if (flags.alwaysOn) flags = yield* Windows.prepareHost(flags, before, checks);",
+    "if (flags.alwaysOn && current.connect) current.connect = yield* checks.canResume;",
+    "// Fork: neither accepting the defaults nor --yes should initiate sign-in.",
+    "if (isForkRelease && plan.ask.length > 0 && !current.connect) plan.routes.connect = false;",
+    "if (flags.alwaysOn) yield* Windows.explainPublishing;",
+    "if (\"failed\" in result && flags.alwaysOn)",
+    "return yield* Windows.failSetup(restoreServiceEnv, result.failed);",
+    "if (flags.alwaysOn) return yield* Windows.verifyHost(service, checks);",
+    "const forkAccessHelp = \"Keep current access without asking. A restart stops running agent turns.\";",
+    "alwaysOn: Windows.hostFlag,",
+    "(flag) => (isForkRelease ? Flag.withDescription(flag, forkAccessHelp) : flag),",
+    "...(setup.service.alwaysOn ? { alwaysOn: true } : {}),"
+  ]
+}

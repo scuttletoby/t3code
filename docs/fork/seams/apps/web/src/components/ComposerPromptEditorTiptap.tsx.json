@@ -1,0 +1,4 @@
+{
+  "why": "#3239: Create the settings font preview editor at mount so a suspended render cannot leave a destroyed view. The chat composer keeps its normal timing.",
+  "added": ["deferEditorUntilMount?: boolean;", "immediatelyRender: !props.deferEditorUntilMount,"]
+}

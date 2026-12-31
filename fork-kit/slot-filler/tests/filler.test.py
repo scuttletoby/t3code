@@ -121,7 +121,8 @@ class FakeApi:
         if rid not in self.by_request:
             self.by_request[rid] = f'task-{len(self.by_request) + 1}'
             self.own.get(body['parentThreadId'], self.live).append(
-                {'taskId': self.by_request[rid], 'status': 'running', 'live': True, 'environmentId': env})
+                {'taskId': self.by_request[rid], 'status': 'running', 'live': True, 'environmentId': env,
+                 'providerInstanceId': t_inst})
         if self.crash_after_start:
             self.crash_after_start = False
             raise Crash()
@@ -278,10 +279,12 @@ class FakeWorld:
             raise RuntimeError('gh: HTTP 502')
         return self.gh(args)
 
-    def gh_partial(self, args):
-        return self.gh(args, partial=True)
+    def gh_partial(self, args, fresh=False):
+        if fresh:
+            self.fresh_calls.append(args)
+        return self.gh(args, partial=True, fresh=fresh)
 
-    def gh(self, args, partial=False):
+    def gh(self, args, partial=False, fresh=False):
         self.gh_calls.append(args)
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
@@ -320,7 +323,7 @@ class FakeWorld:
                     continue
                 repo_prs, data[alias] = self.prs_of(['', f'repos/{owner}/{name}/']), {}
                 for pa, n in re.findall(r'(p\d+): pullRequest\(number: (\d+)\)', body):
-                    p = self.graphql_stale.get(int(n)) or repo_prs.get(int(n))
+                    p = (not fresh and self.graphql_stale.get(int(n))) or repo_prs.get(int(n))
                     if p is None:       # GitHub: null node plus an error, and gh exits 1
                         data[alias][pa] = None
                         errors.append(f'Could not resolve to a PullRequest with the number of {n}')
@@ -669,6 +672,45 @@ class SlotCounting(Base):
 
 
 class Caps(Base):
+    def test_an_account_window_opens_to_its_limit_then_the_next_priority_gets_the_freed_place(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 2}
+        self.meter('claudeAgent', 0)
+        self.meter('claude-north', 0)
+        for i in range(4):
+            self.item(f'w{i}', priority=i, machines=['north' if i == 3 else 'local'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w2', 'w3'])
+        self.assertTrue(any('waiting for a place on account claudeAgent (2/2 agents)' in l for l in self.log_lines()))
+        self.w.api.live[0].update(live=False, status='completed')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2', 'w3'])
+
+    def test_a_manual_child_of_another_project_uses_a_place_even_on_an_older_server(self):
+        self.cfg['parents'] = [{'id': 'thread-other', 'repo': 'example/other'}]
+        self.w.api.own['thread-other'] = [{'taskId': 'manual', 'live': True, 'environmentId': 'env-north',
+                                          'providerInstanceId': 'claudeAgent'}]
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.item('next', machines=['local'])
+        self.run_filler()
+        self.assertFalse(self.w.api.starts)
+        del self.cfg['maxAgentsPerAccount']
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['next'])
+
+    def test_an_unclear_answer_reserves_the_account_across_machines_and_runs(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.w.api.refuse_next = [('orchestration_error', 'no answer')]
+        self.item('first', priority=2, machines=['north'])
+        self.item('next', machines=['local'])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task first'])
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first'])
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
     def test_starts_by_priority_until_every_machine_is_full(self):
         for i, p in enumerate((5, 9, 1, 7)):
             self.item(f'w{i}', priority=p, mtime=1000 + i)
@@ -1139,7 +1181,7 @@ class Caps(Base):
             'stray': ({'parentThreadId': 'thread-x'}, None,
                       'refused stray.json: its parent thread thread-x is not in the config\'s "parents" list'),
             'held': ({'parentThreadId': 'thread-ops'}, None,
-                     'waiting held: its parent thread thread-ops was settled by hand'),
+                     'waiting held: its parent thread thread-ops was settled (source unknown)'),
             'lost': ({'parentThreadId': 'thread-old'}, None, 'waiting lost: its parent thread thread-old is gone'),
             'far': ({'parentThreadId': 'thread-reviews', 'parentEnvironmentId': 'env-north'}, None,
                     'refused far.json: its parent thread lives on environment env-north'),
@@ -1167,7 +1209,7 @@ class Caps(Base):
         self.assertEqual(self.run_filler(), 0)
         self.assertIn('mine2', self.started_ids())
         self.assertNotIn('plain2', self.started_ids())
-        self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled by hand' in l
+        self.assertTrue(any('waiting plain2: its parent thread thread-orch was settled (source unknown)' in l
                             for l in self.log_lines()))
         # thread-reviews archived and off the list: known only from started/, its two live writers still hold the
         # writer slots (with plain's, all three) until T3 shows them ended.
@@ -1183,6 +1225,36 @@ class Caps(Base):
             c.update(status='completed', live=False)
         self.assertEqual(self.run_filler(), 0)
         self.assertIn('late', self.started_ids())
+
+    def test_closed_lead_alert_retries_then_names_all_held_jobs_once(self):
+        for iid in ('first', 'second'):
+            self.item(iid, parentThreadId='lead')
+        self.w.api.own = {'lead': []}
+        children = self.w.api.children
+
+        def listed(parent):
+            if parent == 'lead':
+                return {'parentSettled': True, 'parentSettlement': 'explicit', 'children': []}
+            return children(parent)
+
+        self.w.api.children = listed
+        self.w.api.notify_refuse = 'slots_full'
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])
+        self.w.api.notify_refuse = None
+        self.run_filler()
+        self.w.now = lambda: NOW + datetime.timedelta(hours=1)
+        self.run_filler()
+        [(to, _, text)] = self.w.api.notified
+        self.assertEqual(to, 'thread-orch')
+        self.assertIn('first, second', text)
+        self.assertIn('lead was explicitly settled', text)
+        self.assertEqual(self.w.api.starts, [])
+
+        self.w.api.children = lambda parent: (dict(children(parent), parentSettlement='automatic-delegate')
+                                             if parent == 'lead' else children(parent))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first', 'second'])
 
     def test_status_for_one_parent_lists_only_its_items_with_why_each_waits(self):
         self.cfg['parents'] = [{'id': 'thread-sub'}]
@@ -1428,6 +1500,35 @@ class Usage(Base):
         # an old filler reads only `hold` of a new reader's answer
         self.assertEqual(sf.t3_codex_usage.usage_problem({'remoteCodexUsage': {'north': self.codex_reader('north')}},
                                                          'north', 'codex', NOW), full)
+
+    def test_linked_reader_failures_hold_with_safe_diagnostics(self):
+        cmd = ['/usr/bin/ssh', 'private.example']
+        cfg = {'remoteCodexUsage': {'env-north': cmd}, 'remoteAntigravityUsage': {'env-north': cmd}}
+        private = b'private.example dev@example.com secret-value'
+        progress = b'usage-stage imports 0\nusage-stage instance 2001\nusage-stage query 2002\n'
+        for result, reason in (
+            (subprocess.TimeoutExpired(cmd, 5, output=b'{"hold":null}', stderr=progress + b'usage-stage cache 4'),
+             'timeout after 5.0 s (elapsed 5.100 s, reader 2002 ms to query, slowest imports 2001 ms)'),
+            (subprocess.CalledProcessError(255, cmd, stderr=b'Connection reset\n' + private + b': Connection refused'),
+             'ssh exit 255: Connection refused'),
+            (subprocess.CalledProcessError(1, cmd, stderr=private), 'ssh exit 1: stderr redacted'),
+            (subprocess.CompletedProcess(cmd, 0, private, private), 'bad JSON'),
+            (subprocess.CompletedProcess(cmd, 0, b'{"hold":false}', private), 'bad answer'),
+        ):
+            with self.subTest(reason=reason):
+                filler = sf.Filler(self.cfg, self.w)
+                with patch.object(subprocess, 'run', side_effect=[result, result]) as run, \
+                        patch.object(time, 'monotonic', side_effect=[0, 5.1, 0, 5.1]):
+                    hold, readings = sf.t3_codex_usage.usage_answer(cfg, 'env-north', 'codex', NOW)
+                    other = filler.antigravity_usage_problem(cfg, 'north', 'antigravity', 'model')
+                    self.assertEqual(filler.antigravity_usage_problem(cfg, 'north', 'antigravity', 'model'), other)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(readings, [])
+                for why in (hold, other):
+                    self.assertIn(reason, why)
+                    self.assertIn('elapsed 5.100 s', why)
+                    self.assertNotRegex(why, 'private|example|secret')
+                    self.assertEqual(sf.note_key(why), sf.note_key(why.replace('5.100', '5.200')))
 
     def test_a_machine_that_does_not_answer_is_asked_once_and_changes_no_other_answer(self):
         self.codex_cache('.', 'codex', 1, age_min=2)
@@ -1731,6 +1832,13 @@ class AccountFallback(Base):
     def account_started(self, iid='w1'):
         with open(os.path.join(self.q, 'started', iid + '.json')) as f:
             return json.load(f)['account']
+
+    def test_the_first_free_instance_after_machine_mapping_gets_the_job(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 0}
+        self.cfg['machines']['local']['accounts'] = {'alias': 'claudeAgent'}
+        self.item('w1', account=['alias', 'spare'])
+        self.run_filler()
+        self.assertEqual(self.account_started(), 'spare')
 
     def test_a_full_first_account_falls_back_to_the_second(self):
         self.meter('claude-anne', 95)
@@ -2356,9 +2464,16 @@ class WaitsFor(Base):
         """Half done (one of two PRs merged) waits and is work, logged once; all merged starts it."""
         self.w.prs[7] = {'state': 'MERGED', 'headRefOid': HEAD}
         self.w.prs[8] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.w.graphql_stale[8] = dict(green(), state='MERGED')
         self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}, {'type': 'pr-merged', 'pr': 8}])
+        self.w.prs[9] = dict(green(), state='MERGED')
+        self.item('w2', waitsFor=[{'type': 'pr-merged', 'pr': 8}], readyWhen={'type': 'pr-merged', 'pr': 9})
         for _ in range(3):
             self.run_filler()
+        reads = [a for a in self.w.gh_calls if a[:2] in (['api', 'graphql'], ['pr', 'view'])]
+        self.assertEqual([a[:2] for a in reads], [['api', 'graphql']] * 3)
+        self.assertEqual(reads, self.w.fresh_calls)
+        self.assertEqual(reads[0][-1].count('pullRequest('), 3)
         self.assertEqual(self.started_ids(), [])
         waits = [l for l in self.log_lines() if 'waiting w1' in l]
         self.assertEqual(waits, [waits[0]])
@@ -2366,7 +2481,7 @@ class WaitsFor(Base):
         self.assertEqual(self.dead_texts(), [])
         self.w.prs[8]['state'] = 'MERGED'
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
 
     def test_waits_for_holds_before_ready_when(self):
         self.w.prs[7] = green()
@@ -2663,8 +2778,38 @@ class StopsHalfWay(Base):
         super().setUp()
         self.cfg['machines']['north']['maxAgents'] = 0
 
+    def test_a_new_lower_limit_releases_only_confirmed_missing_starts_after_the_claim(self):
+        self.w.api.refuse_next = [('orchestration_error', 'no answer')] * 2
+        self.item('low')
+        self.item('high', priority=2)
+        self.run_filler()
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S - 1)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['high'])
+
+    def test_a_crash_after_dispatch_reconciles_by_lookup_even_when_the_account_is_full(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.item('first', priority=2)
+        self.item('next')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first'])
+        self.assertTrue(self.w.api.starts[-1].get('lookupOnly'))
+        self.assertEqual(len(self.w.api.by_request), 1)
+        self.w.api.live[0].update(status='completed', live=False)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['first', 'next'])
+
     def test_a_crash_after_the_start_never_starts_twice(self):
         self.item('w1')
+        children = self.w.api.children
+        self.w.api.children = lambda parent: dict(children(parent), parentSettlement='automatic-delegate')
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
@@ -3209,6 +3354,23 @@ class OfflineMachines(Base):
     def offline_lines(self):
         return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
 
+    def test_offline_children_and_pinned_starts_count_for_one_grace_then_only_the_request_stays_pinned(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 2}
+        self.pin_to_north()
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.w.api.live = [{'taskId': 'manual', 'live': True, 'environmentId': 'env-north',
+                            'providerInstanceId': 'claudeAgent'}]
+        self.item('next', machines=['local'])
+        for seconds in (0, sf.CLAIM_S - 1, sf.CLAIM_S):
+            self.w.now = lambda: NOW + datetime.timedelta(seconds=seconds)
+            self.run_filler()
+            self.assertEqual(self.started_ids(), ['next'] if seconds == sf.CLAIM_S else [])
+        self.assertEqual(len(self.to_north()), 1)
+        self.w.api.link_status = {}
+        self.run_filler()
+        self.assertTrue(self.to_north()[-1].get('lookupOnly'))
+        self.assertEqual(self.started_ids(), ['next'])
+
     def test_the_claim_of_a_cancelled_item_does_not_count_time_its_machine_is_offline(self):
         self.pin_to_north()
         os.remove(os.path.join(self.q, 'w1.json'))
@@ -3637,7 +3799,8 @@ class BrokenQueueFiles(Base):
         self.assertIsNotNone(sf.inflight_match(f.inflight_dir, 'foo.r1'))
         self.assertEqual(f.retry_run_id_for('foo.r2', q_r2), 'foo.r2.r2')
         brief = self.write('briefs/foo-r2.md', 'Do work.\n')
-        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief})
+        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief,
+                             'ownerChoices': {'type': 'none', 'reason': 'Retry.'}})
         self.assertEqual(sf.add(self.cfg, raw_r2, check=True, world=self.w, out=io.StringIO(), err=io.StringIO()), 0)
         # Explicit retryOf marker still matches its root id.
         self.write('state/inflight/bar.r2.json', json.dumps({
@@ -3697,7 +3860,8 @@ class AddItem(Base):
 
     def spec(self, iid, kind='writer', **extra):
         brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
-        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief}
+        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief,
+              'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
         it.update(extra)
         return it
 
@@ -3710,6 +3874,400 @@ class AddItem(Base):
     def queue_names(self, d=None):
         d = d or self.q
         return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_owner_choices_required_with_actionable_guidance(self):
+        self.cfg['ownerChoicesGuidance'] = 'Ask about changes to membership.'
+        it = self.spec('new')
+        del it['ownerChoices']
+        for bad in (it, dict(it, ownerChoices={'type': 'none', 'reason': ' '}),
+                    dict(it, ownerChoices={'type': 'listed', 'entries': []}),
+                    dict(it, ownerChoices={'type': 'ask-first', 'question': 'When?', 'options': ['Now'], 'pick': 'Now'})):
+            rc, out, err = self.add(bad)
+            self.assertEqual(rc, 3)
+            for s in ('ownerChoices', 'none', 'listed', 'ask-first', 'money', 'membership', 'In doubt, ask'):
+                self.assertIn(s, err)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_owner_choices_old_files_run_and_status_counts_all_three_folders(self):
+        for iid, folder in [('q', self.q), ('b', os.path.join(self.tmp, 'backlog')),
+                            ('h', os.path.join(self.q, 'held'))]:
+            self.item(iid, folder=folder)
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('without ownerChoices: 3', out.getvalue())
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b', 'h', 'q'])
+
+    def test_owner_choices_old_kit_retry_across_upgrade(self):
+        for iid, title in [('na-demo-20261219-pr1-a', 'Nightly audit lens demo pr1'),
+                           ('care-demo-red-1-aaaaaaa', 'red #1: Fix typo')]:
+            it = self.spec(iid, title=title)
+            del it['ownerChoices']
+            rc, out, err = self.add(it)
+            self.assertEqual(rc, 0, err)
+            self.assertIn('upgrade', out)
+            reason = ('Routine maintenance of existing work.' if iid.startswith('care-')
+                      else 'Review or repair existing work.')
+            self.assertEqual(self.add(dict(it, ownerChoices={'type': 'none', 'reason': reason}))[0], 0)
+
+    def test_owner_choices_upgraded_kit_retries_file_written_before_upgrade(self):
+        iid = 'na-demo-20261219-pr1-a'
+        path = self.item(iid, kind='lens', title='Nightly audit lens demo pr1')
+        old = sf.read_json(path)
+        new = dict(old, ownerChoices={'type': 'none', 'reason': 'Review or repair existing work.'})
+        self.assertEqual(self.add(new)[0], 0)
+        self.assertEqual(sf.read_json(path), old)
+        self.run_filler()
+        self.assertEqual(self.add(new)[0], 0)
+        self.assertEqual(self.queue_names(), ['started'])
+
+    def test_owner_choices_empty_markdown_answer_or_reasked_question_still_waits(self):
+        def answer(body):
+            return dict(event='commented', body=body, author_association='MEMBER')
+        self.assertIsNone(sf.owner_answer([answer('**Owner decision:**  ')]))
+        newer = dict(event='labeled', actor={'type': 'User'}, label={'name': 'status:needs-owner-decision'})
+        self.assertIsNone(sf.owner_answer([answer('Owner decision: first'), newer]))
+        text = 'Owner decision 2026-12-19: second'
+        self.assertEqual(sf.owner_answer([newer, answer(text)]), text)
+
+    def test_owner_choices_guard_refuses_add_and_check_without_echoing_matched_text(self):
+        it = self.owner_project()
+        self.write('patterns', 'example-confidential\nre:secret[0-9]+\n')
+        for bad in (dict(it, id='example-confidential'),
+                    dict(it, ownerChoices={'type': 'ask-first', 'question': 'Use secret42?',
+                                           'options': ['Yes', 'No'], 'pick': 'No'})):
+            for check in (True, False):
+                rc, out, err = self.add(bad, check=check, as_json=check)
+                self.assertEqual(rc, 3)
+                self.assertIn('leak-guard', out + err)
+                self.assertNotIn('secret42', out + err)
+                self.assertNotIn('example-confidential', out + err)
+        self.assertEqual(self.queue_names(), [])
+
+    def test_owner_choices_guard_private_exception_and_broken_file(self):
+        it = self.owner_project()
+        self.assertEqual(self.add(it, check=True)[0], 0)  # missing file
+        self.write('patterns', 'rows\n')
+        self.guard_settings['privateRepos'] = ['example/library']
+        self.assertEqual(self.add(it, check=True)[0], 3)
+        self.guard_settings['privateRepos'] = ['EXAMPLE/Lib']
+        self.assertEqual(self.add(it, check=True)[0], 0)
+        self.write('patterns', 're:[\n')
+        self.assertEqual(self.add(it, check=True)[0], 3)  # broken even for a private repo
+
+    def test_owner_choices_guard_holds_direct_question_and_tells_parent_once(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'secret42'], 'pick': 'A'}
+        self.write('patterns', 'secret42\n')
+        self.write('queue/job.json', json.dumps(it))
+        self.run_filler()
+        self.later()
+        self.assertEqual((self.issues, self.started_ids()), ([], []))
+        self.assertTrue(any('leak-guard' in line for line in self.log_lines()))
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'leak-guard' in text], ['thread-lib'])
+        self.assertNotIn('secret42', str(self.w.api.notified) + str(self.log_lines()))
+
+    def test_owner_choices_guard_rechecks_saved_comment_immediately_before_post(self):
+        it = self.owner_project()
+        self.assertEqual(self.add(it)[0], 0)
+        original = self.w.gh_fresh
+
+        def changed(args):
+            if '/comments?' in args[1]:
+                self.write('patterns', 'Rows\n')
+            return original(args)
+
+        self.w.gh_fresh = changed
+        self.run_filler()
+        self.later()
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'leak-guard' in text], ['thread-lib'])
+        self.w.gh_fresh = original
+        self.write('patterns', '')
+        self.later()
+        self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_mentions_are_inert_in_issues_and_comments(self):
+        it = self.owner_project()
+        it['ownerChoices']['entries'][0]['pick'] = '@somebody'
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertNotIn('@somebody', self.comments[0]['body'])
+        self.assertIn('@somebody', self.w.api.starts[0]['task']['task'])
+        other = dict(it, id='ask', ownerChoices={'type': 'ask-first', 'question': 'Ask @somebody?',
+                                                 'options': ['@somebody', 'Skip'], 'pick': 'Skip'})
+        self.assertEqual(self.add(other)[0], 0)
+        self.later()
+        self.assertEqual(len(self.issues), 2)
+        self.assertNotIn('@somebody', str(self.issues))
+
+    def test_owner_choices_close_answered_question_once_after_lost_close_reply(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.lose_close = True
+        self.later()
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertEqual(self.closes, [1])
+
+    def test_owner_choices_withdrawal_never_closes_an_unrelated_issue(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'job.json'))
+        self.issues[0]['body'] = 'Another issue'
+        self.later()
+        self.assertEqual(self.closes, [])
+
+    def test_owner_choices_close_withdrawn_question_after_lost_create_reply(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.lost_reply = True
+        self.run_filler()
+        os.remove(os.path.join(self.q, 'job.json'))
+        self.later()
+        self.later()
+        self.assertEqual(self.closes, [1])
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(self.started_ids(), [])
+
+    def test_owner_choices_return_from_parking_reopens_only_filler_closed_unanswered_issue(self):
+        for case in ('unanswered', 'backlog', 'held', 'lost close', 'answered', 'answered while parked', 'closed by hand'):
+            with self.subTest(case=case):
+                self.setUp()
+                it = self.owner_project()
+                it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+                self.assertEqual(self.add(it)[0], 0)
+                self.run_filler()
+                issue = self.issues[0]
+                decision = dict(event='commented', body='Owner decision: B', author_association='OWNER')
+                if case == 'answered':
+                    self.cfg['machines']['local']['maxAgents'] = 0
+                    self.timeline.append(decision)
+                    self.later()
+                if case == 'closed by hand':
+                    issue['state'] = 'closed'
+                queued = os.path.join(self.q, 'job.json')
+                parked = self.write('held-later/job.json', '')
+                os.replace(queued, parked)
+                self.lose_close = case == 'lost close'
+                self.later()
+                self.assertEqual(issue['state'], 'closed')
+                issue['labels'] = []
+                if case == 'answered while parked':
+                    self.timeline.append(decision)
+                self.lose_reopen = True
+                self.cfg['machines']['local']['maxAgents'] = 3
+                if case == 'held':
+                    self.cfg['focus'] = ['ci']
+                    queued = self.write('queue/held/job.json', '')
+                elif case == 'backlog':
+                    queued = self.write('backlog/job.json', '')
+                os.replace(parked, queued)
+                self.later()
+                self.later()
+                self.assertEqual(len(self.issues), 1)
+                if case in ('unanswered', 'backlog', 'held', 'lost close'):
+                    self.assertEqual(self.reopens, [1])
+                    self.assertEqual(issue['state'], 'open')
+                    self.assertIn({'name': sf.OWNER_LABEL}, issue['labels'])
+                else:
+                    self.assertEqual(self.reopens, [])
+                    self.assertEqual(issue['state'], 'closed')
+                self.assertEqual(self.started_ids(), ['job'] if case.startswith('answered') else [])
+
+    def test_owner_choices_answer_survives_a_pass_without_a_slot(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.closes, [1])
+        self.owner_calls.clear()
+        self.offline = True
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('Owner decision: B', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(self.owner_calls, [])
+
+    def owner_project(self):
+        with patch.object(sys, 'path', [os.path.join(os.path.dirname(KIT), 'agent-guards', 'lib'), *sys.path]):
+            from agent_guards import config
+        self.guard_settings = {'patternsFile': os.path.join(self.tmp, 'patterns'), 'privateRepos': []}
+        guard = patch.object(config, '_section', return_value=({'leakGuard': self.guard_settings}, None))
+        guard.start()
+        self.addCleanup(guard.stop)
+        self.closes, self.lose_close = [], False
+        self.reopens, self.lose_reopen = [], False
+        self.cfg['parents'] = [{'id': 'thread-lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.issues, self.comments, self.timeline = [], [], []
+        self.owner_calls = []
+        self.offline = self.lost_reply = False
+
+        def gh(args):
+            self.assertEqual(args[0], 'api')
+            endpoint = args[1].split('?')[0]
+            self.assertTrue(endpoint.startswith('repos/example/lib/issues'), args)
+            self.owner_calls.append(endpoint)
+            if self.offline:
+                raise RuntimeError('offline')
+            if endpoint.endswith('/timeline'):
+                return self.timeline
+            rows = self.comments if endpoint.endswith('/comments') else self.issues
+            if 'PATCH' in args:
+                n = int(endpoint.split('/')[-1])
+                if 'state=open' in args:
+                    self.reopens.append(n)
+                    self.issues[n-1]['state'] = 'open'
+                    if self.lose_reopen:
+                        self.lose_reopen = False
+                        raise RuntimeError('lost reply')
+                else:
+                    self.assertIn('state=closed', args)
+                    self.closes.append(n)
+                    self.issues[n-1]['state'] = 'closed'
+                    if self.lose_close:
+                        self.lose_close = False
+                        raise RuntimeError('lost reply')
+                return self.issues[n-1]
+            if endpoint.endswith('/labels'):
+                self.assertIn('labels[]=' + sf.OWNER_LABEL, args)
+                labels = self.issues[int(endpoint.split('/')[-2])-1]['labels']
+                labels.append({'name': sf.OWNER_LABEL})
+                return labels
+            if 'POST' not in args:
+                last = endpoint.split('/')[-1]
+                return self.issues[int(last)-1] if last.isdigit() else rows
+            fields = dict(x.split('=', 1) for x in args if '=' in x)
+            row = dict(fields, id=len(rows)+1, number=len(rows)+1, state='open', created_at=sf.iso(self.w.now()),
+                       repository_url='https://api.github.com/repos/example/lib')
+            rows.append(row)
+            if self.lost_reply and (rows is self.comments or 'labels[]' in fields):
+                self.lost_reply = False
+                raise RuntimeError('lost reply')
+            return row
+
+        self.w.gh_fresh = gh
+        return self.spec('job', machines=['local'], parentThreadId='thread-lib', repo='example/lib',
+                         ownerChoices={'type': 'listed', 'entries': [
+                             {'choice': 'Default view', 'options': ['Grid', 'Rows'], 'pick': 'Rows'}]})
+
+    def later(self):
+        now = self.w.now() + datetime.timedelta(minutes=6)
+        self.w.now = lambda: now
+        self.run_filler()
+
+    def test_owner_choices_list_survives_queue_only_restart_and_outage_after_start(self):
+        it = self.owner_project()
+        self.item('job', **{k: v for k, v in it.items() if k != 'id'})  # only the queue write survived
+        self.offline = True
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.offline = False
+        self.later()
+        self.assertEqual(len(self.comments), 1)
+
+    def test_owner_choices_waiting_job_publishes_once_without_polling_each_tick(self):
+        it = self.owner_project()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertEqual(len(self.comments), 1)
+        self.owner_calls.clear()
+        self.run_filler()
+        self.assertEqual(self.owner_calls, [])
+
+    def test_owner_choices_asks_while_a_separate_pr_dependency_still_holds(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        it['readyWhen'] = {'type': 'pr-merged', 'pr': 7}
+        self.w.repos['example/lib'] = {7: green()}
+        self.assertEqual(self.add(it)[0], 0)
+        self.run_filler()
+        self.assertEqual(len(self.issues), 1)
+        self.timeline.append(dict(event='commented', body='Owner decision: B', author_association='OWNER'))
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.closes, [1])
+        self.w.repos['example/lib'][7]['state'] = 'MERGED'
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+
+    def test_owner_choices_question_outage_keeps_job_and_backs_off(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        self.assertEqual(self.add(it)[0], 0)
+        self.offline = True
+        self.run_filler()
+        self.owner_calls.clear()
+        self.run_filler()
+        self.assertEqual(self.owner_calls, [])
+        self.offline = False
+        self.later()
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(self.started_ids(), [])
+
+    def test_owner_choices_list_replay_after_lost_reply_and_change_delivery(self):
+        it = self.owner_project()
+        self.lost_reply = True
+        for _ in range(2):
+            self.assertEqual(self.add(it)[0], 0)
+        self.assertFalse(self.issues)  # no network under add
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('Rows', self.w.api.starts[0]['task']['task'])
+        self.later()
+        self.assertEqual(len(self.issues), 1)
+        self.assertEqual(len(self.comments), 1)
+        for word in ('2026-11-21', 'Default view', 'Grid', 'Rows', 'job'):
+            self.assertIn(word, self.comments[0]['body'])
+        self.comments.extend([dict(id=i, body='Change job: use Grid', author_association=who,
+                                   created_at=sf.iso(self.w.now())) for i, who in [(2, 'NONE'), (3, 'OWNER')]])
+        self.w.api.notify_refuse = 'busy'
+        self.later()
+        self.w.api.notify_refuse = None
+        self.later()
+        self.later()
+        self.assertEqual([p for p, _, text in self.w.api.notified if 'use Grid' in text], ['thread-lib'])
+
+    def test_owner_choices_reject_cross_project_publication(self):
+        it = self.owner_project()
+        del it['repo']
+        self.assertEqual(self.add(it)[0], 3)
+        self.assertEqual(self.add(dict(it, repo='example/app'))[0], 3)
+
+    def test_owner_choices_question_replay_closed_unanswered_and_trusted_decision(self):
+        it = self.owner_project()
+        it['ownerChoices'] = {'type': 'ask-first', 'question': 'Which store?', 'options': ['A', 'B'], 'pick': 'A'}
+        for _ in range(2):
+            self.assertEqual(self.add(it)[0], 0)
+        self.lost_reply = True
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.issues[0]['labels[]'], 'status:needs-owner-decision')
+        self.issues[0]['state'] = 'closed'
+        self.timeline.extend([dict(event='commented', body='Owner decision: A', author_association='NONE'),
+                              dict(event='commented', body='Owner decision: ', author_association='OWNER')])
+        self.later()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.issues), 1)
+        self.timeline.append(dict(event='commented', body='**Owner decision:** B instead', author_association='OWNER',
+                                  created_at=sf.iso(self.w.now())))
+        self.later()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.assertIn('B instead', self.w.api.starts[0]['task']['task'])
+        self.assertEqual(len(self.issues), 1)
 
     def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
         it = self.spec('w1', priority=3, machines=['local', 'north'], readyWhen={'type': 'none'}, delivery='bundle')
@@ -3783,7 +4341,8 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), [])
 
     def test_a_template_item_is_checked_against_its_template_at_add(self):
-        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'}}
+        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'},
+              'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
         self.cfg['briefTemplates'] = os.path.join(self.tmp, 'tpl')
         rc, _, err = self.add(it)
         self.assertEqual(rc, 3)
@@ -4201,6 +4760,25 @@ class ItemCapacity(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.w.ran[-1], ['cap', '3072'])
+
+    def test_a_full_account_cannot_keep_memory_from_another_account(self):
+        # #3220: one slot, and only the later item's rule would pass for the same 1536 MB.
+        self.cfg['machines']['local']['maxAgents'] = 1
+        self.cfg['modelTiers'] = {'writer': [{'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'}]}
+        self.cfg['backlogDir'] = os.path.join(self.tmp, 'backlog')
+        self.meter('claudeAgent', 99)
+        self.meter('claude_free', 10)
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap',)] = (0, 'available=1536MB swapfree=1100MB\nOK\n')
+        self.item('plain', account='claudeAgent', priority=2)
+        self.item('tiered', jobKind='writer', priority=1)
+        self.item('next', kind='other', account=['claudeAgent', 'claude_free'], capacityMb=1536,
+                  folder=self.cfg['backlogDir'])
+        self.run_filler()
+        lines = self.log_lines()
+        self.assertEqual(self.started_ids(), ['next'], lines)
+        for iid in ('plain', 'tiered'):
+            self.assertTrue(any(f'waiting {iid}:' in l and 'claudeAgent is full' in l for l in lines), lines)
 
     def test_a_later_item_asking_as_much_never_takes_memory_an_earlier_one_was_refused(self):
         # #2695, one pass: priority 100 (3072 MB) and 99 (1536 MB) refused NOT OK, then memory came free and the
@@ -5479,6 +6057,16 @@ class Autostep(Base):
         self.assertEqual(self.run_filler(), 0)
         self.assertEqual(self.w.api.steps_calls, [])
         self.assertEqual(self.ids(), [])
+
+    def test_an_automatically_queued_lens_waits_for_an_agent_outside_the_known_parents(self):
+        self.cfg['maxAgentsPerAccount'] = {'claudeAgent': 1}
+        self.w.api.steps = [row(7, LENS1)]
+        children = self.w.api.children
+        self.w.api.children = lambda parent: dict(children(parent), accountAgents=[
+            {'providerInstanceId': 'claudeAgent', 'environmentId': 'env-north'}])
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+        self.assertFalse(self.w.api.starts)
 
     def test_a_green_head_without_a_lens_queues_one_opus_high_lens(self):
         self.w.api.steps = [row(7, LENS1)]
@@ -6922,6 +7510,7 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])     # l7 still waits for green
         rec = self.started('fix-red-7-a1b2c3d')
+        self.assertEqual(rec['ownerChoices']['type'], 'none')
         self.assertEqual((rec['kind'], rec['pr'], rec['priority']), ('writer', 7, 4))
         self.assertNotIn('machines', rec)          # placed by memory like any item: no machine list (#882 d)
         self.assertEqual(rec['readyWhen'], {'type': 'pr-red', 'pr': 7, 'head': HEAD})
@@ -7743,7 +8332,7 @@ MUTATIONS = {
         "is None) and same_started(done, it):", "is None) and False:",
         'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
     'add of the same item while its start is in flight is fine': (
-        "if not why and marker and same_item(path, raw):", "if False:",
+        "if not why and marker and same_item(path, raw, retry=True):", "if False:",
         'AddItem.test_a_retry_while_its_start_is_in_flight_is_the_same_item'),
     'add after a start compares what the item asked for': (
         "    if isinstance(asked, dict) and any(", "    if False and any(",
@@ -8589,7 +9178,9 @@ class Memory(Base):
                   wake={'files': ['~/ended.json']})
         path = self.write('cfg.json', json.dumps(ok))
         self.assertEqual(sf.load_config(path)['wake']['files'], [os.path.expanduser('~/ended.json')])
-        for bad in ({'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
+        for bad in ({'maxAgentsPerAccount': []}, {'maxAgentsPerAccount': {'bad id': 1}},
+                    {'maxAgentsPerAccount': {'example': True}}, {'maxAgentsPerAccount': {'example': -1}},
+                    {'maxAgentsPerAccount': {'example': 1.5}}, {'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
                     {'hosts': {'desk': {'maxAgents': '2'}}}, {'hosts': {'desk': {'inUse': None}}},
                     {'hosts': {'desk': {'inUse': {'file': 'desk.json'}}}},
                     {'hosts': {'desk': {'roomFloorMb': '8192'}}}, {'hosts': {'desk': {'memoryOf': 'north'}}},
@@ -9617,6 +10208,7 @@ class Memory(Base):
         self.run_filler()
         with open(os.path.join(self.q, 'started', f'lens-7-code-{HEAD[:7]}.json')) as f:
             rec = json.load(f)
+        self.assertEqual(rec['ownerChoices']['type'], 'none')
         self.assertNotIn('machines', rec)
         self.assertEqual(rec['parentThreadId'], 'thread-reviews')     # its lenses report where the watch says
 
@@ -9818,6 +10410,134 @@ class ModelTiers(Base):
         with open(path, 'a', encoding='utf-8') as f:
             f.write(payload + '\n')
         return path
+
+    def test_tier_families_lists_only_configured_candidates_without_starting_work(self):
+        self.cfg['modelTiers'] = {'audit': [
+            {'provider': 'codex', 'model': 'gpt-6.3-astra'},
+            {'provider': 'antigravity', 'model': 'gemini-4-neon'},
+            {'provider': 'codex', 'model': 'gpt-6.3-astra'},
+        ], 'bad': []}
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['tier-families', '--config', cfg]), 0)
+        tiers = json.loads(out.getvalue())
+        self.assertEqual(tiers['audit'], ['openai', 'google'])
+        self.assertNotIn('bad', tiers)
+        self.assertEqual(os.listdir(self.q), [])
+
+    def test_family_choices_respect_the_lens_machine_list(self):
+        self.cfg['machines']['north']['providers'] = {'codex': ['codex_c']}
+        self.cfg['modelTiers'] = {'audit': [
+            {'provider': 'antigravity', 'model': 'gemini-4-neon'},
+            {'provider': 'codex', 'model': 'gpt-6.3-astra'},
+        ]}
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdin', io.StringIO('{"machines":["north"]}')), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['tier-families', '-', '--config', cfg]), 0)
+        self.assertEqual(json.loads(out.getvalue())['audit'], ['openai'])
+
+    def second_seat(self, used):
+        self.cfg['modelTiers'] = {'audit-neon': [
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+            {'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}]}
+        self.meter('codex_a', 10)
+        self.meter('antigravity_a', used, windows=self.ag_windows(used))
+        iid = 'na-demo-20261219-pr1-b'
+        self.cfg['nightlyAuditStateDir'] = os.path.join(self.tmp, 'nightly')
+        self.write('nightly/demo/state.json', json.dumps({'current': {'night': '2026-12-19', 'state': 'open',
+                   'groups': [{'items': [iid], 'reports': {}}]}}))
+        self.item(iid, kind='lens', jobKind='audit-neon', otherReviewerFamily='openai')
+        self.write(f'briefs/{iid}.md', f'item: {iid}\n')
+        self.cfg['machines']['local']['inlineBrief'] = True
+        return iid
+
+    def test_nightly_audit_skips_full_instances_and_waits_if_all_tiers_are_full(self):
+        iid = self.second_seat(0)
+        self.cfg['maxAgentsPerAccount'] = {'antigravity_a': 0, 'codex_a': 0}
+        self.run_filler()
+        self.assertFalse(self.w.api.starts)
+        self.cfg['maxAgentsPerAccount']['codex_a'] = 1
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertEqual(self.w.api.starts[0]['task']['target']['providerInstanceId'], 'codex_a')
+
+    def test_audit_prefers_another_family_but_can_use_the_same_family_when_neon_is_full(self):
+        iid = self.second_seat(100)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertEqual(self.w.api.starts[0]['task']['target']['model'], 'gpt-6.3-astra')
+
+    def test_audit_replaces_a_started_quota_failure_even_if_the_old_watch_is_gone(self):
+        iid = self.second_seat(10)
+        self.run_filler()
+        os.unlink(os.path.join(self.state, 'first-turn', iid + '.json'))
+        self.w.api.live[-1].update(status='failed', live=False)
+        self.meter('antigravity_a', 100, windows=self.ag_windows(100))
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid, iid + '.r2'])
+        first, retry = self.w.api.starts
+        self.assertNotEqual(first['requestId'], retry['requestId'])
+        self.assertEqual(retry['task']['target']['model'], 'gpt-6.3-astra')
+        self.assertIn('item: ' + iid + '\n', retry['task']['task'])
+        self.assertIn('reviewer: gpt-6.3-astra', retry['task']['task'])
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdin', io.StringIO(json.dumps([iid]))), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['audit-reviewers', '--config', cfg]), 0)
+        self.assertEqual(json.loads(out.getvalue())[iid], dict(model='gpt-6.3-astra', family='openai', retry=True))
+
+    def test_audit_tries_the_next_model_before_another_account_of_the_failed_model(self):
+        iid = self.second_seat(10)
+        self.meter('antigravity_b', 10, windows=self.ag_windows(10))
+        self.run_filler()
+        self.w.api.live[-1].update(status='failed', live=False)
+        self.meter('antigravity_a', 100, windows=self.ag_windows(100))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid, iid + '.r2'])
+        self.assertEqual(self.w.api.starts[-1]['task']['target']['model'], 'gpt-6.3-astra')
+
+    def test_audit_waits_after_quota_exhaustion_and_resumes_only_when_a_tier_model_has_room(self):
+        iid = self.second_seat(10)
+        self.run_filler()
+        self.w.api.live[-1].update(status='failed', live=False)
+        self.write('state/holds/antigravity_a.json', json.dumps({'until': '2026-11-21T14:00:00Z'}))
+        self.meter('codex_a', 100)
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [iid])
+        self.assertTrue(os.path.isfile(os.path.join(self.q, iid + '.json')))
+        cfg = self.write('cfg.json', json.dumps(self.cfg))
+        with patch('sys.stdin', io.StringIO(json.dumps([iid]))), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(sf.main(['audit-reviewers', '--config', cfg]), 0)
+        self.assertTrue(json.loads(out.getvalue())[iid]['waiting'])
+        self.meter('codex_a', 10)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [iid, iid + '.r2'])
+
+    def test_full_audit_tiers_wait_then_name_the_launch_model_in_the_lens_task(self):
+        self.cfg['modelTiers'] = {
+            'audit-first': [{'provider': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}],
+            'audit-second': [{'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}],
+        }
+        for acct in ('codex_a', 'codex_b'):
+            self.meter(acct, 100)
+        for acct in ('antigravity_a', 'antigravity_b'):
+            self.meter(acct, 100, windows=self.ag_windows(100))
+        self.item('na-demo-20261219-pr1-a', kind='lens', jobKind='audit-first')
+        self.item('na-demo-20261219-pr1-b', kind='lens', jobKind='audit-second', account='antigravity')
+        self.item('fix', kind='writer', jobKind='audit-first')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.meter('codex_a', 10)
+        self.meter('antigravity_a', 10, windows=self.ag_windows(10))
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 3)
+        for start in self.w.api.starts:
+            task = start['task']
+            model = task['target']['model']
+            self.assertIn(model, ('gpt-6.3-astra', 'gemini-4-neon'))
+            if task['title'] != 'Task fix':
+                self.assertIn('reviewer: ' + model, task['task'])
 
     def test_routes_best_first_across_providers_and_multi_instance_accounts_with_pacing(self):
         self.cfg['modelTiers'] = {
@@ -10915,7 +11635,8 @@ class FocusAndAreas(Base):
         brief = self.write('briefs/n.md', 'Do it.\n')
         for area, rc, says in (('ci', 0, ''), ('cii', 3, '"area" cii is not in the config\'s "areas" (ci, app)')):
             err = io.StringIO()
-            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5}
+            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5,
+                  'ownerChoices': {'type': 'none', 'reason': 'Routine maintenance.'}}
             self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=io.StringIO(), err=err), rc)
             self.assertIn(says, err.getvalue())
 

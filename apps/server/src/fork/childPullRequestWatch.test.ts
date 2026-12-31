@@ -162,14 +162,26 @@ describe("ChildPullRequestWatch.react", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("does nothing while the setting is off (a machine that never names it)", () =>
+  it.effect("does nothing while the setting is off, and watches by default when unnamed", () =>
     Effect.gen(function* () {
-      for (const setting of [undefined, false]) {
-        const world = makeWorld(setting);
-        const watcher = yield* service(world);
-        expect(yield* watcher.react(childThread([link(7)]))).toEqual({ type: "off" });
-        expect(world.calls).toEqual([]);
-      }
+      const offWorld = makeWorld(false);
+      const offWatcher = yield* service(offWorld);
+      expect(yield* offWatcher.react(childThread([link(7)]))).toEqual({ type: "off" });
+      expect(offWorld.calls).toEqual([]);
+
+      const defaultWorld = makeWorld(undefined);
+      const defaultWatcher = yield* service(defaultWorld);
+      expect(yield* defaultWatcher.react(childThread([link(7)]))).toEqual({
+        type: "acted",
+        parentThreadId: PARENT,
+        links: [
+          {
+            link: { host: "github.com", repository: "example/project", number: 7 },
+            outcome: { type: "watching" },
+          },
+        ],
+      });
+      expect(defaultWorld.calls).toEqual([watchedFor(PARENT, 7)]);
     }).pipe(Effect.scoped),
   );
 

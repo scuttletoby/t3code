@@ -237,6 +237,7 @@ export interface ComposerPromptEditorProps {
   placeholder: string;
   /** Rendered after the placeholder text, such as a key hint. */
   placeholderSuffix?: ReactNode;
+  deferEditorUntilMount?: boolean;
   ariaLabel?: string | undefined;
   suggestionListId?: string | undefined;
   activeSuggestionId?: string | undefined;
@@ -1722,6 +1723,7 @@ function ComposerPromptEditorTiptapInner(
 
   const editor = useEditor(
     {
+      immediatelyRender: !props.deferEditorUntilMount,
       extensions: richText ? RICH_TEXT_EXTENSIONS : PLAIN_TEXT_EXTENSIONS,
       editable: !disabled,
       // The composer parses pasted and dropped text itself; paste rules would restyle literal `*`.

@@ -10,10 +10,7 @@ import type {
   GuardApprovals,
 } from "@t3tools/contracts";
 
-/**
- * The banner's requests in this thread: for commands, those whose top orchestrator thread it is;
- * for one-time guard overrides, both the requesting thread itself and its top thread.
- */
+/** The asking chat and, when known, its immediate starter. */
 export function approvalsForThread(
   approvals: ReadonlyArray<GuardApproval>,
   threadId: string,
@@ -21,7 +18,7 @@ export function approvalsForThread(
   return approvals.filter(
     (approval) =>
       approval.topThreadId === threadId ||
-      (approval.kind === "override" && approval.threadId === threadId),
+      (approval.topThreadId !== null && approval.threadId === threadId),
   );
 }
 

@@ -1,4 +1,4 @@
-// Fork (issue 925): the `stopFinishedChildren` settings block. Off in an old or bad file; a save is strict.
+// Fork: the `stopFinishedChildren` settings block. Off in an old or bad file; a save is strict.
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -9,8 +9,13 @@ const decodeServer = Schema.decodeUnknownSync(ServerSettings);
 const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 describe("stopFinishedChildren settings", () => {
-  it("reads an old file, or anything but enabled: true, as off with the default grace", () => {
-    for (const stopFinishedChildren of [undefined, null, {}, { enabled: "yes" }, [true], true]) {
+  it("defaults fresh installs to on while reading an old sparse or bad block as off with the default grace", () => {
+    expect(decodeServer({}).stopFinishedChildren).toEqual({ enabled: true, graceSeconds: 60 });
+    expect(decodeServer({ stopFinishedChildren: undefined }).stopFinishedChildren).toEqual({
+      enabled: true,
+      graceSeconds: 60,
+    });
+    for (const stopFinishedChildren of [null, {}, { enabled: "yes" }, [true], true]) {
       const settings = decodeServer({ stopFinishedChildren, enableAgentBrowserAccess: false });
       expect(settings.stopFinishedChildren).toEqual({ enabled: false, graceSeconds: 60 });
       expect(settings.enableAgentBrowserAccess).toBe(false);

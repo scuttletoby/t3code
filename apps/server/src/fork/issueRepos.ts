@@ -13,12 +13,22 @@ import * as NodePath from "node:path";
 import {
   FORK_ISSUES_CONFIG_PATH,
   ForkIssuesConfig,
+  isGitHubIssueRepository,
+  IssueTrackerConnectionError,
+  type IssueTrackerProjectBinding,
+  type IssueError,
   IssueOperationError,
   type ProjectId,
 } from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import {
+  IssueTrackerError,
+  type IssueTrackerApi,
+} from "@t3tools/source-control-core/server/IssueTracker";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
+import type { ProjectService } from "../project/ProjectService.ts";
 
 const decodeConfig = Schema.decodeUnknownEffect(fromLenientJson(ForkIssuesConfig));
 
@@ -313,3 +323,121 @@ export const __testing = {
     unreadable.clear();
   },
 };
+
+const githubSetup =
+  "In Settings → Source control & issues → Issue trackers, set GitHub repository (owner/repo) for a project without a Git remote. Retrying without a change will not help.";
+
+/** The existing Settings binding is a single choice. Never accept extra scopes or an account. */
+export const validateGitHubBinding = (binding: IssueTrackerProjectBinding) =>
+  isGitHubIssueRepository(binding.scope) &&
+  binding.accountId === undefined &&
+  !binding.additionalScopes?.length
+    ? Effect.void
+    : Effect.fail(
+        new IssueTrackerConnectionError({
+          tracker: binding.tracker,
+          reason: "rejected",
+          detail: "Enter one GitHub repository as owner/repo.",
+        }),
+      );
+
+export function configuredRepository(binding: IssueTrackerProjectBinding | undefined) {
+  return binding?.tracker === "github" && isGitHubIssueRepository(binding.scope)
+    ? [
+        {
+          tracker: binding.tracker,
+          host: "github.com",
+          scope: binding.scope,
+          accountId: null,
+          fromSettings: true,
+        },
+      ]
+    : [];
+}
+
+/** A redirect after a rename must not silently authorize another repository. */
+export const verifyRepository = (project: {
+  readonly api: IssueTrackerApi;
+  readonly scope: string;
+  readonly fromSettings?: boolean;
+}) => {
+  if (!project.fromSettings) return Effect.void;
+  const refused = new IssueTrackerError({
+    tracker: project.api.kind,
+    operation: "verifyRepository",
+    reason: "not-found",
+    detail: `GitHub could not confirm ${project.scope}. Check repository access or update GitHub repository in Settings → Source control & issues → Issue trackers.`,
+  });
+  const read = project.api.repositoryName;
+  if (!read) return Effect.fail(refused);
+  return read(project.scope).pipe(
+    Effect.mapError((error) => (error.reason === "not-found" ? refused : error)),
+    Effect.filterOrFail(
+      (name) => name.toLowerCase() === project.scope.toLowerCase(),
+      () => refused,
+    ),
+    Effect.asVoid,
+  );
+};
+
+export const checkRepository =
+  (mapError: (error: IssueTrackerError) => IssueError) =>
+  (project: Parameters<typeof verifyRepository>[0]) =>
+    verifyRepository(project).pipe(Effect.mapError(mapError));
+
+export const missingRepository = (operation: string, scope: string) =>
+  new IssueOperationError({
+    operation,
+    detail: `The project does not track ${scope}. ${githubSetup}`,
+  });
+
+export const explainMissingBinding = Effect.fn("IssueRepos.explainMissingBinding")(function* (
+  projects: ProjectService["Service"],
+  projectId: ProjectId,
+) {
+  const shell = yield* projects.getShell(projectId).pipe(Effect.orElseSucceed(() => Option.none()));
+  if (Option.isSome(shell) && shell.value.repositoryIdentity == null) {
+    return yield* new IssueOperationError({
+      operation: "scope",
+      detail: `Project ${projectId} has no issue tracker. ${githubSetup}`,
+    });
+  }
+});
+
+// An issue transfer or a repository rename can change the URL. The link read already
+// returns the canonical URL, so no additional request is needed.
+export const checkLink =
+  (
+    project: {
+      readonly fromSettings?: boolean;
+      readonly scope: string;
+      readonly writable: boolean;
+    },
+    key: string,
+  ) =>
+  ({ url }: { readonly url: string }) =>
+    !project.fromSettings ||
+    (project.writable &&
+      url.toLowerCase() === `https://github.com/${project.scope.toLowerCase()}/issues/${key}`)
+      ? Effect.void
+      : Effect.fail(
+          new IssueOperationError({
+            operation: "link",
+            detail: `The issue no longer matches ${project.scope}. Check the issue URL and GitHub repository in Settings → Source control & issues → Issue trackers.`,
+          }),
+        );
+
+// A Settings binding grants only its own project access. Another project may already
+// track the same repository through Git, regardless of the order the projects were listed.
+export const externalTarget = <T extends { readonly writable: boolean }>(
+  settings: T,
+  remote: T | undefined,
+) => (remote?.writable ? remote : { ...settings, writable: false });
+
+export const guardIssueTarget = (
+  target: { readonly host: string; readonly writable: boolean; readonly scope: string },
+  operation: string,
+) =>
+  target.host === "github.com" && !target.writable
+    ? Effect.fail(missingRepository(operation, target.scope))
+    : Effect.void;

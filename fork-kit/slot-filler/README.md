@@ -26,21 +26,23 @@ uses):
   ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
   `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. A start sends
   the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
-  result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
-  run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
-  can take a child) T3 holds a parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  result. On a linked machine an idle parent's last ended run can take the task. If T3 automatically settled
+  a delegate, its next start first reopens it through the same silent wake used for local starts. T3 holds a
+  parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s
+  checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet, `orchestration_error` when
   the look-up itself failed), and never starts.
-  `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
-  its children, so their slots stay counted until each ends.
+  `GET` on a gone parent answers 404 `parent_missing` with `parentGone` set to `archived`, `deleted` or `missing`.
+  It still lists any children so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
   (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
-- `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
-  `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
-  was settled by hand.
+- `GET /api/fork/delegate?parentThreadId=...` lists the parent's `children` and reports whether settlement
+  blocks starts in `parentSettled`. This remains false for an automatically settled delegate, even for an old kit.
+  `parentSettlement` gives the reason (`explicit`, `automatic`, `automatic-delegate`, `unknown`, or null when open).
+  A settled flag without a reason on an older server still blocks starts.
 - `GET /api/fork/delegate/links` answers `{links: [{environmentId, label, status}]}`: each linked machine as
   `t3_environment_links` lists it (`reachable`, `unreachable` or `expired`). The filler asks it once per run when
   a machine has an `environmentId` (see [Offline machines](#offline-machines)).
@@ -58,6 +60,7 @@ without printing it).
 ```json
 {
   "id": "fix-login-42",
+  "ownerChoices": { "type": "none", "reason": "Restore the existing retry behavior." },
   "title": "Fix the login retry",
   "kind": "writer",
   "brief": "/abs/path/brief.md",
@@ -98,6 +101,11 @@ without printing it).
   condition in readyWhen/waitsFor as data"), and so is a field that looks like a dependency under a name the filler
   does not read (`readywhen`, `dependsOn`, `after`, `blockedBy`, ...). There is no "item done" condition: a
   `started/` record says an item started, not that its work landed; wait for its PR instead.
+  At the first merge wait in the queue, then in the backlog, the filler groups remaining `pr-merged`
+  dependencies from both fields by repository and PR number. One live GraphQL request reads up to 50 PRs.
+  State, head, draft and labels last only for this pass. The batch and individual retries for missing PRs
+  bypass gh-cache. A failed read leaves the item waiting. A new pass starts empty, including after a crash.
+  Check results still come from the separate check on the PR head.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to a calm one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -145,6 +153,7 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+  Only an item with an available account and model on that machine can reserve memory there (#3220).
   Within one pass a machine's capacity refusal binds the items after it (#2695): one asking as many MB or more is
   not asked there ("`<machine>` keeps its memory for `<id>`"), so memory that comes free mid-pass is not taken by
   a lower item; a smaller one is asked, and waits too when the refused MB now fit ("`<machine>` has `<MB>` MB
@@ -200,11 +209,17 @@ the queued item starts again under a new run id (`<id>.r<n>`, with `retryOf: <id
 removing the queue file once started; otherwise (live, completed, unknown, or unreadable) it is refused, logged once,
 and told to its parent.
 
-If a queued task fails, the filler asks the child's machine whether a turn ever began. Only a confirmed failure
+If a queued task fails, the filler asks the child's machine whether a turn ever began. Normally only a confirmed failure
 before the first turn puts the original item back automatically. The failed account on that machine waits 15 minutes
 for this item. Other allowed accounts and machines can take it immediately. Three consecutive failures trigger one
 message to the parent. An unavailable machine is asked again later. Starts from before this kit version have no
 saved queue item and still need a manual retry.
+
+An unread tiered second lens of an open nightly audit can also retry after its turn began. The filler checks
+the latest failed child's account for a full meter, usage limit or active quota hold. It requeues the original
+seat on the same tier, preferring a fresh model. The tier's usage checks still apply to every start. The
+read-only `slot-filler audit-reviewers` takes a JSON list of seat IDs on stdin and returns their latest launch
+models and families, or marks a pending replacement as waiting.
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
@@ -229,6 +244,7 @@ per workstream, that each queue their own work and get their own children's resu
 ```json
 {
   "id": "rev-fix-round-412",
+  "ownerChoices": { "type": "none", "reason": "Address review findings." },
   "title": "Fix round for #412",
   "kind": "writer",
   "brief": "/abs/path/briefs/rev-fix-round-412.md",
@@ -254,11 +270,11 @@ per workstream, that each queue their own work and get their own children's resu
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
   has spaces around it is refused and kept too, never asked of T3. A left-over start (marker) whose parent left
   the list since is only looked up, never started.
-- **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
-  ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
-  parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
-  that run, so its other items are not asked. Archiving a parent frees no slot: T3 still lists its children, and
-  they count until each ends.
+- **A closed parent** holds only its own items. The filler logs why and tells the configured `parentThreadId`
+  once per held item and parent, grouping siblings. Failed notifications retry. A person settling a thread, a
+  handover, an archive or a deletion all block starts. Only a delegate with a matching automatic settlement can
+  reopen on start. A parent that answers `parent_missing` at a start is marked gone for the rest of that run.
+  Its children still count until each ends.
 - **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
   This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
   thread.
@@ -276,6 +292,88 @@ per workstream, that each queue their own work and get their own children's resu
   gives the commands of its `orchestratorState` setting: with `["slot-filler", "status", "--parent"]` there,
   `state_now` and each handoff show the reading thread's items (docs/fork/settings/server.orchestratorState.md).
 
+### Choices for the owner
+
+Every new `add` item needs `ownerChoices`. **Use ask-first for a whole new system, money and trading,
+what people keep or lose, how the core system works, or anything hard to change later. In doubt, ask.**
+Put project examples in the brief template or in the local config's `ownerChoicesGuidance` string.
+The filler includes that string in the refusal so the job writer sees it while choosing.
+
+- Use `none` for work that makes no decision for the owner. Give a short reason.
+
+  ```json
+  { "ownerChoices": { "type": "none", "reason": "Review only." } }
+  ```
+
+- Use `listed` for reversible choices. The job goes ahead with your picks. Give one or more entries.
+
+  ```json
+  {
+    "repo": "example/app",
+    "ownerChoices": {
+      "type": "listed",
+      "entries": [{ "choice": "Default view", "options": ["Grid", "Rows"], "pick": "Rows" }]
+    }
+  }
+  ```
+
+- Use `ask-first` for one decision that needs an answer before work starts. Follow the
+  [owner question guidance](../../docs/fork/owner-questions.md) on costs, confidence and decision briefs.
+
+  ```json
+  {
+    "repo": "example/app",
+    "ownerChoices": {
+      "type": "ask-first",
+      "question": "Should we introduce paid plans?",
+      "options": ["Keep it free. Cost: no revenue.", "Add plans. Cost: billing support."],
+      "pick": "Keep it free for now (fairly sure)."
+    }
+  }
+  ```
+
+Write each field in plain language on one line (up to 500 characters), with at least two distinct options.
+For both kinds that publish, set the item's `repo` explicitly and use that project's orchestrator as its parent.
+The repository must match the parent's configured repository. Only include text suitable for that repository.
+The filler posts the job id and the choices there. It never posts the job's brief or path.
+
+The filler checks the text at `add` (including `--check`) and again before posting. It uses
+[leak-guard's matcher and machine settings](../agent-guards/LEAK.md). A queue host needs the sibling
+agent-guards checkout or the installed guard library. A missing pattern file allows posts. A broken file
+blocks them even for a repository on the private list. A blocked post stays local and the filler tells
+the parent once. A listed job still runs, while an ask-first job waits. GitHub text uses a full-width
+`＠` so mentions do not notify people.
+
+**On a phone**, open **Choices made for you** in the project's GitHub Issues. The filler creates the list on
+first use. `slot-filler status` also prints the link. Each job has a dated comment with its choices, options and
+picks. To change one, add a new comment like `Change fix-login-42: use Grid for the default view`. The filler
+sends it to that job's project orchestrator and retries if T3 is unavailable.
+
+Questions appear separately in T3's **Waiting on you** and as one GitHub issue per question with the
+`status:needs-owner-decision` label. Reply with `Owner decision: your answer`. GitHub must identify the
+commenter as an owner, member or collaborator for either kind of reply. Closing a question without answering,
+a failed read and elapsed time all leave the job waiting. The filler adds an `owner-answered` condition to
+the job's other readiness checks and includes the actual answer in the task. It remembers the answer
+between polls while the job waits for a slot. Putting the label back asks again at the next poll.
+
+The filler closes the issue after an answer or when the job leaves the queue, backlog and held folders.
+If the job returns, the filler reopens the same unanswered issue and restores its label only when it
+recorded closing the issue itself. A manual close stays closed. The filler checks the repository, marker
+and current state before closing or reopening an issue, including on retries.
+
+**Rollout and recovery.** Update the filler first, including `catch-up-rebase`, then nightly-audit and
+caretaker on each host that queues jobs. Older fillers reject unknown fields. During the gap, the new filler
+recognizes those two callers by their generated id, title and brief name, supplies `none` and warns in the
+receipt. Existing queue, backlog and held files and direct writes without the field still run.
+`status` counts them across all three folders.
+
+Use one filler state directory per queue and keep `stateDir/owner-choices/` with it. Give the configured
+GitHub account issue read and write access in each participating project and provision the owner question
+label there. `add` writes only the queue or backlog file. The timer saves pending entries before consuming
+a job and publishes after filling slots, even on a later run if GitHub was down. It keeps issue numbers and
+checks for a previous write after a lost reply. Idle lists and unanswered questions are checked at most
+once every five minutes. Use a new job id for new work.
+
 ## Adding an item: `slot-filler add`
 
 ```
@@ -285,6 +383,8 @@ slot-filler add --check ITEM.json
 slot-filler add --allow-brief-refusal ITEM.json
 slot-filler add --json ITEM.json # one JSON receipt or refusal on stdout
 ```
+
+Include [the choices for the owner](#choices-for-the-owner) on each new item.
 
 Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
 item is added, not minutes later in the log (or never: a kind no machine takes just waits). One of those rules reads
@@ -457,6 +557,7 @@ from its recorded start. A missing PR never counts against that pick.
 ```json
 {
   "id": "next-issues",
+  "ownerChoices": { "type": "none", "reason": "Implement agreed issues." },
   "title": "Next issues",
   "kind": "writer",
   "brief": "/abs/path/writer-rules.md",
@@ -961,6 +1062,7 @@ A queue item for a linked machine names it:
 ```json
 {
   "id": "fix-login-43",
+  "ownerChoices": { "type": "none", "reason": "Restore the existing retry behavior." },
   "title": "Fix the login retry on Windows",
   "kind": "writer",
   "brief": "/abs/path/brief.md",
@@ -984,6 +1086,24 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
 - `maxAgents`, `maxWriters` (optional, whole numbers): a count cap, an owner setting only. Without them there is
   none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
   count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
+- Add `"maxAgentsPerAccount": {"example": 2}` at the top level to let the filler start up to two agents
+  on the provider instance `example` across projects, parents and machines. Use the instance id after the
+  machine's `accounts` mapping. Use the same id wherever a subscription is shared. Each limit is a whole
+  number of zero or more. Zero blocks new starts. Omitted accounts have no limit.
+  - The filler checks the timed hold first, then the account limit, then usage. This applies to every queued
+    or backlog item, including automatic jobs. An account list or model tier tries the next allowed instance.
+    Otherwise the job waits for a place in the usual priority order. `slot-filler status` shows live and
+    in-flight counts. A usage reset leaves both counts intact.
+  - With limits set, the existing default parent read requests `accountAgents=1`. T3 counts active local
+    threads using its slot gate's rules and includes live app-owned children under every parent, including
+    linked children and manual starts. A local child with an active run counts once. Older servers only
+    expose the children of parents the filler knows, and the filler logs that narrower scope. Work started
+    independently on a different server is invisible here. The limit controls this filler's starts only.
+  - An unanswered start takes a place until reconciled by request id. For a linked machine marked offline,
+    its reported work and unresolved starts keep their places for 15 minutes from the first offline pass.
+    After that the other machines can use those places. A job stays pinned to its original machine, and
+    counts again when it returns. A long network partition can therefore temporarily put an account over
+    its limit. The filler waits for places to free up and leaves running work alone.
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `diskFloor` (optional) protects the volume holding this machine's worktrees. Set `mount` to the exact mount point
   reported in `t3_environment_read` under `hostResources.disks` (for example `/work` or the Windows drive root
@@ -1148,7 +1268,7 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   `catch-up-rebase`; each left out keeps its default. `maxRunsPer10Minutes` and `maxRunsPerHour` are accepted and
   ignored (#2438).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
-- Slots are counted from the children of every parent the filler knows (see
+- Machine and host slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
 
@@ -1170,6 +1290,7 @@ does not count.
 ```json
 {
   "id": "fix-login",
+  "ownerChoices": { "type": "none", "reason": "Restore the existing retry behavior." },
   "title": "Fix the login retry",
   "kind": "writer",
   "brief": "/abs/path/brief.md",
@@ -1209,6 +1330,16 @@ else keeps the machine's own answer: an unknown account, a missing, corrupt or f
 reader that does not answer, and an installed `t3_codex_usage.py` from before this rule. The filler stores nothing
 for this, so a run that repeats or stops half-way reads again. The usage guard still uses each machine's own answer.
 
+Linked Codex and Antigravity commands have five seconds to answer. A failed read holds the start and reports
+elapsed time and the cause. For nonzero exits, the filler recognizes common errors on the last stderr line and
+redacts other text. It also logs successful commands that take at least two seconds.
+
+The Codex reader writes `usage-stage <stage> <elapsed-ms>` to stderr before each step, starting at Python script
+entry. Keep stderr separate from the JSON on stdout. The filler reports the last stage reached and the slowest
+completed step. For example, `reader 80 ms to query` means the query started 80 ms into the script. It gives no
+duration for that unfinished query. On a completed read, time outside the script includes SSH, session setup
+and Python startup. Older readers and transports that discard stderr still work without this breakdown.
+
 A pending Codex start keeps its original target across filler restarts and mapping edits. While the
 instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
 any start that T3 has yet to record.
@@ -1222,6 +1353,11 @@ entry whose provider is configured on a fitting machine and has usage room under
 allowed model has room, the item waits (logged once; repeat runs stay quiet) and starts automatically on a later
 pass when usage returns — it is never downgraded to an unallowed model. Items without `jobKind`/`tier` keep
 existing behavior unchanged.
+
+`slot-filler tier-families` prints a JSON object mapping valid job kinds to their ordered, distinct model families
+with accounts on machines that take lenses. The [nightly audit](../nightly-audit/README.md) runs
+`slot-filler tier-families -` with its `item` JSON on stdin to restrict that list to machines that can take
+the project's lenses. It reads no usage meters and starts no work.
 
 Default kinds in the fork kit (`normal-review`, `critical-review-second`, `writer`, `mechanical`, `design`,
 `claude-refused`) match existing defaults. Projects override or add kinds in `modelTiers` in the filler config:
@@ -1286,7 +1422,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   aliases such as `anthropic`, `chatgpt`/`codex`, and `gemini`/`antigravity`; unrecognized labels are rejected).
   An item's `excludeFamilies` (list) or `otherReviewerFamily` (string) excludes matching families, and second-seat
   critical tiers (`requiresDifferentFamily: true` / `critical-review-second`) require valid family evidence and
-  fail closed when it is missing. A tier's `"soleReviewer": true` requirement is non-overridable (items may tighten
+  fail closed when it is missing. For a nightly second seat without that requirement, `otherReviewerFamily`
+  puts matching families last. Explicit `excludeFamilies` still applies. A tier's `"soleReviewer": true`
+  requirement is non-overridable (items may tighten
   to `true`, never relax to `false`), so an entry with `"soleReviewer": false` never fills a sole-reviewer seat.
 - **Crash recovery & isolation:** an in-flight start stores its complete `target` (`providerInstanceId`,
   `driverKind`, `model`, `options`) and `tierChoice` in `stateDir/inflight/<id>.json` and retries with the same
@@ -1467,7 +1605,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
   the thread that runs now"); every other parent's items go on in the same run. Its children still hold their
   slots until they end.
-- **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
+- **A parent explicitly settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
   parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
   and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
   log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds

@@ -23,6 +23,7 @@ import { HttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from "e
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { inactiveThread } from "./needsYou/needsYouSteps.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as PromptIndex from "./promptIndex.ts";
@@ -77,15 +78,6 @@ const open = (
   status: "open",
   reason: null,
 });
-const unknown = (base: Base, reason: MirrorEntry["reason"]): MirrorEntry => ({
-  ...base,
-  promptId: null,
-  kind: null,
-  label: null,
-  status: "unknown",
-  reason,
-});
-
 /** A task's prompts here, as cards. Questions too: the mirror shows all a person is waited on. */
 const localEntries = (base: Base, prompts: LocalTaskPrompts.LocalTaskPrompts) => [
   ...prompts.questions.map((question) => open(base, "question", question.requestId, null)),
@@ -99,7 +91,7 @@ const remoteEntries = (
   base: Base,
   read: RemoteTaskPrompts.PromptsRead,
 ): ReadonlyArray<MirrorEntry> => {
-  if (read.type === "unknown") return [unknown(base, read.reason)];
+  if (read.type === "unknown") return [];
   const { questions, approval, secrets, pairings } = read.prompts;
   return [
     ...questions.map((question) => open(base, "question", question.requestId, null)),
@@ -144,8 +136,7 @@ export type IndexRead = Pick<PromptIndex.PromptIndexReader, "here"> & {
 };
 
 /**
- * The parent's open tasks' prompts, then the index's cards for it; a task that cannot be read is
- * one unknown card. An index that cannot be read adds none: the task cards stand.
+ * Read open tasks and the index independently so a failed read leaves the other cards intact.
  */
 const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadRecords">,
@@ -174,7 +165,7 @@ const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
               ? []
               : localEntries(base, LocalTaskPrompts.localPromptsOf(task, child)),
           ),
-          Effect.catchCause(() => Effect.succeed([unknown(base, "unreadable")])),
+          Effect.catchCause(() => Effect.succeed([])),
         );
       }
       if (task.remoteChild !== undefined) {
@@ -187,7 +178,7 @@ const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
         };
         return readRemote(remote).pipe(
           Effect.map((read) => remoteEntries(base, read)),
-          Effect.catchCause(() => Effect.succeed([unknown(base, "unreachable")])),
+          Effect.catchCause(() => Effect.succeed([])),
         );
       }
       return Effect.succeed([]);
@@ -240,7 +231,7 @@ const mirrorOfLive = Effect.fn("fork.promptMirror.mirrorOfLive")(function* (
   threadId: ThreadId,
 ) {
   const shell = yield* threads.getThreadShell(threadId);
-  if (shell === null || shell.deletedAt !== null) return Option.none<PromptMirror>();
+  if (shell === null || inactiveThread(shell)) return Option.none<PromptMirror>();
   return Option.some(yield* mirrorOf(threads, readRemote, threadId, index));
 });
 
