@@ -17,6 +17,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { restoreMarkerPath, serviceLauncherLockPath } from "../serviceLauncher.ts";
+import * as BootCases from "./forkWindowsService.cases.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import { runServicePreflight } from "./servicePreflight.ts";
@@ -280,6 +281,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         host: { execPath: hostExecPath },
       });
     }).pipe(
+      BootCases.withPrompt(runner),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provide(
         Layer.mergeAll(
@@ -335,7 +337,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   };
 });
 
+export type WindowsHarness = typeof makeHarness;
 it.layer(NodeServices.layer)("boot service install", (it) => {
+  it.effect("resumes a Windows boot install", BootCases.retry(makeHarness));
+  it.effect("repairs one Windows task", BootCases.repair(makeHarness));
   it.effect("refuses an incompatible runtime before stopping or replacing the service", () =>
     Effect.gen(function* () {
       const { service, fs, baseDir, statePath, markersAtStop } = yield* makeHarness();
@@ -1103,6 +1108,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         activeVersion: "1.2.3",
       });
       expect(commands.filter((command) => command.startsWith(`${SCHTASKS} `))).toEqual([
+        `${SCHTASKS} /Query /TN t3code-PC-theo /XML /HRESULT`,
         `${SCHTASKS} /Create /XML ${plan.unitPath} /TN t3code-PC-theo /F`,
         `${SCHTASKS} /Run /TN t3code-PC-theo`,
       ]);

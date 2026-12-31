@@ -1,0 +1,11 @@
+{
+  "why": "Protect existing Windows tasks on conversion, retries, repairs and updates.",
+  "added": [
+    "import * as BootCases from \"./forkWindowsService.cases.ts\";",
+    "BootCases.withPrompt(runner),",
+    "export type WindowsHarness = typeof makeHarness;",
+    "it.effect(\"resumes a Windows boot install\", BootCases.retry(makeHarness));",
+    "it.effect(\"repairs one Windows task\", BootCases.repair(makeHarness));",
+    "`${SCHTASKS} /Query /TN t3code-PC-theo /XML /HRESULT`,"
+  ]
+}

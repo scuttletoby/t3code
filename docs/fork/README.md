@@ -568,8 +568,7 @@ ID, so signing into the same account lets either build revoke that account’s r
    server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
    systemd user services and lingering to stay up after logout. On Windows, `up --lan` sets up
    a scheduled task for your account. It starts at sign-in and checks every minute to restart
-   a stopped server. Lock the session instead of signing out. Windows Server editions
-   haven't been verified here.
+   a stopped server. To run while signed out, follow the [Windows Server walkthrough](windows-server.md).
 
 Pairing lets **you** use the server's projects and threads. Only if **agents** on one machine
 should reach another, use [Settings → Environments → Linked environments → Link](../user/remote-access.md#link-another-environment)

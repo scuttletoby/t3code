@@ -30,6 +30,8 @@ import * as CliError from "effect/cli/CliError";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
+import type { ChildProcessSpawner } from "effect/process";
+import { withBootMode } from "./forkBootMode.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -399,6 +401,7 @@ export const waitForReachability = Effect.fn("cloud.cli.wait_for_reachability")(
   yield* Effect.sync(() => {
     process.exitCode = 1;
   });
+  return false;
 });
 
 type RelayUnlinkResult =
@@ -551,6 +554,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     | FileSystem.FileSystem
     | Path.Path
     | HttpClient.HttpClient
+    | ChildProcessSpawner.ChildProcessSpawner
     | Prompt.Environment
     | ServerConfig.ServerConfig
     | ServerEnvironment.ServerEnvironmentIdentity
@@ -577,6 +581,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     Layer.provideMerge(ServerConfig.layer(config)),
     Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
   );
+  if ("alwaysOn" in flags && flags.alwaysOn) run = withBootMode(run, BootService.BootService);
   return yield* run.pipe(Effect.provide(layerRuntime));
 });
 

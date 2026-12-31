@@ -1,0 +1,5 @@
+- Change: Windows Server can publish through T3 Connect and start the existing service at boot.
+- Why: Other devices can use the host while nobody is signed in to Windows.
+- Setting: none
+- Default: sign-in only until you choose `t3 up --always-on` or `t3 service install --always-on`
+- PR: [Issue #3323](https://github.com/scuttletoby/t3code/issues/3323)

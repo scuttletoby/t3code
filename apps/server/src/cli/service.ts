@@ -18,6 +18,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+import { bootFlag, convertToBoot } from "./forkBootMode.ts";
 import { createUpdateProgress } from "./updateProgress.ts";
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
@@ -121,6 +122,7 @@ export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
 });
 
 export const reconcileService = Effect.fn("cli.service.reconcile")(function* (options?: {
+  readonly alwaysOn?: boolean;
   readonly allowDowngrade?: boolean;
   readonly start?: boolean;
   readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
@@ -136,6 +138,7 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
     });
   }
   if (status.installed && status.current) {
+    if (options?.alwaysOn && !status.alwaysOn) return yield* convertToBoot(service, options);
     return { changed: false, status } satisfies ServiceReconcileResult;
   }
   if (status.supported && !status.installed) {
@@ -233,6 +236,7 @@ function formatServiceStatus(
     `  Status: ${status.current ? `installed · t3@${installedVersion}` : "needs an update or repair"}`,
     `  Unit: ${status.unitPath}`,
     `  Logs: ${status.logPath}`,
+    ...(status.alwaysOn ? ["  Starts at boot and runs while signed out."] : []),
     ...formatProtection(protection),
     ...problems,
     ...(status.current ? [] : [`  Next: Run \`${commands.install}\` to repair it.`]),
@@ -249,6 +253,7 @@ const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
 });
 
 const serviceReconcileFlags = {
+  alwaysOn: bootFlag,
   ...projectLocationFlags,
   allowDowngrade: Flag.Boolean("allow-downgrade").pipe(
     Flag.withDescription("Allow replacing a newer installed service with this older CLI version."),
@@ -266,6 +271,7 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
       Effect.gen(function* () {
         const progress = createUpdateProgress();
         const result = yield* reconcileService({
+          ...(flags.alwaysOn ? { alwaysOn: true } : {}),
           allowDowngrade: flags.allowDowngrade,
           onProgress: progress.report,
         }).pipe(Effect.ensuring(Effect.sync(progress.finish)));

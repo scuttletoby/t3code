@@ -570,6 +570,7 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
   const accountName = Option.getOrUndefined(signing.accountName);
   const profile = Option.getOrUndefined(signing.certificateProfileName);
   if (!endpoint || !accountName || !profile) {
+    yield* stripStaleAuthenticodeEntry(executablePath); // Unsigned SEA resources also replaced the certificate bytes.
     yield* Effect.log("[cli-archive] Windows signing disabled (missing Azure Trusted Signing).");
     return;
   }
