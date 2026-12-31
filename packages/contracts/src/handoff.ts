@@ -107,9 +107,9 @@ export const HandoffSettings = HandoffSettingsStruct.check(
 );
 export type HandoffSettings = typeof HandoffSettings.Type;
 
-/** Ordinary threads off, role threads handoff, no writing turn, 150K backstop, 75K idle. */
+/** Ordinary and role threads hand off, no writing turn, 150K backstop, 75K idle. */
 export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({
-  mode: "off",
+  mode: "handoff",
   roles: "handoff",
   source: "none",
 });

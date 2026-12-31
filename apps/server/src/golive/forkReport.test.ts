@@ -549,8 +549,10 @@ describe("__fork-report on old, newer and empty state", () => {
       expect(report.settings.state).toBe("missing");
       expect(report.fork.featuresOn).toEqual([
         "agentSlots",
+        "waitFor",
         "usagePacingGate",
         "automaticUpdates",
+        "handoff",
         "modelPolicy",
         "stopFinishedChildren",
         "childPullRequestWatch",
@@ -739,12 +741,12 @@ describe("__fork-report on old, newer and empty state", () => {
     expect(report.settings.parseWarning).toBeNull();
     expect(report.fork.features).toEqual({
       agentSlots: "on",
-      waitFor: "off",
+      waitFor: "on",
       usagePacingGate: "advise",
       accountOrder: "off",
       automaticUpdates: "on",
       reviewRules: "off",
-      handoff: "off",
+      handoff: "on",
       playtest: "off",
       modelPolicy: "advise",
       activityProbe: "off",

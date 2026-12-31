@@ -34,9 +34,9 @@ const claude = ProviderInstanceId.make("claude");
 const codex = ProviderInstanceId.make("codex");
 
 describe("old, newer and empty settings files", () => {
-  it("shows waits off and slot limits on for a new installation", () => {
+  it("shows waits and slot limits on for a new installation", () => {
     const settings = decodeSettings({});
-    expect(waitForSummary(settings.waitFor)).toBe("Off");
+    expect(waitForSummary(settings.waitFor)).toBe("On");
     expect(agentSlotsSummary(settings.agentSlots)).toBe("On: 10 per machine · 1024 MB kept free");
     expect(settings.waitChecks).toEqual({});
     expect(agentSlotAccountRows([], settings.agentSlots.maxPerAccount)).toEqual([]);

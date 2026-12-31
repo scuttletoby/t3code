@@ -51,7 +51,7 @@ const projectId = projection({ usedTokens: 0 }).thread.projectId;
 
 interface State {
   data: OrchestrationV2ThreadProjection;
-  /** The server's handoff settings, over the defaults (off). */
+  /** The server's handoff settings, over an off baseline. */
   server: Partial<HandoffSettings>;
   /** The thread's project override: absent, or its handoff settings over the defaults. */
   project?: Partial<HandoffSettings>;
@@ -76,7 +76,7 @@ const settingsOf = (state: State): ServerSettingsValue => ({
   // Upstream's idle compaction on, for the thread's built-in Claude instance.
   idleCompaction: "beforeCacheExpires",
   providerInstances: state.providerInstances ?? {},
-  handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.server },
+  handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const, ...state.server },
   projectSettingsOverrides: (state.oldProjectOverride === true ||
   state.project !== undefined ||
   state.projectProviderInstances !== undefined
@@ -84,7 +84,7 @@ const settingsOf = (state: State): ServerSettingsValue => ({
         [projectId]: {
           ...(state.project === undefined
             ? {}
-            : { handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.project } }),
+            : { handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const, ...state.project } }),
           ...(state.projectProviderInstances === undefined
             ? {}
             : { providerInstances: state.projectProviderInstances }),
@@ -200,7 +200,7 @@ const compactions = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
 
 describe("one owner per thread: idle compaction and handoff", () => {
   it.effect.each([
-    { name: "handoff off (the default)", server: {}, compacts: 1 },
+    { name: "handoff off", server: {}, compacts: 1 },
     { name: "handoff mode compact", server: { mode: "compact" }, compacts: 1 },
     { name: "handoff on for the server", server: { mode: "handoff" }, compacts: 0 },
     {

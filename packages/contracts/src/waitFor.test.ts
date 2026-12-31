@@ -44,16 +44,16 @@ const record = {
 };
 
 describe("wait settings", () => {
-  it("starts with waits off and agent limits on", () => {
+  it("enables waits and limits on fresh installs and preserves sparse wait blocks", () => {
     const settings = decodeServerSettings({});
-    expect(settings.waitFor).toEqual(decodeWaitFor({}));
-    expect(settings.waitFor.enabled).toBe(false);
+    expect(settings.waitFor).toEqual(decodeWaitFor({ enabled: true }));
+    expect(decodeServerSettings({ waitFor: { maxPerThread: 7 } }).waitFor.enabled).toBe(false);
     expect(settings.waitChecks).toEqual({});
     expect(settings.agentSlots.enabled).toBe(true);
     expect(settings.agentSlots.mode).toBe("observe");
     expect(settings.agentSlots.maxPerMachine).toBe(10);
     expect(settings.agentSlots.minFreeMemoryMb).toBe(1024);
-    expect(DEFAULT_SERVER_SETTINGS.waitFor.enabled).toBe(false);
+    expect(DEFAULT_SERVER_SETTINGS.waitFor.enabled).toBe(true);
     expect(DEFAULT_SERVER_SETTINGS.agentSlots.enabled).toBe(true);
     expect(DEFAULT_SERVER_SETTINGS.agentSlots.mode).toBe("observe");
     expect(DEFAULT_SERVER_SETTINGS.agentSlots.maxPerMachine).toBe(10);

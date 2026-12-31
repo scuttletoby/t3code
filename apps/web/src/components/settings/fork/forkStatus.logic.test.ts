@@ -23,10 +23,10 @@ describe("forkFeatureStatuses", () => {
       "Stop finished sub-agents: On",
       "Watch sub-agents' pull requests (settings file only): On",
       "Report a sub-agent's usage limit once (settings file only): On",
-      "Agent waits: Off",
+      "Agent waits: On",
       "Watch pull requests with auto-merge: Off",
       "Models agents may use: On: advise",
-      "Fresh session instead of compaction: Off",
+      "Fresh session instead of compaction: On",
       "Review rules: Off",
       "Playtest sessions: Off",
       "Automatic updates: On",
@@ -73,6 +73,7 @@ describe("forkFeatureStatuses", () => {
   it("counts a project's override as the fork report does, and a project reads its own value", () => {
     const settings = fromFile({
       reviewRules: { preset: "off" },
+      handoff: { mode: "off" },
       projectSettingsOverrides: {
         "project-1": { handoff: { mode: "handoff" }, reviewRules: { preset: "recommended" } },
         "project-2": { handoff: { mode: "compact", threads: { "thread-9": "handoff" } } },
@@ -99,7 +100,7 @@ describe("forkFeatureStatuses", () => {
     expect(
       lines(server({ waitFor: { enabled: true } }), server({ waitFor: { enabled: false } })),
     ).toContain("Agent waits: Mixed: on for 1 of 2");
-    expect(lines(server({}), server({}))).toContain("Agent waits: Off");
+    expect(lines(server({}), server({}))).toContain("Agent waits: On");
   });
 
   it("reads an unreadable hand-edited value as the load does, never half on", () => {

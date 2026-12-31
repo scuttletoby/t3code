@@ -4,6 +4,10 @@ import type { ThreadRoles } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildSidebarThreadMenuItems,
+  buildThreadActionMenuItems,
+} from "../../threadActionMenu.logic";
+import {
   isThreadRoleMenuId,
   MAKE_GARDENER,
   MAKE_ORCHESTRATOR,
@@ -58,6 +62,42 @@ const picks = (value: ReturnType<typeof state>) =>
   ]);
 
 describe("thread menu Role entry", () => {
+  it("offers the same role actions in sidebar and header menus, including after assignment", () => {
+    for (const holder of [null, "a", "lead"]) {
+      const forkThreadRole = state(
+        thread("a"),
+        roles(null, holder ? { "project-game": holder } : {}),
+      );
+      const input = {
+        canOperate: true,
+        branch: null,
+        isPinned: false,
+        isSettled: false,
+        autoSettleEnabled: true,
+        isSnoozed: false,
+        canSnoozeNow: true,
+        isRegeneratingTitle: false,
+        isRunning: false,
+        hasCompletedRun: true,
+        confirmsDelete: true,
+        snoozePresets: [],
+        supports: {
+          settlement: true,
+          autoSettleOptOut: true,
+          snooze: true,
+          pinning: true,
+          titleRegeneration: true,
+        },
+        forkThreadRole,
+      };
+      for (const menu of [buildSidebarThreadMenuItems(input), buildThreadActionMenuItems(input)]) {
+        expect(menu.filter((item) => item.id === THREAD_ROLE_MENU)).toMatchObject(
+          threadRoleMenuItems(forkThreadRole),
+        );
+      }
+    }
+  });
+
   it("no entry where no role can be set: no settings right, settings not loaded, a child or a deleted thread", () => {
     expect(state(thread("a"), roles(null), false)).toBeUndefined();
     expect(state(thread("a"), null)).toBeUndefined();
