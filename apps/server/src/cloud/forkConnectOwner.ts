@@ -5,15 +5,11 @@ import * as Schema from "effect/Schema";
 
 import type { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 
-// A stock server, including one predating these flags, uses unprefixed Connect secrets.
-export const forkRuntimeFields = {
-  workHeld: Schema.optional(Schema.Boolean),
-  forkConnect: Schema.optional(Schema.Boolean),
-};
-export const forkRuntimeFlags = (holdWork: boolean | undefined) => ({
-  ...(holdWork === true ? { workHeld: true } : {}),
-  ...(isForkRelease ? { forkConnect: true } : {}),
-});
+// Stamp the fresh runtime record before the server publishes it or any tunnel updates.
+// Stock and older hosts omit the flag and use the unprefixed Connect secrets.
+export function markForkConnectOwner(state: { forkConnect?: boolean | undefined }) {
+  if (isForkRelease) state.forkConnect = true;
+}
 
 const connectCliSubject = isForkRelease ? "fork:cli" : "cli";
 

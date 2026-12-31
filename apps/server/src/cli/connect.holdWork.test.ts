@@ -19,7 +19,11 @@ import packageJson from "../../package.json" with { type: "json" };
 import { base64UrlDecodeUtf8 } from "../auth/utils.ts";
 import { runCliWith } from "../binCli.ts";
 import * as BootService from "../cloud/bootService.ts";
-import { checkUnlinkSubject, ConnectOwnerMismatch } from "../cloud/forkConnectOwner.ts";
+import {
+  checkUnlinkSubject,
+  ConnectOwnerMismatch,
+  markForkConnectOwner,
+} from "../cloud/forkConnectOwner.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -87,10 +91,10 @@ const runOnHome = (
         config: { host: "127.0.0.1", devUrl: undefined },
         port: 1,
       });
-      const forkConnect = options.server === "fork" ? state.forkConnect : undefined;
+      if (options.server === "fork") markForkConnectOwner(state);
       yield* persistServerRuntimeState({
         path: `${baseDir}/userdata/server-runtime.json`,
-        state: { ...state, forkConnect, ownerId: options.server === "legacy" ? undefined : "id" },
+        state: { ...state, ownerId: options.server === "legacy" ? undefined : "id" },
       });
     }
     if (options.marked) {
