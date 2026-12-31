@@ -1,0 +1,7 @@
+{
+  "why": "Prune expired Connect proofs for both stock and fork storage names.",
+  "added": [
+    "import { addForkReplayPrefixes } from \"./forkConnectStore.ts\";",
+    "addForkReplayPrefixes(REPLAY_MARKER_PREFIXES);"
+  ]
+}

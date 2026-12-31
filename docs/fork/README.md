@@ -541,8 +541,18 @@ For a machine that already runs a boot service, use the [switch and rollback gui
 
 ### Reach a server from other devices
 
-[Pair a phone](#pair-a-phone) or another computer directly. Fork releases ship without T3 Connect
-sign-in or its managed tunnel. Keep the host awake and set up your provider on the machine that runs the agents.
+[Pair a phone](#pair-a-phone) or another computer directly. LAN and Tailscale work without an
+account, even when the relay is down. Keep the host awake and set up your provider there.
+
+Desktop and standalone releases also offer [T3 Connect](../user/remote-access.md). It is off by
+default. Sign in separately in the fork, even if you used the stock app. You can publish agent
+activity for phone alerts, open a managed tunnel for remote access, or both. The tunnel carries
+your app traffic through Cloudflare. For alerts alone, keep your direct pairing and follow the
+steps below.
+
+Use the CLI that came with the running server. To use Connect independently in both stock and
+fork builds, give them separate, fresh homes. A shared or copied home has the same environment
+ID, so signing into the same account lets either build revoke that account’s relay record.
 
 1. On a **trusted private network**, run `./t3 serve --lan` on Linux or `.\t3.exe serve --lan`
    on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
@@ -600,9 +610,24 @@ and choose that address when creating the link.
 On a running standalone server, use `./t3 pair --tailscale` or `.\t3.exe pair --tailscale`.
 This sets up Tailscale Serve, which stays on after pairing. No router port forwarding is needed.
 
-Direct connections, including Tailscale, do not deliver [background push notifications](../user/mobile-notifications.md).
-Those require T3 Connect on both ends. The store apps show the host's threads without the fork's
-custom assistant face, calm view or thread role controls.
+**Optional [background alerts](../user/mobile-notifications.md) with direct chats**
+
+1. On desktop, choose **Sign in to T3 Connect** at the bottom of Settings. In setup, turn off
+   **Publish this environment**, leave **Publish agent activity** on and choose **Continue**.
+   You can also change these under **Sharing & access**. On a standalone host, run
+   `./t3 connect link --publish-only` (Windows `.\t3.exe connect link --publish-only`), sign in,
+   then start or restart the server.
+2. Sign in to the same account in the store app. Enable **Settings → Notifications → Device
+   Notifications** and allow system alerts. Keep your LAN or Tailscale route for chats.
+
+Clerk handles sign-in. T3’s relay gets the host identity and connection details, device and push
+registration, notification preferences, project and thread titles, IDs, model, status, time and a
+link to the thread. Activity updates omit chat messages and files. Titles can still reveal private
+information. To stop sharing, turn off both switches before signing out or run `./t3 connect logout`
+on a CLI host. Signing out of a client alone leaves the host link in place.
+
+The store apps show the host's threads without the fork's custom assistant face, calm view or
+thread role controls.
 
 ## Other fork pages
 

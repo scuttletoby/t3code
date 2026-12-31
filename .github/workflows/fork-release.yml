@@ -524,6 +524,11 @@ jobs:
 
   build_bundle:
     name: Build JS bundle
+    outputs:
+      clerk_publishable_key: ${{ steps.connect.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ steps.connect.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ steps.connect.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ steps.connect.outputs.relay_url }}
     needs: [preflight]
     if: (github.event_name != 'push' || needs.preflight.outputs.already_released != 'true') && (!inputs.macos_for || needs.preflight.outputs.macos == 'build')
     runs-on: ubuntu-24.04
@@ -633,6 +638,21 @@ jobs:
         shell: bash
         run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y libsecret-1-dev pkg-config
 
+      - name: Read public Connect settings for the bundle and CLI archives
+        id: connect
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in CLERK_PUBLISHABLE_KEY CLERK_JWT_TEMPLATE CLERK_CLI_OAUTH_CLIENT_ID RELAY_URL; do
+            value="$(sed -n "s/^T3CODE_${key}=//p" .env.example)"
+            if [[ -z "$value" || "$value" =~ [[:space:]] ]]; then
+              echo "::error::Expected one nonempty T3CODE_$key in .env.example"
+              exit 1
+            fi
+            echo "T3CODE_$key=$value" >> "$GITHUB_ENV"
+            echo "${key,,}=$value" >> "$GITHUB_OUTPUT"
+          done
+
       - name: Build JS bundle
         shell: bash
         env:
@@ -698,10 +718,10 @@ jobs:
       ref: ${{ needs.preflight.outputs.ref }}
       release_channel: stable
       relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
+      clerk_publishable_key: ${{ needs.build_bundle.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.build_bundle.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: Linux x64
       runner: ubuntu-24.04
       platform: linux
@@ -736,10 +756,10 @@ jobs:
       ref: ${{ needs.preflight.outputs.ref }}
       release_channel: stable
       relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
+      clerk_publishable_key: ${{ needs.build_bundle.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.build_bundle.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: Windows x64
       runner: ubuntu-24.04
       verify_runner: windows-2025
@@ -778,10 +798,10 @@ jobs:
       ref: ${{ needs.preflight.outputs.ref }}
       release_channel: stable
       relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
+      clerk_publishable_key: ${{ needs.build_bundle.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.build_bundle.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: macOS arm64
       # The Mac (route's JSON labels) for route's own attempt; GitHub-hosted otherwise.
       runner: ${{ needs.route.outputs.attempt == github.run_attempt && needs.route.outputs.mac_build || vars.FORK_MACOS_RUNNER || 'macos-26' }}

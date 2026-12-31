@@ -562,6 +562,36 @@ check("job graph: main release failures including preflight alert, only publicat
       and alert["permissions"].get("issues") == "write")
 # The release pool's hand-off (#2696): the build job's keep step and the check's take step, run as written.
 import os, subprocess, tempfile
+
+
+# Run the allowlist against a synthetic checkout, including a value the build must never copy.
+bundle = jobs["build_bundle"]
+connect = next(step for step in steps(bundle) if step.get("id") == "connect")
+keys = ("clerk_publishable_key", "clerk_jwt_template", "clerk_cli_oauth_client_id", "relay_url")
+public = {"T3CODE_" + k.upper(): "value-" + k for k in keys}
+with tempfile.TemporaryDirectory() as tmp:
+    env_file, outputs = (pathlib.Path(tmp, name) for name in ("env", "outputs"))
+
+    def read_connect(settings):
+        pathlib.Path(tmp, ".env.example").write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+        return subprocess.run(["bash", "-c", connect["run"]], cwd=tmp, capture_output=True,
+                              env=dict(os.environ, GITHUB_ENV=str(env_file), GITHUB_OUTPUT=str(outputs)))
+
+    platforms = [j["with"] for j in jobs.values() if j.get("uses") == "./.github/workflows/release-desktop.yml"]
+    check("only the four public Connect values reach the JS bundle and all desktop and CLI builds",
+          steps(bundle).index(connect) < steps(bundle).index(build)
+          and read_connect(dict(public, PRIVATE_VALUE="excluded")).returncode == 0
+          and set(env_file.read_text().splitlines()) == {f"{k}={v}" for k, v in public.items()}
+          and set(outputs.read_text().splitlines()) == {f"{k}=value-{k}" for k in keys}
+          and all(bundle["outputs"][k] == "${{ steps.connect.outputs.%s }}" % k for k in keys)
+          and {job["platform"] for job in platforms} == {"linux", "win", "mac"}
+          and all(job["relay_client_tracing"] is False
+                  and all(job[k] == "${{ needs.build_bundle.outputs.%s }}" % k for k in keys)
+                  for job in platforms))
+    check("missing or blank Connect values fail the build",
+          all(read_connect({k: v for k, v in public.items() if k != key}).returncode != 0
+              and read_connect({**public, key: " "}).returncode != 0 for key in public))
+
 # Run the real steps with a carried Mac version and a newer Windows build.
 with tempfile.TemporaryDirectory() as tmp:
     assets = pathlib.Path(tmp, "release-assets")

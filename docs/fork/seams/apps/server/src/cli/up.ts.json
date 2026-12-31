@@ -1,0 +1,10 @@
+{
+  "why": "Keep Connect opt-in on a new machine, including up --yes.",
+  "added": [
+    "import { isForkRelease } from \"@t3tools/shared/forkReleases\";",
+    "// Fork: neither accepting the defaults nor --yes should initiate sign-in.",
+    "if (isForkRelease && plan.ask.length > 0 && !current.connect) plan.routes.connect = false;",
+    "const forkAccessHelp = \"Keep current access without asking. A restart stops running agent turns.\";",
+    "(flag) => (isForkRelease ? Flag.withDescription(flag, forkAccessHelp) : flag),"
+  ]
+}

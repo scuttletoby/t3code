@@ -1,3 +1,4 @@
+import { isForkRelease } from "@t3tools/shared/forkReleases";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -272,6 +273,8 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     (yield* CliState.readCliDesiredCloudLink) &&
     (yield* CliState.readCliDesiredLinkMode) === "publish_only";
   const plan = planRoutes({ ...before, installed: before.service.installed }, flags);
+  // Fork: neither accepting the defaults nor --yes should initiate sign-in.
+  if (isForkRelease && plan.ask.length > 0 && !current.connect) plan.routes.connect = false;
   const interactive = !flags.yes && interactiveTerminal();
   let routes = plan.routes;
   if (plan.ask.length > 0 && interactive) {
@@ -481,6 +484,8 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   );
 });
 
+const forkAccessHelp = "Keep current access without asking. A restart stops running agent turns.";
+
 export const upCommand = Command.make("up", {
   ...projectLocationFlags,
   connect: Flag.Boolean("connect").pipe(
@@ -499,6 +504,7 @@ export const upCommand = Command.make("up", {
     Flag.withDescription(
       "Ask nothing. Keep the access settings; a new machine gets T3 Connect. A restart stops running agent turns.",
     ),
+    (flag) => (isForkRelease ? Flag.withDescription(flag, forkAccessHelp) : flag),
     Flag.withDefault(false),
   ),
   headless: headlessFlag,

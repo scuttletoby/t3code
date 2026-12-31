@@ -28,7 +28,7 @@ export const PersistedServerRuntimeState = Schema.Struct({
   devUrl: Schema.optional(Schema.String),
   startedAt: Schema.String,
   serviceManaged: Schema.optional(Schema.Boolean),
-  // Fork: started with `serve --hold-work`, so it starts no agent work. Absent otherwise.
+  forkConnect: Schema.optional(Schema.Boolean),
   workHeld: Schema.optional(Schema.Boolean),
   serverVersion: Schema.optional(Schema.String),
   // The managed policy this server loaded at startup, null for none; absent from older servers.
