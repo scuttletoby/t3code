@@ -1,3 +1,4 @@
+import * as CodexStartup from "../fork/codexStartup.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
@@ -1174,6 +1175,7 @@ const makePendingCodexProvider = Effect.fn("CodexProvider.makePendingCodexProvid
       status: "warning",
       auth: { status: "unknown" },
       message: "Codex provider status has not been checked in this session yet.",
+      ...CodexStartup.pending,
     },
   });
 });
@@ -1264,6 +1266,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     });
   }
 
+  const startup = CodexStartup.prepare(yield* Scope.Scope, resolvedEnvironment);
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",
     CODEX_AUTH_PROBE_TIMEOUT_MS,
@@ -1280,6 +1283,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     // The provider's scope, not the probe's: it outlives this check and closes on shutdown.
     startupWorkScope: yield* Scope.Scope,
   }).pipe(
+    startup,
     // Process teardown can outlast the work budget without discarding a completed snapshot.
     Effect.timeoutOption(Duration.millis(probeTimeoutMs)),
     Effect.scoped,
