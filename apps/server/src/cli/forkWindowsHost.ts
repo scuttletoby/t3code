@@ -61,7 +61,11 @@ const checkWindowsHost = Effect.fn("cli.windowsHost.check")(function* () {
   const code = yield* inspect(String.raw`
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     if ($id.IsSystem -or $id.Name -ne "$env:USERDOMAIN\$env:USERNAME" -or !(New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 2}
-    if (!(Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue)) {exit 3}
+    try {
+      $git = Get-Command git.exe -CommandType Application -ErrorAction Stop
+      $version = & $git.Source --version
+      if ($LASTEXITCODE -ne 0 -or "$version" -notmatch '^git version \d+\.\d+') {exit 3}
+    } catch {exit 3}
     if ((Get-Service Schedule).Status -ne 'Running') {exit 4}
     foreach ($t in Get-ScheduledTask) {
       foreach ($a in $t.Actions) {
