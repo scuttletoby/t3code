@@ -1,0 +1,7 @@
+{
+  "why": "A remote update must commit without re-registering a Windows password task.",
+  "added": [
+    "import { remote as bootUpdate } from \"./cloud/forkWindowsService.cases.ts\";",
+    "it.effect(\"keeps the Windows boot task on remote update\", bootUpdate(commitUpdate));"
+  ]
+}

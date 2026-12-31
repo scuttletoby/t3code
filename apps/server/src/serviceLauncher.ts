@@ -414,6 +414,8 @@ async function syncDirectory(directory: string): Promise<void> {
 }
 
 function runCp(args: ReadonlyArray<string>, signal?: AbortSignal): Promise<boolean> {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Windows has no system cp.
+  if (process.platform === "win32" && args[0] === "-c") return Promise.resolve(false);
   return new Promise((resolve) => {
     NodeChildProcess.execFile("cp", args, { signal }, (error) => resolve(error === null));
   });
@@ -2067,6 +2069,9 @@ export class Launcher {
         ) {
           return;
         }
+        // The fixed boot launcher reads the committed version. Registration would need a password.
+        if (contents.startsWith("<Task ") && contents.includes("<LogonType>Password</LogonType>"))
+          return; // Windows owns the stored password.
         const launchAgent = launcherCopyServiceUnit(contents, version);
         if (launchAgent !== undefined) await refreshServiceLauncher(this.#baseDir, version);
         const repointed = launchAgent ?? repointServiceUnit(contents, version);

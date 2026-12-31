@@ -1,0 +1,10 @@
+{
+  "why": "A Windows boot task keeps its fixed launcher across updates without registering credentials again.",
+  "added": [
+    "// oxlint-disable-next-line t3code/no-global-process-runtime -- Windows has no system cp.",
+    "if (process.platform === \"win32\" && args[0] === \"-c\") return Promise.resolve(false);",
+    "// The fixed boot launcher reads the committed version. Registration would need a password.",
+    "if (contents.startsWith(\"<Task \") && contents.includes(\"<LogonType>Password</LogonType>\"))",
+    "return; // Windows owns the stored password."
+  ]
+}
