@@ -1,0 +1,5 @@
+- Change: Desktop and standalone releases offer optional T3 Connect with a separate fork sign-in.
+- Why: Phones can receive background alerts while chats stay on LAN or Tailscale.
+- Setting: none
+- Default: off until you sign in and choose what to publish
+- PR: [Issue #3320](https://github.com/scuttletoby/t3code/issues/3320)

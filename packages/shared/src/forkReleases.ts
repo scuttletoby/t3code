@@ -12,6 +12,8 @@ export const CLI_RELEASE_REPOSITORY = resolveCliReleaseRepository(
   typeof __T3CODE_RELEASE_REPOSITORY__ === "undefined" ? undefined : __T3CODE_RELEASE_REPOSITORY__,
 );
 
+export const isForkRelease = CLI_RELEASE_REPOSITORY !== UPSTREAM_RELEASE_REPOSITORY;
+
 // The startup error page also needs this before the rest of the app can load.
 export const forkDownloadUrl = downloadPageFor(CLI_RELEASE_REPOSITORY);
 

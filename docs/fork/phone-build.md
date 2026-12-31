@@ -116,6 +116,6 @@ must uninstall the fork app before they can install a build signed with it.
   asks which one opens a link. Verified web links do not verify for the fork's id, so they open in the
   browser or the stock app.
 - Use [direct pairing](README.md#pair-a-phone). The workflow supplies no Clerk or relay configuration
-  for T3 Connect and no Firebase file for push notifications. The stock app can still receive push
-  from other hosts configured for T3 Connect.
+  for T3 Connect and no Firebase file for push notifications. Use the store app for [alerts from a fork
+  desktop or standalone host](README.md#pair-a-phone).
 - Android only; an iPhone build needs an Apple developer account.

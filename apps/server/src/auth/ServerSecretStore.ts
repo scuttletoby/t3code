@@ -10,6 +10,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { isForkRelease } from "@t3tools/shared/forkReleases";
+import { forkConnectStore } from "./forkConnectStore.ts";
 import * as ServerConfig from "../config.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -358,6 +360,9 @@ export const make = Effect.gen(function* () {
       ),
       Effect.withSpan("ServerSecretStore.remove"),
     );
+
+  const operations = { get, set, create, getOrCreateRandom, remove };
+  if (isForkRelease) return forkConnectStore(serverConfig.secretsDir, operations);
 
   return ServerSecretStore.of({
     directory: serverConfig.secretsDir,

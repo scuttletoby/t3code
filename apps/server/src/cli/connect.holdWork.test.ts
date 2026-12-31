@@ -21,6 +21,11 @@ import * as BootService from "../cloud/bootService.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import { upCommand } from "./up.ts";
 
+vi.mock("@t3tools/shared/forkReleases", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/shared/forkReleases")>()),
+  isForkRelease: true,
+}));
+
 // `t3 up` offers T3 Connect only in builds with its public config.
 vi.mock("../cloud/publicConfig.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../cloud/publicConfig.ts")>()),
@@ -52,16 +57,17 @@ const ARGS: Record<Exclude<Run, "up" | "up-off">, ReadonlyArray<string>> = {
   publish: ["connect", "publish"],
 };
 
-const runOnHome = (run: Run, options: { readonly marked: boolean }) =>
+const runOnHome = (run: Run, options: { readonly marked: boolean; readonly stock?: boolean }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-connect-held-copy-" });
     const secretsDir = `${baseDir}/userdata/secrets`;
     yield* fs.makeDirectory(secretsDir, { recursive: true });
+    const prefix = options.stock ? "" : "fork-";
     for (const [name, value] of Object.entries(LINKED_SECRETS)) {
       // `t3 up --connect` only links a home whose Connect is off.
       if (run === "up" && name === "cloud-cli-desired-link") continue;
-      yield* fs.writeFileString(`${secretsDir}/${name}.bin`, value);
+      yield* fs.writeFileString(`${secretsDir}/${prefix}${name}.bin`, value);
     }
     if (options.marked) {
       yield* fs.writeFileString(`${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`, "{}");
@@ -69,7 +75,7 @@ const runOnHome = (run: Run, options: { readonly marked: boolean }) =>
     // The Connect link and sign-in; any CLI run makes the server signing key when it is missing.
     const secrets = Effect.gen(function* () {
       const names = (yield* fs.readDirectory(secretsDir))
-        .filter((name) => name.startsWith("cloud-"))
+        .filter((name) => name.startsWith(`${prefix}cloud-`))
         .toSorted();
       const entries: Array<[string, string]> = [];
       for (const name of names) {
@@ -154,6 +160,15 @@ const runOnHome = (run: Run, options: { readonly marked: boolean }) =>
 it.layer(
   Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, FetchHttpClient.layer),
 )("t3 connect and t3 up on a held copy's home", (it) => {
+  it.effect("a signed-out fork never uses or removes a stock login or link", () =>
+    Effect.gen(function* () {
+      const result = yield* runOnHome("unlink", { marked: false, stock: true });
+      expect(result.error).toBeNull();
+      expect(result.requests).toEqual([]);
+      expect(result.secretsAfter).toEqual(result.secretsBefore);
+    }),
+  );
+
   it.effect("unlink on an unmarked home sends the relay delete (what the refusals stop)", () =>
     Effect.gen(function* () {
       const result = yield* runOnHome("unlink", { marked: false });
