@@ -1283,10 +1283,10 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     // The provider's scope, not the probe's: it outlives this check and closes on shutdown.
     startupWorkScope: yield* Scope.Scope,
   }).pipe(
-    startup,
     // Process teardown can outlast the work budget without discarding a completed snapshot.
     Effect.timeoutOption(Duration.millis(probeTimeoutMs)),
     Effect.scoped,
+    startup,
     Effect.result,
   );
 
