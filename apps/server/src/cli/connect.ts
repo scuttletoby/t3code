@@ -39,6 +39,7 @@ import * as CliState from "../cloud/CliState.ts";
 import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
+import { requireConnectOwner, withConnectSubject } from "../cloud/forkConnectOwner.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import { formatReachabilityFailure, PUBLICATION_WAIT } from "../cloud/ConnectReachability.ts";
 import { filterRelayResponse } from "../cloud/relayResponse.ts";
@@ -322,8 +323,11 @@ const runLiveCloudUnlink = Effect.fn("cloud.cli.run_live_unlink")(function* () {
     return { status: "server-gone" } satisfies LiveCloudActionResult;
   }
 
+  // The host request lock can delay us past a server restart. Recheck before the POST.
+  yield* requireConnectOwner(runtimeState.value.forkConnect);
   const result = yield* Effect.exit(
     RunningServer.serverClient(runtimeState.value.origin, [AuthRelayWriteScope]).pipe(
+      Effect.updateService(EnvironmentAuth.EnvironmentAuth, withConnectSubject),
       Effect.flatMap((client) => client.connect.unlink({ headers: {} })),
       Effect.timeout(CLOUD_CLI_LIVE_SERVER_TIMEOUT),
       Effect.scoped,

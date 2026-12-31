@@ -550,6 +550,10 @@ activity for phone alerts, open a managed tunnel for remote access, or both. The
 your app traffic through Cloudflare. For alerts alone, keep your direct pairing and follow the
 steps below.
 
+Use the CLI that came with the running server. To use Connect independently in both stock and
+fork builds, give them separate, fresh homes. A shared or copied home has the same environment
+ID, so signing into the same account lets either build revoke that account’s relay record.
+
 1. On a **trusted private network**, run `./t3 serve --lan` on Linux or `.\t3.exe serve --lan`
    on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
    behind a firewall and don't forward its port from the internet.

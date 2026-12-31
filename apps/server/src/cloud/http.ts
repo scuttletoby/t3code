@@ -21,6 +21,7 @@ import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as ConnectReachability from "./ConnectReachability.ts";
 import type { RelayRequestError } from "./relayResponse.ts";
+import { checkUnlinkSubject } from "./forkConnectOwner.ts";
 import { traceRelayRequest } from "./traceRelayRequest.ts";
 
 const CLOUD_CREDENTIAL_RESPONSE_HEADERS = {
@@ -145,6 +146,7 @@ export const layer = HttpApiBuilder.group(
       )
       .handle("unlink", () =>
         requireEnvironmentScope(AuthRelayWriteScope).pipe(
+          Effect.tap(checkUnlinkSubject),
           Effect.andThen(toHttpError(cloudLink.unlink())),
         ),
       )

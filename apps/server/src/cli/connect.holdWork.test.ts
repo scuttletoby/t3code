@@ -16,8 +16,14 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { base64UrlDecodeUtf8 } from "../auth/utils.ts";
 import { runCliWith } from "../binCli.ts";
 import * as BootService from "../cloud/bootService.ts";
+import { checkUnlinkSubject, ConnectOwnerMismatch } from "../cloud/forkConnectOwner.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import { upCommand } from "./up.ts";
 
@@ -57,7 +63,14 @@ const ARGS: Record<Exclude<Run, "up" | "up-off">, ReadonlyArray<string>> = {
   publish: ["connect", "publish"],
 };
 
-const runOnHome = (run: Run, options: { readonly marked: boolean; readonly stock?: boolean }) =>
+const runOnHome = (
+  run: Run,
+  options: {
+    readonly marked: boolean;
+    readonly stock?: boolean;
+    readonly server?: "fork" | "stock" | "legacy";
+  },
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-connect-held-copy-" });
@@ -68,6 +81,17 @@ const runOnHome = (run: Run, options: { readonly marked: boolean; readonly stock
       // `t3 up --connect` only links a home whose Connect is off.
       if (run === "up" && name === "cloud-cli-desired-link") continue;
       yield* fs.writeFileString(`${secretsDir}/${prefix}${name}.bin`, value);
+    }
+    if (options.server) {
+      const state = yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 1,
+      });
+      const forkConnect = options.server === "fork" ? state.forkConnect : undefined;
+      yield* persistServerRuntimeState({
+        path: `${baseDir}/userdata/server-runtime.json`,
+        state: { ...state, forkConnect, ownerId: options.server === "legacy" ? undefined : "id" },
+      });
     }
     if (options.marked) {
       yield* fs.writeFileString(`${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`, "{}");
@@ -87,10 +111,21 @@ const runOnHome = (run: Run, options: { readonly marked: boolean; readonly stock
 
     // Every request the CLI makes: relay, sign-in and relay client download alike.
     const requests: Array<string> = [];
+    let unlinkSubject = "";
     const fetch: typeof globalThis.fetch = (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       const method = init?.method ?? (input instanceof Request ? input.method : "GET");
       requests.push(`${method} ${url}`);
+      if (url.endsWith("/api/connect/unlink")) {
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        const payload = headers
+          .get("authorization")
+          ?.replace(/^Bearer /, "")
+          .split(".")[0];
+        if (payload) unlinkSubject = JSON.parse(base64UrlDecodeUtf8(payload)).sub;
+      }
       return Promise.resolve(Response.json({ ok: true }));
     };
     const restarts: Array<string> = [];
@@ -135,6 +170,7 @@ const runOnHome = (run: Run, options: { readonly marked: boolean; readonly stock
     return {
       error: Exit.isFailure(exit) ? Cause.squash(exit.cause) : null,
       requests,
+      unlinkSubject,
       restarts,
       secretsBefore: before,
       secretsAfter: yield* secrets,
@@ -160,6 +196,32 @@ const runOnHome = (run: Run, options: { readonly marked: boolean; readonly stock
 it.layer(
   Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, FetchHttpClient.layer),
 )("t3 connect and t3 up on a held copy's home", (it) => {
+  it.effect.each(["stock", "legacy"] as const)(
+    "refuses a live %s server before local or relay changes",
+    (server) =>
+      Effect.gen(function* () {
+        const result = yield* runOnHome("logout", { marked: false, server });
+        expect(result.error).toBeInstanceOf(ConnectOwnerMismatch);
+        expect(result.requests).toEqual([]);
+        expect(result.secretsAfter).toEqual(result.secretsBefore);
+      }),
+  );
+
+  it.effect("only the matching CLI can unlink the running fork, and paired apps still work", () =>
+    Effect.gen(function* () {
+      const result = yield* runOnHome("unlink", { marked: false, server: "fork" });
+      expect(result.error).toBeNull();
+      expect(result.requests[0]).toMatch(/^POST .*\/api\/connect\/unlink$/);
+      expect(result.requests[1]).toMatch(/^DELETE /);
+      expect((yield* Effect.flip(checkUnlinkSubject({ subject: "cli" })))._tag).toBe(
+        "EnvironmentHttpForbiddenError",
+      );
+      expect(result.unlinkSubject).toBe("fork:cli");
+      yield* checkUnlinkSubject({ subject: result.unlinkSubject });
+      yield* checkUnlinkSubject({ subject: "one-time-token" });
+    }),
+  );
+
   it.effect("a signed-out fork never uses or removes a stock login or link", () =>
     Effect.gen(function* () {
       const result = yield* runOnHome("unlink", { marked: false, stock: true });

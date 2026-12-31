@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
 import packageJson from "../package.json" with { type: "json" };
+import { forkRuntimeFields, forkRuntimeFlags } from "./cloud/forkConnectOwner.ts";
 import type * as ServerConfig from "./config.ts";
 
 export const RuntimeConnectTunnel = Schema.Struct({
@@ -28,8 +29,7 @@ export const PersistedServerRuntimeState = Schema.Struct({
   devUrl: Schema.optional(Schema.String),
   startedAt: Schema.String,
   serviceManaged: Schema.optional(Schema.Boolean),
-  // Fork: started with `serve --hold-work`, so it starts no agent work. Absent otherwise.
-  workHeld: Schema.optional(Schema.Boolean),
+  ...forkRuntimeFields,
   serverVersion: Schema.optional(Schema.String),
   // The managed policy this server loaded at startup, null for none; absent from older servers.
   managedPolicy: Schema.optional(
@@ -89,7 +89,7 @@ export const makePersistedServerRuntimeState = (input: {
     ...(input.config.devUrl ? { devUrl: input.config.devUrl.toString() } : {}),
     startedAt: DateTime.formatIso(now),
     ...(input.serviceManaged ? { serviceManaged: true } : {}),
-    ...(input.config.holdWork === true ? { workHeld: true } : {}),
+    ...forkRuntimeFlags(input.config.holdWork),
     serverVersion: packageJson.version,
     ...(input.managedPolicy === undefined ? {} : { managedPolicy: input.managedPolicy }),
   }));
