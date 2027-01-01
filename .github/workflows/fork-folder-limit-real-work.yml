@@ -16,11 +16,11 @@ jobs:
     name: ${{ matrix.part }}
     if: ${{ github.repository_id == '1455037189' }}
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 9
     strategy:
       fail-fast: false
       matrix:
-        part: [work codex local, signin, many]
+        part: [walls, cost 50, cost 30000, cost 100000, life cut, life faults, work node, work dotnet, work rust, work agents, work t3]
     steps:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
@@ -29,17 +29,19 @@ jobs:
         with:
           node-version: "24.23.0"
           package-manager-cache: false
-      - name: Work inside the limit and try to leave it
+      - name: Free-time agents as a second standard Windows account
         shell: bash
         env:
           PART: ${{ matrix.part }}
-          LAB_RUNTIME: 'C:\lab-runtime'
         run: |
           set -euo pipefail
-          lab=/c/lab-runtime; mkdir -p "$lab/lab"
-          cp fork-kit/folder-limit-proof/work/* "$lab/lab/"; cd "$lab"
-          npm init -y >/dev/null
-          npm install --ignore-scripts --no-audit --no-fund --save-exact @anthropic-ai/sandbox-runtime@0.0.84 @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358 @anthropic-ai/claude-agent-sdk@0.3.326 zod@4
-          if [ "$PART" = "setup old" ]; then (mkdir -p /c/lab-old && cd /c/lab-old && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund @anthropic-ai/sandbox-runtime@0.0.74); fi
+          lab=/c/lab-tools; mkdir -p "$lab"
+          cp -r fork-kit/folder-limit-proof/account fork-kit/folder-limit-proof/work "$lab/"; cd "$lab"
+          if [ "$PART" = "work agents" ]; then npm init -y >/dev/null; npm install --ignore-scripts --no-audit --no-fund --save-exact @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358; fi
+          if [ "$PART" = "work t3" ]; then
+            curl -sSLo t3.zip https://github.com/scuttletoby/t3code/releases/download/v0.1.18-nightly.20261222.6600.fork.121/t3-0.1.18-nightly.20261222.6600.fork.121-win32-x64.zip
+            mkdir t3zip && tar -xf t3.zip -C t3zip 2>/dev/null || unzip -q t3.zip -d t3zip
+            mv "$(dirname "$(find t3zip -name t3.exe | head -1)")" t3app
+          fi
           read -r script rest <<<"$PART"
-          cd lab; node "$script.mjs" $rest
+          node "account/$script.mjs" $rest
