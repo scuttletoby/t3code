@@ -31,10 +31,12 @@ import * as UsageLimitRecoveryWorker from "../orchestration-v2/UsageLimitRecover
 import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as WaitWorker from "../waits/WaitWorker.ts";
 import * as LimitResumeHold from "./limitResumeHold.ts";
 import * as LimitResumeSlot from "./limitResumeSlot.ts";
+import * as LimitResumeTurn from "./limitResumeTurn.ts";
 
 const INSTANCE = ProviderInstanceId.make("codex");
 const RESET_MS = Date.parse("2026-10-19T12:00:00.000Z");
@@ -305,6 +307,8 @@ interface World {
   /** Every dispatch asked, repeats too. */
   readonly asked: Array<string>;
   providers: Array<unknown>;
+  /** Threads with an active run, and their accounts. */
+  readonly live: Map<string, ProviderInstanceId>;
   /** Id prefixes whose next dispatch fails (a stop between two sends). */
   readonly failNext: Set<string>;
 }
@@ -356,13 +360,25 @@ const makeWorld = (): World => ({
   stored: [],
   asked: [],
   providers: [],
+  live: new Map(),
   failNext: new Set(),
 });
 
 /** Upstream's worker through both fork wrappers (as WaitWorker.limitResumeSlot) over `world`. */
-const heldWorker = (world: World, gate: Layer.Layer<SlotGate.SlotGate>, maxAge = DAY_MS) =>
+const heldWorker = (
+  world: World,
+  gate: Layer.Layer<SlotGate.SlotGate>,
+  maxAge = DAY_MS,
+  resumesPerAccount = 0,
+) =>
   UsageLimitRecoveryWorker.layer.pipe(
-    Layer.provide(LimitResumeHold.layerOver.pipe(Layer.provide(LimitResumeSlot.layerOver))),
+    Layer.provide(
+      LimitResumeHold.layerOver.pipe(
+        Layer.provide(LimitResumeSlot.layerOver),
+        Layer.merge(LimitResumeSlot.layerOrdered),
+        Layer.provide(LimitResumeTurn.layerOver),
+      ),
+    ),
     Layer.provide(
       Layer.mergeAll(
         Scheduler.layer,
@@ -415,19 +431,35 @@ const heldWorker = (world: World, gate: Layer.Layer<SlotGate.SlotGate>, maxAge =
                     autoResume: command.limitRecovery?.autoResume,
                     requestId: command.commandId,
                   };
-                if (command.type === "message.dispatch" && candidate !== undefined)
+                if (command.type === "message.dispatch" && candidate !== undefined) {
                   world.candidates.splice(world.candidates.indexOf(candidate), 1);
+                  world.live.set(candidate.id, INSTANCE);
+                }
               }
               return Effect.succeed({ sequence: world.stored.length, storedEvents: [] });
             }),
         }),
         Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
         Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => world.providers as never) }),
+        Layer.mock(ActiveRunShells.ActiveRunShells)({
+          read: Effect.sync(
+            () =>
+              ({
+                threads: [...world.live].map(([id, providerInstanceId]) => ({
+                  id,
+                  providerInstanceId,
+                  activeRunId: `run:${id}`,
+                })),
+                archivedThreads: [],
+              }) as never,
+          ),
+        }),
         Layer.mock(ServerSettings.ServerSettingsService)({
           getSettings: Effect.succeed({
             autoResumeLimitedThreads: true,
             snoozeLimitedThreads: false,
             limitResumeChildMaxAge: Duration.millis(maxAge),
+            limitResumesPerAccount: resumesPerAccount,
           } as never),
           streamChanges: Stream.never,
         }),
@@ -456,7 +488,7 @@ describe("usage-limit resumes of old delegated children and spent accounts (#254
         world.failNext.add("fork-limit-old-child-off:");
         const gate = countingGate(5);
         yield* TestClock.adjust("0 seconds").pipe(Effect.provide(heldWorker(world, gate.layer)));
-        expect(resumesOf(world)).toEqual(["thread:recent", "thread:person"]);
+        expect(resumesOf(world)).toEqual(["thread:person", "thread:recent"]);
         expect(noticesOf(world)).toHaveLength(1);
         expect(old.limitRecovery?.autoResume).toBe(true);
         // A new server sends the notice again with its one id (stored once) and switches it off.
@@ -470,7 +502,7 @@ describe("usage-limit resumes of old delegated children and spent accounts (#254
         );
         const notices = noticesOf(world);
         expect(notices).toHaveLength(1);
-        expect(resumesOf(world)).toEqual(["thread:recent", "thread:person"]);
+        expect(resumesOf(world)).toEqual(["thread:person", "thread:recent"]);
         const notice = notices[0] as Extract<
           OrchestrationV2ServerCommand,
           { type: "message.dispatch" }
@@ -563,5 +595,95 @@ describe("usage-limit resumes of old delegated children and spent accounts (#254
           Effect.provide(heldWorker(world, gate.layer).pipe(Layer.provideMerge(infoLogs(logs)))),
         );
       }),
+  );
+});
+
+describe("usage-limit resumes take turns on their account (#3169)", () => {
+  const OTHER = ProviderInstanceId.make("other_account");
+  const tick = TestClock.adjust("5 seconds");
+
+  it.effect(
+    "a few resume at a time, a person's threads first, the next as one ends; also after a restart",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(RESET_MS);
+        const world = makeWorld();
+        const HOUR = 60 * 60 * 1000;
+        stopped(world, "child-late", 1 * HOUR, true);
+        stopped(world, "child-early", 4 * HOUR, true);
+        stopped(world, "person-late", 2 * HOUR, false);
+        stopped(world, "person-early", 3 * HOUR, false);
+        // Live already, whoever started it: it takes one of the three places. Another account's does not.
+        world.live.set("thread:filler", INSTANCE).set("thread:elsewhere", OTHER);
+        const gate = countingGate(10);
+        const logs: Array<string> = [];
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("0 seconds");
+          yield* TestClock.adjust("1 minute");
+        }).pipe(
+          Effect.provide(
+            heldWorker(world, gate.layer, DAY_MS, 3).pipe(Layer.provideMerge(infoLogs(logs))),
+          ),
+        );
+        expect(resumesOf(world)).toEqual(["thread:person-early", "thread:person-late"]);
+        expect(logs.filter((log) => log.includes("waits for its turn"))).toHaveLength(2);
+        // A waiting resume takes no agent slot and no place in the slot line.
+        expect(gate.state.asks).toHaveLength(2);
+        // A new server keeps the order, and does not start the rest at once.
+        yield* Effect.gen(function* () {
+          yield* tick;
+          expect(resumesOf(world)).toHaveLength(2);
+          // One stops on the limit again: it holds no place and blocks nobody.
+          world.live.delete("thread:person-early");
+          yield* TestClock.adjust("15 seconds");
+          expect(resumesOf(world).slice(2)).toEqual(["thread:child-early"]);
+          world.live.delete("thread:filler");
+          yield* TestClock.adjust("15 seconds");
+          expect(resumesOf(world).slice(2)).toEqual(["thread:child-early", "thread:child-late"]);
+        }).pipe(Effect.provide(heldWorker(world, gate.layer, DAY_MS, 3)));
+      }),
+  );
+
+  it.effect("a refused slot or a failed send gives the turn to nobody for good", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(RESET_MS);
+      const world = makeWorld();
+      stopped(world, "first", 2000, false);
+      stopped(world, "second", 1000, false);
+      world.failNext.add("limit-resume:thread:first");
+      const gate = countingGate(0);
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("0 seconds");
+        expect(resumesOf(world)).toEqual([]);
+        gate.state.free = 10;
+        // The first one's send fails, so the second goes; the first follows when that one ends.
+        yield* tick;
+        expect(resumesOf(world)).toEqual(["thread:second"]);
+        world.live.delete("thread:second");
+        yield* TestClock.adjust("15 seconds");
+        expect(resumesOf(world)).toEqual(["thread:second", "thread:first"]);
+      }).pipe(Effect.provide(heldWorker(world, gate.layer, DAY_MS, 1)));
+    }),
+  );
+
+  it.effect("a resume a person switched on does not wait; 0 resumes all at once", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(RESET_MS);
+      const world = makeWorld();
+      world.live.set("thread:busy", INSTANCE);
+      stopped(world, "waits", 2000, false);
+      const pressed = stopped(world, "pressed", 1000, false);
+      (pressed as { limitRecovery: unknown }).limitRecovery = {
+        ...pressed.limitRecovery,
+        requestId: "command:person",
+      };
+      const gate = countingGate(10);
+      yield* TestClock.adjust("0 seconds").pipe(
+        Effect.provide(heldWorker(world, gate.layer, DAY_MS, 1)),
+      );
+      expect(resumesOf(world)).toEqual(["thread:pressed"]);
+      yield* tick.pipe(Effect.provide(heldWorker(world, gate.layer, DAY_MS, 0)));
+      expect(resumesOf(world)).toEqual(["thread:pressed", "thread:waits"]);
+    }),
   );
 });

@@ -1,0 +1,5 @@
+- Change: After a usage reset, stopped threads resume a few at a time per account, a person's threads first, and a waiting thread shows which account it waits for.
+- Why: All of them resumed in the same moment, emptied the new window in minutes and stopped again.
+- Setting: `server.limitResumesPerAccount`
+- Default: 3
+- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)
