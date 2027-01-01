@@ -147,6 +147,10 @@
       },
       "locked": true
     },
+    "piFolderLimit": {
+      "value": "only",
+      "locked": true
+    },
     "placement": {
       "value": {
         "mode": "off",
