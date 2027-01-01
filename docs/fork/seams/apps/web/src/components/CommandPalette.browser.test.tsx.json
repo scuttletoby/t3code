@@ -1,0 +1,13 @@
+{
+  "why": "#3138: upstream's two tests \"preloads the linked items panel when hover/ArrowDown after typing highlights its row\" wait for the \"Show linked items\" row, which the unfiltered list shows too, and for data-highlighted, which Base UI sets on the first row without any input. Both passed before the typed text was in effect, so on a loaded runner only the preload call failed. The fork lines wait until the row is first and check data-active. Drop this seam when upstream's tests do both: its #64961 rewrites the ArrowDown test that way.",
+  "added": [
+    "// Fork: the unfiltered rows list this item too; only the typed text puts it first.",
+    "await expect.element(page.getByRole(\"option\").first()).toMatchTextContent(\"Show linked items\");",
+    "// Fork: Base UI sets data-highlighted on the first row without any input.",
+    "await expect.element(option).toHaveAttribute(\"data-active\");",
+    "// Fork: the unfiltered rows list this item too; only the typed text puts it first.",
+    "await expect.element(page.getByRole(\"option\").first()).toMatchTextContent(\"Show linked items\");",
+    "// Fork: Base UI sets data-highlighted on the first row without any input.",
+    "await expect.element(option).toHaveAttribute(\"data-active\");"
+  ]
+}
