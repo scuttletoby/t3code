@@ -1,7 +1,7 @@
 /**
  * Fork (issue 3169): after a usage reset, threads resume a few at a time per account, not all at
  * once. A resume goes while fewer than `limitResumesPerAccount` agents are live on the account,
- * whoever started them. Nothing is stored: a waiting thread stays failed and armed, and its order
+ * whoever started them, or after `STARVED_AFTER_MS` with none gone. Nothing is stored: a waiting thread stays failed and armed, and its order
  * comes from its own records, so a restart finds both again. Docs: settings/server.limitResumesPerAccount.md.
  */
 import {
@@ -34,6 +34,11 @@ type Candidate = Pick<
 const LIVE_FRESH_MS = 1_000;
 /** A resume counts from its go until its run shows, this long at most (a run that ended at once). */
 const SENT_COUNTS_MS = 10_000;
+/**
+ * At the limit, one waiting start still goes once none has gone on the account for this long: agents
+ * that never wait for a turn can keep an account at the limit for ever.
+ */
+const STARVED_AFTER_MS = 2 * 60_000;
 
 const stoppedMs = (one: Candidate) =>
   DateTime.toEpochMillis(one.latestRunCompletedAt ?? one.latestRunRequestedAt ?? one.updatedAt);
@@ -96,6 +101,8 @@ const make = Effect.gen(function* () {
   /** Where a thread comes from never changes: each waiting thread is read once. */
   const delegatedById = new Map<ThreadId, boolean>();
   const sent = new Map<ThreadId, { readonly instanceId: string; readonly atMs: number }>();
+  /** When a start was first refused, by instance: from then on the wait for a go is measured. */
+  const refusedSince = new Map<string, number>();
   let read: { readonly atMs: number; readonly live: ReadonlyMap<string, string> } | undefined;
 
   const isDelegated = Effect.fn("LimitResumeTurn.isDelegated")(function* (threadId: ThreadId) {
@@ -137,14 +144,28 @@ const make = Effect.gen(function* () {
         };
       }
       const live = new Map(read.live);
+      const account = accountInstances(instanceId, providers);
+      let goneLately = false;
       for (const [id, one] of sent) {
-        if (nowMs - one.atMs >= SENT_COUNTS_MS) sent.delete(id);
-        else live.set(id, one.instanceId);
+        const ageMs = nowMs - one.atMs;
+        if (ageMs < 0 || ageMs >= STARVED_AFTER_MS) {
+          sent.delete(id);
+          continue;
+        }
+        if (ageMs < SENT_COUNTS_MS) live.set(id, one.instanceId);
+        goneLately ||= account.has(one.instanceId);
       }
       live.delete(threadId);
-      const account = accountInstances(instanceId, providers);
       const used = live.values().reduce((n, id) => (account.has(id) ? n + 1 : n), 0);
-      if (used >= max) return { type: "wait", live: used, max } as const;
+      if (used >= max) {
+        const since = Math.min(
+          ...[...account].map((id) => refusedSince.get(id) ?? Number.POSITIVE_INFINITY),
+        );
+        // No start refused before, or a clock that went back: measured from now.
+        if (!(since <= nowMs)) refusedSince.set(instanceId, nowMs);
+        if (!(nowMs - since >= STARVED_AFTER_MS) || goneLately)
+          return { type: "wait", live: used, max } as const;
+      }
       sent.set(threadId, { instanceId, atMs: nowMs });
       return { type: "go" } as const;
     }),
