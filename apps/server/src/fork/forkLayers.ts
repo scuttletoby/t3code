@@ -77,6 +77,7 @@ import * as SteerIn from "./steerIn.ts";
 import * as TaskBudget from "./budgets/taskBudget.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
 import * as FinishedPullRequests from "./finishedPullRequests.ts";
+import * as SpentAccountHold from "./spentAccountHold.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as CacheKeepWarm from "./cacheKeepWarm.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
@@ -284,7 +285,7 @@ export const layerRoutes = Layer.mergeAll(
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines,
   // and the open prompts of every thread whose reading thread it is (the prompt index, issue 808).
-  PromptMirror.layer.pipe(Layer.provide(PromptIndex.layer)),
+  PromptMirror.layer.pipe(Layer.provide([PromptIndex.layer, SpentAccountHold.layer])),
   // GET /api/fork/prompt-index (the "Waiting on you" rows; a session) and
   // /api/fork/prompt-index-peer (a linked machine's index; its token only). One reader with the mirror.
   PromptIndex.layerRoutes.pipe(Layer.provide(PromptIndex.layer)),

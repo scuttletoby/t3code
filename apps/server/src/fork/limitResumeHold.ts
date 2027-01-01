@@ -17,7 +17,6 @@ import {
   type ServerSettingsError,
   type ThreadId,
 } from "@t3tools/contracts";
-import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -27,6 +26,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { LimitResumeTurn } from "./limitResumeTurn.ts";
+import { spentUntil } from "./spentAccountHold.ts";
 
 type LimitResume = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
 
@@ -76,18 +76,6 @@ function lastWorkStop(
 ): DateTime.Utc | null {
   const run = chain.find((one) => worked.has(one.id)) ?? chain.at(-1);
   return run?.completedAt ?? null;
-}
-
-/** The spent window of the account that holds the resume, with its later reset; null: room. */
-function spentUntil(
-  provider: ServerProvider | undefined,
-  model: string,
-  nowMs: number,
-): { readonly label: string; readonly resetsAt: string } | null {
-  const window = exhaustedUsageWindow(provider, nowMs, model);
-  // A window with no reset clock is not evidence of when it opens: it does not hold a resume.
-  if (window?.resetsAt == null || !(Date.parse(window.resetsAt) > nowMs)) return null;
-  return { label: window.label, resetsAt: window.resetsAt };
 }
 
 const iso = (at: DateTime.Utc) => DateTime.formatIso(at);

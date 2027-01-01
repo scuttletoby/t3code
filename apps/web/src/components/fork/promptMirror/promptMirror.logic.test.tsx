@@ -31,6 +31,7 @@ const {
   promptStepTitle,
   promptMirrorItems,
 } = await import("./promptMirrorItems");
+const { accountWaitItem } = await import("./accountWaitItem");
 const { PromptMirrorAnswer, PromptMirrorMachineName } = await import("./PromptMirrorAnswer");
 const {
   nextPromptMirrorRead,
@@ -450,6 +451,18 @@ describe("cards upstream already shows in the parent", () => {
     );
     expect(entriesNotShownHere([], PARENT_ENV, upstream([child("env-a", "thread-child")]))).toEqual(
       [],
+    );
+  });
+});
+
+describe("automatic messages that wait for the thread's account", () => {
+  it("names the account and when it opens, or that other threads go first", () => {
+    const at = (resetsAt: string) => `<${resetsAt}>`;
+    const spent = accountWaitItem({ name: "Codex 2", resetsAt: "T" }, at);
+    expect(spent.title).toBe("Automatic messages wait for Codex 2");
+    expect(spent.description).toBe("It is out of usage until <T>. Your own message goes at once.");
+    expect(accountWaitItem({ name: "Codex 2", resetsAt: null }, at).description).toBe(
+      "Its usage is back; waiting threads go a few at a time. Your own message goes at once.",
     );
   });
 });
