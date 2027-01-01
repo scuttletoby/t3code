@@ -1,9 +1,11 @@
 {
-  "why": "Allow Codex to index saved chats on its first status check (#3321).",
+  "why": "Allow Codex to index saved chats on its first status check (#3321). Log why a limits read failed (#3331).",
   "added": [
     "import * as CodexStartup from \"../fork/codexStartup.ts\";",
     "...CodexStartup.pending,",
     "const startup = CodexStartup.prepare(yield* Scope.Scope, resolvedEnvironment);",
-    "startup,"
+    "startup,",
+    "import { logFailedUsageRead } from \"../fork/codexUsageRead.ts\";",
+    "Effect.tap(logFailedUsageRead),"
   ]
 }
