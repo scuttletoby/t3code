@@ -1,0 +1,9 @@
+{
+  "why": "Allow Codex to index saved chats on its first status check (#3321).",
+  "added": [
+    "import * as CodexStartup from \"../fork/codexStartup.ts\";",
+    "...CodexStartup.pending,",
+    "const startup = CodexStartup.prepare(yield* Scope.Scope, resolvedEnvironment);",
+    "startup,"
+  ]
+}
