@@ -1,6 +1,26 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
-    "\"fef9e6c7e62340b5\": \"Nadzorowane zadanie może zostać wstrzymane do czasu udzielenia odpowiedzi na pytanie.\","
+    "\"fef9e6c7e62340b5\": \"Nadzorowane zadanie może zostać wstrzymane do czasu udzielenia odpowiedzi na pytanie.\",",
+    "\"f0051767402560a6\": [",
+    "\"Niewysłane wiadomości: \",",
+    "[\"count\"],",
+    "\". \",",
+    "[\"account\"],",
+    "\" nie ma dostępnego limitu do \",",
+    "[\"time\"],",
+    "\". Zostaną wtedy wysłane.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Jeszcze nie wysłano. \",",
+    "[\"account\"],",
+    "\" nie ma dostępnego limitu do \",",
+    "[\"time\"],",
+    "\". Wiadomość zostanie wtedy wysłana.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Zmień konto\",",
+    "\"6613dec18998c6c2\": \"Wyślij mimo to\",",
+    "\"8b208b812f0b175b\": \"Czeka na to samo konto\",",
+    "\"1fde8e922113f4b4\": \"Nie udało się zmienić konta\","
   ]
 }

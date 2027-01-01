@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"ローカルモデル\",",
     "\"2ff1149c36eb04b0\": \"このコンピューターで実行\",",
@@ -53,6 +53,25 @@
     "\"1815b06d5c649004\": \"アカウントの自動切り替えをリセット\",",
     "\"f809f708e9efd0d7\": \"プロジェクトのフォルダー\",",
     "\"48fd40460fa6204f\": \"変更はこのプロジェクトのすべてのスレッドに適用されます。エージェントは他のフォルダーにもアクセスできる場合があります。\",",
-    "\"e9500a8df9584e76\": \"現在のフォルダー\","
+    "\"e9500a8df9584e76\": \"現在のフォルダー\",",
+    "\"f0051767402560a6\": [",
+    "[\"count\"],",
+    "\" 件のメッセージはまだ送信されていません。\",",
+    "[\"account\"],",
+    "\" は \",",
+    "[\"time\"],",
+    "\" まで使用量の上限に達しています。その時刻に送信されます。\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"まだ送信されていません。\",",
+    "[\"account\"],",
+    "\" は \",",
+    "[\"time\"],",
+    "\" まで使用量の上限に達しています。その時刻に送信されます。\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"アカウントを切り替える\",",
+    "\"6613dec18998c6c2\": \"それでも送信する\",",
+    "\"8b208b812f0b175b\": \"同じアカウントを待っています\",",
+    "\"1fde8e922113f4b4\": \"アカウントを切り替えられませんでした\","
   ]
 }

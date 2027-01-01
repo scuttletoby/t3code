@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"Modèle local\",",
     "\"2ff1149c36eb04b0\": \"Exécuter sur cet ordinateur\",",
@@ -53,6 +53,25 @@
     "\"1815b06d5c649004\": \"Réinitialiser le changement automatique de compte\",",
     "\"f809f708e9efd0d7\": \"Dossiers du projet\",",
     "\"48fd40460fa6204f\": \"Les modifications s’appliquent à tous les fils de ce projet. Les agents peuvent aussi accéder à d’autres dossiers.\",",
-    "\"e9500a8df9584e76\": \"Dossier actuel\","
+    "\"e9500a8df9584e76\": \"Dossier actuel\",",
+    "\"f0051767402560a6\": [",
+    "[\"count\"],",
+    "\" messages pas encore envoyés. \",",
+    "[\"account\"],",
+    "\" a atteint sa limite d’utilisation jusqu’à \",",
+    "[\"time\"],",
+    "\". Ils seront envoyés à ce moment-là.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Pas encore envoyé. \",",
+    "[\"account\"],",
+    "\" a atteint sa limite d’utilisation jusqu’à \",",
+    "[\"time\"],",
+    "\". Il sera envoyé à ce moment-là.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Changer de compte\",",
+    "\"6613dec18998c6c2\": \"Envoyer quand même\",",
+    "\"8b208b812f0b175b\": \"Attend le même compte\",",
+    "\"1fde8e922113f4b4\": \"Impossible de changer de compte\","
   ]
 }

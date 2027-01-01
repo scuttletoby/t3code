@@ -3068,7 +3068,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection,
           queuedRun.providerInstanceId,
           options?.userStarted === true ? undefined : yield* DateTime.now,
-        )
+        ) &&
+        forkQueueGate?.startsPastLimit(queuedRun) !== true // Fork: issue 3116
       ) {
         yield* releaseBlockedGate();
         return;
@@ -3104,6 +3105,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
+        !(failureClass === "usage_limit" && forkQueueGate?.startsPastLimit(queuedRun)) && // Fork
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // Holding the next fresh occurrence blocks every later tick of the same task.
@@ -19341,7 +19343,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItemRunId: latest.id,
             },
           );
-          if (usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
+          if (
+            usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId) &&
+            !(selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun)) // Fork
+          ) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,

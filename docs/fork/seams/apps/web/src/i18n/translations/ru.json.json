@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"Локальная модель\",",
     "\"2ff1149c36eb04b0\": \"Запускать на этом компьютере\",",
@@ -53,6 +53,26 @@
     "\"1815b06d5c649004\": \"Сбросить автоматическое переключение аккаунтов\",",
     "\"f809f708e9efd0d7\": \"Папки проекта\",",
     "\"48fd40460fa6204f\": \"Изменения применяются ко всем веткам этого проекта. Агенты также могут получать доступ к другим папкам.\",",
-    "\"e9500a8df9584e76\": \"Текущая папка\","
+    "\"e9500a8df9584e76\": \"Текущая папка\",",
+    "\"f0051767402560a6\": [",
+    "\"Неотправленные сообщения: \",",
+    "[\"count\"],",
+    "\". Лимит \",",
+    "[\"account\"],",
+    "\" исчерпан до \",",
+    "[\"time\"],",
+    "\". Тогда они будут отправлены.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Ещё не отправлено. Лимит \",",
+    "[\"account\"],",
+    "\" исчерпан до \",",
+    "[\"time\"],",
+    "\". Тогда сообщение будет отправлено.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Сменить аккаунт\",",
+    "\"6613dec18998c6c2\": \"Всё равно отправить\",",
+    "\"8b208b812f0b175b\": \"Ждёт тот же аккаунт\",",
+    "\"1fde8e922113f4b4\": \"Не удалось сменить аккаунт\","
   ]
 }

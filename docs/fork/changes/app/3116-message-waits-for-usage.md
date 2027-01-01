@@ -1,0 +1,5 @@
+- Change: A message sent while the thread's account is known to be out of usage waits in the thread's queue and goes once at the reset. A note names the account and the reset, with Switch account, Send anyway and Cancel, on web, desktop and both phone apps.
+- Why: Sending into the limit only made a failed turn, and the message had to be sent again by hand.
+- Setting: none
+- Default: on
+- PR: [#3116](https://github.com/scuttletoby/t3code/issues/3116)

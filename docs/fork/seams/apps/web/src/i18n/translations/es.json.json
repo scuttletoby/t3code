@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"Modelo local\",",
     "\"2ff1149c36eb04b0\": \"Ejecutar en este equipo\",",
@@ -53,6 +53,25 @@
     "\"1815b06d5c649004\": \"Restablecer el cambio automático de cuenta\",",
     "\"f809f708e9efd0d7\": \"Carpetas del proyecto\",",
     "\"48fd40460fa6204f\": \"Los cambios se aplican a todos los hilos de este proyecto. Los agentes también pueden acceder a otras carpetas.\",",
-    "\"e9500a8df9584e76\": \"Carpeta actual\","
+    "\"e9500a8df9584e76\": \"Carpeta actual\",",
+    "\"f0051767402560a6\": [",
+    "[\"count\"],",
+    "\" mensajes sin enviar. \",",
+    "[\"account\"],",
+    "\" no tiene uso disponible hasta \",",
+    "[\"time\"],",
+    "\". Se enviarán entonces.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Aún no enviado. \",",
+    "[\"account\"],",
+    "\" no tiene uso disponible hasta \",",
+    "[\"time\"],",
+    "\". Se enviará entonces.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Cambiar de cuenta\",",
+    "\"6613dec18998c6c2\": \"Enviar de todos modos\",",
+    "\"8b208b812f0b175b\": \"Espera a la misma cuenta\",",
+    "\"1fde8e922113f4b4\": \"No se pudo cambiar de cuenta\","
   ]
 }

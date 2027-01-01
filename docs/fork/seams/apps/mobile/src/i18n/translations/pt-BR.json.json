@@ -1,6 +1,25 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
-    "\"fef9e6c7e62340b5\": \"Uma tarefa supervisionada pode pausar até você responder a uma pergunta.\","
+    "\"fef9e6c7e62340b5\": \"Uma tarefa supervisionada pode pausar até você responder a uma pergunta.\",",
+    "\"f0051767402560a6\": [",
+    "[\"count\"],",
+    "\" mensagens ainda não enviadas. \",",
+    "[\"account\"],",
+    "\" está sem uso disponível até \",",
+    "[\"time\"],",
+    "\". Elas serão enviadas nesse momento.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Ainda não enviada. \",",
+    "[\"account\"],",
+    "\" está sem uso disponível até \",",
+    "[\"time\"],",
+    "\". Ela será enviada nesse momento.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Trocar de conta\",",
+    "\"6613dec18998c6c2\": \"Enviar mesmo assim\",",
+    "\"8b208b812f0b175b\": \"Aguarda a mesma conta\",",
+    "\"1fde8e922113f4b4\": \"Não foi possível trocar de conta\","
   ]
 }

@@ -92,6 +92,7 @@ import {
   RuntimeMode,
 } from "./providerPolicy.ts";
 import { RemoteTaskProvider } from "./forkRemoteTaskProvider.ts";
+import { ForkUsageHold } from "./forkUsageHold.ts"; // Fork: a typed message waits for its account
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import { PROJECT_TRACKED_FOLDERS_MAX, ProjectIconOverride } from "./project.ts";
@@ -972,6 +973,7 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   /** The sender asked for a separate turn; it holds back later auto sends only once it has waited a while. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
+  usageHold: Schema.optional(ForkUsageHold), // Fork: waits for its account's usage (issue 3116)
   steerWhenReadyRunId: Schema.optional(RunId),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),

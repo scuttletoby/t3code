@@ -1,9 +1,11 @@
 // Fork (issue 1499 part 3, S5): one line under a queued row saying whether it steers into the running
 // turn's next step, waits for the turn to end or is paused with its queue, and why (forkQueuedDelivery.ts).
+import { usageHoldLabels, waitsForUsage } from "@t3tools/client-runtime/fork/usage-hold";
 import {
   resolveActiveThreadRun,
   type QueuedThreadRun,
 } from "@t3tools/client-runtime/state/thread-workflows";
+import { useMessages } from "gt-react";
 
 import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
@@ -60,10 +62,19 @@ export function ForkQueuedDeliveryNote({
   readonly sending: boolean;
 }) {
   const context = useDeliveryContext(entry);
+  const messages = useMessages();
   if (sending || entry === undefined) {
     return (
       <span role="status" className="me-1 text-xs text-foreground">
         {awaitingDelivery(sending)}
+      </span>
+    );
+  }
+  // Below the row whose note names the account and the reset (ForkUsageHoldNote.tsx).
+  if (waitsForUsage(entry)) {
+    return (
+      <span className="me-1 text-xs leading-none text-muted-foreground">
+        {usageHoldLabels(messages).waits}
       </span>
     );
   }

@@ -475,6 +475,23 @@
   "e904762129dd1de6": ["Utilisez ", ["max"], " caractères au maximum."],
   "171d2bd28d10fcc1": "Une vue portant ce nom existe déjà.",
   "fef9e6c7e62340b5": "Une tâche supervisée peut se mettre en pause en attendant votre réponse à une question.",
+  "f0051767402560a6": [
+    ["count"],
+    " messages pas encore envoyés. ",
+    ["account"],
+    " a atteint sa limite d’utilisation jusqu’à ",
+    ["time"],
+    ". Ils seront envoyés à ce moment-là."
+  ],
+  "3a92fdf2adbc3ecf": [
+    "Pas encore envoyé. ",
+    ["account"],
+    " a atteint sa limite d’utilisation jusqu’à ",
+    ["time"],
+    ". Il sera envoyé à ce moment-là."
+  ],
+  "17d92bc7d0d96b75": "Changer de compte",
+  "6613dec18998c6c2": "Envoyer quand même",
   "e72bf3694ce42fdd": "est égal à",
   "128f0ff976464016": "est différent de",
   "5b87f053a6eade85": "fait partie de",
@@ -7538,6 +7555,8 @@
   "5f1f54e42cd5b57a": "Worktree précédent",
   "68b22e747355ffc4": ["Clonage de ", ["name"]],
   "744985ab3a0d1e4e": "Annuler",
+  "8b208b812f0b175b": "Attend le même compte",
+  "1fde8e922113f4b4": "Impossible de changer de compte",
   "60bbf444f2350154": "Échec de l’annulation du clonage",
   "ca12aec1c4a4dc0d": [["name"], " cloné"],
   "a268d27673dea311": "Ouvrir le projet",

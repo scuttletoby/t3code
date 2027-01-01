@@ -1,4 +1,25 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
-  "added": ["\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\","]
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
+  "added": [
+    "\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\",",
+    "\"f0051767402560a6\": [",
+    "[\"count\"],",
+    "\" messages not sent yet. \",",
+    "[\"account\"],",
+    "\" is out of usage until \",",
+    "[\"time\"],",
+    "\". They will be sent then.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Not sent yet. \",",
+    "[\"account\"],",
+    "\" is out of usage until \",",
+    "[\"time\"],",
+    "\". It will be sent then.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Switch account\",",
+    "\"6613dec18998c6c2\": \"Send anyway\",",
+    "\"8b208b812f0b175b\": \"Waits for the same account\",",
+    "\"1fde8e922113f4b4\": \"Could not switch the account\","
+  ]
 }

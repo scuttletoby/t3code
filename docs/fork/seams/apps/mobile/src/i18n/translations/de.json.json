@@ -1,6 +1,25 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
-    "\"fef9e6c7e62340b5\": \"Eine beaufsichtigte Aufgabe kann pausieren, bis du eine Frage beantwortest.\","
+    "\"fef9e6c7e62340b5\": \"Eine beaufsichtigte Aufgabe kann pausieren, bis du eine Frage beantwortest.\",",
+    "\"f0051767402560a6\": [",
+    "[\"count\"],",
+    "\" Nachrichten noch nicht gesendet. \",",
+    "[\"account\"],",
+    "\" hat bis \",",
+    "[\"time\"],",
+    "\" kein Kontingent mehr. Dann werden sie gesendet.\"",
+    "],",
+    "\"3a92fdf2adbc3ecf\": [",
+    "\"Noch nicht gesendet. \",",
+    "[\"account\"],",
+    "\" hat bis \",",
+    "[\"time\"],",
+    "\" kein Kontingent mehr. Dann wird sie gesendet.\"",
+    "],",
+    "\"17d92bc7d0d96b75\": \"Konto wechseln\",",
+    "\"6613dec18998c6c2\": \"Trotzdem senden\",",
+    "\"8b208b812f0b175b\": \"Wartet auf dasselbe Konto\",",
+    "\"1fde8e922113f4b4\": \"Das Konto konnte nicht gewechselt werden\","
   ]
 }

@@ -17,6 +17,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -24,6 +25,7 @@ import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import { sameAccount } from "../usage/UsagePacingGate.ts";
+import * as ThreadQueueGate from "./threadQueueGate.ts";
 
 type Candidate = Pick<
   ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -101,6 +103,7 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* ProviderRegistry;
   const shells = yield* ActiveRunShells.ActiveRunShells;
+  const queues = yield* Effect.serviceOption(ThreadQueueGate.ThreadQueueGate);
   /** Where a thread comes from never changes: each waiting thread is read once. */
   const delegatedById = new Map<ThreadId, boolean>();
   const sent = new Map<string, { readonly instanceId: string; readonly atMs: number }>();
@@ -131,8 +134,14 @@ const make = Effect.gen(function* () {
     }),
     take: Effect.fn("LimitResumeTurn.take")(function* (threadId, instanceId) {
       const max = (yield* settings.getSettings).limitResumesPerAccount;
-      if (max === 0) return { type: "go" } as const;
       const providers = yield* registry.getProviders;
+      // A typed message that waited for the same usage starts first (usageHold.ts).
+      if (
+        Option.isSome(queues) &&
+        (yield* queues.value.typedFirst(accountInstances(instanceId, providers)))
+      )
+        return { type: "wait", live: 0, max } as const;
+      if (max === 0) return { type: "go" } as const;
       const nowMs = yield* Clock.currentTimeMillis;
       if (read === undefined || nowMs - read.atMs >= LIVE_FRESH_MS || nowMs < read.atMs) {
         const snapshot = yield* shells.read;
@@ -180,4 +189,7 @@ const make = Effect.gen(function* () {
 
 /** One for the server, so every path that resumes stopped threads shares one count. */
 export const layerOver = Layer.effect(LimitResumeTurn, make);
-export const layer = layerOver.pipe(Layer.provide(ActiveRunShells.layer));
+export const layer = layerOver.pipe(
+  Layer.provide(ActiveRunShells.layer),
+  Layer.provide(ThreadQueueGate.layer),
+);
