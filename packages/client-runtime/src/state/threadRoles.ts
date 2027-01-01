@@ -6,6 +6,8 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
+  ASSISTANT_KEEPER_THREAD_IDS,
+  assistantHomeIsElsewhere,
   type EnvironmentId,
   isListedThreadLineage,
   type OrchestrationV2ThreadShell,
@@ -298,16 +300,30 @@ const hasPointer = (roles: ThreadRoles | null | undefined): boolean => {
 };
 
 /**
- * The resolved roles of every connected, enabled server, by environment; a server with none (or an
- * older one without the setting) is left out. It follows settings pushes and thread changes, and
- * keeps the same map while the result is equal, so a list that reads it redraws only on a change.
- * Threads are read only on servers that name a role, so streaming costs nothing while none do.
+ * The keeper's thread, found by its fixed id as the keeper's next run would: the server saves the
+ * role after it makes the thread. Null while archived: that run brings it back first.
+ */
+function unnamedKeptAssistant(
+  threads: ReadonlyMap<ThreadId, ThreadRoleCandidate>,
+): ThreadId | null {
+  for (const threadId of ASSISTANT_KEEPER_THREAD_IDS) {
+    const problem = threadRoleProblem(threads.get(threadId), null);
+    if (problem === null) return threadId;
+    if (problem === "archived") return null;
+  }
+  return null;
+}
+
+/**
+ * The resolved roles of every enabled server that has any. Keeps the same map while the result is
+ * equal, so readers redraw only on a change. Threads are read only on servers that name a role, are
+ * about to name their assistant or have no settings loaded yet, so streaming costs the others nothing.
  */
 export function createThreadRolesAtom(input: {
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
   readonly settingsValueAtom: (environmentId: EnvironmentId) => Atom.Atom<{
     readonly threadRoles?: ThreadRoles;
-    readonly assistant?: { readonly enabled?: boolean };
+    readonly assistant?: { readonly enabled?: boolean; readonly home?: string | null };
   } | null>;
   readonly environmentThreadIndexAtom: (
     environmentId: EnvironmentId,
@@ -318,13 +334,28 @@ export function createThreadRolesAtom(input: {
     const next = new Map<EnvironmentId, ResolvedThreadRoles>();
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       const settings = get(input.settingsValueAtom(environmentId));
-      const rawRoles = settings?.threadRoles;
-      const roles =
-        rawRoles == null
-          ? rawRoles
-          : settings?.assistant?.enabled === false
-            ? { ...rawRoles, assistant: null }
-            : rawRoles;
+      if (settings === null) {
+        // Not loaded yet (the saved thread list can come first): only the keeper's own thread is
+        // known for what it is, so its row does not show until the settings arrive.
+        const threads = get(input.environmentThreadIndexAtom(environmentId));
+        const assistant = unnamedKeptAssistant(threads);
+        if (assistant !== null) next.set(environmentId, { ...NO_THREAD_ROLES, assistant });
+        continue;
+      }
+      const rawRoles = settings.threadRoles;
+      const assistant = settings.assistant;
+      let roles = rawRoles;
+      if (rawRoles != null && assistant?.enabled === false) {
+        roles = { ...rawRoles, assistant: null };
+      } else if (
+        rawRoles != null &&
+        rawRoles.assistant === null &&
+        assistant?.enabled === true &&
+        !assistantHomeIsElsewhere(assistant, environmentId)
+      ) {
+        const threads = get(input.environmentThreadIndexAtom(environmentId));
+        roles = { ...rawRoles, assistant: unnamedKeptAssistant(threads) };
+      }
       if (!hasPointer(roles)) continue;
       const resolved = resolveThreadRoles(
         roles,

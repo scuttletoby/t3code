@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const AssistantSettings = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
@@ -43,6 +43,19 @@ export const AssistantSettingsPatch = Schema.Struct({
   /** `null` names no home again. */
   home: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
 });
+
+/** How many fixed ids the keeper tries before it gives up (each deleted one uses up an id). */
+const ASSISTANT_THREAD_IDS = 50;
+
+/**
+ * The ids the keeper (assistantKeep.ts) gives the threads it makes, in the order it tries them:
+ * `t3-assistant`, then `t3-assistant-2`, and so on. Clients read them too: the thread reaches them
+ * a moment before the save that names it the assistant.
+ */
+export const ASSISTANT_KEEPER_THREAD_IDS: ReadonlyArray<ThreadId> = Array.from(
+  { length: ASSISTANT_THREAD_IDS },
+  (_, index) => ThreadId.make(index === 0 ? "t3-assistant" : `t3-assistant-${index + 1}`),
+);
 
 /**
  * Whether this server's assistant lives on another environment: `home` names one and it is not
