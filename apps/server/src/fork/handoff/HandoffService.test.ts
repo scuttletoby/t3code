@@ -3003,7 +3003,10 @@ describe("HandoffService", () => {
       // its one place in the gate's line.
       expect(gate.slots.asks.length).toBeGreaterThanOrEqual(12);
       // The `agent` source's write turn asks first, in its own place.
-      const writePlace = { key: `handoff:server:handoff-write:${threadId}:${runId}` };
+      const writePlace = {
+        key: `handoff:server:handoff-write:${threadId}:${runId}`,
+        ownAccountRule: true,
+      };
       expect(gate.slots.asks[0]).toEqual({
         callerThreadId: threadId,
         targetInstanceId: modelSelection.instanceId,
@@ -3021,7 +3024,10 @@ describe("HandoffService", () => {
       yield* emit(null, "send", 1);
       expect(writes(sent).length).toBe(1);
       expect(sent.length).toBe(1);
-      const place = { key: `handoff:server:handoff:${threadId}:${runId}` };
+      const place = {
+        key: `handoff:server:handoff:${threadId}:${runId}`,
+        ownAccountRule: true,
+      };
       expect(gate.slots.asks.slice(asked + 1).map((one) => one.place)).toEqual([place]);
       expect(gate.slots.left).toEqual([writePlace.key]);
       // A long wait changes nothing: nobody took the handoff back.

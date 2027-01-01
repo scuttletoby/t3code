@@ -290,6 +290,8 @@ const whatGoes = (threadId: ThreadId, messageId: string) =>
 /** A handoff's place in the gate's line, while it waits for a slot. */
 export const handoffPlace = (commandId: string): SlotGate.SlotPlace => ({
   key: `handoff:${commandId}`,
+  // A handoff that fails on a spent account goes on to the next one; held, it would never get there.
+  ownAccountRule: true,
 });
 
 /** Why the orchestrator refused, in its own words for a person where it has them. */

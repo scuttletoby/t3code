@@ -123,8 +123,9 @@ const make = Effect.gen(function* () {
       acquire: Effect.fn("SpentAccountHold.acquire")(function* (input) {
         const { place } = input;
         // No place: asked once, by a person or an agent that reads the answer. An outside sender
-        // (`reserveMemory`) gets the gate's own answer.
-        if (place === undefined || place.reserveMemory === true) return yield* gate.acquire(input);
+        // (`reserveMemory`) gets the gate's own answer, and a handoff has a rule of its own.
+        if (place === undefined || place.reserveMemory === true || place.ownAccountRule === true)
+          return yield* gate.acquire(input);
         const wait = yield* check(input, place);
         if (wait !== null) {
           // It may have waited for a slot before: no free slot is kept for it meanwhile.

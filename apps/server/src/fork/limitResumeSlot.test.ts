@@ -34,6 +34,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as WaitWorker from "../waits/WaitWorker.ts";
+import { handoffPlace } from "./handoff/handoffDispatch.ts";
 import * as LimitResumeHold from "./limitResumeHold.ts";
 import * as LimitResumeSlot from "./limitResumeSlot.ts";
 import * as LimitResumeTurn from "./limitResumeTurn.ts";
@@ -934,6 +935,8 @@ describe("automatic messages and the account's usage (#3118)", () => {
           assert.equal(yield* ask(world, B, { place: undefined }), "sent");
           const sender = { key: "outside", reserveMemory: true };
           assert.equal(yield* ask(world, B, { place: sender }), "sent");
+          // A handoff moves on to the next account itself, after the spent one refused it.
+          assert.equal(yield* ask(world, B, { place: handoffPlace("command:1") }), "sent");
         }),
       );
     },

@@ -218,6 +218,8 @@ export interface SlotPlace {
   readonly retryHoldFor?: Duration.Input | undefined;
   /** A refused external wake needs a writer until the sender retries or its place lapses. */
   readonly reserveMemory?: boolean | undefined;
+  /** The asker moves off a spent account itself: it is not held for usage (fork/spentAccountHold.ts). */
+  readonly ownAccountRule?: boolean | undefined;
   /** When it became due (a scheduled run's due time, a stored delivery's): its age; else now. */
   readonly sinceMs?: number | undefined;
 }

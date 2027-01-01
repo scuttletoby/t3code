@@ -2,4 +2,4 @@
 - Why: They started turns that the provider refused within seconds, and could replace a run that was waiting to resume.
 - Setting: none
 - Default: always
-- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)
+- PR: [#3358](https://github.com/scuttletoby/t3code/pull/3358)
