@@ -58,6 +58,13 @@ export type MirrorEntry = typeof MirrorEntry.Type;
 export const PromptMirror = Schema.Struct({
   threadId: ThreadId,
   entries: Schema.Array(MirrorEntry),
+  /**
+   * The account that messages from T3 or an agent to this thread wait for: out of usage until
+   * `resetsAt`, or back (`null`) with other threads first. Absent: none waits (and older builds).
+   */
+  accountWait: Schema.optionalKey(
+    Schema.Struct({ name: Schema.String, resetsAt: Schema.NullOr(Schema.String) }),
+  ),
 });
 export type PromptMirror = typeof PromptMirror.Type;
 

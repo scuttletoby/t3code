@@ -75,16 +75,19 @@ export class LimitResumeTurn extends Context.Service<
     readonly order: <T extends Candidate>(
       candidates: ReadonlyArray<T>,
     ) => Effect.Effect<ReadonlyArray<T>>;
-    /** A go counts the thread as live on the account at once; `giveBack` it when nothing was sent. */
+    /**
+     * A go counts the thread as live on the account at once; `giveBack` it when nothing was sent.
+     * A start whose thread is not made yet names itself (its place in the slot line).
+     */
     readonly take: (
-      threadId: ThreadId,
+      threadId: string,
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<
       ResumeTurn,
       | Effect.Error<ActiveRunShells.ActiveRunShells["Service"]["read"]>
       | Effect.Error<ServerSettings.ServerSettingsService["Service"]["getSettings"]>
     >;
-    readonly giveBack: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly giveBack: (threadId: string) => Effect.Effect<void>;
   }
 >()("t3/fork/limitResumeTurn") {}
 
@@ -95,7 +98,7 @@ const make = Effect.gen(function* () {
   const shells = yield* ActiveRunShells.ActiveRunShells;
   /** Where a thread comes from never changes: each waiting thread is read once. */
   const delegatedById = new Map<ThreadId, boolean>();
-  const sent = new Map<ThreadId, { readonly instanceId: string; readonly atMs: number }>();
+  const sent = new Map<string, { readonly instanceId: string; readonly atMs: number }>();
   let read: { readonly atMs: number; readonly live: ReadonlyMap<string, string> } | undefined;
 
   const isDelegated = Effect.fn("LimitResumeTurn.isDelegated")(function* (threadId: ThreadId) {

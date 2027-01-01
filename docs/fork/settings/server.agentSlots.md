@@ -132,6 +132,19 @@ These routes start a new agent run and go through the same gate, with the same c
   an account that still reads spent), which takes no slot. The fork's early resume on the next
   account in the account order ([`accountOrder`](server.accountOrder.md)) takes a slot on that
   account the same way, asked again once a minute.
+- An automatic start first asks for its account's usage
+  ([#3118](https://github.com/scuttletoby/t3code/issues/3118), `fork/spentAccountHold.ts`; also with
+  the limits here off). This covers every start that asks again while refused: a wait's message, a
+  child's result, a PR-watch wake-up, a scheduled run, a webhook delivery, a handoff. While the
+  account's last usage reading shows a window used up that has a reset time, for the thread's model,
+  it is refused with no place in the line, so nothing starts that the provider would refuse, and its
+  asker keeps it as for a full machine. After the reset the ones that waited go a few at a time
+  ([`limitResumesPerAccount`](server.limitResumesPerAccount.md)). An earlier reset, a fresh reading
+  with room or a thread moved to another account lets it go at its next ask. A scheduled run's
+  history says `Waiting for its account: ` and the reason; an open thread shows a chip with the
+  account and the time. Not held: a typed message, "Run now", a launch or delegated task (asked
+  once), a message another machine sends here, and a message into a thread that shows a run (it only
+  queues). After a restart each asker asks again; only the turns after a reset are forgotten.
 - One line, oldest first ([#738](https://github.com/scuttletoby/t3code/issues/738)): every
   wake-up that asks again while refused keeps a place in the gate's line from its first ask (the
   PR-watch wake-up, the usage-limit resume, a wait's message, a waiting scheduled run or webhook

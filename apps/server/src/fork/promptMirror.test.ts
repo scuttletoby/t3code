@@ -36,6 +36,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import type * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import type { AccountWait } from "./spentAccountHold.ts";
 
 const parentThread = ThreadId.make("thread:mirror-parent");
 const localTask = NodeId.make("node:mirror-local");
@@ -132,6 +133,8 @@ interface World {
   childFails: boolean;
   there: RemoteTaskPrompts.PromptsRead;
   asks: number;
+  /** What automatic messages to the parent wait for (spentAccountHold.ts). */
+  wait?: AccountWait;
 }
 
 const layerThreads = (world: World) =>
@@ -175,6 +178,7 @@ const serve = (world: World, threadsLayer = layerThreads(world)) =>
             world.index === null
               ? null
               : { here: HERE, read: Effect.sync(() => world.index ?? []) },
+            () => Effect.sync(() => world.wait ?? null),
           ),
         );
       }),
@@ -221,6 +225,30 @@ const makeWorld = (): World => ({
 const decodeMirror = Schema.decodeUnknownSync(PromptMirrorShape);
 
 describe("the prompt mirror route", () => {
+  it.effect("names the account automatic messages to the thread wait for, and until when", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const get = yield* serve(world);
+        const waitOf = get("reader").pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((body) => decodeMirror(body).accountWait),
+        );
+        expect(yield* waitOf).toBeUndefined();
+        const resetsAt = "2026-12-30T13:00:00.000Z";
+        const wait = {
+          type: "account",
+          instanceId: ProviderInstanceId.make("codex"),
+          name: "Codex 2",
+        } as const;
+        world.wait = { ...wait, spent: { label: "5-hour limit", resetsAt } };
+        expect(yield* waitOf).toEqual({ name: "Codex 2", resetsAt });
+        world.wait = { ...wait, spent: null };
+        expect(yield* waitOf).toEqual({ name: "Codex 2", resetsAt: null });
+      }),
+    ),
+  );
+
   it.effect("a reader sees each open prompt here and there as a card, no secret value", () =>
     Effect.scoped(
       Effect.gen(function* () {
