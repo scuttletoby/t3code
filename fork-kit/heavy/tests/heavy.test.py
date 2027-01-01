@@ -1811,13 +1811,16 @@ class Parts(unittest.TestCase):
                     (folder / 'cgroup.kill').write_text('')
                     self.assertEqual(h.stop_scope(manager, unit, cg, 1), [])
                     self.assertEqual((folder / 'cgroup.kill').read_text(), '1')
-        with mock.patch.object(subprocess, 'run') as manager, mock.patch.object(h, 'signal_in') as send, \
-                mock.patch.object(h, 'cgroup_pids', side_effect=[[43], []]), \
-                mock.patch.object(time, 'monotonic', return_value=10):
+        with (
+            mock.patch.object(subprocess, 'run') as manager,
+            mock.patch.object(h, 'signal_in', return_value=1) as send,
+            mock.patch.object(h, 'cgroup_pids', side_effect=[[43], [43], []]),
+            mock.patch.object(time, 'monotonic', side_effect=range(10, 100)),
+        ):
             (folder / 'cgroup.kill').write_text('')
             self.assertEqual(h.stop_scope('manager', unit, cg, 30, deadline=10), [])
             self.assertEqual((folder / 'cgroup.kill').read_text(), '1')
-            send.assert_not_called()
+            send.assert_called_once_with([43], cg, signal.SIGTERM)
             manager.assert_not_called()
         (folder / 'cgroup.kill').unlink()
         with mock.patch.object(h, 'cgroup_pids', return_value=[]):
@@ -1830,6 +1833,181 @@ class Parts(unittest.TestCase):
                 mock.patch.object(subprocess, 'run'), mock.patch.object(h, 'kill_cgroup') as kill:
             self.assertEqual(h.stop_scope('manager', unit, cg, 0), [])
             kill.assert_not_called()
+
+    def test_children_of_a_launcher_that_outlives_its_grace_get_one_term_before_the_kill(self):
+        # The launcher had its signal when the grace time began, its children may not have. A pipe stands in for
+        # the launcher's pidfd (readable once it is gone); no process is signalled.
+        import socket
+        from unittest import mock
+
+        h, unit = self.mod, 'heavy-test-0a1b2c3d.scope'
+        cg = '/' + unit
+
+        def case(left, late, want):
+            events, scope = [], [42, *left]
+            heavy, guard = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            gone, launcher = os.pipe()
+            ready, told = os.pipe()
+            self.addCleanup(os.close, ready)
+            self.addCleanup(os.close, told)
+            self.addCleanup(heavy.close)
+            socket.send_fds(heavy, [b'p'], [gone])
+            os.close(gone)
+            deadline = time.monotonic() + (-1 if late else 0.2)
+            heavy.send(f'h{deadline}'.encode())
+
+            def kill(_fd, sig):
+                if sig:
+                    events.append(('launcher', sig))
+                    scope.remove(42)
+                    os.close(launcher)
+
+            def kill_all(_cg):
+                events.append('cgroup.kill')
+                scope.clear()
+                return True
+
+            start = time.monotonic()
+            with (
+                mock.patch.object(signal, 'pidfd_send_signal', side_effect=kill),
+                mock.patch.object(h, 'signal_in', side_effect=lambda p, _, s: events.append((p, s)) or 1),
+                mock.patch.object(h, 'kill_cgroup', side_effect=kill_all),
+                mock.patch.object(h, 'show', return_value={'ActiveState': 'active', 'ControlGroup': cg}),
+                mock.patch.object(h, 'cgroup_pids', side_effect=lambda *_a, **_k: list(scope)),
+                mock.patch.object(h, 'load_prctl', return_value=None),
+                mock.patch.object(h, 'say'),
+                mock.patch.object(subprocess, 'run') as manager,
+            ):
+                h.guard_wait(guard.detach(), told, ('manager', None, unit, 30, (self.dir,)), ready=True)
+            self.assertEqual(events, want)
+            self.assertLess(time.monotonic() - start, 10, 'a second grace time')
+            manager.assert_not_called()
+
+        for left, late, want in (
+            ([43], True, [('launcher', signal.SIGKILL), ([43], signal.SIGTERM), 'cgroup.kill']),
+            ([43], False, [('launcher', signal.SIGKILL), ([43], signal.SIGTERM), 'cgroup.kill']),
+            ([], True, [('launcher', signal.SIGKILL)]),
+        ):
+            with self.subTest(left=left, late=late):
+                case(left, late, want)
+
+    def test_a_guard_that_is_gone_leaves_the_grace_and_the_cleanup_to_heavy(self):
+        import socket
+        from unittest import mock
+
+        h, unit = self.mod, 'heavy-test-0a1b2c3d.scope'
+        usage = mock.Mock(ru_utime=0, ru_stime=0)
+        stop = mock.Mock(si_signo=signal.SIGTERM, si_code=0)
+        probe = mock.Mock(**{'got.return_value': False})
+
+        def guard():
+            g = h.ScopeGuard.__new__(h.ScopeGuard)
+            g.own_unit, g.pending = True, False
+            mine, peer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            g.w = mine.detach()
+            g.alive, other = os.pipe()
+            os.close(other)
+            return g, peer
+
+        def case(obeys):
+            g, peer = guard()
+            peer.close()
+            left = [43]
+            waits = [(0, 0, None), (42, 0, usage)] if obeys else None
+            with (
+                mock.patch.object(os, 'wait4', side_effect=waits, return_value=(0, 0, None)),
+                mock.patch.object(os, 'waitpid', return_value=(42, 0)),
+                mock.patch.object(os, 'kill') as kill,
+                mock.patch.object(h, 'say') as say,
+                mock.patch.object(h, 'wait_signal', side_effect=lambda *_: first.pop() if first else None),
+                mock.patch.object(h, 'same_group', return_value=False),
+                mock.patch.object(h, 'caller_stopping', return_value=True),
+                mock.patch.object(h, 'describe', return_value='leftover'),
+                mock.patch.object(h, 'scope_state', side_effect=lambda *_: ('/' + unit, list(left))),
+                mock.patch.object(h, 'stop_scope', side_effect=lambda *_: left.clear() or []) as stopped,
+            ):
+                first = [None, stop]
+                begin = time.monotonic()
+                code = h.wait_and_clean(
+                    mock.Mock(pid=42), probe, 'manager', unit, False, 0.3, [signal.SIGTERM], [], guard=g
+                )
+                took = time.monotonic() - begin
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                kill.call_args_list,
+                [mock.call(42, signal.SIGTERM)] + ([] if obeys else [mock.call(42, signal.SIGKILL)]),
+            )
+            self.assertEqual(stopped.call_count, 1)
+            self.assertEqual(took >= 0.3, not obeys)
+            self.assertNotIn('the guard stops', str(say.call_args_list))
+            self.assertEqual((g.w, g.alive), (None, None), 'a guard that still lives hears that heavy is done')
+
+        for obeys in (True, False):  # the command ends in its grace time, or outlives it
+            with self.subTest(obeys=obeys):
+                case(obeys)
+        g, peer = guard()
+        with peer:
+            self.assertIs(g.handoff(5.0), True)
+            self.assertEqual((peer.recv(64), peer.recv(64), g.w), (b'h5.0', b'', None))
+        self.assertIs(g.handoff(), False, 'nobody to tell')
+        os.close(g.alive)
+
+    def test_a_restart_asks_docker_even_when_the_label_note_was_lost(self):
+        # `heavy docker-label` prints the label even when it could write no note, and a note can be deleted
+        from unittest import mock
+
+        h, unit = self.mod, 'heavy-test-0a1b2c3d.scope'
+        listed = mock.Mock(returncode=0, stdout='a' * 64, stderr='')
+        mine = mock.Mock(
+            returncode=0,
+            stdout=json.dumps([{'Id': 'a' * 64, 'Name': '/db', 'Config': {'Labels': {LABEL: h.owner_value(unit)}}}]),
+        )
+        removed = mock.Mock(returncode=0, stdout='a' * 64, stderr='')
+        failed = mock.Mock(returncode=1, stdout='', stderr='failed')
+        empty = mock.Mock(returncode=0, stdout='', stderr='')
+        for restarting, docker, answers, restart in (
+            (True, 'docker', [listed, mine, removed, empty], True),
+            (True, 'docker', [listed, mine, failed, listed], False),
+            (True, 'docker', [failed], False),
+            (True, 'docker', subprocess.TimeoutExpired('docker', 20), False),
+            (True, 'docker', [empty, empty], True),
+            (True, None, [], True),  # no client here: nothing to ask, and no note of a container
+            (False, 'docker', [], None),
+        ):  # an ordinary end still asks only after a note
+            with self.subTest(restarting=restarting, docker=docker, answers=answers):
+                queue, ticket = mock.Mock(), mock.Mock(data={'restartable': True})
+                queue.requested.return_value = restarting
+                queue.gives_way.return_value = False
+                guard = mock.Mock()
+                exited = (42, 0, mock.Mock(ru_utime=0, ru_stime=0))
+                with (
+                    mock.patch.object(os, 'wait4', side_effect=[(0, 0, None), exited]),
+                    mock.patch.object(os, 'kill'),
+                    mock.patch.object(h, 'wait_signal', return_value=None),
+                    mock.patch.object(h, 'scope_state', return_value=('', [])),
+                    mock.patch.object(h, 'say'),
+                    mock.patch.object(subprocess, 'run', side_effect=answers) as run,
+                ):
+                    result = h.wait_and_clean(
+                        mock.Mock(pid=42),
+                        None,
+                        'manager',
+                        unit,
+                        False,
+                        5,
+                        [],
+                        [],
+                        docker=docker,
+                        guard=guard,
+                        marks=(self.dir,),
+                        queued=(queue, ticket),
+                    )
+                self.assertEqual(result, {True: h.REQUEUE, False: 1, None: 0}[restart])
+                self.assertEqual(guard.done.called, restart is not False)
+                self.assertEqual(run.called, restarting and docker is not None)
+                for call in run.call_args_list:
+                    if call.args[0][1] == 'ps':
+                        self.assertIn(f'label={LABEL}={h.owner_value(unit)}', call.args[0])
 
     def test_processes_that_end_a_moment_later_are_not_named_still_running(self):
         # #767 nit: without pidfds and cgroup.kill heavy sends nothing itself, but systemd's failed stop may already

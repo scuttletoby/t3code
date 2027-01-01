@@ -2461,6 +2461,139 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(hq.read_peaks(self.host.state)[0], {'viewer': [1711]})
         self.assertEqual(self.q.reservation('viewer', 3072, step='viewer')[0], 3072)
 
+    def test_a_restartable_docker_run_counts_its_container_while_it_runs_and_in_what_it_teaches(self):
+        """The same `docker run --rm` with and without --restartable, and restartable without a notes folder: a real
+        run of heavy's run_scope with a fake systemd-run and docker. Its 2000 MB container is the job's use (what it
+        still owes, what stopping it for --first brings back), and a good run never teaches the client's 30 MB."""
+        hq, kind = self.hq(), 'test.measure'
+        self.q = self.queue(modeReal=True, restartableKinds=[kind])
+        h = load_module('heavy_bin_run', HEAVY)
+        tools = os.path.join(self.host.dir, 'tools')
+        marks = os.path.join(self.host.dir, 'marks')
+        proc = h.PROC = os.path.join(self.host.dir, 'proc')
+        for folder in (tools, marks, proc):
+            os.mkdir(folder)
+        state, release = os.path.join(tools, 'docker.json'), os.path.join(tools, 'release')
+        docker, launcher = os.path.join(tools, 'docker'), os.path.join(tools, 'systemd-run')
+        fake = f'"{sys.executable}" -I -B "{os.path.join(KIT, "tests", "fake_tools.py")}" "{state}" docker "$@"'
+        for path, text in (
+            (
+                docker,
+                f'[ "$1" = run ] || exec {fake}\n{fake} >/dev/null || exit 9\n'
+                f'for i in $(seq 600); do [ -e "{release}" ] && exit 0; sleep 0.05; done\nexit 8\n',
+            ),
+            (launcher, 'while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'),
+        ):
+            with open(path, 'w') as f:
+                f.write('#!/bin/sh\n' + text)
+            os.chmod(path, 0o755)
+
+        def read():
+            with open(state) as f:
+                return json.load(f)
+
+        def run(name, restartable, folders):
+            unit, seen, looks = f'heavy-{name}.scope', {}, []
+            with open(state, 'w') as f:
+                json.dump({}, f)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(release)
+            with self.q:
+                ticket = self.q.create(kind, 3072, unit, 'docker', step=name)
+                ticket.data.update(state='admitted', restartable=restartable)
+                self.q.write(ticket)
+            self.addCleanup(hq.close, ticket)
+            self.host.set_scope(unit, 30, 30)
+            wait_signal = h.wait_signal
+
+            def wait(wanted, timeout=None):
+                looks.append(timeout)
+                if len(looks) == 1:  # the container is up before heavy's first look
+                    end = time.monotonic() + 30
+                    while not (os.path.exists(state) and read().get('containers')) and time.monotonic() < end:
+                        time.sleep(0.02)
+                    d = read()
+                    (c,) = d['containers']
+                    c['State']['Pid'] = 4242
+                    with open(state, 'w') as f:
+                        json.dump(d, f)
+                    os.makedirs(os.path.join(proc, '4242'), exist_ok=True)
+                    with open(os.path.join(proc, '4242', 'cgroup'), 'w') as f:
+                        f.write(f'0::/docker/{c["Id"]}\n')
+                    self.host._cg(f'{self.host.cg_root}/docker/{c["Id"]}', 2000)
+                    return None
+                if len(looks) == 2:  # heavy has looked once
+                    seen['containers'] = self.host.box.containers_used(unit) // MB
+                    seen['owed'] = self.q.owed([ticket]) // MB
+                    ticket.data['restartable'] = True  # only for the plan: would it bring enough back?
+                    with self.q:
+                        self.q.write(ticket)
+                    self.host.set_avail(1024 + 1600)
+                    self.request(2048)
+                    self.host.set_avail(16000)
+                    seen['stopped'] = self.q.requested(ticket)
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(self.host.box.queue_dir, 'stops.json'))
+                    ticket.data['restartable'] = restartable
+                    open(release, 'w').close()
+                return wait_signal(wanted, timeout)
+
+            sampler = hm().Measurer(
+                self.host.box,
+                unit,
+                kind,
+                os.path.join(self.host.dir, 'history'),
+                hq.cgroup_used,
+                inner=hq.Sampler(self.q, ticket),
+                containers=lambda: self.host.box.containers_used(unit),
+            )
+            guard = mock.Mock(own_unit=False, **{'pin_launcher.return_value': False})
+            mask, chld = signal.pthread_sigmask(signal.SIG_BLOCK, []), signal.getsignal(signal.SIGCHLD)
+            try:
+                with (
+                    mock.patch.object(h, 'docker_tool', return_value=docker),
+                    mock.patch.object(h, 'marks_dirs', return_value=folders),
+                    mock.patch.object(h, 'ScopeGuard', return_value=guard),
+                    mock.patch.object(h, 'scope_state', return_value=('', [])),
+                    mock.patch.object(h, 'wait_signal', side_effect=wait),
+                    mock.patch.object(h, 'say'),
+                ):
+                    code = h.run_scope(
+                        [docker, 'run', '--rm', 'image'],
+                        {'slice': 'heavy.slice'},
+                        dict(os.environb),
+                        'fake',
+                        launcher,
+                        False,
+                        unit,
+                        5,
+                        sampler,
+                        watch_box=self.host.box,
+                        hq=hq,
+                        queued=(self.q, ticket),
+                    )
+            finally:
+                signal.signal(signal.SIGCHLD, chld)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            hq.release(self.q, ticket)
+            self.host.drop_scope(unit)
+            self.assertEqual((code, read()['containers']), (0, []), 'the cleanup still asks Docker')
+            self.assertEqual(hq.container_cgroups(self.host.box.queue_dir, unit), [], 'the job ended')
+            self.assertEqual(os.listdir(marks), [])
+            seen['peak'] = hq.read_peaks(self.host.state)[0][kind][-1]
+            seen['next'] = self.q.reservation(kind, 3072, step=name)[0]
+            return seen
+
+        want = {'containers': 2000, 'owed': 1042, 'stopped': True, 'peak': 2030, 'next': 3072}
+        for name, restartable, folders in (('plain', False, (marks,)), ('again', True, (marks,)), ('bare', True, ())):
+            with self.subTest(name):
+                self.assertEqual(run(name, restartable, folders), want)
+        # a heavy without a notes folder that labelled nothing itself: no Docker call at every look
+        with open(state, 'w') as f:
+            json.dump({}, f)
+        h.ContainerWatch(hq, self.host.box, docker, 'heavy-none.scope', ()).look()
+        self.assertEqual(read(), {})
+
     def test_a_light_step_with_a_small_peak_starts_while_the_shared_default_waits(self):
         """The consumer's case: every light CI step shared one kind (start value 1536 MB), so a 25 s step that peaks
         at ~300 MB waited 10 min for 1536 MB of room. A step that ran before uses its own peak; a new step still gets

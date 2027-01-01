@@ -99,6 +99,7 @@ DEFAULTS = {'slice': 'heavy.slice', 'grace_seconds': 30}
 SLICE_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,200}\.slice\Z')
 CGROUP_ROOTS = ('/sys/fs/cgroup', '/sys/fs/cgroup/unified')
 SCOPE_START_SECONDS = 5  # a job without --kind keeps the queue lock at most this long, until its scope can be counted
+# After a TERM sent once the grace time is over, a scope has this long until the KILL too.
 SETTLE = 1               # seconds stop_scope still looks after a step that sent nothing (processes ending anyway)
 WATCH = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)   # stop the scope after the grace time
 FORWARD = (signal.SIGUSR1, signal.SIGUSR2)                               # only passed on to the command
@@ -482,7 +483,9 @@ def stop_scope(systemctl, unit, cg, grace, deadline=None):
     whole cgroup (cgroup.kill; each process by hand only without it). After a step that sent nothing (no pidfds,
     or none of the pids still in the scope) only a short settle (SETTLE seconds), not the grace time: nothing heavy
     did would end them sooner, but systemd's own failed stop may already have signalled them, and those are not
-    named as still running while they end. Returns the remaining pids, or None if the last read failed."""
+    named as still running while they end. Returns the remaining pids, or None if the last read failed.
+    deadline: the end of a grace time that already runs (a handoff). What is still there after it gets one TERM and
+    SETTLE seconds before the KILL: only the launcher, which guard_wait has killed by then, was signalled before."""
     # A handoff already started its grace. A blocking manager stop would grant it a second one.
     if deadline is None and not isinstance(systemctl, delegation.Service):
         try:
@@ -511,7 +514,7 @@ def stop_scope(systemctl, unit, cg, grace, deadline=None):
         if left == []:
             break
         if sig == signal.SIGTERM and deadline is not None and time.monotonic() >= deadline:
-            continue
+            wait, deadline = SETTLE, None
         if sig == signal.SIGKILL and kill_cgroup(cg):
             sent = True
         else:
@@ -719,8 +722,9 @@ def forget(marks, unit):
 
 
 def clean_containers(docker, unit, marks, verify=False, scope_empty=True):
-    """Before a restart, confirm that even a partial inspect or removal left no labelled containers."""
-    check = labelled(marks, unit)
+    """Before a restart (verify), confirm that even a partial inspect or removal left no labelled containers. A
+    missing note proves nothing then (`heavy docker-label` prints the label even when it could not write one)."""
+    check = bool(verify and docker) or labelled(marks, unit)
     removed, problem = remove_containers(docker, unit) if check else ([], '')
     if check and not docker and (verify or marks):
         problem = 'no Docker client to check labelled containers'
@@ -998,8 +1002,9 @@ class ContainerWatch:
     It calls the inner sampler (the queue's, the Measurer) after its own look, so a peak includes a new container.
     It never raises: a look that fails is no reason to fail the job."""
 
-    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic):
+    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic, own=False):
         self.hq, self.box, self.docker, self.unit, self.marks = hq, box, docker, unit, marks
+        self.own = own  # heavy labelled the command itself: look even without a note or a folder for one
         self.inner, self.monotonic = inner, monotonic
         self.due, self.noted, self._status = 0.0, [], None
         self.scope_paths = []
@@ -1034,11 +1039,11 @@ class ContainerWatch:
 
     def look(self):
         try:
-            if not self.marks:
+            if not self.marks and not self.own:
                 return
-            by_pid = labelled(self.marks, self.unit + '.pid')
+            by_pid = bool(self.marks) and labelled(self.marks, self.unit + '.pid')
             found = None
-            if by_pid or labelled(self.marks, self.unit):
+            if by_pid or self.own or labelled(self.marks, self.unit):
                 if by_pid:
                     self.box.refresh()
                 found = container_cgroups(self.docker, self.unit, self.box.slice_cg if by_pid else '')
@@ -1196,14 +1201,17 @@ class ScopeGuard:
         self.alive = None
 
     def handoff(self, deadline=None):
-        """Retry cleanup, or let an already signalled command finish its grace period."""
+        """Retry cleanup, or let an already signalled command finish its grace period. False when
+        the guard cannot be told (it is gone): the job is still heavy's. The socket then stays open,
+        because closing it would tell a guard that does live to kill the command at once."""
         if self.w is None:
-            return
+            return False
         try:
             os.write(self.w, b'c' if deadline is None else f'h{deadline}'.encode())
         except OSError:
-            pass
+            return False
         self.abandon()
+        return True
 
     def pin_launcher(self):
         """In the launcher, while still protected by the kernel. Pass a handle to this
@@ -1257,7 +1265,8 @@ def guard_exec(systemd_run, env, r, alive_w, args):
 
 def guard_wait(r, alive_w, args, ready=False):
     """A crash kills the pinned launcher immediately. On handoff its one shutdown
-    signal has already arrived, so wait only for the remainder of its original grace."""
+    signal has already arrived, so wait only for the remainder of its original grace. Its
+    children may not have had one: the cleanup warns them (stop_scope), after the launcher is gone."""
     prctl = load_prctl()
     if prctl is not None:
         prctl(PR_SET_NAME, GUARD_NAME, 0, 0, 0)
@@ -1292,6 +1301,8 @@ def guard_wait(r, alive_w, args, ready=False):
                     select.select([fd], [], [], max(0, deadline - time.monotonic()))
                 if word != b'd':
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    if deadline is not None:
+                        select.select([fd], [], [], SETTLE)  # gone before the scope is read: no second TERM
             except OSError:
                 pass
             finally:
@@ -1889,6 +1900,7 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     docker = docker_tool()
     # A restartable foreground container always needs its owner label and a final
     # Docker check. Use the existing no-note path even if a note could be lost.
+    # For the cleanup, no marks means "always ask". The watch is told separately.
     must_label = queued and queued[1].data.get('restartable') is True and docker_run_label_at(argv) is not None
     marks = () if must_label else marks_dirs()
     give_marks(env, marks)
@@ -1899,7 +1911,7 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
         '-p', f'TimeoutStopSec={grace:g}s', *properties, '--', *argv]
     containers = None
     if docker and watch_box is not None:
-        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler)
+        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler, own=bool(must_label))
     # a kept scope outlives heavy on purpose: no guard for it (the command still dies with heavy)
     guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks, systemd_run, env)
     probe = GroupProbe(list(WATCH + FORWARD))
@@ -2028,13 +2040,13 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             except OSError:
                 pass
         deadline = time.monotonic() + grace
-        if guard is not None and guard.own_unit and caller_stopping():
+        if guard is not None and guard.own_unit and caller_stopping() and guard.handoff(deadline):
             # #2605: heavy's own unit is being stopped and would be killed before the grace time is over; the guard,
-            # in a unit of its own, stops the scope after it (TERM now, KILL after the grace time), and heavy ends now
+            # in a unit of its own, stops the scope after it (TERM now, KILL after the grace time), and heavy ends now.
+            # A guard that is gone takes nothing over: heavy goes on with the grace time and the cleanup itself
             if sampler is not None:
                 sampler.record_soon()
             say(f'{signal.Signals(got).name}: its caller is stopping; the guard stops {unit} (grace {grace:g}s)')
-            guard.handoff(deadline)
             return finish(got, got)
 
     if queued:
