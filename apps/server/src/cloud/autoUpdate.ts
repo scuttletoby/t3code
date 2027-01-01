@@ -821,7 +821,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
         if (result.busy === undefined) return;
         // No timer: pausing again before that call ends would stop everyone for nothing.
         const ended = yield* deps.barrier.whenEnded(result.busy).pipe(
-          Effect.as(true),
+          Effect.map((cannotTell) => cannotTell === null),
           Effect.catchCause((cause) =>
             Effect.logWarning("Automatic server update could not follow the busy runs.", {
               cause,

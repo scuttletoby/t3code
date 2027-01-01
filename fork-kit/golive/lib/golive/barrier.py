@@ -179,15 +179,17 @@ def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
                 facts['pausedAfterSeconds'] = round(time.monotonic() - began, 1)
                 say(f'every run is paused after {facts["pausedAfterSeconds"]} s')
                 return None
-            now, answered = busy(got), True
+            now, answered, unknown = busy(got), True, got.get('cannotTell')
         except (Missing, Unanswered) as e:
-            now, answered = f'the live T3 could not say: {e}', False
+            now, answered, unknown = f'the live T3 could not say: {e}', False, None
         if owner_says_go:
             facts['cut'] = now
             say(f'not waiting, on the owner\'s go, for: {now}')
             return None
         if stopped():
             return 'stopped while waiting for the runs to pause'
+        if unknown:  # not a TimedOut: waiting cannot answer it, so no run raises the barrier again for it
+            return f'{unknown} (`t3-golive {run.command} --owner-says-go`)'
         if time.monotonic() - began >= cfg.pause_wait_seconds:
             why = TimedOut(f'not every run paused within {cfg.pause_wait_seconds} s: {now}. Nothing was cut off and '
                            f'all work goes on; `t3-golive {run.command} --owner-says-go` stops them anyway')
@@ -233,7 +235,7 @@ def ended(cfg, server, timed_out):
     ask again. Missing: a live build older than this question."""
     got = _call(cfg.home, server, 'POST', '/ended', {'threadIds': timed_out.threads, 'before': timed_out.before})
     if not isinstance(got.get('ended'), bool):
-        raise Unanswered('its answer is not one this kit knows')
+        raise Unanswered(got.get('cannotTell') or 'its answer is not one this kit knows')
     return got['ended']
 
 

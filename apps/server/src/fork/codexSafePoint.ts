@@ -8,7 +8,10 @@ import * as NodeCrypto from "node:crypto";
 
 import type { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { McpSchema } from "effect/ai";
 
 import { UPDATE_HOLD_MAX_AGE_MS } from "../workAdmission.ts";
 import { waitAtSafePoint } from "./cleanPauseGate.ts";
@@ -158,15 +161,28 @@ export const codexHasSafePoint = (threadId: string, nativeId: string | undefined
 export const SafePointToolResult = Schema.Struct({});
 
 /**
+ * The thread Codex says it runs this hook for: it writes `_meta.threadId` itself, from the session
+ * that owns the hook, over anything the config gave (codex-rs core hook_mcp_executor.rs).
+ */
+export const invokingCodexThread = Effect.gen(function* () {
+  const client = Option.getOrUndefined(yield* Effect.serviceOption(McpSchema.McpServerClient));
+  const request = Option.getOrUndefined(yield* Effect.serviceOption(McpSchema.McpRequestContext));
+  // A session's request context keeps the metadata of its initialize, not of this call.
+  const metadata = client === undefined ? request?.requestMetadata : client.requestMetadata;
+  const id = Predicate.hasProperty(metadata, "threadId") ? metadata.threadId : undefined;
+  return typeof id === "string" ? id : undefined;
+});
+
+/**
  * Holds the hook while the barrier is up. The call has no turn item yet (Codex starts it after the
  * hook), so only the thread is held: the supervisor takes no progress sample of it.
  */
 export const safePointCall = Effect.fn("codexSafePoint.call")(function* <E, R>(
   caller: Effect.Effect<ThreadId, E, R>,
   loadId: string,
-  // Only from a provider-authenticated invocation. The MCP request has no such
-  // identity: children inherit both the T3 caller and the entire hook input.
-  invokingNativeId?: string,
+  // Codex's own id for the thread whose hook this is. The T3 caller and the hook's input cannot
+  // tell: a native child inherits both.
+  invokingNativeId: string | undefined,
 ) {
   const threadId = yield* caller;
   const current = loads.get(threadId);

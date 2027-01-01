@@ -68,7 +68,7 @@ import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
 import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
-import { CODEX_SAFE_POINT_TOOL } from "./codexSafePoint.ts";
+import { beginCodexLoad, CODEX_SAFE_POINT_TOOL, codexHasSafePoint } from "./codexSafePoint.ts";
 import * as LensArm from "./reviewRules/lensArmTool.ts";
 import { LaneStore } from "./lanes/LaneStore.ts";
 import * as LaneToolsVisibility from "./lanes/laneToolsVisibility.ts";
@@ -423,6 +423,58 @@ describe("the T3 tool filter on /mcp", () => {
           expect(answer.error).toBeUndefined();
           expect(answer.result?.isError).not.toBe(true);
         }
+      }),
+    ),
+  );
+
+  it.effect("the update barrier's Codex hook: proven by the thread id Codex sends, per call", () =>
+    withServer(({ rpc }) =>
+      Effect.gen(function* () {
+        const load = beginCodexLoad(ThreadId.make("thread-all"), Symbol());
+        load.loaded("codex-parent");
+        const hook = (loadId: string, _meta?: object) =>
+          rpc("all", {
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: CODEX_SAFE_POINT_TOOL, arguments: { loadId }, _meta },
+          });
+        // A native child has the parent's caller and hook input, but its own id.
+        yield* hook(load.loadId, { threadId: "codex-child" });
+        yield* hook(load.loadId);
+        yield* hook("an older load", { threadId: "codex-parent" });
+        expect(codexHasSafePoint("thread-all", "codex-parent")).toBe(false);
+        yield* hook(load.loadId, { threadId: "codex-parent" });
+        expect(codexHasSafePoint("thread-all", "codex-parent")).toBe(true);
+        // The protocol without sessions, which Codex may choose as well.
+        const next = beginCodexLoad(ThreadId.make("thread-all"), Symbol());
+        next.loaded("codex-next");
+        const http = yield* HttpClient.HttpClient;
+        yield* http.post("/mcp", {
+          headers: {
+            accept: "application/json, text/event-stream",
+            authorization: "Bearer all",
+            "mcp-method": "tools/call",
+            "mcp-name": CODEX_SAFE_POINT_TOOL,
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.jsonUnsafe({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: {
+              name: CODEX_SAFE_POINT_TOOL,
+              arguments: { loadId: next.loadId },
+              _meta: {
+                threadId: "codex-next",
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { name: "probe", version: "1.0.0" },
+              },
+            },
+          }),
+        });
+        expect(codexHasSafePoint("thread-all", "codex-next")).toBe(true);
       }),
     ),
   );

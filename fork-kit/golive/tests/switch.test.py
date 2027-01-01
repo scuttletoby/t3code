@@ -2731,6 +2731,22 @@ class Barrier(SwitchBase):
         self.assertEqual({tuple(a['threadIds']) for a in asked}, {('t1',)})
         self.assertIn('Long build', next(line for line in said if 'Trying again' in line))
 
+    def test_a_terminal_t3_cannot_judge_ends_the_automatic_update_at_once(self):
+        unknown = 'T3 cannot tell whether the terminal "Terminal 1" in thread "Build" is idle: close it, or update by hand'
+        self.barrier.cannot_tell = unknown
+        with mock.patch.object(barrier, 'POLL', 60), \
+                self.assertRaisesRegex(journal.Refused, 'Terminal 1.*close it, or update by hand.*not stopped') as e:
+            self.automatic()
+        self.assertNotIsInstance(e.exception, barrier.StillBusy)
+        self.assertEqual(self.own_calls(), ['raise', 'lift'])
+        self.assertIsNone(self.barrier.barrier)
+        # It broke while the run waited for the work it named: no second raise either.
+        self.barrier.cannot_tell, self.barrier.busy = None, lambda: self.BUSY
+        self.barrier.ended = lambda body: unknown
+        with self.assertRaisesRegex(journal.Refused, 'Terminal 1.*close it, or update by hand'):
+            self.automatic()
+        self.assertEqual(self.own_calls(), ['raise', 'lift', 'raise', 'lift', 'ended'])
+
     def test_without_the_question_the_automatic_update_refuses_as_before(self):
         self.barrier.busy = lambda: self.BUSY  # a live build older than the question
         with self.assertRaisesRegex(barrier.StillBusy, 'not every run paused within 1 s'):

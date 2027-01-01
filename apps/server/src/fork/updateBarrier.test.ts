@@ -300,7 +300,6 @@ describe("whyNotPaused", () => {
         expect(whyNotPaused(projection({ providerThreads: [] }))?.why).toContain(
           "its provider has no safe-point hook",
         );
-        // Simulate authenticated provider identity, unavailable on the shared MCP route.
         const codex = projection({ providerThreads: [session("codex")] });
         expect(whyNotPaused(codex)?.why).toContain("codex has no safe-point hook");
         const load = beginCodexLoad(ThreadId.make("thread-a"), Symbol());
@@ -314,71 +313,58 @@ describe("whyNotPaused", () => {
 });
 
 describe("update barrier service", () => {
-  const fixture = Effect.fnUntraced(function* (env: NodeJS.ProcessEnv) {
+  const makeTerminalFixture = Effect.fnUntraced(function* (
+    shell: string,
+    subprocessPollIntervalMs: number,
+  ) {
     const gate = yield* startedGate;
     const fs = yield* FileSystem.FileSystem;
     const cwd = yield* fs.makeTempDirectoryScoped();
     const writes: string[] = [];
     const outputs = new Set<(data: string) => void>();
     const exits = new Set<() => void>();
-    const exit = () => exits.forEach((handler) => handler());
     let pid = 100;
-    let child: number | null = null;
-    let failed = false;
-    let missing = false;
-    let startTimeMicros: number | undefined;
-    let childName = "build";
-    let promptCommand: string | undefined;
+    /** What each process scan finds under the shell, and whether the scan works at all. */
+    let scan: () => { readonly child?: string; readonly failed?: boolean } = () => ({});
     let inspecting: Effect.Effect<void> = Effect.void;
     const manager = yield* makeWithOptions({
       logsDir: cwd,
-      env,
+      env: {},
       foregroundProcessGroup: () => Effect.succeed(101),
-      shellResolver: () => "/bin/bash",
+      shellResolver: () => `/bin/${shell}`,
       canonicalInput: () => Effect.succeed(false),
-      processTable: Effect.suspend(() =>
-        failed
-          ? Effect.fail({ command: "resource-monitor" } as never)
-          : Effect.succeed(
-              missing
-                ? []
-                : [
-                    { pid: 101, ppid: 1, name: "bash" },
-                    ...(child !== null
-                      ? [
-                          {
-                            pid: child,
-                            ppid: 101,
-                            name: childName,
-                            ...(startTimeMicros === undefined ? {} : { startTimeMicros }),
-                          },
-                        ]
-                      : []),
-                  ],
-            ),
-      ).pipe(Effect.tap(() => inspecting)),
+      subprocessPollIntervalMs,
+      processTable: Effect.suspend(() => {
+        const { child, failed } = scan();
+        if (failed) return Effect.fail({ command: "resource-monitor" } as never);
+        return Effect.succeed([
+          ...Array.from({ length: pid - 100 }, (_, index) => ({
+            pid: 101 + index,
+            ppid: 1,
+            name: shell,
+          })),
+          ...(child === undefined ? [] : [{ pid: 201, ppid: 101, name: child }]),
+        ]);
+      }).pipe(Effect.tap(() => inspecting)),
       ptyAdapter: {
-        spawn: ({ env }) =>
-          Effect.sync((): PtyProcess => {
-            promptCommand = env.PROMPT_COMMAND;
-            return {
-              pid: ++pid,
-              write: (data) => {
-                writes.push(String(data));
-              },
-              resize: () => {},
-              kill: () => exit(),
-              onData: (handler) => {
-                outputs.add(handler);
-                return () => outputs.delete(handler);
-              },
-              onExit: (handler) => {
-                const done = () => handler({ exitCode: 0, signal: null });
-                exits.add(done);
-                return () => exits.delete(done);
-              },
-            };
-          }),
+        spawn: () =>
+          Effect.sync((): PtyProcess => ({
+            pid: ++pid,
+            write: (data) => {
+              writes.push(String(data));
+            },
+            resize: () => {},
+            kill: () => exits.forEach((exit) => exit()),
+            onData: (handler) => {
+              outputs.add(handler);
+              return () => outputs.delete(handler);
+            },
+            onExit: (handler) => {
+              const done = () => handler({ exitCode: 0, signal: null });
+              exits.add(done);
+              return () => exits.delete(done);
+            },
+          })),
       },
     }).pipe(
       Effect.provideService(SpawnExecutableResolution, (command) => command),
@@ -394,379 +380,271 @@ describe("update barrier service", () => {
       outbox: fakeOutbox(),
       events: noEvents,
     });
-    const target = { threadId: "thread-a", terminalId: "default" };
+    const target = { threadId: "thread-a", terminalId: "term-1" };
     yield* manager.open({ ...target, cwd });
-    const launch = manager.open({ ...target, terminalId: "second", cwd });
+    yield* TestClock.adjust("1 millis"); // the poll's first look
     return {
       gate,
       barrier,
       manager,
-      launch,
       target,
       writes,
+      launch: manager.open({ ...target, terminalId: "term-2", cwd }),
+      type: (data: string) => manager.write({ ...target, data }),
+      print: (data = "$ ") => outputs.forEach((output) => output(data)),
+      exit: () => exits.forEach((exit) => exit()),
+      scans: (next: typeof scan) => {
+        scan = next;
+      },
+      child: (name?: string) => {
+        scan = () => (name === undefined ? {} : { child: name });
+      },
       duringInspection: (action: Effect.Effect<void>) => {
         inspecting = action;
       },
-      prompt: (data = "\x1b]133;A\x07") => outputs.forEach((output) => output(data)),
-      exit: () => exit(),
-      missingRoot: (value: boolean) => {
-        missing = value;
-      },
-      promptCommand,
-      child: (next: number | null, started?: number, name = "build") => {
-        childName = name;
-        startTimeMicros = started;
-        child = next;
-      },
-      fail: (next: boolean) => {
-        failed = next;
-      },
     };
   }, Effect.provide(NodeServices.layer));
-  const terminalFixture = fixture({});
+  /** The manager's own poll is off unless asked for, so that only the stop check's scans count. */
+  const terminalFixture = (shell = "bash", pollMs = 7 * 24 * 3_600_000) =>
+    makeTerminalFixture(shell, pollMs);
   const update = { by: "golive", targetVersion: "2" };
+  /** Runs `work` while `seconds` pass: the stop check waits one between its two scans. */
+  const passing = Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect<A, E, R>, seconds = 2) {
+    const fiber = yield* Effect.forkChild(work, { startImmediately: true });
+    yield* TestClock.adjust(`${seconds} seconds`);
+    return yield* Fiber.join(fiber);
+  });
 
-  it.effect("terminal handoff waits for input, holds launches and writes until lift", () =>
+  it.effect.each(["bash", "zsh", "fish", "sh", "pwsh"])(
+    "%s: a child of the shell holds the stop, and an idle shell never does",
+    (shell) =>
+      Effect.gen(function* () {
+        const t = yield* terminalFixture(shell);
+        yield* t.barrier.raise(update);
+        // Never used, and with half a line typed: both are idle.
+        expect((yield* passing(t.barrier.status)).paused).toBe(true);
+        yield* t.barrier.lift;
+        yield* t.type("half a li");
+        yield* t.barrier.raise(update);
+        t.child("build");
+        expect((yield* passing(t.barrier.status)).notPaused).toMatchObject([
+          { threadId: "thread-a", title: "Terminal 1", why: "terminal command running" },
+        ]);
+        // A subshell carries the shell's own name.
+        t.child(shell);
+        expect((yield* passing(t.barrier.status)).paused).toBe(false);
+        t.child();
+        expect((yield* passing(t.barrier.status)).paused).toBe(true);
+        yield* t.barrier.lift;
+      }),
+  );
+
+  it.effect.each([
+    ["a multi-line command", ["for i in 1 2 3\r", "do sleep 1\r", "done\r"], "sleep"],
+    ["a heredoc", ["cat <<END\r", "one\r", "two\r", "END\r"], "cat"],
+    ["an editor", ["vim notes\r", "ione\rtwo\x1b", ":wq\r"], "vim"],
+  ] as const)("%s that has ended leaves the terminal idle", ([, lines, child]) =>
     Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      const { manager, barrier, target } = t;
-      yield* barrier.raise(update);
-      expect((yield* barrier.status).paused).toBe(false);
-      t.prompt();
-      yield* manager.write({ ...target, data: "bu", plainWrite: "start" }, "viewer");
-      expect((yield* barrier.status).paused).toBe(false);
-      yield* manager.write({ ...target, data: "ild\r", plainWrite: "end" }, "viewer");
-      yield* TestClock.adjust("2 seconds");
-      expect((yield* barrier.status).paused).toBe(false);
-      t.child(201);
-      expect((yield* barrier.status).paused).toBe(false);
-      yield* manager.write({ ...target, data: "\x03" });
-      t.child(null);
-      t.prompt();
+      const t = yield* terminalFixture();
+      yield* t.barrier.raise(update);
+      for (const line of lines) {
+        yield* t.type(line);
+        t.print(line);
+      }
+      t.child(child);
+      expect((yield* passing(t.barrier.status)).paused).toBe(false);
+      t.child();
+      t.print();
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect("one clear scan is not idle: a loop, a new command, output and input all hold it", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture();
+      yield* t.barrier.raise(update);
+      // A loop of short commands: every other scan falls between two of them.
+      let looks = 0;
+      t.scans(() => (looks++ % 2 === 0 ? {} : { child: "sleep" }));
+      for (let i = 0; i < 3; i++)
+        expect((yield* passing(t.barrier.status)).notPaused[0]?.why).toBe(
+          "terminal command running",
+        );
+      // Both scans fall between two commands, but the loop printed meanwhile.
+      t.child();
+      const between = (action: Effect.Effect<void>) =>
+        passing(
+          Effect.all([t.barrier.status, Effect.sleep("500 millis").pipe(Effect.andThen(action))], {
+            concurrency: 2,
+          }).pipe(Effect.map(([status]) => status)),
+        );
+      expect(yield* between(Effect.sync(() => t.print("tick\r\n")))).toMatchObject({
+        paused: false,
+        notPaused: [{ why: "terminal in use a moment ago" }],
+        cannotTell: null,
+      });
+      // An Enter whose command the last scan does not see yet.
+      expect((yield* between(Effect.orDie(t.type("build\r")))).paused).toBe(false);
+      // A command started between the two scans.
+      expect((yield* between(Effect.sync(() => t.child("build")))).paused).toBe(false);
+      t.child();
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect("input closes before the last scan, waits for the lift and keeps its terminal", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture();
+      yield* t.barrier.raise(update);
+      // A write let in before the gate closed, still asking for its permission.
       const permission = yield* Deferred.make<boolean>();
-      const writing = yield* manager
-        .writeAuthorized({ ...target, data: "again\r" }, Deferred.await(permission))
+      const writing = yield* t.manager
+        .writeAuthorized({ ...t.target, data: "first\r" }, Deferred.await(permission))
         .pipe(Effect.forkChild({ startImmediately: true }));
-      expect((yield* barrier.status).paused).toBe(false);
+      expect(yield* passing(t.barrier.status)).toMatchObject({ paused: false, startingWork: 1 });
       yield* Deferred.succeed(permission, true);
       expect(yield* Fiber.join(writing)).toBe(true);
-      expect((yield* barrier.status).paused).toBe(false);
-      t.prompt();
-      expect((yield* barrier.status).paused).toBe(true);
-      const later = yield* Effect.forkChild(manager.write({ ...target, data: "next\r" }));
-      const opening = yield* Effect.forkChild(t.launch);
-      yield* TestClock.adjust("1 second");
-      expect(later.pollUnsafe()).toBeUndefined();
-      expect(opening.pollUnsafe()).toBeUndefined();
-      expect(t.writes).toEqual(["bu", "ild\r", "\x03", "again\r"]);
-      yield* barrier.lift;
-      yield* Fiber.join(later);
-      yield* Fiber.join(opening);
-      expect(t.writes.at(-1)).toBe("next\r");
-      t.exit();
-      yield* TestClock.adjust("1 second");
-      expect(yield* pauseRuns(barrier, { ...update, waitMs: 0 })).toEqual({ paused: true });
-      yield* barrier.lift;
-    }),
-  );
-
-  it.effect("a new shell's prompt cannot acknowledge a command already queued at startup", () =>
-    Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      yield* t.manager.write({ ...t.target, data: "build\r" });
-      t.prompt();
-      t.prompt("\x1b[?2004h");
-      yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.child(201);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.child(null);
-      t.prompt();
-      expect((yield* t.barrier.status).paused).toBe(true);
-      yield* t.barrier.lift;
-    }),
-  );
-
-  it.effect("a sampled job cannot spend the prompt owed to later authorized input", () =>
-    Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      t.prompt();
-      yield* t.manager.write({ ...t.target, data: "first\r" });
-      t.child(201);
-      const timeout = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
-      if (timeout.paused || !timeout.busy) throw new Error("expected timeout");
-      const retry = yield* Effect.forkChild(t.barrier.whenEnded(timeout.busy));
-      yield* TestClock.adjust("1 second");
-      yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      expect(
-        yield* t.manager.writeAuthorized({ ...t.target, data: "second\r" }, Effect.succeed(true)),
-      ).toBe(true);
-      t.child(null);
-      t.prompt("\x1b]13");
-      t.prompt("3;A\x07");
-      expect((yield* t.barrier.status).paused).toBe(false);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      yield* TestClock.adjust("1 second");
-      expect(retry.pollUnsafe()).toBeDefined();
-      t.child(202);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.child(null);
-      t.prompt();
-      expect((yield* t.barrier.status).paused).toBe(true);
-      expect(t.writes).toEqual(["first\r", "second\r"]);
-      yield* t.barrier.lift;
-    }),
-  );
-
-  it.effect.each(["build", "bash"])("an unsampled %s cannot acknowledge queued input", (name) =>
-    Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      t.prompt();
-      t.child(201, undefined, name);
-      yield* t.manager.write({ ...t.target, data: "next\r" });
-      yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.child(null);
-      t.prompt("next\r\n\x1b[?2004h");
-      expect((yield* t.barrier.status).paused).toBe(false);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.prompt();
-      expect((yield* t.barrier.status).paused).toBe(true);
-      yield* t.barrier.lift;
-    }),
-  );
-
-  it.effect("a new command can reuse a basic-table PID without extending the previous retry", () =>
-    Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      t.prompt();
-      yield* t.manager.write({ ...t.target, data: "first\r" });
-      t.child(201);
-      const timeout = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
-      if (timeout.paused || !timeout.busy) throw new Error("expected timeout");
-      const retry = yield* Effect.forkChild(t.barrier.whenEnded(timeout.busy));
-      yield* TestClock.adjust("1 second");
-      t.child(201, undefined, "another");
-      expect(yield* t.barrier.terminalCommands).toBe(1);
-      expect(retry.pollUnsafe()).toBeUndefined();
-      t.prompt();
-      yield* t.manager.write({ ...t.target, data: "second\r" });
-      yield* TestClock.adjust("2 seconds");
-      expect(retry.pollUnsafe()).toBeDefined();
-      expect(yield* t.barrier.terminalCommands).toBe(1);
-      t.child(null);
-      t.prompt();
-      expect(yield* t.barrier.terminalCommands).toBe(0);
-    }),
-  );
-
-  it.effect.each(["end", "abort", "timeout"] as const)(
-    "split multiline paste %s leaves one editable line",
-    (phase) =>
-      Effect.gen(function* () {
-        const t = yield* terminalFixture;
-        t.prompt();
-        const start = "\x1b[200~echo one\n";
-        const middle = "echo two\n\x1b[20";
-        const writes: string[] = [];
-        for (let i = 0; i < 2; i++) {
-          yield* t.manager.write({ ...t.target, data: start, bracketedPaste: "start" }, "viewer");
-          yield* t.manager.write(
-            { ...t.target, data: middle, bracketedPaste: "continue" },
-            "viewer",
-          );
-          if (phase === "timeout") yield* TestClock.adjust("16 seconds");
-          else
-            yield* t.manager.write(
-              { ...t.target, data: phase === "end" ? "1~" : "\x1b[201~", bracketedPaste: phase },
-              "viewer",
-            );
-          const submit = phase === "end" ? "\r" : "\x03";
-          writes.push(start, middle, phase === "end" ? "1~" : "\x1b[201~", submit);
-          yield* t.manager.write({ ...t.target, data: submit });
-          t.prompt("\x1b[?2004h");
-          expect(yield* t.barrier.terminalCommands).toBe(1);
-          t.prompt();
-        }
-        expect(t.writes).toEqual(writes);
-        expect(yield* pauseRuns(t.barrier, { ...update, waitMs: 0 })).toEqual({ paused: true });
-        yield* t.barrier.lift;
-      }),
-  );
-
-  it.effect.each([true, false])(
-    "prompt boundaries survive coalesced output (%s) and an incomplete suffix",
-    (together) =>
-      Effect.gen(function* () {
-        const t = yield* terminalFixture;
-        t.prompt("\x1b[?2004h");
-        yield* t.manager.write({ ...t.target, data: "true\r" });
-        t.prompt();
-        yield* t.manager.write({ ...t.target, data: "true\r\ntrue\r" });
-        const a = "\x1b]133;A\x07\x1b[?2004h";
-        if (together) t.prompt(a + a + "\x1b]133;A");
-        else for (const byte of a + a + "\x1b]133;A") t.prompt(byte);
-        expect(yield* t.barrier.terminalCommands).toBe(1);
-        t.prompt("\x1b");
-        expect(yield* t.barrier.terminalCommands).toBe(1);
-        t.prompt("\\");
-        expect(yield* t.barrier.terminalCommands).toBe(0);
-      }),
-  );
-
-  it.effect("raw input framing survives split delimiters, CRLF and editing keys", () =>
-    Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      t.prompt();
-      for (const data of ["\x1b[2", "00~one\ntwo\x1b[201", "~\r", "\nnext"]) {
-        yield* t.manager.write({ ...t.target, data });
-      }
-      t.prompt();
-      expect(yield* t.barrier.terminalCommands).toBe(1);
-      yield* t.manager.write({ ...t.target, data: "\x04\r" });
-      t.prompt();
-      expect(yield* t.barrier.terminalCommands).toBe(0);
-      yield* t.manager.write({ ...t.target, data: "draft\x03" });
-      expect(yield* t.barrier.terminalCommands).toBe(1);
-      t.prompt();
-      expect(yield* t.barrier.terminalCommands).toBe(0);
-    }),
-  );
-
-  it.effect("a plain Bash prompt can signal readiness and completion without changing PS1", () =>
-    Effect.gen(function* () {
-      const t = yield* fixture({ PS1: "$ " });
-      expect(t.promptCommand).toBe("builtin printf '\\033]133;A;t3\\007'");
-      const prompt = "\x1b]133;A;t3\x07$ ";
-      t.prompt(prompt);
-      expect(yield* t.barrier.terminalReason).toBeNull();
-      expect(yield* pauseRuns(t.barrier, { ...update, waitMs: 0 })).toEqual({ paused: true });
-      yield* t.barrier.lift;
-      yield* t.manager.write({ ...t.target, data: "build\r" });
-      t.child(201);
-      yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).notPaused[0]?.why).toBe("terminal command running");
-      t.child(null);
-      t.prompt("done\r\n$ ");
-      t.prompt(); // A second integration emitting its own OSC must not count twice.
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.prompt(prompt);
-      expect((yield* t.barrier.status).paused).toBe(true);
-      expect((yield* t.barrier.status).paused).toBe(true);
-      yield* t.barrier.lift;
-      expect(t.writes).toEqual(["build\r"]);
-    }),
-  );
-
-  it.effect("an unobservable prompt explains how to recover and cannot strand a retry", () =>
-    Effect.gen(function* () {
-      const t = yield* fixture({ PROMPT_COMMAND: "custom" });
-      expect(t.promptCommand).toBe("custom");
-      t.prompt("$ ");
-      expect(yield* t.barrier.terminalReason).toContain("close the terminal");
-      const result = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
-      if (result.paused || !result.busy) throw new Error("expected timeout");
-      expect(result.reason).toContain("close the terminal");
-      expect(yield* t.gate.isHeld).toBe(false);
-      const retry = yield* Effect.forkChild(t.barrier.whenEnded(result.busy));
-      yield* TestClock.adjust("1 second");
-      expect(retry.pollUnsafe()).toBeDefined();
-      yield* t.manager.write({ ...t.target, data: "build\r" });
-      t.child(201);
-      yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).notPaused[0]?.why).toBe("terminal command running");
-      t.child(null);
-      t.prompt("done\r\n$ ");
-      expect((yield* t.barrier.status).notPaused[0]?.why).toContain("close the terminal");
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.prompt();
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.prompt();
-      expect((yield* t.barrier.status).paused).toBe(true);
-      yield* t.barrier.lift;
-      yield* t.manager.write({ ...t.target, data: "\x04" });
-      yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.exit();
-      yield* TestClock.adjust("1 second");
-      expect((yield* t.barrier.status).paused).toBe(true);
-      yield* t.barrier.lift;
-    }),
-  );
-
-  it.effect("a terminal write racing an idle inspection invalidates its stop", () =>
-    Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      t.prompt();
-      yield* t.barrier.raise(update);
-      const entered = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
+      // Typed while the last scan runs: it waits, and that scan still decides.
+      let looks = 0;
+      const late = yield* Deferred.make<Fiber.Fiber<void>>();
       t.duringInspection(
-        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        Effect.suspend(() =>
+          ++looks === 2
+            ? t.type("next\r").pipe(
+                Effect.orDie,
+                Effect.forkDetach({ startImmediately: true }),
+                Effect.flatMap((fiber) => Deferred.succeed(late, fiber)),
+                Effect.asVoid,
+              )
+            : Effect.void,
+        ),
       );
-      const checking = yield* Effect.forkChild(t.barrier.status);
-      yield* Deferred.await(entered);
-      yield* t.manager.write({ ...t.target, data: "build\r" });
-      yield* Deferred.succeed(release, undefined);
-      expect((yield* Fiber.join(checking)).paused).toBe(false);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.prompt();
-      expect((yield* t.barrier.status).paused).toBe(true);
-      const cancelled = yield* t.manager
-        .write({ ...t.target, data: "cancelled" })
-        .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Fiber.interrupt(cancelled);
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      const next = yield* Deferred.await(late);
+      const opening = yield* Effect.forkChild(t.launch);
+      const elsewhere = yield* Effect.forkChild(
+        t.manager.write({ ...t.target, data: "x\r", expectedPid: 999 }).pipe(Effect.flip),
+      );
+      yield* TestClock.adjust("1 second");
+      expect(next.pollUnsafe()).toBeUndefined();
+      expect(opening.pollUnsafe()).toBeUndefined();
+      // The last look before the stop keeps it closed.
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      expect(t.writes).toEqual(["first\r"]);
       yield* t.barrier.lift;
-      expect(t.writes).toEqual(["build\r"]);
+      yield* Fiber.join(next);
+      yield* Fiber.join(opening);
+      expect((yield* Fiber.join(elsewhere))._tag).toBe("TerminalProcessChangedError");
+      expect(t.writes).toEqual(["first\r", "next\r"]);
     }),
   );
 
-  it.effect("terminal inspection failure cannot grant an automatic or manual stop", () =>
+  it.effect("input opens again when the stop stays half-way", () =>
     Effect.gen(function* () {
-      const t = yield* terminalFixture;
-      t.prompt();
-      t.fail(true);
-      expect((yield* pauseRuns(t.barrier, { ...update, waitMs: 0 })).paused).toBe(false);
-      expect(yield* t.gate.isHeld).toBe(false);
+      const t = yield* terminalFixture();
+      const held = Effect.fnUntraced(function* (data: string) {
+        const fiber = yield* Effect.forkChild(t.type(data), { startImmediately: true });
+        yield* TestClock.adjust("1 second");
+        expect(fiber.pollUnsafe()).toBeUndefined();
+        return fiber;
+      });
+      // The updater went away after "paused": the next status that is not paused opens it.
       yield* t.barrier.raise(update);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.fail(false);
-      t.missingRoot(true);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.missingRoot(false);
-      t.child(202);
-      expect((yield* t.barrier.status).paused).toBe(false);
-      t.child(null);
-      expect((yield* t.barrier.status).paused).toBe(true);
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      const first = yield* held("one\r");
+      t.child("build");
+      expect((yield* passing(t.barrier.status)).paused).toBe(false);
+      yield* Fiber.join(first);
+      // A status cut off in its last scan opens it too.
+      t.child();
+      let looks = 0;
+      t.duringInspection(Effect.suspend(() => (++looks === 2 ? Effect.never : Effect.void)));
+      const cut = yield* Effect.forkChild(t.barrier.status, { startImmediately: true });
+      yield* TestClock.adjust("1 second");
+      const second = yield* held("two\r");
+      yield* Fiber.interrupt(cut);
+      yield* Fiber.join(second);
+      // Nobody came back: the barrier lifts itself.
+      t.duringInspection(Effect.void);
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      const third = yield* held("three\r");
+      yield* TestClock.adjust("2 hours");
+      yield* Fiber.join(third);
+      expect(t.writes).toEqual(["one\r", "two\r", "three\r"]);
+      // And the update can be tried again.
+      expect(yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 0 }))).toEqual({
+        paused: true,
+      });
       yield* t.barrier.lift;
     }),
   );
 
-  it.effect.each([201, 202])(
-    "terminal retry ends on a new process with the same label and no idle sample (PID %i)",
-    (next) =>
-      Effect.gen(function* () {
-        const t = yield* terminalFixture;
-        t.prompt();
-        t.child(201, 1);
-        yield* TestClock.adjust("2 seconds");
-        const result = yield* pauseRuns(t.barrier, { ...update, waitMs: 0 });
-        if (result.paused || !result.busy) throw new Error("expected timeout");
-        const retry = yield* Effect.forkChild(t.barrier.whenEnded(result.busy));
-        yield* TestClock.adjust("2 seconds");
-        expect(retry.pollUnsafe()).toBeUndefined();
-        t.child(next, 2);
-        yield* TestClock.adjust("3 seconds");
-        expect(retry.pollUnsafe()).toBeDefined();
-        yield* Fiber.join(retry);
-        yield* t.barrier.raise(update);
-        expect((yield* t.barrier.status).paused).toBe(false);
-        t.exit();
-        yield* TestClock.adjust("1 second");
-        expect((yield* t.barrier.status).paused).toBe(true);
-        yield* t.barrier.lift;
-      }),
+  it.effect("a retry waits for the same terminals the stop check names, and wakes when idle", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture("zsh", 1_000);
+      t.child("build");
+      const timeout = yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 0 }));
+      if (timeout.paused || !timeout.busy) throw new Error("expected timeout");
+      const retry = yield* Effect.forkChild(t.barrier.whenEnded(timeout.busy));
+      // Another command after it still blocks the stop, so a new pause would be for nothing.
+      t.child("another");
+      yield* TestClock.adjust("2 minutes");
+      expect(retry.pollUnsafe()).toBeUndefined();
+      t.child();
+      yield* TestClock.adjust("15 seconds");
+      expect(retry.pollUnsafe()).toBeDefined();
+      expect(yield* Fiber.join(retry)).toBeNull();
+      expect((yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 0 }))).paused).toBe(true);
+      yield* t.barrier.lift;
+      // A closed terminal is no reason any more, whatever ran in it.
+      t.child("build");
+      const closing = yield* Effect.forkChild(t.barrier.whenEnded(timeout.busy));
+      yield* TestClock.adjust("2 seconds");
+      expect(closing.pollUnsafe()).toBeUndefined();
+      t.exit();
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Fiber.join(closing)).toBeNull();
+    }),
+  );
+
+  it.effect("an inspection that fails is its own answer: no stop, no ended, no second pause", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture();
+      const text =
+        'T3 cannot tell whether the terminal "Terminal 1" in thread "Build thread" is idle: close it, or update by hand';
+      // Once is no answer yet.
+      let looks = 0;
+      t.scans(() => ({ failed: looks++ === 0 }));
+      yield* t.barrier.raise(update);
+      expect(yield* passing(t.barrier.status)).toMatchObject({ paused: false, cannotTell: null });
+      yield* t.barrier.lift;
+      t.scans(() => ({ failed: true }));
+      expect(yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 600_000 }))).toEqual({
+        paused: false,
+        reason: text,
+      });
+      expect(yield* t.gate.isHeld).toBe(false);
+      yield* t.type("still open\r");
+      expect(t.writes).toEqual(["still open\r"]);
+      // What the built-in updater asks before it raises anything.
+      expect(yield* passing(t.barrier.terminalReason)).toBe(text);
+      // A command that ran until the inspection broke is no longer known to run.
+      const busy = { threadIds: ["thread-a"], before: yield* DateTime.now };
+      expect(yield* passing(t.barrier.whenEnded(busy))).toBe(text);
+      t.child("build");
+      const retry = yield* Effect.forkChild(t.barrier.whenEnded(busy));
+      yield* TestClock.adjust("5 seconds");
+      t.scans(() => ({ failed: true }));
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Fiber.join(retry)).toBe(text);
+      // Closing it is the way out.
+      t.exit();
+      yield* TestClock.adjust("1 second");
+      expect((yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 0 }))).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
   );
 
   it.effect("names a running tool call, reads paused once it ends, and only while raised", () =>
@@ -946,7 +824,7 @@ describe("update barrier service", () => {
         expect(yield* barrier.status).toMatchObject({ paused: true, notPaused: [] });
         expect([...heldAtUpdateBarrier().threadIds]).toEqual(["thread-c"]);
         // A copied input and a stale call must leave this wait alone.
-        yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId);
+        yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), load.loadId, undefined);
         yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")), "stale", "native-1");
         expect(hook.pollUnsafe()).toBeUndefined();
         expect((yield* barrier.lift).state).toBe("lifted");
@@ -1160,12 +1038,14 @@ describe("update barrier route", () => {
   it.effect("answers only a local program with the home's 0600 token", () =>
     Effect.gen(function* () {
       const gate = yield* startedGate;
-      const barrier = makeUpdateBarrier({
+      const made = makeUpdateBarrier({
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
         outbox: fakeOutbox(),
         events: noEvents,
       });
+      let cannotTell: string | null = null;
+      const barrier = { ...made, whenEnded: () => Effect.sync(() => cannotTell) };
       const services = yield* Layer.build(
         HttpRouter.serve(layerRoute, { disableListenLog: true, disableLogger: true }).pipe(
           Layer.provideMerge(Layer.succeed(UpdateBarrierService, barrier)),
@@ -1241,6 +1121,11 @@ describe("update barrier route", () => {
         status: 200,
         text: JSON.stringify({ ended: true }),
       });
+      // Not a yes or no, so a caller that does not know the reason's name stops asking as well.
+      cannotTell = "T3 cannot tell";
+      expect((yield* ended({ threadIds: ["thread-a"], before: "2026-12-27T22:41:05Z" })).text).toBe(
+        JSON.stringify({ ended: null, cannotTell }),
+      );
       const lifted = yield* send(
         HttpClientRequest.post(UPDATE_BARRIER_LIFT_PATH, { headers: token }),
       );

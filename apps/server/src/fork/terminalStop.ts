@@ -1,149 +1,107 @@
-import {
-  TERMINAL_BRACKETED_PASTE_START,
-  TERMINAL_BRACKETED_PASTE_END,
-  TerminalProcessChangedError,
-  type TerminalWriteInput,
-} from "@t3tools/contracts";
+/**
+ * Fork: whether an update may stop T3's terminals (issue 886). A terminal is idle only when two good
+ * process scans at least a second apart show no child of its shell and nothing was typed or printed
+ * in between. What the shell does itself without a child or output (a plain `read`) does not count.
+ */
+import { TerminalProcessChangedError, type TerminalWriteInput } from "@t3tools/contracts";
+import type { PtyProcess } from "@t3tools/shared/PtyAdapter";
+import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
+import type * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Latch from "effect/Latch";
 import type * as Option from "effect/Option";
 import * as Result from "effect/Result";
-import type { PtyProcess } from "@t3tools/shared/PtyAdapter";
-import type * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
-import * as Latch from "effect/Latch";
-import * as Semaphore from "effect/Semaphore";
 
 import type { UpdateBarrier, WorkAdmissionGate } from "../workAdmission.ts";
 
 interface Shell {
   readonly threadId: string;
+  readonly label: string;
   readonly shell: string;
-  observed: number;
-  // Direct children only. A build starting another compiler is still the same build.
-  commands: Map<string, number>;
-  // Startup owns the first prompt. Each submitted line owns one more, in order.
-  readonly submissions: number[];
-  draft?: number;
-  afterCR: boolean;
-  paste: boolean;
-  inputTail: string;
-  source?: "bash" | "integration";
-  outputTail: string;
-}
-
-// Bash runs this before displaying PS1, including when bracketed paste is disabled.
-// Leave existing hooks, explicit unsets, startup files and the prompt itself alone.
-function withPromptSignal(shell: string, env: NodeJS.ProcessEnv, unset: readonly string[]) {
-  if (
-    !/(?:^|[\\/])bash(?:\.exe)?$/i.test(shell) ||
-    unset.includes("PROMPT_COMMAND") ||
-    Object.keys(env).some((key) => key.toUpperCase() === "PROMPT_COMMAND")
-  )
-    return env;
-  return { ...env, PROMPT_COMMAND: "builtin printf '\\033]133;A;t3\\007'" };
-}
-
-// Split bracketed writes (including abort and timeout cleanup) are already validated
-// and serialized by Manager. Small pastes arrive unframed, sometimes beside Enter.
-function recordInput(shell: Shell, data: string, bracketed: boolean, now: number) {
-  if (bracketed) {
-    shell.draft ??= now;
-    shell.afterCR = false;
-    return;
-  }
-  const text = shell.inputTail + data;
-  shell.inputTail = "";
-  for (let i = 0; i < text.length; i++) {
-    const key = text[i];
-    const crlf = shell.afterCR && key === "\n";
-    shell.afterCR = key === "\r";
-    if (crlf) continue;
-    if (key === "\x1b") {
-      const delimiter = shell.paste ? TERMINAL_BRACKETED_PASTE_END : TERMINAL_BRACKETED_PASTE_START;
-      if (text.startsWith(delimiter, i)) {
-        shell.draft ??= now;
-        shell.paste = !shell.paste;
-        i += delimiter.length - 1;
-        continue;
-      }
-      if (text.length - i < delimiter.length && delimiter.startsWith(text.slice(i))) {
-        shell.inputTail = text.slice(i);
-        shell.draft ??= now;
-        break;
-      }
-    }
-    if (!shell.paste && (key === "\r" || key === "\n")) {
-      shell.submissions.push(shell.draft ?? now);
-      delete shell.draft;
-    } else if (!shell.paste && (key === "\x03" || key === "\x04")) {
-      // Interrupting a job returns to the same prompt we already expect.
-      // At the editor Ctrl+C cancels the draft. Ctrl+D may edit it or exit.
-      if (
-        (key === "\x03" || shell.draft === undefined) &&
-        shell.submissions.length === (shell.source ? 0 : 1)
-      )
-        shell.submissions.push(shell.draft ?? now);
-      if (key === "\x03") delete shell.draft;
-    } else {
-      shell.draft ??= now;
-    }
-  }
+  /** Goes up with each input and output: two equal readings had nothing in between. */
+  activity: number;
+  /** When its running child was first seen. */
+  childSince: number | undefined;
 }
 
 interface Sample {
   readonly hasRunningSubprocess: boolean;
-  readonly processIds: readonly number[];
-  readonly commandIds?: readonly string[];
+  /** Any child at all: the UI's `hasRunningSubprocess` leaves out a shell's own helpers. */
+  readonly hasChild?: boolean;
+  /** The shell itself is missing from the table, which is not the same as idle. */
   readonly unknownRoot?: boolean;
 }
 
-// The UI ignores prompt helpers. The stop check must also see those children,
-// and distinguish an absent shell in a partial table from an idle shell.
-export const idleShellSample = (unknownRoot: boolean, commandIds: string[] = []) => ({
-  hasRunningSubprocess: false,
-  childCommand: null,
-  processIds: [],
-  unknownRoot,
-  commandIds,
-});
+/** What the UI shows as no command, but the stop check must not take for an idle shell. */
+export const notIdleSample = (
+  shellName: string | null,
+  children: ReadonlyArray<number> | undefined,
+) =>
+  shellName === null || children?.length
+    ? {
+        hasRunningSubprocess: false,
+        childCommand: null,
+        processIds: [],
+        hasChild: Boolean(children?.length),
+        unknownRoot: shellName === null,
+      }
+    : undefined;
+
+/** A terminal the stop check names. `unknown`: two scans could not tell, so it is neither. */
+export interface TerminalAtStop {
+  readonly threadId: string;
+  readonly label: string;
+  readonly why: string;
+  readonly since: number | null;
+  readonly unknown: boolean;
+}
+
+export const CLOSE_OR_UPDATE_BY_HAND = "close it, or update by hand";
+
+interface Closed {
+  readonly gate: WorkAdmissionGate;
+  readonly raisedAt: string;
+}
+
+const BETWEEN_SCANS = "1 second";
 
 export type TerminalStop = ReturnType<ReturnType<typeof makeTerminalStop>["stop"]>;
 
-/** One instance per manager. Inspect the same PTYs that receive input, independent of
- * UI delivery, dropped metadata or the interval between process table snapshots. */
+/** One per terminal manager, on the same PTYs that receive the input. */
 export function makeTerminalStop(clock: Clock.Clock) {
   const shells = new Map<PtyProcess, Shell>();
-  const scans = Semaphore.makeUnsafe(1);
   let changed = Latch.makeUnsafe();
   let admitting = 0;
   const drained = Latch.makeUnsafe(true);
-  let revision = 0;
-  let sequence = 0;
-  const observation = () => ++sequence;
-  let held: { readonly gate: WorkAdmissionGate; readonly raisedAt: string } | undefined;
+  let held: (Closed & { readonly reopened: Latch.Latch }) | undefined;
   const wake = () => {
     changed.openUnsafe();
     changed = Latch.makeUnsafe();
   };
+  const reopen = () => {
+    held?.reopened.openUnsafe();
+    held = undefined;
+  };
 
-  // During drain a command may still need input (including another chunk of a paste).
-  // Count the entire operation, including permission checks and waits for earlier writes.
+  // The whole operation counts, with its permission checks and its wait for earlier writes.
   const admit = <A, E, R>(work: Effect.Effect<A, E, R>) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         while (held) {
-          const previous = held;
-          const barrier = yield* previous.gate.barrier;
-          if (held !== previous) continue;
-          if (barrier?.raisedAt !== previous.raisedAt) {
-            held = undefined;
+          const closed = held;
+          const barrier = yield* closed.gate.barrier;
+          if (held !== closed) continue;
+          if (barrier?.raisedAt !== closed.raisedAt) {
+            reopen();
             continue;
           }
-          yield* Effect.interruptible(previous.gate.waitForBarrierLift);
+          yield* Effect.interruptible(
+            Effect.race(closed.gate.waitForBarrierLift, closed.reopened.await),
+          );
         }
         if (admitting === 0) drained.closeUnsafe();
         admitting++;
-        revision++;
         return yield* restore(work).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -155,89 +113,35 @@ export function makeTerminalStop(clock: Clock.Clock) {
       }),
     );
 
-  const start = (process: PtyProcess, threadId: string, shell: string) => {
+  const start = (
+    process: PtyProcess,
+    session: { readonly threadId: string; readonly terminalId: string },
+    shell: string,
+  ) => {
     shells.set(process, {
-      threadId,
+      threadId: session.threadId,
+      label: getTerminalLabel(session.terminalId),
       shell,
-      observed: observation(),
-      commands: new Map(),
-      submissions: [clock.currentTimeMillisUnsafe()],
-      afterCR: false,
-      paste: false,
-      inputTail: "",
-      outputTail: "",
+      activity: 0,
+      childSince: undefined,
     });
   };
   const end = (process: PtyProcess) => {
     if (shells.delete(process)) wake();
   };
-  const input = (process: PtyProcess, data: string, bracketed: boolean) => {
+  const touch = (process: PtyProcess) => {
     const shell = shells.get(process);
-    if (!shell || !data) return;
-    revision++;
-    shell.observed = observation();
-    recordInput(shell, data, bracketed, clock.currentTimeMillisUnsafe());
+    if (shell) shell.activity++;
   };
-  // Only a complete prompt acknowledges a submission. Echo, mode changes and
-  // even a new foreground process say nothing about which input was consumed.
-  const output = (process: PtyProcess, data: string) => {
+  const observe = (process: PtyProcess, sample: Sample) => {
     const shell = shells.get(process);
-    if (!shell?.submissions.length) return;
-    const text = shell.outputTail + data;
-    let count = 0;
-    let end = 0;
-    for (const match of text.matchAll(/\x1b\]133;A(?:;([^\x07\x1b]{0,240}))?(?:\x07|\x1b\\)/g)) {
-      end = match.index + match[0].length;
-      // Startup files may compose shell integration with our Bash default.
-      const source = match[1] === "t3" ? "bash" : "integration";
-      shell.source ??= source;
-      if (source === shell.source && ++count === shell.submissions.length) break;
-    }
-    // Keep at most one marker's worth of bytes, never a consumed prompt.
-    shell.outputTail =
-      count === shell.submissions.length ? "" : text.slice(Math.max(end, text.length - 256));
-    if (!count) return;
-    revision++;
-    shell.observed = observation();
-    shell.submissions.splice(0, count);
-    if (!shell.submissions.length) shell.afterCR = false;
-    // A prompt starts a new command generation even on basic tables without
-    // process start times. Retain every live PID as a veto until a fresh scan.
-    const now = clock.currentTimeMillisUnsafe();
-    for (const id of shell.commands.keys()) shell.commands.set(id, now);
+    if (!shell || sample.unknownRoot) return;
+    const child = sample.hasRunningSubprocess || sample.hasChild === true;
+    if (child === (shell.childSince !== undefined)) return;
+    shell.childSince = child ? clock.currentTimeMillisUnsafe() : undefined;
     wake();
   };
-  const observe = (stamp: number, process: PtyProcess, result: Sample) => {
-    const shell = shells.get(process);
-    if (!shell || result.unknownRoot || shell.observed > stamp) return false;
-    const ids =
-      result.commandIds ?? result.processIds.filter((pid) => pid !== process.pid).map(String);
-    if (result.hasRunningSubprocess && !ids.length) return false;
-    shell.observed = stamp;
-    const previous = shell.commands;
-    if (previous.size === ids.length && ids.every((id) => previous.has(id))) return true;
-    const now = clock.currentTimeMillisUnsafe();
-    const next = new Map<string, number>();
-    for (const id of ids) {
-      next.set(id, previous.get(id) ?? now);
-    }
-    shell.commands = next;
-    wake();
-    return true;
-  };
-  const running = () =>
-    [...shells.values()].flatMap((shell) => {
-      const times = [...shell.commands.values()];
-      const pending = shell.submissions[0] ?? shell.draft;
-      if (pending !== undefined) times.push(pending);
-      if (!times.length) return [];
-      const why = shell.commands.size
-        ? "terminal command running"
-        : !shell.source
-          ? "shell readiness unknown, enable shell integration or close the terminal after work finishes"
-          : "terminal input unconfirmed, finish or cancel it or close the terminal after work finishes";
-      return [{ threadId: shell.threadId, since: Math.min(...times), why }];
-    });
+
   // A write queued behind an update belongs only to the PTY that received it.
   const pin = Effect.fn("terminal.pinHeldWrite")(function* (
     input: TerminalWriteInput,
@@ -252,6 +156,7 @@ export function makeTerminalStop(clock: Clock.Clock) {
       return yield* new TerminalProcessChangedError();
     return { ...input, expectedPid: session.value.process.pid };
   });
+
   const stop = <E>(
     acquire: Effect.Effect<{
       readonly inspector: Result.Result<
@@ -262,72 +167,123 @@ export function makeTerminalStop(clock: Clock.Clock) {
     }>,
     pastes: Pick<WeakMap<PtyProcess, unknown>, "has">,
   ) => {
-    const inspect = Effect.gen(function* () {
-      if (!shells.size) return true;
-      const stamp = observation();
-      const { inspector, snapshotSucceeded } = yield* acquire;
-      if (!snapshotSucceeded || Result.isFailure(inspector)) return false;
-      for (const [process, shell] of shells) {
-        if (pastes.has(process) || !Number.isInteger(process.pid)) return false;
-        const result = yield* inspector.success(process.pid, shell.shell);
-        if (!observe(stamp, process, result)) return false;
-      }
-      return true;
+    const inScope = (threads: ReadonlySet<string> | undefined) =>
+      [...shells].filter(([, shell]) => threads === undefined || threads.has(shell.threadId));
+    /** The shells one process table could answer for. */
+    const scan = Effect.fn("terminal.scanForUpdateStop")(function* (
+      threads: ReadonlySet<string> | undefined,
+    ) {
+      const good = new Set<PtyProcess>();
+      if (!inScope(threads).length) return good;
+      yield* Effect.gen(function* () {
+        const { inspector, snapshotSucceeded } = yield* acquire;
+        if (!snapshotSucceeded || Result.isFailure(inspector)) return;
+        for (const [process, shell] of inScope(threads)) {
+          if (!Number.isInteger(process.pid)) continue;
+          const sample = yield* inspector.success(process.pid, shell.shell);
+          if (sample.unknownRoot) continue;
+          observe(process, sample);
+          good.add(process);
+        }
+      }).pipe(Effect.timeout("5 seconds"), Effect.ignore);
+      return good;
     });
+    // Only what a good scan saw: an older sample is no answer once the inspection fails.
+    const commands = (
+      threads: ReadonlySet<string> | undefined,
+      good: ReadonlySet<PtyProcess>,
+    ): TerminalAtStop[] =>
+      inScope(threads).flatMap(([process, { threadId, label, childSince }]) =>
+        childSince === undefined || !good.has(process)
+          ? []
+          : [
+              {
+                threadId,
+                label,
+                why: "terminal command running",
+                since: childSince,
+                unknown: false,
+              },
+            ],
+      );
+    const twoScans = Effect.fnUntraced(function* (
+      threads: ReadonlySet<string> | undefined,
+      close: Closed | undefined,
+    ) {
+      const before = new Map(inScope(threads).map(([process, shell]) => [process, shell.activity]));
+      const first = yield* scan(threads);
+      const running = commands(threads, first);
+      if (running.length) return { named: running, writing: admitting > 0 };
+      yield* Effect.sleep(BETWEEN_SCANS);
+      // Nothing runs between this look and the close, so no write slips in before the last scan.
+      const writing = admitting > 0;
+      if (close && !writing && held?.raisedAt !== close.raisedAt)
+        held = { ...close, reopened: Latch.makeUnsafe() };
+      const second = yield* scan(threads);
+      const named = commands(threads, second);
+      for (const [process, shell] of inScope(threads)) {
+        const { threadId, label, activity, childSince } = shell;
+        if (childSince !== undefined && second.has(process)) continue;
+        const unknown = before.has(process) && !first.has(process) && !second.has(process);
+        const quiet =
+          first.has(process) &&
+          second.has(process) &&
+          before.get(process) === activity &&
+          !pastes.has(process);
+        if (quiet) continue;
+        named.push({
+          threadId,
+          label,
+          why: unknown
+            ? `T3 cannot tell whether it is idle: ${CLOSE_OR_UPDATE_BY_HAND}`
+            : "terminal in use a moment ago",
+          since: null,
+          unknown,
+        });
+      }
+      return { named, writing };
+    });
+    /** With `close`, terminal input is closed before the last scan and stays closed only when every
+     * terminal is idle; any other end, an interruption included, opens it again. */
+    const check = (input: { threads?: ReadonlySet<string>; close?: Closed | undefined } = {}) =>
+      twoScans(input.threads, input.close).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            const idle = Exit.isSuccess(exit) && !exit.value.writing && !exit.value.named.length;
+            if (input.close && !idle) reopen();
+          }),
+        ),
+      );
     return {
-      check: Effect.fn("terminal.checkUpdateStop")(function* (seal?: {
-        gate: WorkAdmissionGate;
-        raisedAt: string;
-      }) {
-        const before = revision;
-        const inspected =
-          !admitting &&
-          (yield* scans.withPermit(inspect).pipe(
-            Effect.timeout("5 seconds"),
-            Effect.orElseSucceed(() => false),
-          ));
-        const busy = running();
-        const uncertain = !inspected || admitting !== 0 || before !== revision;
-        // This comparison and closing admission are synchronous. If input raced the
-        // scan we retry on the next status, never sealing away a command's last input.
-        if (seal && !uncertain && busy.length === 0) held = seal;
-        return { busy, uncertain };
+      check,
+      /** For a status that waits for other work anyway: one scan, and input is open. */
+      running: Effect.suspend(() => {
+        reopen();
+        return scan(undefined).pipe(
+          Effect.map((good) => ({ named: commands(undefined, good), writing: admitting > 0 })),
+        );
       }),
       release: (barrier: UpdateBarrier) => {
-        if (held?.raisedAt === barrier.raisedAt) held = undefined;
+        if (held?.raisedAt === barrier.raisedAt) reopen();
       },
-      whenEnded: Effect.fn("terminal.whenEnded")(function* (
-        threads: ReadonlySet<string>,
-        before: DateTime.Utc,
-      ) {
-        if (!threads.size) return yield* drained.await;
-        const cutoff = DateTime.toEpochMillis(before);
-        // The retry follows observable work only. An unsupported shell cannot
-        // signal readiness. Return to preflight, which still refuses to stop it.
-        while (
-          [...shells.values()].some(
-            (shell) =>
-              threads.has(shell.threadId) &&
-              ([...shell.commands.values()].some((since) => since <= cutoff) ||
-                (shell.source && (shell.submissions[0] ?? Infinity) <= cutoff)),
-          )
-        ) {
-          yield* changed.await;
+      /** Returns once `check` names none of these threads' terminals, or with those it cannot tell. */
+      whenEnded: Effect.fn("terminal.whenEnded")(function* (threads: ReadonlySet<string>) {
+        if (!threads.size) {
+          yield* drained.await;
+          return [];
+        }
+        while (true) {
+          const next = changed;
+          const { named } = yield* check({ threads });
+          const unknown = named.filter((terminal) => terminal.unknown);
+          if (unknown.length || !named.length) return unknown;
+          // A used terminal goes quiet by itself. A running command ends with a change; the time
+          // limit finds an inspection that began to fail meanwhile.
+          if (named.some((terminal) => terminal.since !== null))
+            yield* next.await.pipe(Effect.timeoutOption("30 seconds"));
         }
       }),
     };
   };
-  return {
-    admit,
-    withPromptSignal,
-    holding: () => held !== undefined,
-    pin,
-    start,
-    end,
-    input,
-    output,
-    observation,
-    observe,
-    stop,
-  };
+  return { admit, holding: () => held !== undefined, pin, start, end, touch, observe, stop };
 }

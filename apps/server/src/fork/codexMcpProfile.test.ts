@@ -814,7 +814,7 @@ describe("withCodexMcpProfiles", () => {
         return Promise.resolve(false);
       });
       // The first invocation can precede the spawn notification.
-      yield* safePointCall(caller, copied);
+      yield* safePointCall(caller, copied, undefined);
       assert.isFalse(codexHasSafePoint("family", parent));
       yield* safePointCall(caller, copied, child);
       assert.isFalse(codexHasSafePoint("family", parent));
@@ -839,10 +839,10 @@ describe("withCodexMcpProfiles", () => {
           })),
         } as never);
       assert.include(remaining(child, sibling)?.why ?? "", child);
-      yield* safePointCall(caller, copied);
-      yield* safePointCall(caller, "stale");
+      yield* safePointCall(caller, copied, undefined);
+      yield* safePointCall(caller, "stale", parent);
       assert.include(remaining(sibling)?.why ?? "", sibling);
-      yield* safePointCall(caller, hookLoad(fake.threads.get(sibling)!.config));
+      yield* safePointCall(caller, hookLoad(fake.threads.get(sibling)!.config), sibling);
       assert.strictEqual(waits, 0);
       assert.isNull(remaining());
     }),

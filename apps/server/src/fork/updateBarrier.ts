@@ -39,7 +39,7 @@ import {
   type WorkAdmissionGate,
 } from "../workAdmission.ts";
 import { isLocalProbeRequest, readInterfaceAddresses } from "./activityProbe.ts";
-import type { TerminalStop } from "./terminalStop.ts";
+import { CLOSE_OR_UPDATE_BY_HAND, type TerminalAtStop, type TerminalStop } from "./terminalStop.ts";
 import {
   drainBackgroundCalls,
   heldAtUpdateBarrier,
@@ -84,6 +84,9 @@ export interface UpdateBarrierStatus {
   /** Work the gate let in before it closed that is still starting (outbox claims, launches). */
   readonly startingWork: number;
   readonly notPaused: ReadonlyArray<NotPausedThread>;
+  /** Nothing else is in the way, but T3 cannot tell whether a terminal is idle: names it and what to
+   * do. Waiting does not help, so whoever raised the barrier lifts it and does not raise it again. */
+  readonly cannotTell: string | null;
 }
 
 type BarrierProjection = Pick<
@@ -137,7 +140,7 @@ type BarrierProviderThread = BarrierProjection["providerThreads"][number];
 
 /**
  * A thread's provider session whose next tool call waits at the barrier before it starts: Claude's
- * PreToolUse hook (cleanPauseGate.ts), and Codex only with authenticated native identity.
+ * PreToolUse hook (cleanPauseGate.ts), and Codex's once its current load has proven it.
  * Antigravity and the other providers have none T3 can give a session.
  */
 const holdsAtSafePoint = (providerThread: BarrierProviderThread | undefined, threadId: string) =>
@@ -251,6 +254,7 @@ function barrierStatus(input: {
   readonly barrier: UpdateBarrier | undefined;
   readonly startingWork: number;
   readonly notPaused: ReadonlyArray<NotPausedThread>;
+  readonly cannotTell: string | null;
 }): UpdateBarrierStatus {
   const raised = input.barrier !== undefined;
   return {
@@ -259,6 +263,7 @@ function barrierStatus(input: {
     paused: raised && input.startingWork === 0 && input.notPaused.length === 0,
     startingWork: input.startingWork,
     notPaused: input.notPaused,
+    cannotTell: input.cannotTell,
   };
 }
 
@@ -387,14 +392,17 @@ export class UpdateBarrierService extends Context.Service<
      * paused. */
     readonly status: Effect.Effect<UpdateBarrierStatus, ProjectionStore.ProjectionStoreV2Error>;
     /** The built-in updater inspects the same terminals before staging. */
-    readonly terminalCommands: Effect.Effect<number>;
     readonly terminalReason: Effect.Effect<string | null>;
     readonly lift: Effect.Effect<LiftAnswer>;
     /** Returns once none of that work runs any more, woken by its own events: when an update that ran
-     * out of time tries again. Work the threads start later does not count. */
+     * out of time tries again. Work the threads start later does not count. Their terminals count by
+     * the stop check's own rule. Not null: T3 cannot tell (`cannotTell`), so do not try again. */
     readonly whenEnded: (
       busy: BusyAtTimeout,
-    ) => Effect.Effect<void, ProjectionStore.ProjectionStoreV2Error | EventSink.EventSinkV2Error>;
+    ) => Effect.Effect<
+      string | null,
+      ProjectionStore.ProjectionStoreV2Error | EventSink.EventSinkV2Error
+    >;
     /** The restart is still coming: keeps a person from ending the pause for a while longer. */
     readonly stopIsComing: Effect.Effect<void>;
     /** Why automatic updates wait, after a person ended a pause; null when they may go on. */
@@ -489,6 +497,21 @@ export const makeUpdateBarrier = (deps: {
     const untilMs = (yield* nowMs) + UPDATE_STOP_WINDOW_MS;
     yield* Ref.set(stopping, { raisedAt: barrier.raisedAt, untilMs });
   });
+  /** Names the terminals T3 cannot judge, with their threads, and what to do; null without any. */
+  const cannotTell = Effect.fn("fork.updateBarrier.cannotTell")(function* (
+    terminals: ReadonlyArray<TerminalAtStop>,
+  ) {
+    const unknown = terminals.filter((terminal) => terminal.unknown);
+    if (!unknown.length) return null;
+    const named = yield* Effect.forEach(unknown.slice(0, 3), ({ threadId, label }) =>
+      projections.getRuntimeRecoveryProjection(ThreadId.make(threadId)).pipe(
+        Effect.map(({ thread }) => `"${label}" in thread "${thread.title}"`),
+        Effect.orElseSucceed(() => `"${label}"`),
+      ),
+    );
+    const more = unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
+    return `T3 cannot tell whether the terminal ${named.join(", ")}${more} is idle: ${CLOSE_OR_UPDATE_BY_HAND}`;
+  });
   const readStatus = Effect.gen(function* () {
     const barrier = yield* gate.barrier;
     const startingWork = yield* gate.inFlight;
@@ -509,22 +532,20 @@ export const makeUpdateBarrier = (deps: {
     const stop = yield* gate.barrier;
     const same = stop?.raisedAt === barrier?.raisedAt;
     const terminal = yield* terminals
-      ? terminals.check(
-          same && startsHeld && !notPaused.length
-            ? { gate, raisedAt: barrier.raisedAt }
-            : undefined,
-        )
+      ? same && startsHeld && !notPaused.length
+        ? terminals.check({ close: { gate, raisedAt: barrier.raisedAt } })
+        : terminals.running
       : Effect.undefined;
     if (terminal) {
       const named = new Set(notPaused.map((thread) => thread.threadId));
-      for (const { threadId, since, why } of terminal.busy) {
+      for (const { threadId, label, since, why } of terminal.named) {
         if (named.has(threadId)) continue;
         named.add(threadId);
         notPaused.push({
           threadId,
-          title: "Terminal",
+          title: label,
           why,
-          since: iso(DateTime.makeUnsafe(since)),
+          since: since === null ? null : iso(DateTime.makeUnsafe(since)),
         });
       }
     }
@@ -533,8 +554,9 @@ export const makeUpdateBarrier = (deps: {
       barrier: current,
       startingWork:
         startingWork +
-        (terminal?.uncertain || !same || current?.raisedAt !== barrier?.raisedAt ? 1 : 0),
+        (terminal?.writing || !same || current?.raisedAt !== barrier?.raisedAt ? 1 : 0),
       notPaused,
+      cannotTell: yield* cannotTell(terminal?.named ?? []),
     });
   });
   const status = readStatus.pipe(
@@ -674,24 +696,18 @@ export const makeUpdateBarrier = (deps: {
         Stream.runDrain,
       );
     }
-    if (terminals) yield* terminals.whenEnded(named, busy.before);
+    return terminals ? yield* cannotTell(yield* terminals.whenEnded(named)) : null;
   });
   return UpdateBarrierService.of({
     raise,
     status,
     terminalReason: terminals
-      ? terminals
-          .check()
-          .pipe(
-            Effect.map(
-              ({ busy, uncertain }) =>
-                busy[0]?.why ?? (uncertain ? "terminal inspection incomplete" : null),
-            ),
-          )
+      ? Effect.gen(function* () {
+          const { named, writing } = yield* terminals.check();
+          const unknown = yield* cannotTell(named);
+          return unknown ?? named[0]?.why ?? (writing ? "terminal input is being written" : null);
+        })
       : Effect.succeed(null),
-    terminalCommands: terminals
-      ? terminals.check().pipe(Effect.map(({ busy, uncertain }) => busy.length + Number(uncertain)))
-      : Effect.succeed(0),
     lift: turns.withPermit(lift),
     whenEnded,
     stopIsComing,
@@ -757,6 +773,10 @@ export const pauseRuns = Effect.fn("fork.updateBarrier.pauseRuns")(function* (
         return notPaused("the update barrier was lifted by something else");
       }
       if (status?.paused === true) return { paused: true } satisfies PauseAnswer;
+      if (status !== undefined && status.cannotTell !== null) {
+        yield* barrier.lift;
+        return notPaused(status.cannotTell);
+      }
       const now = yield* DateTime.now;
       if (DateTime.isGreaterThanOrEqualTo(now, until)) {
         yield* barrier.lift;
@@ -873,6 +893,10 @@ export const layerRoute = Layer.unwrap(
       const done = yield* barrier
         .whenEnded({ threadIds: body.value.threadIds, before: before.value })
         .pipe(Effect.timeoutOption(ENDED_ANSWER_WITHIN));
+      // Neither true nor false: a caller that does not know `cannotTell` stops asking too.
+      if (Option.isSome(done) && done.value !== null) {
+        return json({ ended: null, cannotTell: done.value }, 200);
+      }
       return json({ ended: Option.isSome(done) }, 200);
     }).pipe(
       Effect.catchCause((cause) =>
