@@ -56,25 +56,28 @@ const WATCHED_EVENT_TYPES: ReadonlySet<string> = new Set([
   "provider-thread.updated",
 ]);
 
+/** An event after which a thread may have nothing left to do: a task or run ended, or it is gone. */
+export const endsWork = (event: OrchestrationV2DomainEvent): boolean =>
+  event.type === "thread.archived" ||
+  event.type === "thread.deleted" ||
+  (event.type === "subagent.updated" && isEndedTask(event.payload as OrchestrationV2Subagent)) ||
+  (event.type === "run.updated" &&
+    TERMINAL_RUN_STATUSES.has((event.payload as Pick<OrchestrationV2Run, "status">).status));
+
 const STOP_DETAIL = "Delegated task finished; its idle provider session was stopped.";
 
-export const make = Effect.fn("StopFinishedChildren.make")(function* () {
-  const threads = yield* ThreadManagement.ThreadManagementService;
-  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-  const settings = yield* ServerSettingsService;
-  const waits = yield* Waits;
-  const scope = yield* Scope.Scope;
-  // Children a check found busy, waiting or unreadable: their next request or background-work
-  // change arms again (a run end always does). In memory, as the timers are.
-  const watched = new Set<ThreadId>();
-
-  const readSettings = settings.getSettings.pipe(
-    Effect.map((current) => current.stopFinishedChildren),
-    Effect.orElseSucceed(() => null),
-  );
-
-  /** The thread has no run, request, background work or open task, read from the store now. */
-  const idleNow = Effect.fn("StopFinishedChildren.idleNow")(function* (threadId: ThreadId) {
+/**
+ * Whether a delegated child still has something to do: no run, request, background work, open task
+ * or wait is `idle`. Read from the store now; the guard cards' sweep asks the same (issue 3364).
+ */
+export const helperActivity = (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "getThreadRecords"
+  >,
+  waits: Pick<Waits["Service"], "list">,
+) =>
+  Effect.fn("fork.helperActivity")(function* (threadId: ThreadId) {
     const shell = yield* threads.getThreadShell(threadId);
     if (shell === null || shell.deletedAt !== null) return "gone" as const;
     const local =
@@ -113,6 +116,23 @@ export const make = Effect.fn("StopFinishedChildren.make")(function* () {
     if (open) return "waiting" as const;
     return "idle" as const;
   });
+
+export const make = Effect.fn("StopFinishedChildren.make")(function* () {
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const settings = yield* ServerSettingsService;
+  const waits = yield* Waits;
+  const scope = yield* Scope.Scope;
+  // Children a check found busy, waiting or unreadable: their next request or background-work
+  // change arms again (a run end always does). In memory, as the timers are.
+  const watched = new Set<ThreadId>();
+
+  const readSettings = settings.getSettings.pipe(
+    Effect.map((current) => current.stopFinishedChildren),
+    Effect.orElseSucceed(() => null),
+  );
+
+  const idleNow = helperActivity(threads, waits);
 
   const check = Effect.fn("StopFinishedChildren.check")(function* (threadId: ThreadId) {
     const current = yield* readSettings;

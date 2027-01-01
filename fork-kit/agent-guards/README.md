@@ -341,6 +341,11 @@ folder files one, and a command over 20,000 characters files none (the owner cou
 more than 5 minutes ahead is ignored, and one broken file never stops the others. Outside T3 there is no folder (the
 guard never makes it), and the refusal says to ask the owner.
 
+A card also leaves when nobody waits for it (#3364): T3 removes the request when its thread is archived or deleted, or
+when a helper's task has ended, it worked on without the command and its last message does not name the request. An
+agent takes back its own or a helper's card with `t3_pending_request` (`respond`, `requestId`, `withdraw`: the reason).
+Neither writes a decision. The same command refused again files a new request.
+
 This catches mistakes; it is not a wall. The agents run as the same user as T3, so an agent set on it could write a
 decision file itself. The net under that is keep-on (`fork-kit/schedule-kick`), which turns every workflow and Actions
 itself back on within a minute and says so; the agents' GitHub login cannot switch Actions off for a repo. To keep a

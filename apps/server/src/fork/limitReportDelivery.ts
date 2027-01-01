@@ -34,6 +34,7 @@ import {
   openLimitReports,
   planLimitReport,
 } from "./limitReport.ts";
+import * as OpenCardsNote from "./openCardsNote.ts";
 
 /** The records' file name, in the server's state folder. */
 export const LIMIT_REPORTS_FILE = "limit-reports.json";
@@ -130,8 +131,46 @@ const lockFor = (filePath: string) => {
   return made;
 };
 
-/** Upstream's delivery asks this; off (every result as upstream's) without its services. */
+/** Whether upstream's plan stores a new result for this task: not handled yet, and a parent to tell. */
+const storesResult = (input: LimitNoteInput): boolean => {
+  const state = input.updatedTask.completionDelivery?.state;
+  const disposition = input.parentRun?.delegatedCompletion?.disposition;
+  const { thread } = input.parentProjection;
+  return (
+    state !== "acknowledged" &&
+    state !== "delivered" &&
+    state !== "disposed" &&
+    input.parentRun !== undefined &&
+    thread.archivedAt === null &&
+    thread.deletedAt === null &&
+    (disposition === undefined || disposition === "open")
+  );
+};
+
+/** Upstream's delivery asks this: the limit report, then the cards the helper left open. */
 export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () {
+  const limit = yield* makeLimitNote;
+  const cardsNote = yield* OpenCardsNote.make;
+  return {
+    withLimitNote: Effect.fn("LimitReportDelivery.withNotes")(function* <I extends LimitNoteInput>(
+      input: I,
+    ) {
+      const noted = yield* limit.withLimitNote(input);
+      if (!storesResult(noted)) return noted;
+      const updatedTask = yield* cardsNote(noted.updatedTask).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("open-cards-note.result-as-it-was", { cause }).pipe(
+            Effect.as(noted.updatedTask),
+          ),
+        ),
+      );
+      return updatedTask === noted.updatedTask ? noted : { ...noted, updatedTask };
+    }),
+  };
+});
+
+/** Off (every result as upstream's) without its services. */
+const makeLimitNote: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () {
   const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const paths = yield* Effect.serviceOption(Path.Path);
@@ -212,18 +251,8 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
   /** The updated task, with the line in its result when it gets one. */
   const note = Effect.fn("LimitReportDelivery.withLimitNote")(function* (input: LimitNoteInput) {
     const task = input.updatedTask;
-    const { thread } = input.parentProjection;
-    const state = task.completionDelivery?.state;
-    const disposition = input.parentRun?.delegatedCompletion?.disposition;
     if (
-      // Upstream's plan stores no new result here (handled already, or no parent to tell).
-      state === "acknowledged" ||
-      state === "delivered" ||
-      state === "disposed" ||
-      input.parentRun === undefined ||
-      thread.archivedAt !== null ||
-      thread.deletedAt !== null ||
-      (disposition !== undefined && disposition !== "open") ||
+      !storesResult(input) ||
       // Only a task that ended failed: a completed task is news whatever its child's runs say.
       task.origin !== "app_owned" ||
       task.childThreadId === null ||
