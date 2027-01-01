@@ -39,7 +39,7 @@ const stoppedMs = (one: Candidate) =>
   DateTime.toEpochMillis(one.latestRunCompletedAt ?? one.latestRunRequestedAt ?? one.updatedAt);
 
 /** Threads a person or an agent opened first, then delegated children; each the first stopped first. */
-export const resumeOrder = <T extends Candidate>(
+const resumeOrder = <T extends Candidate>(
   candidates: ReadonlyArray<T>,
   delegated: ReadonlySet<ThreadId>,
 ): ReadonlyArray<T> =>
