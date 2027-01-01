@@ -434,8 +434,12 @@
     },
     {
       "test": "fork-kit/*/tests/install.test.py",
-      "reads": ["fork-ci/actions/pr-queue/**", "fork-kit/*/sbin/*-install"],
-      "why": "the install tests: install_fixture.py copies fork-ci/actions/pr-queue (the gardener gate) beside the kit, and fork-kit/common/bootstrap.sh, which they run, names every kit's installer"
+      "reads": [
+        "fork-ci/actions/owner-questions/**",
+        "fork-ci/actions/pr-queue/**",
+        "fork-kit/*/sbin/*-install"
+      ],
+      "why": "the install tests: install_fixture.py copies fork-ci/actions/{pr-queue,owner-questions} (code the gardener's checks import) beside the kit, and fork-kit/common/bootstrap.sh, which they run, names every kit's installer"
     },
     {
       "test": "fork-kit/common/tests/guard_override.test.py",
