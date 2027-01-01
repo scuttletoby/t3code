@@ -3,7 +3,7 @@ import * as readline from "node:readline";
 import { find, start, say } from "./lab.mjs";
 import { prepare, wrapSync } from "./wrap.mjs";
 
-export const exe = { claude: find("claude.exe"), codex: find("codex.exe") };
+export const exe = { claude: find("claude.exe", "claude-code"), codex: find("codex.exe") };
 const identity = {
   GIT_AUTHOR_NAME: "Lab",
   GIT_AUTHOR_EMAIL: "lab@example.invalid",
@@ -71,7 +71,7 @@ export async function claude({ limited, cwd, state, env = {}, resume, port, mcp 
       (async () => {
         for (;;) {
           const { value, done } = await stream.next();
-          if (done) throw new Error("ended early " + stderr);
+          if (done) throw new Error(`ended early, exit ${child?.exitCode}: ${stderr}`);
           first ??= Math.round(performance.now() - began);
           sessionId = value.session_id ?? sessionId;
           messages.push(value);

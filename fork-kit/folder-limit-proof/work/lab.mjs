@@ -22,10 +22,10 @@ export const timed = async (work) => {
   const value = await work();
   return [Math.round(performance.now() - began), value];
 };
-export const find = (name) => {
+export const find = (name, where = "") => {
   const hit = fs
     .readdirSync(path.join(runtime, "node_modules"), { recursive: true })
-    .find((file) => path.basename(file) === name && fs.statSync(path.join(runtime, "node_modules", file)).size > 1e6);
+    .find((file) => path.basename(file) === name && file.includes(where) && fs.statSync(path.join(runtime, "node_modules", file)).size > 1e6);
   return hit && path.join(runtime, "node_modules", hit);
 };
 export const git = "C:\\Program Files\\Git\\cmd\\git.exe";
