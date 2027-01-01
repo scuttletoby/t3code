@@ -1,4 +1,5 @@
 import { watchSection } from "../fork/busyNotices.ts";
+import { confirmRepeatedSaves } from "../fork/repeatedSaves.ts"; // Fork: nor does the same save again
 import { passingReports } from "../fork/reportOnly.ts"; // Fork: marked bot reports wake nobody
 import {
   CommandId,
@@ -889,8 +890,11 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       status: fingerprint?.status ?? null,
       remarks: fingerprint?.remarks ?? null,
     });
+    const read = { reference, targets, detail, remarks, now }; // Fork: one pass's facts
+    const confirmed = yield* confirmRepeatedSaves(evaluatePassingReports, pullRequests, read);
+    if (confirmed.outdated) lastReads.delete(group.key); // Fork: the next pass reads it all again
     yield* eachTarget({ ...group, targets }, (target) => {
-      const evaluatePullRequestWatch = evaluatePassingReports; // Fork: upstream's call stays as is
+      const evaluatePullRequestWatch = confirmed.evaluate; // Fork: upstream's call stays as is
       const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
       if (report.changes.length > 0) {
         const wake = {
