@@ -36,7 +36,7 @@ These rules describe **Anywhere**, the default [Pi folder limit](./permission-mo
 What asks:
 
 - **Files outside.** Pi checks read, write, edit, grep, find and ls when it plans a call and again right before the call runs. It resolves links and checks the parent of a new file. Uncertain paths ask too. Inside, the thread’s permission mode still applies.
-- **Files that something runs later.** Writing `.git`, `.pi`, `.agents`, `t3.json`, Git hook folders (also one named by `core.hooksPath`), or the settings, hook and MCP files of other agents asks in every mode and says why.
+- **Files that something runs later.** Writing `.git`, `.pi`, `.agents`, `t3.json`, Git hook folders, files that Git’s settings include, or the settings, hook and MCP files of other agents asks in every mode and says why. T3 also looks up where these really are, so a file that one of them links to asks too. If Git is missing or does not answer, every change asks.
 - **T3’s and Pi’s own folders, and T3’s settings file.** Reading them asks too, even when the project contains them or the settings file is a link into it.
 - **Files with a second name (hard links).** The other name can be outside the project. pnpm creates such files, so reading a dependency can ask. A search that would print one asks first. So does a search T3 cannot check, for example before Pi has downloaded ripgrep.
 - **Every command**, and extension or MCP tools whose reach T3 cannot see. An approved command can read or change files anywhere, use the network and start other programs. T3 tools and Pi’s subagent tool are blocked because they act outside this check.
@@ -45,7 +45,7 @@ Project extensions, packages, skills, MCP servers and settings are off: Pi start
 
 What it does not stop: this helps prevent mistakes and is no sandbox. Another program can still swap a folder in the moment between the last check and the file opening. Build scripts, CI files and instruction files such as `AGENTS.md` can be changed without a question and used later. With your home folder as the project, everything in it counts as inside. The check does not hide credentials or the clipboard. Online models receive the contents of files they read. For confidential work, follow your organization’s rules.
 
-If T3 cannot read a limit you chose, Pi does not start. The message names the settings file and how to repair it.
+If T3 cannot read a limit you chose, Pi does not start. The message names the settings file and how to repair it. If only one project lost its limit, Pi stops in that project, and the message names it.
 
 ## Troubleshooting
 

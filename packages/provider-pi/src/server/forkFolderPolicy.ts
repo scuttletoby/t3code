@@ -1,5 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Match Pi's native realpath, lstat and hard-link checks on the host, and ask the Git that T3 runs.
-import * as NodeChildProcess from "node:child_process";
+// oxlint-disable effecttsgo/node-builtin-import -- Match Pi's native realpath, lstat and hard-link checks on the host.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -16,9 +15,11 @@ import type {
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
-import { foldPath, GIT_HOOKS, runLaterReason } from "./forkProtectedPaths.ts";
+import { foldPath, runLaterReason } from "./forkProtectedPaths.ts";
+import { protectedPlaces } from "./forkProtectedPlaces.ts";
 import { piMcpConfig } from "./mcpExtensionSource.ts";
 import {
   piRecordField,
@@ -44,39 +45,8 @@ interface Paths {
     stat: (name: string) => Promise<{ isDirectory(): boolean; isFile(): boolean; nlink: number }>;
     lstat: (name: string) => Promise<unknown>;
   };
-  /** The folder Git's settings name for the hooks of the repository around `folder`. */
-  hooks?: (folder: string) => Promise<string | undefined>;
-}
-
-/** What Git answers in `folder`, or undefined where T3's own Git runs nothing either. */
-const git = (folder: string, ...args: string[]) =>
-  new Promise<string | undefined>((resolve, reject) => {
-    const env = { ...process.env };
-    // As for T3's own Git: the folder picks the repository.
-    for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]) delete env[name];
-    NodeChildProcess.execFile(
-      "git",
-      args,
-      { cwd: folder, env, windowsHide: true },
-      (error, stdout) => {
-        // 1: not set. 128: no repository, or one Git refuses. ENOENT: no Git.
-        if (!error) resolve(stdout.replace(/\r?\n$/, ""));
-        else if (error.code === 1 || error.code === 128 || error.code === "ENOENT")
-          resolve(undefined);
-        else reject(error);
-      },
-    );
-  });
-
-async function configuredHooks(folder: string) {
-  const named = await git(folder, "config", "--type=path", "--get", "core.hooksPath");
-  if (!named) return;
-  const top = NodePath.isAbsolute(named)
-    ? undefined
-    : await git(folder, "rev-parse", "--show-toplevel");
-  const hooks = NodePath.resolve(top ?? folder, named);
-  // Hook managers point Git at a folder "_" of starters. The scripts are beside it.
-  return NodePath.basename(hooks) === "_" ? NodePath.dirname(hooks) : hooks;
+  /** Where what runs by itself really is, for these project folders and the repository around `folder`. */
+  places?: typeof protectedPlaces;
 }
 
 const FILE_FIELDS = new Map([
@@ -99,6 +69,8 @@ interface FolderPolicy extends PiFolderPolicy {
 const T3_FOLDER = "T3 keeps its own settings and sign-in data in this folder.";
 const T3_FILE = "T3 keeps its settings in this file, and the Pi folder limit is one of them.";
 const PI_FOLDER = "Pi keeps its own settings, extensions and sign-in data in this folder.";
+const UNKNOWN_PLACES =
+  "T3 cannot tell where Git and the agents keep what they run here: Git is missing, did not answer or refused this folder, or a folder cannot be read.";
 const HARD_LINK =
   "This file has another name on disk (a hard link), so it can also be a file outside the project. Package managers such as pnpm create such files.";
 
@@ -180,11 +152,9 @@ async function protectedReason(
     const reason = runLaterReason(inProject(path), sep);
     if (reason) return reason;
   }
-  // Every root counts: its settings can name a folder in another one.
-  const repositories = [...new Set([...realRoots, folder])];
-  const hooks = await Promise.all(repositories.map(async (name) => paths.hooks?.(name)));
-  for (const place of hooks)
-    if (place !== undefined && reaches(await spelled(place))) return GIT_HOOKS;
+  const places = await paths.places?.(realRoots, folder).catch(() => "unknown" as const);
+  if (places === "unknown") return UNKNOWN_PLACES;
+  return places?.find(({ path }) => reaches([foldPath(path)]))?.reason;
 }
 
 // Pi's read tool also tries other filename spellings when a file is missing,
@@ -240,7 +210,7 @@ async function fileDestination(
 export async function folderDecision(
   policy: FolderPolicy | undefined,
   query: string | undefined,
-  paths: Paths = { fs: NodeFSP, path: NodePath, hooks: configuredHooks },
+  paths: Paths = { fs: NodeFSP, path: NodePath, places: protectedPlaces },
 ) {
   if (policy?.stopped) return policy.stopped;
   if (policy?.limit === "anywhere") return "anywhere";
@@ -419,6 +389,19 @@ export const piFolderChecks = Effect.fnUntraced(function* (
   // What the live Pi runs with.
   let liveLaunch = yield* require(liveThread);
   const permit = yield* Semaphore.make(1);
+  const scope = yield* Effect.scope;
+  // From the start of a restart until one ends well. The live Pi is not on its thread's session, so no
+  // use may pass, and the event reader waits here: a Pi that ends now does not end T3's session.
+  let unfinished: Deferred.Deferred<void> | undefined;
+  let running: Fiber.Fiber<void, unknown> | undefined;
+  const release = <E>(pi: LivePi<E>) =>
+    Effect.suspend(() => {
+      const gate = unfinished;
+      if (!gate) return Effect.void;
+      unfinished = undefined;
+      pi.freePump(gate);
+      return Effect.asVoid(Deferred.succeed(gate, undefined));
+    });
 
   const restart = Effect.fnUntraced(function* <E>(pi: LivePi<E>, attach: boolean) {
     const sessionPath = attach ? pi.sessionPath() : undefined;
@@ -461,22 +444,32 @@ export const piFolderChecks = Effect.fnUntraced(function* (
      */
     gate: <E>(pi: LivePi<E>) =>
       Effect.fnUntraced(function* (thread: ThreadId, attach = true) {
+        const session = pi.sessionPath();
+        // The restart of a use that was cut off is still at work.
+        if (running) yield* Fiber.await(running);
         const needed = yield* require(thread);
         liveThread = thread;
-        if (!needed.launchArgs || liveLaunch.launchArgs) return;
-        if (pi.isEnding()) return yield* protocolError("Cannot use a Pi session after its closure");
-        const gate = yield* Deferred.make<void>();
-        pi.holdPump(gate);
-        yield* restart(pi, attach).pipe(
-          Effect.onError(() => Effect.sync(() => (liveLaunch = {}))),
-          Effect.ensuring(
-            Effect.suspend(() => {
-              pi.freePump(gate);
-              return Deferred.succeed(gate, undefined);
-            }),
-          ),
-        );
-        pi.forgetSelection();
+        // An unfinished restart is done again under every limit, as Pi has an empty session.
+        if (unfinished || (needed.launchArgs && !liveLaunch.launchArgs)) {
+          if (pi.isEnding()) {
+            yield* release(pi);
+            return yield* protocolError("Cannot use a Pi session after its closure");
+          }
+          unfinished ??= yield* Deferred.make<void>();
+          pi.holdPump(unfinished);
+          // Not in the caller, whose end would leave Pi between two processes.
+          const fiber = yield* restart(pi, attach).pipe(
+            Effect.tap(() => Effect.sync(pi.forgetSelection)),
+            Effect.andThen(release(pi)),
+            Effect.forkIn(scope),
+          );
+          running = fiber;
+          yield* Fiber.join(fiber);
+        }
+        if (attach && pi.sessionPath() !== session)
+          return yield* protocolError(
+            "Pi left this thread while it restarted under the folder limit",
+          );
       }, permit.withPermit),
     isRequest: (event: PiRpcRecord) =>
       event["method"] === "input" && event["title"] === piMcpConfig.FOLDER_POLICY_REQUEST,

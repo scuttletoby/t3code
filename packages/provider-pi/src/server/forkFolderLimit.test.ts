@@ -21,6 +21,7 @@ import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -513,6 +514,153 @@ describe("Pi folder questions", () => {
       await NodeFSP.access(NodePath.join(root, "ran"));
     }));
 
+  const gitIn =
+    (root: string) =>
+    (...args: string[]) => {
+      const done = NodeChildProcess.spawnSync(
+        "git",
+        ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", ...args],
+        { cwd: root, encoding: "utf8" },
+      );
+      assert.equal(done.status, 0, done.stderr);
+    };
+
+  // Windows needs a special right to make file links.
+  it.skipIf(NodePath.sep === "\\")(
+    "asks before Pi changes the real place behind a protected name",
+    () =>
+      inFolder(async (base) => {
+        type Setup = (git: ReturnType<typeof gitIn>, root: string) => unknown;
+        const link =
+          (to: string, name: string): Setup =>
+          async (git, root) => {
+            git("init", "-q");
+            const path = NodePath.join(root, name);
+            await NodeFSP.rm(path, { recursive: true, force: true });
+            await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
+            await NodeFSP.symlink(to, path);
+          };
+        const config =
+          (key: string, value: string): Setup =>
+          (git) => {
+            git("init", "-q");
+            git("config", key, value);
+          };
+        const gitFile: Setup = (git) => git("init", "-q", "--separate-git-dir=.bare");
+        const cases: readonly (readonly [write: string, name: string, setup: Setup])[] = [
+          ["scripts/a.sh", "a hook", link("../../scripts/a.sh", ".git/hooks/pre-commit")],
+          ["hooks/pre-commit", "the hook folder", link("../hooks", ".git/hooks")],
+          [".bare/hooks/pre-commit", "a .git file, its hooks", gitFile],
+          [".bare/config", "a .git file, its settings", gitFile],
+          [
+            "store/hooks/pre-commit",
+            "a linked .git",
+            async (git, root) => {
+              git("init", "-q");
+              await NodeFSP.rename(NodePath.join(root, ".git"), NodePath.join(root, "store"));
+              await NodeFSP.symlink("store", NodePath.join(root, ".git"));
+            },
+          ],
+          [
+            "scripts/a.sh",
+            "a hook in the folder that the settings name",
+            async (git, root) => {
+              await link("../../scripts/a.sh", "tools/hooks/pre-commit")(git, root);
+              git("config", "core.hooksPath", "tools/hooks");
+            },
+          ],
+          ["team/git", "an included file", config("include.path", "../team/git")],
+          [
+            "team/git",
+            "an included file whose condition does not hold",
+            config("includeIf.onbranch:other.path", "../team/git"),
+          ],
+          ["dot/a.json", "agent settings", link("../dot/a.json", ".claude/settings.json")],
+          ["dot/claude/settings.json", "an agent folder", link("dot/claude", ".claude")],
+          ["tools/r/SKILL.md", "a skill", link("../../tools/r", ".agents/skills/r")],
+          ["dev/husky/pre-commit", ".husky", link("dev/husky", ".husky")],
+          ["conf/t3", "t3.json", link("conf/t3", "t3.json")],
+          ["conf/servers.json", ".mcp.json", link("conf/servers.json", ".mcp.json")],
+          [
+            "conf/servers.json",
+            ".vscode/mcp.json",
+            link("../conf/servers.json", ".vscode/mcp.json"),
+          ],
+        ];
+        for (const [index, [path, name, setup]] of cases.entries()) {
+          const root = NodePath.join(base, String(index));
+          await NodeFSP.mkdir(root);
+          // The layout changes while Pi is open.
+          const { call, prompts } = await bridge(root);
+          assert.isUndefined(await call("write", { path }), name);
+          await setup(gitIn(root), root);
+          // Also while the link still leads to nothing, and for both tools.
+          for (const tool of ["write", "edit"])
+            assert.isTrue((await call(tool, { path }))?.block, `${name} ${tool}`);
+          await NodeFSP.mkdir(NodePath.join(root, NodePath.dirname(path)), { recursive: true });
+          await NodeFSP.appendFile(NodePath.join(root, path), "");
+          assert.isTrue((await call("write", { path }))?.block, name);
+          assert.equal(prompts.length, 3, name);
+          assert.isUndefined(await call("write", { path: "src/a.ts" }), name);
+        }
+      }),
+  );
+
+  it("does not ask for ordinary files in a worktree, a submodule or beside a bare repository", () =>
+    inFolder(async (base, root) => {
+      const git = gitIn(root);
+      const library = NodePath.join(base, "library");
+      await NodeFSP.mkdir(library);
+      gitIn(library)("init", "-q");
+      gitIn(library)("commit", "-qm", "x", "--allow-empty");
+      git("init", "-q");
+      git("commit", "-qm", "x", "--allow-empty");
+      git("submodule", "--quiet", "add", library, "lib");
+      git("worktree", "add", "-q", NodePath.join(base, "worktree"));
+      const bare = NodePath.join(base, "repository");
+      gitIn(base)("clone", "-q", "--bare", library, bare);
+      gitIn(bare)("worktree", "add", "-q", "main", "-b", "other");
+      for (const [folder, path] of [
+        [root, "src/a.ts"],
+        [root, "lib/a.ts"],
+        [NodePath.join(root, "lib"), "src/a.ts"],
+        [NodePath.join(base, "worktree"), "src/a.ts"],
+        [NodePath.join(bare, "main"), "src/a.ts"],
+        [bare, "main/src/a.ts"],
+      ] as const) {
+        const { call, prompts } = await bridge(folder);
+        assert.isUndefined(await call("write", { path }), `${folder} ${path}`);
+        assert.deepEqual(prompts, []);
+      }
+      const { call, prompts } = await bridge(bare);
+      assert.isTrue((await call("write", { path: "hooks/post-commit" }))?.block);
+      assert.match(prompts.at(-1)!, /Git/);
+    }));
+
+  it("asks before every change while Git is missing or fails", () =>
+    inFolder(async (base, root) => {
+      const { call, prompts } = await bridge(root);
+      const write = () => call("write", { path: "src/a.ts" });
+      assert.isUndefined(await write());
+      const path = process.env.PATH;
+      try {
+        process.env.PATH = NodePath.join(base, "empty");
+        assert.isTrue((await write())?.block);
+      } finally {
+        process.env.PATH = path;
+      }
+      assert.match(prompts.at(-1)!, /cannot tell where Git/);
+      // A repository that is not there, and settings that Git cannot read.
+      await NodeFSP.writeFile(NodePath.join(root, ".git"), "gitdir: gone");
+      assert.isTrue((await write())?.block);
+      await NodeFSP.rm(NodePath.join(root, ".git"));
+      gitIn(root)("init", "-q");
+      assert.isUndefined(await write());
+      await NodeFSP.writeFile(NodePath.join(root, ".git", "config"), "[broken");
+      assert.isTrue((await write())?.block);
+      assert.equal(prompts.length, 3);
+    }));
+
   it("asks before T3's or Pi's own folders even when the project contains them", () =>
     inFolder(async (_base, home) => {
       const t3 = NodePath.join(home, "t3");
@@ -749,7 +897,12 @@ describe("Pi folder policy RPC", () => {
   // A session whose first Pi started before the limit. Every later start gets `fake`, and a copy
   // gets `copy`.
   const openedBefore = Effect.gen(function* () {
-    const policy: { limit: "ask" | "anywhere" | "only"; only?: ThreadId } = { limit: "anywhere" };
+    const policy: { limit: "ask" | "anywhere" | "only"; only?: ThreadId; broken?: boolean } = {
+      limit: "anywhere",
+    };
+    // A Pi that ends at once.
+    const dead = yield* makeFakePi();
+    yield* dead.closeStdout;
     const before = yield* makeFakePi();
     const fake = yield* makeFakePi({ initialSessionFile: "/fake/fresh.jsonl" });
     const copy = yield* makeFakePi({ initialSessionFile: "/fake/copy.jsonl" });
@@ -761,7 +914,7 @@ describe("Pi folder policy RPC", () => {
       const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
       launches.push(args);
       if (args.includes("--fork")) return copy.spawner.spawn(command);
-      if (launches.length > 1) return fake.spawner.spawn(command);
+      if (launches.length > 1) return (policy.broken ? dead : fake).spawner.spawn(command);
       return before.spawner.spawn(command).pipe(
         Effect.map((child) =>
           // Pi exits once T3 closes its input.
@@ -812,6 +965,58 @@ describe("Pi folder policy RPC", () => {
       assert.equal(fake.requestsOf("switch_session")[0]?.["sessionPath"], FAKE_SESSION_FILE);
       assert.isEmpty(before.requestsOf("prompt"));
     }).pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer())),
+  );
+
+  it.effect.each([
+    ["failed", "ask"],
+    ["failed", "anywhere"],
+    ["found Pi broken", "ask"],
+    ["found Pi broken", "anywhere"],
+    ["was cut off", "ask"],
+    ["was cut off", "anywhere"],
+  ] as const)(
+    "puts Pi back on the thread's session when the restart %s and the next turn is under %s",
+    ([end, limit]) =>
+      Effect.gen(function* () {
+        const { policy, fake, launches, thread } = yield* openedBefore;
+        policy.limit = "ask";
+        let release = Effect.void;
+        if (end === "failed") {
+          fake.vetoNextSwitch();
+          const error = yield* Effect.flip(thread.startTurn("first"));
+          assert.include(error.cause, { detail: "A Pi extension cancelled the session switch" });
+        } else if (end === "found Pi broken") {
+          policy.broken = true;
+          yield* Effect.flip(thread.startTurn("first"));
+          yield* Effect.yieldNow.pipe(Effect.repeat({ times: 200 }));
+          policy.broken = false;
+        } else {
+          fake.deferNextLifecycle("switch_session");
+          const first = yield* thread.startTurn("first").pipe(Effect.forkScoped);
+          const { id } = yield* fake.takeRequest("switch_session");
+          release = fake.emit({
+            type: "response",
+            id,
+            command: "switch_session",
+            success: true,
+            data: { cancelled: false },
+          });
+          yield* Fiber.interrupt(first);
+        }
+        policy.limit = limit;
+        yield* thread.startTurn("second").pipe(Effect.forkScoped);
+        // Not before Pi says that it is on the thread's session.
+        if (end === "was cut off") {
+          yield* Effect.yieldNow.pipe(Effect.repeat({ times: 200 }));
+          assert.isEmpty(fake.requestsOf("prompt"));
+        }
+        yield* release;
+        yield* fake.takeRequest("prompt").pipe(Effect.timeout("2 seconds"), TestClock.withLive);
+        const switches = fake.requestsOf("switch_session");
+        assert.lengthOf(switches, end === "failed" ? 2 : 1);
+        for (const { sessionPath } of switches) assert.equal(sessionPath, FAKE_SESSION_FILE);
+        assert.equal(isLimited(launches.at(-1)), limit === "ask" || end === "was cut off");
+      }).pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer())),
   );
 
   const SESSION_CHANGES = ["switch_session", "new_session", "fork", "prompt"];

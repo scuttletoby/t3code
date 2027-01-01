@@ -2,6 +2,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { projectStopped } from "../fork/piLimitRecord.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { WorkspaceFolders } from "../workspace/WorkspaceFolders.ts";
 import { ProjectStoreV2 } from "./ProjectStore.ts";
@@ -33,6 +34,14 @@ export const makePiFolderPolicy = Effect.gen(function* () {
         return { limit: settings.piFolderLimit, roots: [] };
       const thread = yield* projection.getThread(threadId);
       const limit = resolveProjectSettings(settings, thread.projectId).settings.piFolderLimit;
+      if (limit === "only" && settings.projectSettingsOverrides[thread.projectId]?.piFolderLimit) {
+        // Without a title it still stops, by the id.
+        const project = Option.isNone(projects)
+          ? Option.none()
+          : yield* projects.value.get(thread.projectId).pipe(Effect.orElseSucceed(Option.none));
+        const title = Option.isNone(project) ? thread.projectId : project.value.title;
+        return { limit, roots: [], stopped: projectStopped(title) };
+      }
       if (limit !== "ask") return { limit, roots: [] };
       if (Option.isNone(projects) || Option.isNone(workspaces)) return;
       const project = yield* projects.value.get(thread.projectId);

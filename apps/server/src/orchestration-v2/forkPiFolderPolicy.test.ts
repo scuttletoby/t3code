@@ -32,7 +32,9 @@ it.effect("uses the current project and worktree on resumes, forks and child cal
       } as never),
       Effect.provideService(ProjectStoreV2, {
         get: () =>
-          Effect.succeed(present ? Option.some({ workspaceRoot: "/repo" }) : Option.none()),
+          Effect.succeed(
+            present ? Option.some({ title: "My app", workspaceRoot: "/repo" }) : Option.none(),
+          ),
       } as never),
       Effect.provideService(WorkspaceFolders, {
         forThread: ({ worktreePath }: { worktreePath: string | null }) =>
@@ -57,8 +59,18 @@ it.effect("uses the current project and worktree on resumes, forks and child cal
       t3Files: [],
     });
     assert.equal((yield* resolve(fork))?.limit, "only");
+    assert.isUndefined((yield* resolve(fork))?.stopped);
     present = false;
     assert.isUndefined(yield* resolve(parent));
+    // A project's own limit names the project, by its id when the title is gone.
+    yield* settings.updateSettings({
+      piFolderLimit: "anywhere",
+      projectSettingsOverrides: { [projectId]: { piFolderLimit: "only" } },
+    });
+    assert.include((yield* resolve(parent))?.stopped, `select the project "app"`);
+    present = true;
+    assert.include((yield* resolve(parent))?.stopped, `select the project "My app"`);
+    assert.equal((yield* resolve(fork))?.limit, "anywhere");
   }).pipe(Effect.provide(ServerSettingsService.layerTest())),
 );
 
@@ -108,6 +120,24 @@ it.effect("finds the limit of a folder from the closest project or worktree arou
     assert.equal(yield* limit("trees/one"), "ask");
     // Shared by both, and known to none.
     assert.equal(yield* limit("docs"), "ask");
+    assert.equal(yield* limit("other"), "ask");
+    yield* settings.updateSettings({
+      projectSettingsOverrides: { [ProjectId.make("asks")]: { piFolderLimit: "only" } },
+    });
+    assert.include((yield* at(`${base}/trees/one`))?.stopped, `select the project "asks"`);
+    // A deleted project's limit counts nowhere, until the project is back.
+    yield* sql`UPDATE projection_projects SET deleted_at = ${time} WHERE project_id = 'asks'`;
+    for (const folder of ["free/nested/src", "trees/one", "docs", "other"])
+      assert.equal(yield* limit(folder), "anywhere", folder);
+    yield* sql`UPDATE projection_projects SET deleted_at = NULL WHERE project_id = 'asks'`;
+    assert.equal(yield* limit("other"), "ask");
+    // Missing from the list is not known to be deleted.
+    yield* settings.updateSettings({
+      projectSettingsOverrides: {
+        [ProjectId.make("asks")]: { piFolderLimit: null },
+        [ProjectId.make("unknown")]: { piFolderLimit: "ask" },
+      },
+    });
     assert.equal(yield* limit("other"), "ask");
     yield* settings.updateSettings({
       piFolderLimit: "only",

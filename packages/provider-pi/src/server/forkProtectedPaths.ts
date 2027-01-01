@@ -1,13 +1,15 @@
 const LOADED_BY_AGENTS =
   "Agents load settings, hooks, skills or servers from here, and some of them start programs.";
 const MCP_SERVERS = "Agents start the MCP servers named in this file.";
+export const GIT_SETTINGS =
+  "Git reads its settings from this file, they can name commands, and T3 runs Git by itself.";
 export const GIT_HOOKS = "Git can run the hooks in this folder, and T3 runs Git by itself.";
 
 /**
  * The one list of project files that T3, Pi or another agent T3 starts runs by itself. Writing one asks.
  * A key matches at any depth, with all below it. Build and instruction files are left out on purpose.
  */
-const RUN_LATER: Readonly<Record<string, string>> = {
+export const RUN_LATER: Readonly<Record<string, string>> = {
   // T3 itself: checkpoints, status and commits run Git; worktrees run the setup scripts.
   ".git": "Git runs commands from here, and T3 runs Git by itself.",
   HEAD: "Git can take a folder with this file for a repository and run commands from its settings.",

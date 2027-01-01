@@ -1,6 +1,7 @@
 import {
   type PiFolderPolicy,
   PiFolderLimit,
+  type ProjectId,
   ServerSettingsError,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -41,6 +42,14 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
 const isLimit = Schema.is(PiFolderLimit);
 const parse = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
 const DEFAULT_KEY = "piFolderLimit";
+const projectKey = (id: string) => `projectSettingsOverrides.${id}.piFolderLimit`;
+const projectOf = (key: string) =>
+  /^projectSettingsOverrides\.(.+)\.piFolderLimit$/s.exec(key)?.[1];
+
+/** Why Pi stops in a project whose own limit is Only the project, chosen or shown for a lost one. */
+export const projectStopped = (title: string) =>
+  `Pi is stopped in the project "${title}": the Pi folder limit of this project was lost, or is Only the project, which T3 cannot hold. ` +
+  `To go on, open Settings → Threads → Pi folder limit, select the project "${title}" and choose Ask or Anywhere.`;
 
 type FileLimits =
   | { readonly parsed: unknown; readonly limits: Readonly<Record<string, Limit>> }
@@ -60,7 +69,7 @@ function fileLimits(raw: string | undefined): FileLimits {
   const values: Array<readonly [string, unknown]> = [[DEFAULT_KEY, parsed]];
   for (const [id, entry] of Object.entries(projects)) {
     if (!isRecord(entry)) return;
-    values.push([`projectSettingsOverrides.${id}.piFolderLimit`, entry]);
+    values.push([projectKey(id), entry]);
   }
   for (const [key, holder] of values) {
     const value = (holder as Readonly<Record<string, unknown>>).piFolderLimit;
@@ -80,7 +89,9 @@ const chosen = (file: FileLimits) =>
 const recordedKeys = (raw: string) => {
   const keys = raw.split("\n").flatMap((line) => (line.startsWith("- ") ? [line.slice(2)] : []));
   // Cut off or written by hand: a limit was chosen, and the default is the one that covers most.
-  return keys.length > 0 ? keys : [DEFAULT_KEY];
+  return keys.length > 0 && keys.every((key) => key === DEFAULT_KEY || projectOf(key))
+    ? keys
+    : [DEFAULT_KEY];
 };
 
 export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
@@ -112,12 +123,13 @@ export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
         Effect.succeed(error.reason._tag === "NotFound" ? [] : [DEFAULT_KEY]),
     }),
   );
-  const choose = "choose a limit in Settings → Threads → Pi folder limit.";
+  const choose =
+    "choose a limit for the default in Settings → Threads → Pi folder limit. A project that lost its own limit then says so.";
   const lost =
     `Pi is stopped: a Pi folder limit was chosen on this computer, but T3 cannot read it from ${settingsPath}. ` +
     `The file is missing, empty or damaged. Repair or restore the file. If it is missing, ${choose}`;
-  const gone = (key: string) =>
-    `Pi is stopped: a Pi folder limit was chosen on this computer, but "${key}" is no longer in ${settingsPath}. ` +
+  const gone =
+    `Pi is stopped: a Pi folder limit was chosen on this computer, but "${DEFAULT_KEY}" is no longer in ${settingsPath}. ` +
     `An older T3 version or a stopped save can cause this. To go on, ${choose}`;
   const badKey = (key: string) =>
     `Pi is stopped: T3 cannot read "${key}" in ${settingsPath}. ` +
@@ -126,16 +138,10 @@ export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
   const settingsFor = (file: Extract<FileLimits, { limits: unknown }> | undefined) => {
     const merged = managed.withDefaults(file?.parsed ?? {});
     const wanted = isRecord(merged) ? merged.piFolderLimit : undefined;
-    const projects = Object.entries(file?.limits ?? {}).flatMap(([key, piFolderLimit]) =>
-      key === DEFAULT_KEY
-        ? []
-        : [
-            [
-              key.slice("projectSettingsOverrides.".length, -".piFolderLimit".length),
-              { piFolderLimit },
-            ],
-          ],
-    );
+    const projects = Object.entries(file?.limits ?? {}).flatMap(([key, piFolderLimit]) => {
+      const id = projectOf(key);
+      return id === undefined ? [] : [[id, { piFolderLimit }] as const];
+    });
     return managed.applyLocks({
       ...managed.defaults,
       piFolderLimit: isLimit(wanted) ? wanted : managed.defaults.piFolderLimit,
@@ -143,7 +149,11 @@ export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
     });
   };
 
-  const read = Effect.gen(function* (): Effect.fn.Return<PiPermissions> {
+  /** `lost` names the keys of limits that were chosen and are not in the file now. */
+  const read = Effect.gen(function* (): Effect.fn.Return<{
+    readonly permissions: PiPermissions;
+    readonly lost: ReadonlyArray<string>;
+  }> {
     const raw = yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => undefined));
     const recorded = yield* readRecord;
     const target = yield* resolveSymlinkTarget(settingsPath).pipe(
@@ -154,44 +164,55 @@ export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
     const t3 = { t3Folders, t3Files: [settingsPath, target] };
     const file = fileLimits(raw);
     if (file === undefined)
-      return recorded.length > 0 ? { stopped: lost } : { settings: settingsFor(undefined), ...t3 };
-    if ("badKey" in file) return { stopped: badKey(file.badKey) };
+      return {
+        permissions:
+          recorded.length > 0 ? { stopped: lost } : { settings: settingsFor(undefined), ...t3 },
+        lost: recorded,
+      };
+    if ("badKey" in file)
+      return { permissions: { stopped: badKey(file.badKey) }, lost: [...recorded, file.badKey] };
     // Only the key itself takes a recorded limit back. Without it nobody said Anywhere.
-    const missing = recorded.find((key) => file.limits[key] === undefined);
-    if (missing !== undefined) return { stopped: gone(missing) };
+    const missing = recorded.filter((key) => file.limits[key] === undefined);
+    if (missing.includes(DEFAULT_KEY)) return { permissions: { stopped: gone }, lost: missing };
     // A hand edit counts as a choice too. Not remembered here, a failed step runs again.
-    const keys = chosen(file);
+    const keys = [...chosen(file), ...missing];
     if (keys.length !== recorded.length || keys.some((key) => !recorded.includes(key)))
       yield* (keys.length > 0 ? writeRecord(keys) : removeRecord).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("could not update the Pi folder limit record", cause),
         ),
       );
-    return { settings: settingsFor(file), ...t3 };
+    // A project's own lost limit stops Pi in that project only.
+    const own = Object.fromEntries(missing.map((key) => [key, "only" as const]));
+    const limits = { ...file.limits, ...own };
+    return { permissions: { settings: settingsFor({ ...file, limits }), ...t3 }, lost: missing };
   });
 
-  const permissions: Effect.Effect<PiPermissions> = lock.withPermit(read);
+  const current = lock.withPermit(read);
   return {
-    read: permissions,
+    read: Effect.map(current, ({ permissions }) => permissions),
     /**
-     * Settings as the app shows them. A lost limit shows, and is saved, as Only the project: an
-     * unrelated save must not turn it into Anywhere. After a failed load, the limits Pi runs with.
+     * Settings as the app shows them. A lost limit shows, and is saved, as Only the project: neither
+     * an unrelated save nor an answer for the default may turn it into Anywhere. After a failed load,
+     * the limits Pi runs with.
      */
     shown: (settings: ServerSettings, failed: boolean) =>
-      Effect.map(permissions, (current): ServerSettings =>
-        "stopped" in current
-          ? { ...settings, piFolderLimit: "only" }
-          : failed
-            ? {
-                ...settings,
-                piFolderLimit: current.settings.piFolderLimit,
-                projectSettingsOverrides: {
-                  ...settings.projectSettingsOverrides,
-                  ...current.settings.projectSettingsOverrides,
-                },
-              }
-            : settings,
-      ),
+      Effect.map(current, ({ permissions, lost }): ServerSettings => {
+        const inUse = "stopped" in permissions || !failed ? undefined : permissions.settings;
+        const overrides: Record<string, ServerSettings["projectSettingsOverrides"][ProjectId]> = {
+          ...settings.projectSettingsOverrides,
+          ...inUse?.projectSettingsOverrides,
+        };
+        for (const id of lost.flatMap((key) => projectOf(key) ?? []))
+          if (overrides[id]?.piFolderLimit === undefined)
+            overrides[id] = { ...overrides[id], piFolderLimit: "only" };
+        return {
+          ...settings,
+          piFolderLimit:
+            "stopped" in permissions ? "only" : (inUse?.piFolderLimit ?? settings.piFolderLimit),
+          projectSettingsOverrides: overrides,
+        };
+      }),
     /** Runs `write`, which puts `contents` in the settings file, with the record around it. */
     save: <A, E, R>(contents: string, write: Effect.Effect<A, E, R>) =>
       lock.withPermit(

@@ -9,6 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { projectStopped } from "./piLimitRecord.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 
 const STRICTNESS: ReadonlyArray<typeof PiFolderLimit.Type> = ["anywhere", "ask", "only"];
@@ -17,9 +18,9 @@ const isStricter = (a: typeof PiFolderLimit.Type, b: typeof PiFolderLimit.Type) 
 
 /**
  * The Pi folder limit for a folder, where no thread says which project it is: a slash-command lookup
- * and helper texts start a short-lived Pi there. The project or worktree closest around the folder
- * decides, the strictest of several. A folder nobody knows gets the default, and at least Ask while
- * any project has a limit. Undefined, which stops Pi, when it cannot be told.
+ * and helper texts. The closest project or worktree decides, the strictest of several. An unknown
+ * folder gets the default, and at least Ask while any project that is not deleted has a limit.
+ * Undefined, which stops Pi, when it cannot be told.
  */
 export const makePiFolderPolicyAt = Effect.gen(function* () {
   const service = yield* ServerSettings.ServerSettingsService;
@@ -28,13 +29,19 @@ export const makePiFolderPolicyAt = Effect.gen(function* () {
   // Hosts built without the database know no projects.
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
 
-  /** Every folder that belongs to a project, and the project. */
-  const folders = Effect.gen(function* () {
-    if (Option.isNone(sql)) return [];
+  /** Every folder that belongs to a project, the project, and the projects known to be deleted. */
+  const known = Effect.gen(function* () {
+    if (Option.isNone(sql)) return { folders: [], titles: new Map(), deleted: new Set<string>() };
     const provideSql = Effect.provideService(SqlClient.SqlClient, sql.value);
     const projects = yield* ProjectStore.make.pipe(
       Effect.flatMap((store) => store.listShells()),
       provideSql,
+    );
+    const deleted = yield* sql.value<{ readonly id: string }>`
+      SELECT project_id AS "id" FROM projection_projects WHERE deleted_at IS NOT NULL
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.map((rows) => new Set(rows.map(({ id }) => id))),
     );
     const worktrees = yield* sql.value<{ readonly folder: string; readonly projectId: ProjectId }>`
       SELECT DISTINCT
@@ -44,14 +51,16 @@ export const makePiFolderPolicyAt = Effect.gen(function* () {
       WHERE deleted_at IS NULL
         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL
     `.pipe(NodeSqliteClient.readOnly);
-    return [
+    const folders = [
       ...projects.flatMap((project) =>
         [project.workspaceRoot, ...(project.trackedFolders ?? []).map(({ path }) => path)].map(
           (folder) => ({ folder, projectId: project.id }),
         ),
       ),
-      ...worktrees,
+      ...worktrees.filter(({ projectId }) => !deleted.has(projectId)),
     ];
+    const titles = new Map<string, string>(projects.map(({ id, title }) => [id, title]));
+    return { folders, titles, deleted };
   });
   const real = (folder: string) =>
     fs.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
@@ -65,19 +74,28 @@ export const makePiFolderPolicyAt = Effect.gen(function* () {
         return { limit: "only" as const, roots: [], stopped: permissions.stopped };
       const { settings } = permissions;
       const byDefault = settings.piFolderLimit;
-      const limits = Object.values(settings.projectSettingsOverrides);
-      if (limits.every((entry) => (entry.piFolderLimit ?? byDefault) === byDefault))
-        return { limit: byDefault, roots: [] };
+      const limited = Object.entries(settings.projectSettingsOverrides).flatMap(([id, entry]) =>
+        (entry.piFolderLimit ?? byDefault) === byDefault ? [] : [id],
+      );
+      if (limited.length === 0) return { limit: byDefault, roots: [] };
+      const { folders, titles, deleted } = yield* known;
+      if (limited.every((id) => deleted.has(id))) return { limit: byDefault, roots: [] };
       const target = yield* real(cwd);
       let closest = -1;
       let limit: typeof PiFolderLimit.Type = byDefault === "anywhere" ? "ask" : byDefault;
-      for (const { folder, projectId } of yield* folders) {
+      let owner: ProjectId | undefined;
+      for (const { folder, projectId } of folders) {
         const root = yield* real(folder);
         if (root.length < closest || !isWithinRoot(path, target, root)) continue;
         const own = resolveProjectSettings(settings, projectId).settings.piFolderLimit;
-        if (root.length > closest || isStricter(own, limit)) limit = own;
+        if (root.length > closest || isStricter(own, limit)) {
+          limit = own;
+          owner = projectId;
+        }
         closest = root.length;
       }
-      return { limit, roots: [] };
+      if (limit !== "only" || !owner || !settings.projectSettingsOverrides[owner]?.piFolderLimit)
+        return { limit, roots: [] };
+      return { limit, roots: [], stopped: projectStopped(titles.get(owner) ?? owner) };
     }).pipe(Effect.orElseSucceed(() => undefined));
 });
