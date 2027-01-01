@@ -35,7 +35,7 @@ const table = [];
 const jwt = (claims, signature) =>
   [{ alg: "RS256", typ: "JWT" }, claims].map((part) => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".") + "." + signature;
 const soon = Math.floor(Date.now() / 1000) + 36000;
-const claims = { exp: soon, iat: soon - 40000, email: "lab@example.invalid", "https://api.openai.com/auth": { chatgpt_plan_type: "pro", chatgpt_account_id: "lab-account", chatgpt_user_id: "lab-user" } };
+const claims = { exp: soon, iat: soon - 40000, sub: "lab-user", email: "lab@example.invalid", "https://api.openai.com/auth": { chatgpt_plan_type: "pro", chatgpt_account_id: "lab-account", chatgpt_user_id: "lab-user" } };
 
 async function trial(name, { who, prepare, extra = {}, env = {}, login, mask }) {
   const w = world(name.replaceAll(/[^a-z]+/g, "-"));

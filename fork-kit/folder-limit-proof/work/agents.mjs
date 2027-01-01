@@ -94,7 +94,7 @@ export async function claude({ limited, cwd, state, env = {}, resume, port, mcp 
   return { turn, end, pid: () => child.pid, session: () => sessionId, first: () => first, stderr: () => stderr };
 }
 
-export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, config = [], login }) {
+export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, config = [], login, sandbox = "danger-full-access" }) {
   const provider = port
     ? [
         'model_provider="lab"',
@@ -147,7 +147,7 @@ export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, 
   const first = Math.round(performance.now() - began);
   child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
   if (login) await login(call, handlers);
-  const setting = { cwd, sandbox: "danger-full-access", approvalPolicy: "never" };
+  const setting = { cwd, sandbox, approvalPolicy: "never" };
   const opened = resume ? await call("thread/resume", { threadId: resume, ...setting }) : await call("thread/start", { model: "gpt-5.5-codex", ...setting });
   const threadId = opened.thread.id;
   const turn = async (text, ms = 240000) => {

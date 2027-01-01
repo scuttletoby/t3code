@@ -89,6 +89,11 @@ ps("Set-LocalUser srt-sandbox -Password (ConvertTo-SecureString 'Lab-Changed-9!x
 await tryOpen("open after someone changed the account's password");
 await attempt("setup", async () => void (await install()));
 await tryOpen("open after that setup");
+await attempt("setup with force", async () => void (await install({ force: true })));
+await tryOpen("open after the forced setup");
+await uninstall();
+await cleanSetup();
+await tryOpen("open after remove and setup");
 ps("Disable-LocalUser srt-sandbox");
 await tryOpen("open with the account disabled");
 await attempt("setup", async () => void (await install()));
@@ -130,7 +135,7 @@ if (part === "old") {
 const old = "C:\\lab-old\\node_modules\\@anthropic-ai\\sandbox-runtime";
 if (fs.existsSync(old)) {
   const older = await import("file:///" + path.join(old, "dist", "index.js").replaceAll("\\", "/"));
-  await attempt("setup by the older release", async () => void (await older.installWindowsSandboxAsync({ skipProfileGrant: true })));
+  await attempt("setup by the older release", async () => void (await older.installWindowsSandboxAsync({ skipProfileGrant: true, srtWin: { exe: older.VENDORED_SRT_WIN_EXE, prependArgs: [older.SRT_WIN_DISPATCH_ARG1].filter(Boolean) } })));
   await tryOpen("open on the older setup");
   await attempt("setup over it", async () => void (await install()));
   await tryOpen("open after that");

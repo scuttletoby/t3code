@@ -45,7 +45,9 @@ function codexCall(step, tools) {
   if (step.op === "edit")
     return { patch: patch(`*** Update File: ${step.path}\n@@\n-${step.old}\n+${step.text}`) };
   if (step.op === "shell") return shell(step.cmd);
-  if (step.op === "agent") return ["spawn_agent", { message: step.prompt, task_name: "lab_child" }];
+  if (step.op === "agent") return tools.includes("collaboration")
+      ? ["spawn_agent", { message: step.prompt, task_name: "lab_child" }, "collaboration"]
+      : ["spawn_agent", { message: step.prompt, task_name: "lab_child" }];
   if (step.op === "mcp") return ["ping", { word: step.word }, "mcp__t3"];
 }
 
@@ -209,6 +211,9 @@ function handle(req, res) {
     if (route.endsWith("/messages")) return anthropic(body, res);
     if (route.endsWith("/count_tokens")) return json(res, 200, { input_tokens: 10 });
     if (route.endsWith("/responses")) return responses(body, res);
+    if (route.endsWith("/wham/accounts/check"))
+      return json(res, 200, { accounts: [{ id: "lab-account", name: "Lab", workspace_backend_origin: "https://chatgpt.com", account_routing_override: "NO_CONSTRAINT" }], default_account_id: "lab-account" });
+    if (route.endsWith("/config/bundle")) return json(res, 200, {});
     if (route === "/mcp") return req.method === "POST" ? mcp(body, res) : res.writeHead(405).end();
     json(res, 404, { type: "error", error: { type: "not_found_error", message: "not in the lab" } });
   });

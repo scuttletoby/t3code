@@ -80,7 +80,8 @@ export function world(name) {
   const root = path.join(lab, name);
   const project = path.join(root, "project");
   const state = path.join(root, "state");
-  const sibling = path.join(root, "other-project");
+  // Inside the profile, where only the earlier session of the limit can have opened it.
+  const sibling = path.join(os.homedir(), "other-project-" + name);
   const outside = {
     profile: path.join(os.homedir(), "outside-" + name),
     shared: `C:\\outside-${name}-shared`,

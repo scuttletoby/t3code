@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [diag, work claude, work codex, signin, setup life, setup broken, setup cut, setup old, setup half, cost small, cost large]
+        part: [work claude, work codex, work codex local, signin, setup broken, setup old, cost small, cost large]
     steps:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:

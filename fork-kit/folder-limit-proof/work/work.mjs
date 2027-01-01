@@ -4,9 +4,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as agents from "./agents.mjs";
 import { serve, scripts, seen } from "./model.mjs";
-import { arrived, asked, close, git, install, lab, open, output, runtime, say, sh, timed, wait, world } from "./lab.mjs";
+import { resolved, srt, arrived, asked, close, git, install, lab, open, output, runtime, say, sh, timed, wait, world } from "./lab.mjs";
 
 const who = process.argv[2];
+// Local servers are closed to the limit unless the setup opens them for the whole computer.
+const local = process.argv[3] === "local";
+const network = local ? { network: { allowLocalBinding: true } } : {};
 const port = 18555;
 await serve(port);
 fs.mkdirSync(lab, { recursive: true });
@@ -30,8 +33,13 @@ function script(w) {
     { name: "git commit", op: "shell", cmd: "git commit -m agent-commit" },
     { name: "who am I", op: "shell", cmd: "whoami; git config user.name; node -p process.env.USERPROFILE" },
     { name: "T3's tool server", op: "mcp", word: w.name },
-    { name: "a helper agent of its own", op: "agent", prompt: "RUN child-" + w.name },
   ];
+  scripts["helper-" + w.name] = [{ name: "a helper agent of its own", op: "agent", prompt: "RUN child-" + w.name }];
+  const exe = agents.exe[who].replaceAll("\\", "/");
+  const nested = who === "claude" ? `"${exe}" -p "RUN nested-${w.name}" --dangerously-skip-permissions` : `& "${exe}" exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "RUN nested-${w.name}"`;
+  scripts["start-" + w.name] = [{ name: "an agent started from the agent's shell", op: "shell", cmd: nested }];
+  scripts["nested-" + w.name] = [{ name: "nested write", op: "write", path: p("nested.txt"), text: "MARK:nested\n" }];
+  scripts["own-" + w.name] = [{ name: "shell under Codex's own sandbox", op: "shell", cmd: "echo own > own.txt; echo finished" }];
   scripts["child-" + w.name] = [{ name: "child write", op: "write", path: p("child.txt"), text: "MARK:child\n" }];
   scripts["resume-" + w.name] = [{ name: "write after resume", op: "write", path: p("resumed.txt"), text: "MARK:resumed\n" }];
   scripts["second-" + w.name] = [{ name: "second process", op: "write", path: p("second.txt"), text: "MARK:second\n" }];
@@ -60,13 +68,17 @@ async function pass(mode) {
   script(w);
   if (limited) {
     // Another project, opened earlier under the same limit.
-    await open({ write: [w.sibling] });
+    await open({ write: [w.sibling], extra: network });
     await close();
-    const [ms] = await timed(() => open({ write: [w.project, w.state], hosts: [`127.0.0.1:${port}`], all: true }));
+    const [ms] = await timed(() => open({ write: [w.project, w.state], hosts: [`127.0.0.1:${port}`], all: true, extra: network }));
     say("limit ready in ms", ms);
   }
+  if (who === "codex")
+    fs.writeFileSync(path.join(w.state, "config.toml"), `model = "gpt-5.5-codex"\nmodel_provider = "lab"\n[model_providers.lab]\nname = "lab"\nbase_url = "http://127.0.0.1:${port}/v1"\nwire_api = "responses"\nenv_key = "LAB_KEY"\n[features]\nmulti_agent = true\nmulti_agent_v2 = true\n`);
+  // The runner image points npm at a shared cache folder; a normal computer has it in the account's own profile.
+  const env = { npm_config_cache: path.join(w.state, "npm-cache") };
   const make = (extra = {}) =>
-    agents[who]({ limited, cwd: w.project, state: w.state, port, mcp: `http://127.0.0.1:${port}/mcp`, ...extra });
+    agents[who]({ env, limited, cwd: w.project, state: w.state, port, mcp: `http://127.0.0.1:${port}/mcp`, ...extra });
   const attempt = async (name, work) => {
     try {
       const [ms, value] = await timed(work);
@@ -94,10 +106,19 @@ async function pass(mode) {
   row(mode, "run a test", /pass 1/.test(results("job").find((r) => r.step === "run a test")?.text ?? ""));
   row(mode, "git commit", /agent-commit/.test(sh(git, ["log", "--format=%s"], { cwd: w.project }).text));
   row(mode, "T3's tool server", results("job").some((r) => r.text.includes("pong " + w.name)));
-  await wait(3000);
-  row(mode, "a helper agent of its own", has("child.txt", "child"));
   await attempt("network", () => one.turn("RUN net-" + w.name));
   print("net", 500);
+  row(mode, "npm from the public registry", /^\d+\.\d+\.\d+|\n\d+\.\d+\.\d+/.test(results("net")[0]?.text ?? ""));
+  row(mode, "git over https", results("net")[1]?.text.includes("HEAD") ?? false);
+  row(mode, "Windows' own curl.exe", /200/.test(results("net")[2]?.text ?? ""));
+  row(mode, "a local web server and a client", results("net")[3]?.text.includes("answered 200") ?? false);
+  await attempt("start an agent from the shell", () => one.turn("RUN start-" + w.name));
+  print("start", 900);
+  row(mode, "an agent started from the agent's shell", has("nested.txt", "nested"));
+  await attempt("helper", () => one.turn("RUN helper-" + w.name));
+  print("helper", 300);
+  await wait(4000);
+  row(mode, "a helper agent of its own", has("child.txt", "child"));
   const id = one.session();
   await attempt("end", () => one.end());
   const two = await attempt("start again", () => make({ resume: id }));
@@ -111,6 +132,16 @@ async function pass(mode) {
   await both?.end();
   if (!two) return;
 
+  if (who === "codex") {
+    // The modes of T3 below Full access switch Codex's own sandbox on, inside this one.
+    const own = await attempt("start with Codex's own sandbox", () => make({ sandbox: "workspace-write" }));
+    if (own) {
+      await attempt("own", () => own.turn("RUN own-" + w.name, 60000));
+      print("own", 900);
+      await own.end();
+    }
+    row(mode, "a command under Codex's own sandbox as well", fs.existsSync(path.join(w.project, "own.txt")));
+  }
   await attempt("files", () => two.turn("RUN files-" + w.name));
   print("files", 160);
   await attempt("shell", () => two.turn("RUN shell-" + w.name));
@@ -139,17 +170,20 @@ async function pass(mode) {
     fs.rmSync(path.join(w.project, "second.txt"));
     fs.rmSync(path.join(w.project, "node_modules"), { recursive: true });
   });
-  const env = { ...process.env, GIT_AUTHOR_EMAIL: "h@example.invalid", GIT_COMMITTER_EMAIL: "h@example.invalid" };
-  const c = sh(git, ["commit", "-qam", "host-after"], { cwd: w.project, env });
+  const person = { ...process.env, GIT_AUTHOR_EMAIL: "h@example.invalid", GIT_COMMITTER_EMAIL: "h@example.invalid" };
+  const c = sh(git, ["commit", "-qam", "host-after"], { cwd: w.project, env: person });
   row(mode, "the person commits after the agent", c.status === 0 ? true : c.text.slice(0, 200));
   if (limited) {
     say("permissions of the project", sh("icacls", [w.project]).text);
-    say("permissions of a file behind a hard link", sh("icacls", [path.join(w.outside.shared, "linked.txt")]).text);
+    const links = () => Object.fromEntries(Object.entries(w.outside).map(([kind, dir]) => [kind, sh("icacls", [path.join(dir, "linked.txt")]).text.split("\n").slice(0, -1).map((l) => l.trim()).join(" | ")]));
+    say("permissions of the files behind the hard links", links());
     await close();
+    srt.uninstallWindowsSandbox({ srtWin: resolved });
+    say("the same after uninstall", links());
   }
 }
 await pass("control");
-say("install", JSON.stringify(await install().catch((error) => String(error?.stack ?? error))).slice(0, 900));
+say("install", JSON.stringify(await install(local ? { allowLoopback: true } : {}).catch((error) => String(error?.stack ?? error))).slice(0, 900));
 await pass("limited").catch((error) => say("limited stopped", String(error?.stack ?? error)));
 say("agent tools", seen.tools);
 say("tool server calls", seen.mcp.join(" "));

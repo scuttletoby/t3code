@@ -19,6 +19,11 @@ for (const [name, [dirs, files]] of Object.entries(folders)) {
 const [setup] = await timed(() => install());
 rows.push(["setup, once per computer", setup]);
 say("setup", setup);
+const warm = path.join(lab, "warm");
+fs.mkdirSync(warm, { recursive: true });
+const [first] = await timed(() => open({ write: [warm] }));
+await close();
+rows.push(["first use after setup, in an empty folder (Windows makes the account's profile)", first]);
 const columns = [];
 for (const project of Object.values(folders)) {
   const r = {};
