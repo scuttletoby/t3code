@@ -370,8 +370,8 @@ def stamp(st):
 class Dependencies:
     """One bounded inventory. Remember missing inputs too, including a not-yet-created alternates file."""
 
-    def __init__(self, cfg):
-        self.cfg = cfg
+    def __init__(self, cfg, original=None):
+        self.cfg, self.original = cfg, original     # original: where a renamed candidate was
         cfg.verify_roots()
         self.inputs = {}
         self.users = collections.defaultdict(set)
@@ -388,12 +388,24 @@ class Dependencies:
                 raise Unreadable(f'changed while checking Git dependencies: {path}')
         self.cfg.verify_roots()
 
-    def folder(self, path):
-        self.watch(path, directory)
+    def folder(self, path, read=directory):
+        self.watch(path, read)
         real = os.path.realpath(path)
         if os.path.normcase(real) != os.path.normcase(os.path.normpath(path)):
             raise Unreadable(f'Git path reached through a link: {path}')
         return folded(real)
+
+    def needs(self, path, user):
+        """Record that `user` needs the Git folder `path`, and say whether it is there. Nobody can lose objects that
+        are not there, so an absent one stops nothing else. A candidate that holds its path still stays, and verify()
+        sees it appear. Only absence counts: any other error, a link and a change stop the whole inventory. So does
+        a folder missing from the candidate being deleted, which may be in the renamed one."""
+        absent = self.watch(path) is None
+        if absent and self.original and within(same(path), self.original):
+            absent = False
+        key = self.folder(path, optional if absent else directory)
+        self.users[key].add(user)
+        return None if absent else key
 
     def checkout(self, path):
         dot = os.path.join(path, '.git')
@@ -411,18 +423,21 @@ class Dependencies:
             admin = path  # bare or separate Git directory, never a new deletion candidate
         else:
             return
-        key, user = self.folder(admin), same(path)
-        self.users[key].add((key, user))
+        # Its own metadata is told apart by this pair, also when the folder it names is not there.
+        user = same(admin), same(path)
+        if self.needs(admin, user) is None:
+            return
         link = os.path.join(admin, 'commondir')
         common = admin
         if self.watch(link) is not None:
             common = os.path.join(admin, pointer(link))
-            self.users[self.folder(common)].add((key, user))
+            if self.needs(common, user) is None:
+                return
         objects = os.path.join(common, 'objects')
         # Check each spelling before deduplicating. A link can resolve to an already visited store.
-        store = self.folder(objects)
-        self.users[store].add((key, user))
-        self.stores.append((objects, store, path))
+        store = self.needs(objects, user)
+        if store is not None:
+            self.stores.append((objects, store, path))
 
     def follow(self, original):
         seen = set()
@@ -439,9 +454,9 @@ class Dependencies:
                 if original and within(same(other), original) and self.watch(other) is None:
                     self.users[same(other)].add(('', path))  # temporarily absent after the rename
                     continue
-                store = self.folder(other)
-                self.users[store].add(('', path))
-                self.stores.append((other, store, path))
+                store = self.needs(other, ('', path))
+                if store is not None:
+                    self.stores.append((other, store, path))
 
     def user(self, target, exclude):
         top = same(target)
@@ -599,10 +614,8 @@ def check_private_refs(admin):
     """Only HEAD is covered by the history check. Other worktree refs and even orphaned logs go with
     this registration. A change inside an existing namespace need not touch the admin directory itself."""
     logs = os.path.join(admin, 'logs')
-    todo = [logs]
-    refs = os.path.join(admin, 'refs')
-    if optional(refs) is not None:
-        todo.append(refs)
+    # Without logs, reflogs() gives the reason to keep it.
+    todo = [folder for folder in (logs, os.path.join(admin, 'refs')) if optional(folder) is not None]
     while todo:
         folder = todo.pop()
         directory(folder)
@@ -1346,7 +1359,7 @@ class Run:
         gitfiles or alternates. Recheck all inputs after following the transitive dependencies."""
         if self.cfg.inaccessible:
             raise Unreadable(self.cfg.inaccessible[0])
-        borrowed = Dependencies(self.cfg)
+        borrowed = Dependencies(self.cfg, original)
         # Visit once with the greatest remaining depth, including overlapping roots and their own Git metadata.
         todo, seen = collections.defaultdict(list), set()
         for root, depth, _ in self.cfg.roots:

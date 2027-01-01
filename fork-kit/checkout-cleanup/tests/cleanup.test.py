@@ -1731,6 +1731,23 @@ class Stops(Case):
                     self.git(tree, 'cat-file', '-e', 'HEAD^{commit}')
                 kept = path if stopped == 'before' else half
                 self.assertTrue(os.path.isfile(os.path.join(kept, '.git', 'worktrees', stopped, 'logs', 'HEAD')))
+        with self.subTest('in a root, right before the rename'):
+            self.root = self.at('home', 'root-rename')
+            os.mkdir(self.root)
+            self.section.update(roots=[{'path': self.root}], stateDir=self.at('state-rename'))
+            path, tree, rename = self.clone('rename'), os.path.join(self.root, 'tree'), os.rename
+
+            def late(old, new):
+                if old == path:
+                    self.git(path, 'worktree', 'add', '-q', '--detach', tree)
+                rename(old, new)
+
+            with mock.patch.object(tool.os, 'rename', late):
+                code, text = self.event(path=[path])
+            half = os.path.join(self.root, tool.DELETING + 'rename')
+            self.assertEqual((code, os.path.isdir(half)), (1, True), text)      # its Git folder moved: for a person
+            self.assertEqual(self.event(thread=['nothing'])[0], 1)
+            self.assertTrue(os.path.isdir(os.path.join(half, '.git', 'worktrees', 'tree')))
 
     def test_a_journal_of_an_older_version_is_looked_at_as_a_new_checkout(self):
         path = self.clone()
@@ -1845,6 +1862,82 @@ class Stops(Case):
         self.kept(os.path.join(self.root, 'copy'), 'broken worktree: its repository knows it at another place')
         shutil.rmtree(self.at('home', 'main'))
         self.kept(path, 'broken worktree: its git folder')
+        for case in ('admin', 'common', 'objects', 'alternates', 'parent'):
+            for stage in ('beside', 'inside', 'appears', 'blocked'):
+                with self.subTest(case, stage=stage):
+                    self.absent_target(case, stage)
+        with self.subTest('no logs folder'):
+            self.root = self.at('home', 'no-logs')
+            os.mkdir(self.root)
+            self.section['roots'] = [{'path': self.root}]
+            path = self.worktree('no-logs', 'no-logs')
+            shutil.rmtree(os.path.join(tool.worktree_admin(path), 'logs'))
+            for _ in range(2):
+                self.kept(path, 'no reflog of HEAD')
+
+    def absent_target(self, case, stage):
+        """A checkout whose Git folder, common folder, objects or lender (or the lender's parent) is not there."""
+        name = f'{case}-{stage}'
+        self.root = self.at('home', name)
+        os.mkdir(self.root)
+        self.section.update(roots=[{'path': self.root}], stateDir=self.at('state-' + name))
+        safe, broken = self.clone('safe'), os.path.join(self.root, 'broken')
+        # What is missing is in the safe clone itself, or in a folder that is no checkout.
+        away = os.path.join(safe, '.git') if stage == 'inside' else self.at('away-' + name)
+        os.makedirs(away, exist_ok=True)
+        gone = os.path.join(away, 'gone', 'deeper') if case == 'parent' else os.path.join(away, 'gone')
+        why = ''
+        if case == 'admin':
+            self.write(os.path.join(broken, '.git'), f'gitdir: {gone}\n')
+            why = 'broken worktree: its git folder'
+        elif case == 'common':
+            admin = self.at('admin-' + name)
+            self.write(os.path.join(admin, 'commondir'), gone + '\n')
+            self.write(os.path.join(broken, '.git'), f'gitdir: {admin}\n')
+        elif case == 'objects' and stage == 'beside':
+            # Removal itself stopped inside .git: the remainder and its journal wait for a person.
+            broken, record = self.interrupt(self.clone('broken'), True)
+            gone = os.path.join(broken, '.git', 'objects')
+            shutil.rmtree(gone)
+            why = 'cannot finish'
+        elif case == 'objects':
+            admin = os.path.join(away, 'store')
+            self.write(os.path.join(admin, 'HEAD'), 'ref: refs/heads/main\n')
+            self.write(os.path.join(broken, '.git'), f'gitdir: {admin}\n')
+            gone = os.path.join(admin, 'objects')
+        else:
+            self.clone('broken', thread=False)
+            self.write(os.path.join(broken, '.git', 'objects', 'info', 'alternates'), gone + '\n')
+        follow, scans = tool.Dependencies.follow, 0
+
+        def late(inventory, original):
+            nonlocal scans
+            scans += 1
+            follow(inventory, original)
+            if scans == 2:                  # the fresh scan right before the rename
+                os.makedirs(gone)
+
+        if stage == 'beside':
+            for again in (False, True):
+                path = self.clone('later') if again else safe
+                code, text = self.run_tool()
+                self.assertEqual((os.path.exists(path), os.path.isdir(broken)), (False, True), text)
+                self.assertTrue([x for x in self.lines if broken in x and why in x], text)
+                self.assertEqual(code, 0 if case in ('admin', 'alternates', 'parent') else 1, text)
+                if case == 'objects':
+                    self.assertTrue(os.path.isfile(record), text)
+        elif stage == 'inside':
+            self.stays(safe, 'borrows its objects or Git directory')
+        elif stage == 'appears':
+            with mock.patch.object(tool.Dependencies, 'follow', late):
+                self.stays(safe, 'changed while checking Git dependencies', code=1)
+            self.assertEqual(scans, 2)
+        else:
+            os.chmod(away, 0)
+            try:
+                self.stays(safe, 'Permission denied', code=1)
+            finally:
+                os.chmod(away, 0o700)
 
 
 class LowDisk(Case):

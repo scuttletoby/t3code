@@ -43,7 +43,9 @@ The dependency search includes the configured roots themselves and, within each 
 names, nested checkouts and bare repositories. It skips links and Git internals when walking folders.
 Only an outer checkout strictly below a root can go. A checkout that contains a configured root stays.
 A clone or worktree stays if another checkout needs a Git directory or object store anywhere inside it.
-Unreadable or changing Git paths also prevent removal.
+Unreadable or changing Git paths also prevent removal. A Git folder, object store or lender that is **not there**
+stops only the checkouts that hold its path: nobody can lose objects that are already gone. If it appears before the
+check ends, the delete stops.
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. It stays if its registration has private refs or logs besides the `HEAD` reflog, even if the
@@ -185,7 +187,8 @@ sparse or compacted.
   Cleanup compares those tips again before removing the worktree and its registration.
   Recovery checks dependencies at both names. A checkout using the renamed folder
   prevents even a move back, including a registered worktree outside the roots. Once removal may have begun,
-  any remainder that fails these checks stays with its journal for inspection (exit 1).
+  any remainder that fails these checks stays with its journal for inspection (exit 1). A clone
+  whose removal stopped inside `.git` often ends like this. It does not hold back the other checkouts.
 - **a program opens a file in it during a run:** processes are listed anew right before the rename and right after it, so
   the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
 - **a journal is from an older version:** an intact, unchecked move is put back for fresh judgment. A checked
@@ -201,7 +204,9 @@ sparse or compacted.
   inside a checkout keeps it.
 - **the settings are older or newer than the tool:** settings without `match` work as before. A tool older than `match`
   refuses settings that have it (unknown key, exit 2, nothing deleted): install the new tool before adding it.
-- **a worktree is broken** (its repository is gone, or it was copied or moved by hand): named and kept, always.
+- **a worktree is broken** (its repository is gone, or it was copied or moved by hand): named and kept, always. Like a
+  clone whose lender is gone, it does not hold back the other checkouts.
+- **a worktree has no reflog, or no `logs` folder at all:** kept for that reason, exit code unchanged.
 - **T3's database is missing, unreadable or of an unknown layout:** every checkout stays, exit 1.
 - **a remote gives no answer** (offline, no login, repository gone): its checkouts stay, exit 1.
 
@@ -215,7 +220,8 @@ Exit 0: done. 1: something could not be read, failed, or is half deleted. 2: ref
 - T3's own snapshots of a thread's files (`refs/t3/`) go with a clone; its thread is over by then.
 - Unregistered borrowers outside the roots or below the configured depth are not seen. The tool rechecks
   the directories, Git pointers and alternates it read, including missing files. Git writers do not take the
-  cleanup lock. A write after the last check of a file, root or ref can still race a rename or removal.
+  cleanup lock. A Git path written in a container or another system counts as missing when it does not exist here.
+  A write after the last check of a file, root or ref can still race a rename or removal.
 - Agents that work in a folder T3 was not told about count as "no thread known": such a checkout goes only when GitHub
   says its pull request ended, and a process working in it keeps it.
 - `githubCommand` is given the time a git command has (180 s) to answer.
