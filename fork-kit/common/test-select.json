@@ -45,6 +45,7 @@
         "apps/server/src/serviceLauncher.ts",
         "apps/server/src/usage/UsagePacingGate.ts",
         "docs/fork/**",
+        "fork-ci/actions/owner-questions/**",
         "fork-ci/actions/pr-queue/**",
         "fork-kit/*/sbin/*-install",
         "fork-kit/agent-guards/**",
