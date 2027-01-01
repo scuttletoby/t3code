@@ -28,6 +28,7 @@ import { ServerConfig } from "../config.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as UsageReadingsHistory from "./UsageReadingsHistory.ts";
 import {
+  historyFileName,
   accountOf,
   DEFAULT_RETENTION_MS,
   type HistoryReading,
@@ -110,13 +111,13 @@ const historyDirectory = Effect.gen(function* () {
   return path.join(root, "usage-readings");
 });
 
-/** Writes a history file the way an earlier run (or another T3 version) left it. */
+/** Writes a history file the way an earlier run left it. */
 const seedHistory = (directory: string, instanceId: ProviderInstanceId, lines: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     yield* fs.makeDirectory(directory, { recursive: true });
-    const file = path.join(directory, `${instanceId}.jsonl`);
+    const file = path.join(directory, historyFileName(instanceId));
     yield* fs.writeFileString(file, lines);
     return file;
   });
@@ -150,6 +151,40 @@ const failingReadsOf = (unreadable: string, denied: () => boolean = () => true) 
     };
     return faulty;
   });
+
+/**
+ * A volume as on Windows: names that differ only by case are one entry, and a device name before
+ * the first dot is no file.
+ */
+const windowsVolume = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const entry = (filePath: string) =>
+    Effect.gen(function* () {
+      const name = path.basename(filePath);
+      if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)) return yield* diskFull(filePath);
+      const names = yield* fs
+        .readDirectory(path.dirname(filePath))
+        .pipe(Effect.orElseSucceed((): Array<string> => []));
+      const found = names.find((other) => other.toLowerCase() === name.toLowerCase());
+      return path.join(path.dirname(filePath), found ?? name);
+    });
+  const volume: FileSystem.FileSystem = {
+    ...fs,
+    exists: (filePath) => entry(filePath).pipe(Effect.flatMap(fs.exists)),
+    readFileString: (filePath, encoding) =>
+      entry(filePath).pipe(Effect.flatMap((file) => fs.readFileString(file, encoding))),
+    writeFileString: (filePath, data, writeOptions) =>
+      entry(filePath).pipe(Effect.flatMap((file) => fs.writeFileString(file, data, writeOptions))),
+    remove: (filePath, removeOptions) =>
+      entry(filePath).pipe(Effect.flatMap((file) => fs.remove(file, removeOptions))),
+    rename: (from, to) =>
+      Effect.all([entry(from), entry(to)]).pipe(
+        Effect.flatMap(([source, target]) => fs.rename(source, target)),
+      ),
+  };
+  return volume;
+});
 
 /** Collects warning and info messages logged by the effect it is provided to. */
 const logCollector = () => {
@@ -253,7 +288,7 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
         [42],
       );
       const fs = yield* FileSystem.FileSystem;
-      assert.deepStrictEqual(yield* fs.readDirectory(directory), [`${INSTANCE}.jsonl`]);
+      assert.deepStrictEqual(yield* fs.readDirectory(directory), [historyFileName(INSTANCE)]);
     }),
   );
 
@@ -870,7 +905,7 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
       assert.deepStrictEqual(yield* history.readings(SECOND), []);
       assert.deepStrictEqual((yield* fs.readDirectory(directory)).toSorted(), [
         "Not An Id.jsonl",
-        `${INSTANCE}.jsonl`,
+        historyFileName(INSTANCE),
         "notes.txt",
       ]);
     }),
@@ -932,7 +967,10 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
       yield* history.record([provider(limits(at(3 * MINUTE), 45))]);
 
       const path = yield* Path.Path;
-      assert.strictEqual((yield* fileLines(path.join(directory, `${INSTANCE}.jsonl`))).length, 5);
+      assert.strictEqual(
+        (yield* fileLines(path.join(directory, historyFileName(INSTANCE)))).length,
+        5,
+      );
       assert.deepStrictEqual(percents(yield* history.readings(INSTANCE)), [40, 41, 42, 45]);
     }),
   );
@@ -1103,7 +1141,10 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
       }
       const path = yield* Path.Path;
       // Compactions after appends 3, 6 and 9 each cut to 4; append 10 adds one.
-      assert.strictEqual((yield* fileLines(path.join(directory, `${INSTANCE}.jsonl`))).length, 5);
+      assert.strictEqual(
+        (yield* fileLines(path.join(directory, historyFileName(INSTANCE)))).length,
+        5,
+      );
       assert.deepStrictEqual(percents(yield* history.readings(INSTANCE)), [5, 6, 7, 8, 9]);
     }),
   );
@@ -1282,10 +1323,11 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
       const path = yield* Path.Path;
       const directory = yield* historyDirectory;
       yield* seedHistory(directory, INSTANCE, jsonLines([reading(at(-MINUTE), 40)]));
-      // What writeFileStringAtomically leaves when killed before its rename.
-      const leftover = path.join(directory, `${INSTANCE}.jsonl.Ab12Cd`);
-      yield* fs.makeDirectory(leftover);
-      yield* fs.writeFileString(path.join(leftover, "contents.tmp"), '{"checkedAt":');
+      // What writeFileStringAtomically leaves when killed before its rename, in older versions and now.
+      for (const name of [`${INSTANCE}.jsonl.Ab12Cd`, "t3-write-Ab12Cd"]) {
+        yield* fs.makeDirectory(path.join(directory, name));
+        yield* fs.writeFileString(path.join(directory, name, "contents.tmp"), '{"checkedAt":');
+      }
       // Not a leftover: a file of that shape is left alone.
       yield* fs.writeFileString(path.join(directory, `${SECOND}.jsonl.note`), "keep\n");
 
@@ -1293,8 +1335,8 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
       yield* history.compact;
 
       assert.deepStrictEqual((yield* fs.readDirectory(directory)).toSorted(), [
-        `${INSTANCE}.jsonl`,
         `${SECOND}.jsonl.note`,
+        historyFileName(INSTANCE),
       ]);
       assert.deepStrictEqual(percents(yield* history.readings(INSTANCE)), [40]);
     }),
@@ -1507,6 +1549,125 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
     }),
   );
 
+  it.effect("keeps case-only twins and device names apart on a volume that ignores case", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const directory = yield* historyDirectory;
+      const volume = yield* windowsVolume;
+      const ids = ["work", "WORK", "aux", "AUX"].map((id) => ProviderInstanceId.make(id));
+      // Every start records, compacts and reads back; the last one only reads.
+      for (let start = 0; start < 3; start++) {
+        const history = yield* make({ directory, instanceIds: Effect.succeed(ids) }).pipe(
+          Effect.provideService(FileSystem.FileSystem, volume),
+        );
+        yield* history.compact;
+        if (start < 2) {
+          yield* history.record(
+            ids.map((id, index) => provider(limits(at(start * MINUTE), 10 * index + start), id)),
+          );
+          yield* history.compact;
+        }
+        const last = Math.min(start, 1);
+        for (const [index, id] of ids.entries()) {
+          assert.deepStrictEqual(
+            percents(yield* history.readings(id)),
+            [10 * index, 10 * index + 1].slice(0, last + 1),
+          );
+        }
+      }
+    }),
+  );
+
+  it.effect("takes over files of older versions once, also after a stop half-way", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* historyDirectory;
+      const old = (id: string) => path.join(directory, `${id}.jsonl`);
+      const volume = yield* windowsVolume;
+      const start = (fileSystem: FileSystem.FileSystem) =>
+        make({ directory, instanceIds: Effect.succeed([INSTANCE]) }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        );
+      yield* fs.makeDirectory(directory, { recursive: true });
+      yield* fs.writeFileString(old(INSTANCE), jsonLines([reading(at(-3 * MINUTE), 40)]));
+
+      // A reader that comes before compaction takes the file over too.
+      const first = yield* start(volume);
+      assert.deepStrictEqual(percents(yield* first.readings(INSTANCE)), [40]);
+      yield* first.record([provider(limits(at(-2 * MINUTE), 41))]);
+
+      // An older version ran again and wrote its own file; then joining it stops before the remove.
+      yield* fs.writeFileString(old(INSTANCE), jsonLines([reading(at(-MINUTE), 42)]));
+      const stopped = yield* start({
+        ...volume,
+        remove: (filePath, removeOptions) =>
+          filePath === old(INSTANCE)
+            ? Effect.fail(diskFull(filePath))
+            : volume.remove(filePath, removeOptions),
+      });
+      const refused = yield* Effect.flip(stopped.readings(INSTANCE));
+      assert.strictEqual(refused._tag, "UsageHistoryUnreadable");
+
+      for (let again = 0; again < 2; again++) {
+        const history = yield* start(volume);
+        yield* history.compact;
+        assert.deepStrictEqual(percents(yield* history.readings(INSTANCE)), [40, 41, 42]);
+      }
+      assert.deepStrictEqual(yield* fs.readDirectory(directory), [historyFileName(INSTANCE)]);
+    }),
+  );
+
+  it.effect("sets aside an old file two instances shared, and splits none that were apart", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const upper = ProviderInstanceId.make("WORK");
+      const lower = ProviderInstanceId.make("work");
+      const mixed = jsonLines([reading(at(-3 * MINUTE), 70), reading(at(-2 * MINUTE), 10)]);
+
+      const shared = yield* historyDirectory;
+      const volume = yield* windowsVolume;
+      yield* fs.makeDirectory(shared, { recursive: true });
+      // The second time an older version ran again, and the instance that named the file is gone.
+      for (const [old, aside, ids] of [
+        ["work.jsonl", "work.shared.jsonl", [upper, lower]],
+        ["WORK.jsonl", "WORK.shared-2.jsonl", [lower]],
+      ] as const) {
+        yield* fs.writeFileString(path.join(shared, old), mixed);
+        const history = yield* make({ directory: shared, instanceIds: Effect.succeed(ids) }).pipe(
+          Effect.provideService(FileSystem.FileSystem, volume),
+        );
+        yield* history.compact;
+        assert.deepStrictEqual(yield* history.readings(upper), []);
+        assert.deepStrictEqual(yield* history.readings(lower), []);
+        assert.strictEqual(yield* fs.readFileString(path.join(shared, aside)), mixed);
+      }
+      assert.strictEqual((yield* fs.readDirectory(shared)).length, 2);
+
+      // On a volume that tells case apart each old file has one owner.
+      const apart = yield* historyDirectory;
+      yield* fs.makeDirectory(apart, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(apart, "WORK.jsonl"),
+        jsonLines([reading(at(-MINUTE), 70)]),
+      );
+      yield* fs.writeFileString(
+        path.join(apart, "work.jsonl"),
+        jsonLines([reading(at(-MINUTE), 10)]),
+      );
+      const history = yield* make({
+        directory: apart,
+        instanceIds: Effect.succeed([upper, lower]),
+      });
+      yield* history.compact;
+      assert.deepStrictEqual(percents(yield* history.readings(upper)), [70]);
+      assert.deepStrictEqual(percents(yield* history.readings(lower)), [10]);
+    }),
+  );
+
   it.effect("starts from a missing directory", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
@@ -1603,7 +1764,7 @@ it.layer(NodeServices.layer)("UsageReadingsHistory", (it) => {
             Effect.provide(ServerConfig.layerTest(baseDir, baseDir)),
           );
           const directory = path.join(stateDir, "usage-readings");
-          const recorded = (yield* fileLines(path.join(directory, `${INSTANCE}.jsonl`))).map(
+          const recorded = (yield* fileLines(path.join(directory, historyFileName(INSTANCE)))).map(
             (line) => JSON.parse(line) as UsageReading,
           );
           assert.deepStrictEqual(percents(recorded), [40, 45, 55]);
