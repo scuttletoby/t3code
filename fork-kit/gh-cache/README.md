@@ -71,7 +71,8 @@ It copies the wrapper to `~/.local/share/fork-kit/gh-cache/`, links `~/.local/bi
 to it, writes the config (an existing one keeps its settings) and, on Linux with systemd,
 `~/.config/environment.d/995-gh-cache.conf` (`PATH=~/.local/bin:${PATH}`; numbered to come after `99-environment.conf`, which on Ubuntu sets PATH outright) so user units without their own PATH find
 it too. The user manager reads that file on `systemctl --user daemon-reload` (safe for running units)
-or the next login; a service gets it at its next start. Units with `Environment=PATH=` need `~/.local/bin` first in it. Run again to update; it refuses
+or the next login; a service gets it at its next start. Units with `Environment=PATH=` need `~/.local/bin` first in it. Run again to update (or list it in
+[fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release)); it refuses
 to replace a `~/.local/bin/gh` that is not its own. `--uninstall` removes the links, the copy and the drop-in, and
 keeps the config and the cache.
 

@@ -13,7 +13,8 @@ What it does about it:
 - `tick` (the user timer): for a repository behind the latest release, with "bump" on and no hold, runs that
   release's own fork-kit/adopt/project.py `pin --open-pr` in a fresh shallow clone (the same pin pull request a
   project's scheduled workflow would open), once per release; a bump pull request closed without merging is
-  reported, never reopened;
+  reported, never reopened. It also runs, as this user, the release's own installer of each kit in "userKits" that is
+  not on that release: from a tree of the protected release tip only, and a failed (kit, release) once;
 - `kits --apply` (root, the system timer): checks the protected release tip once, runs each kit's installer
   from that release and its self-check, and on failure restores the previous copy from disk. A failed (kit, release)
   is not tried again until a newer release.
@@ -126,6 +127,7 @@ def parse(section, where):
         'libexec': (str, '/usr/local/libexec', _path),
         'kits': (list, [], None),
         'kitsState': (str, '/var/lib/fork-align/kits.json', _path),
+        'userKits': (list, [], None),
         't3Home': (str, '~/.t3', _path),
         'retryMinutes': (int, 60, lambda v: None if 1 <= v <= 10080 else 'must be 1 to 10080'),
     }, where)
@@ -150,6 +152,13 @@ def parse(section, where):
         for arg in k['args']:
             if arg in ('--repo', '--archive', '--release-branch') or '--source'.startswith(arg) or '--sha'.startswith(arg):
                 raise MachineFileError(f'{where}.kits: {k["dir"]}: release and source are set by fork-align')
+    s['userKits'] = [machine_file.fields(k, {
+        'dir': (str, REQ, lambda v: None if DIR_RE.match(v) else 'must be a kit folder name'),
+        'args': (list, [], _strings(lambda v: 'must not uninstall' if re.match(r'--(u|report-u)', v) else
+                                    'must be one line' if not v or not v.isprintable() else None)),
+    }, f'{where}.userKits[{i}]') for i, k in enumerate(s['userKits'])]
+    if len({k['dir'] for k in s['userKits']}) != len(s['userKits']):
+        raise MachineFileError(f'{where}.userKits: a kit is given twice')
     names = [r['repo'] for r in s['repos']]
     if len(set(names)) != len(names):
         raise MachineFileError(f'{where}.repos: a repository is given twice')
@@ -445,21 +454,28 @@ def protected_branch(env, repo, folder):
     return r.stdout
 
 
+def users_branch(env, repo, folder):
+    """GitHub's answer about ci-release for this user's own kits, read with the user's gh login."""
+    return json.dumps(env.api(f'repos/{repo}/branches/ci-release'))
+
+
 @contextlib.contextmanager
-def release_tree(env, repo, parent, latest, tags):
-    """Check the exact protected tip before running any release code. Extract the mirror's archive only once."""
+def release_tree(env, repo, parent, latest, tags, root=True):
+    """Check the exact protected tip before running any release code. Extract the mirror's archive only once.
+    root=False: for this user's own kits, in the user's own state folder. Root never uses that tree."""
     sha = latest['sha']
     folder, mirror = os.path.join(parent, 'releases'), os.path.join(parent, 'mirror.git')
     try:
-        # The lock lives beside both folders. Check the entire path before using a persistent mirror as root.
-        machine_file.read_protected_text(os.path.join(parent, 'kits.lock'), OWNER_UID)
+        if root:
+            # The lock lives beside both folders. Check the entire path before using a persistent mirror as root.
+            machine_file.read_protected_text(os.path.join(parent, 'kits.lock'), OWNER_UID)
         shutil.rmtree(folder, ignore_errors=True)
         os.mkdir(folder, 0o700)
     except (OSError, MachineFileError) as e:
         raise Unreadable(str(e)) from None
     try:
         # Unlike a standalone bootstrap, align only accepts the tip. Equality proves ancestry without /compare.
-        answer = protected_branch(env, repo, folder)
+        answer = (protected_branch if root else users_branch)(env, repo, folder)
         try:
             branch = json.loads(answer)
             tip = branch['commit']['sha']
@@ -753,6 +769,71 @@ def bump(env, cfg, rec, latest, bumps, now, workdir):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---- this user's own kits --------------------------------------------------------------------------------------
+
+def user_kit_state(cfg, kit, rec, latest, today):
+    """held, failed (at this release with these args: not again), current or behind (also: stopped half-way, never
+    installed, or its copy is gone)."""
+    hold = machine_hold(cfg, f'kit:{kit["dir"]}', today)
+    if hold and hold['state'] == 'active':
+        return 'held'
+    if (rec.get('sha'), rec.get('args')) != (latest['sha'], kit['args']):
+        return 'behind'
+    if rec.get('result') == 'failed':
+        return 'failed'
+    return 'current' if rec.get('result') == 'installed' and os.path.isdir(user_kit_folder(kit)) else 'behind'
+
+
+def user_kit_folder(kit):
+    return expand(f'~/.local/share/fork-kit/{kit["dir"]}')
+
+
+def check_user_kits(cfg, latest, today, records):
+    out = []
+    for k in cfg['userKits']:
+        rec = records.get(k['dir']) or {}
+        out.append({'kit': k['dir'], 'sha': rec.get('runs', ''), 'status': user_kit_state(cfg, k, rec, latest, today),
+                    **({'tried': rec.get('sha', ''), 'at': rec.get('at', ''), 'error': rec.get('error', '')}
+                       if rec.get('result') == 'failed' else {})})
+    return out
+
+
+def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
+    """Runs, as this user, the latest release's own <kit>-user-install of each configured kit that is not on it. The
+    installers check the new copy and the settings before they change anything and put the old copy back on an error,
+    so a failure leaves the kit as it was. save() writes `records` before and after each install: a run stopped
+    half-way is done again, a failed one waits for a newer release or other args."""
+    for gone in set(records) - {k['dir'] for k in cfg['userKits']}:
+        del records[gone]
+    today = now.date().isoformat()
+    todo = [k for k in cfg['userKits']
+            if user_kit_state(cfg, k, records.get(k['dir']) or {}, latest, today) == 'behind']
+    if not todo:
+        return
+    if os.geteuid() == 0:
+        raise Unreadable('root installs no kit of a user: run fork-align tick as the user')
+    if latest['sha'] != latest['releaseTip']:
+        return                                       # the tag is there before the branch moved: the next tick
+    with release_tree(env, cfg['source'], parent, latest, tags, root=False) as top:
+        for k in todo:
+            name, runs = k['dir'], (records.get(k['dir']) or {}).get('runs', '')
+            rec = records[name] = {'result': 'installing', 'sha': latest['sha'], 'args': k['args'], 'runs': runs,
+                                   'at': now.isoformat()}
+            save()
+            tool = os.path.join(top, 'fork-kit', name, 'bin', f'{name}-user-install')
+            if not os.path.isfile(tool):
+                rec.update(result='failed', error=f'{latest["tag"]} has no fork-kit/{name}/bin/{name}-user-install')
+            else:
+                r = env.run([sys.executable, '-I', '-B', tool, *map(expand, k['args'])], cwd=top, timeout=1800)
+                if r.returncode:
+                    rec.update(result='failed', error=(r.stderr or r.stdout or 'failed').strip()[-300:])
+                elif not os.path.isdir(user_kit_folder(k)):
+                    rec.update(result='failed', error=f'the installer left no {user_kit_folder(k)}')
+                else:
+                    rec.update(result='installed', runs=latest['sha'])
+            save()
+
+
 # ---- the user run ---------------------------------------------------------------------------------------------
 
 def run(cfg, env=None, open_prs=False, now=None, prefix=''):
@@ -762,9 +843,9 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
     today = now.date().isoformat()
     state_dir = expand(cfg['stateDir'])
     try:
-        latest, errors = latest_release(env, cfg['source']), []
+        (latest, tags), errors = releases(env, cfg['source']), []
     except Unreadable as e:
-        latest, errors = None, [str(e)]
+        latest, tags, errors = None, {}, [str(e)]
     with Lock(os.path.join(state_dir, 'lock'), 'tick' if open_prs else 'check', latest and latest['sha']) as lock:
         env.step = lock.step
         cache = read_state(os.path.join(state_dir, 'cache.json'))
@@ -772,7 +853,7 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
         bumps = cache.setdefault('bumps', {})
         result = {'version': STATE_VERSION, 'at': now.isoformat(), 'source': cfg['source'], 'errors': errors}
         result['latest'] = latest
-        repos = []
+        repos, tick = [], open_prs
         if latest and open_prs:
             try:
                 if not on_release_branch(env, cfg['source'], latest):
@@ -793,6 +874,16 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
             for gone in set(repos_cache) - {r['repo'] for r in cfg['repos']}:
                 repos_cache.pop(gone, None)
             result['kits'] = check_kits(cfg, latest, today, prefix)
+            records = cache.setdefault('userKits', {})
+            if tick:
+                try:
+                    apply_user_kits(env, cfg, latest, tags, records, now, state_dir,
+                                    lambda: write_json(os.path.join(state_dir, 'cache.json'), cache))
+                except NotYet:
+                    pass                             # GitHub's branch answer is a release behind git: the next tick
+                except Unreadable as e:
+                    result['errors'].append(f'user kits: {e}')
+            result['userKits'] = check_user_kits(cfg, latest, today, records)
         result['repos'] = repos
         result['skillCopies'] = skill_copies(repos)
         result['kitApply'] = read_state(prefix + cfg['kitsState']) if cfg['kits'] else None
@@ -830,6 +921,9 @@ def report(r):
         for k in kits:
             lines.append(f'| {k["kit"]} | {k["sha"][:12]} | {k["status"]}'
                          + ('' if k['managed'] else ' (no upgrade configured)') + ' |')
+    for k in r.get('userKits') or []:
+        lines.append(f'- user kit {k["kit"]}: {k["status"]}, runs {k["sha"][:12] or "an unknown release"}'
+                     + (f'; {k["tried"][:12]} was not installed: {k["error"]}' if k['status'] == 'failed' else ''))
     apply = r.get('kitApply') or {}
     for name, a in sorted((apply.get('kits') or {}).items()):
         if a.get('result') not in (None, 'installed', 'current'):
@@ -996,7 +1090,8 @@ def install_kit(env, cfg, kit, sha, top, prefix, rollback=False):
 USAGE = """fork-align: keep project repositories and this machine in line with the fork's latest release.
 
   fork-align check          read everything, write <stateDir>/latest.json and report.md, print the report
-  fork-align tick           check, then open the pin pull request of each repository behind (the user timer)
+  fork-align tick           check, open the pin pull request of each repository behind, and install the latest
+                            release of each kit in "userKits" as this user (the user timer)
   fork-align kits [--apply] (root) list kit upgrades; --apply installs them (the system timer)
   fork-align report         print the last report
 
@@ -1023,7 +1118,7 @@ def main(argv):
         if cmd in ('check', 'tick') and len(argv) == 1:
             r = run(cfg, open_prs=cmd == 'tick')
             print(report(r), end='')
-            return 0
+            return 2 if any(k.get('at') == r['at'] for k in r.get('userKits', [])) else 0    # once per failure
         if cmd == 'report' and len(argv) == 1:
             try:
                 with open(os.path.join(expand(cfg['stateDir']), 'report.md'), encoding='utf-8') as f:

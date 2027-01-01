@@ -37,11 +37,13 @@
         "fork-ci/**",
         "fork-kit/*/sbin/*-install",
         "fork-kit/adopt/**",
+        "fork-kit/checkout-cleanup/bin/**",
+        "fork-kit/common/**",
         "fork-kit/gh-apps/**",
         "fork-kit/labels/**",
         "fork-kit/toolfit/**"
       ],
-      "why": "fork-align runs the release's fork-kit/adopt folder and kit bootstraps; the trace follows the paths those name"
+      "why": "fork-align runs the release's fork-kit/adopt folder and kit bootstraps, and a test installs checkout-cleanup from a release with its real user installer; the trace follows the paths those name"
     }
   ]
 }
