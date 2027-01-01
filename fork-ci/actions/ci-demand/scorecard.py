@@ -20,6 +20,7 @@ import argparse, contextlib, datetime as dt, glob, json, os, re, sys, time
 FORMAT = 1              # of the snapshot and the baseline
 CACHE_FORMAT = 1        # ci_demand.FORMAT: a page of another format is left out and counted
 SEARCH_CAP = 1000       # ci_demand.SEARCH_CAP
+RESULT_UNKNOWN = 'result_unknown'   # ci_demand.RESULT_UNKNOWN
 WINDOW = 7              # active days before and after a rollout, and the days a provider may be silent
 PART_AGE = 3600
 MILESTONES = ('accepted', 'started', 'first_push', 'green', 'ready', 'merged', 'released', 'verified')
@@ -274,8 +275,9 @@ def read_ci(source, cfg, end, over=True):
     minutes and its result are not known. So is a run with a saved job or jobs page of a newer attempt than its saved
     list page: ci_demand.py keys a jobs page by the attempt its list page named, but GitHub answers with every attempt
     that exists when it is asked (a re-run between the two), so the conclusion on the list page is of an older attempt
-    and the newest attempt may not be over."""
-    runs, newest, windows, pages, later, seen = {}, {}, {}, {}, {}, {}
+    and the newest attempt may not be over. A job GitHub never finished (ci_demand.close_jobs) is on its page, so it is no
+    gap; it is counted in `unknown`, without minutes, unless another page of the run has its end."""
+    runs, newest, windows, pages, later, seen, unknown, ended = {}, {}, {}, {}, {}, {}, {}, {}
     prefix = f'repos/{cfg["repo"]}/actions/runs'
 
     def run(rid):
@@ -329,6 +331,10 @@ def read_ci(source, cfg, end, over=True):
                     made = done
                 attempt = count(j.get('run_attempt')) or 1
                 seen[m.group(1)] = max(seen[m.group(1)], attempt)
+                if j.get('status') == RESULT_UNKNOWN:
+                    unknown.setdefault(m.group(1), set()).add(name_of(j.get('id')))
+                    continue
+                ended.setdefault(m.group(1), set()).add(name_of(j.get('id')))
                 if done is None and history and j.get('status') == 'completed' and not j.get('runner_name'):
                     done = made   # a job cancelled in queue can have only its creation time
                 if done is None or made is None:
@@ -364,6 +370,7 @@ def read_ci(source, cfg, end, over=True):
             r['observed_attempt'] = seen.get(r['id'], 0)
             r['no_jobs'] |= r['refresh'] or int(r['id']) in gaps
         r['attempts'] = max([r['attempts'], *(j['attempt'] for j in jobs)])
+        r['unknown'] = len(unknown.get(r['id'], set()) - ended.get(r['id'], set()))
         r['rerun_later'] = False
         if r['id'] in later:   # its result on this day is not known: the attempts it had made by then, no conclusion
             r['attempts'], r['conclusion'] = max([1, *(j['attempt'] for j in jobs)]), None
@@ -528,7 +535,7 @@ class Joined:
                 cost['attempts'] += r['attempts'] / len(ids)
                 cost['no_jobs'] += r['no_jobs']
                 if cfg['greenWorkflow'] and r['workflow'] == cfg['greenWorkflow'] and r['conclusion'] == 'success' \
-                        and r['done'] and not r['no_jobs']:   # partly saved: its green time is not known
+                        and r['done'] and not r['no_jobs'] and not r['unknown']:   # else its green time is not known
                     cost['events'].append({'event': 'green', 'at': r['done'], 'revision': r['revision']})
         for a in sorted(agents.values(), key=lambda a: (a['at'], a['id'])):
             ids = sorted(next((self.runs[i] for i in a['ids'] if i in self.runs), ()))
@@ -798,7 +805,8 @@ def build(cfg, args, day, is_over):
            'other_projects_rows': other, 'unmatched': unmatched,
            'ci': {'runs': len(joined.ci), 'runner_minutes': total if joined.ci and not no_jobs else None,
                   'unmatched_minutes': sum(r['minutes'] for r, ids in joined.ci if not ids)
-                  if joined.ci and not any(r['no_jobs'] for r, ids in joined.ci if not ids) else None},
+                  if joined.ci and not any(r['no_jobs'] for r, ids in joined.ci if not ids) else None,
+                  'jobs_result_unknown': sum(r['unknown'] for r, _ in joined.ci)},
            'providers_last_days': providers,
            'states': {s: sum(r['state'] == s for r in rows) for s in sorted({r['state'] for r in rows})},
            'undelivered': {s: stats([r['age_s'] for r in going if r['state'] == s]) for s in sorted({r['state'] for r in going})},
@@ -963,6 +971,8 @@ def text(doc, path, what):
             for p, t in w['tokens_per_change'].items()]
     out += [f'not delivered, {s}: {v["n"] + v["missing"]}, age p50 {span(v["p50"])}, p90 {span(v["p90"])}'
             for s, v in doc['undelivered'].items()]
+    if doc['ci']['jobs_result_unknown']:
+        out.append(f'CI jobs GitHub never finished (result unknown, no minutes counted): {doc["ci"]["jobs_result_unknown"]}')
     out += [f'unmatched {k}: {u["total"]}, {len(u["today"])} on this day' for k, u in doc['unmatched'].items()]
     for name, r in doc['rollouts'].items():
         for against in ('against_before', 'against_baseline'):
