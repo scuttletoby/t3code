@@ -86,6 +86,8 @@ export interface ResolvedPeerLink {
   /** The first address that answered as this peer. */
   readonly url: string;
   readonly token: string;
+  /** Fork: the version the peer said it runs when it answered (fork/peerAnswer.ts). */
+  readonly serverVersion: string;
   /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
 }
@@ -847,6 +849,7 @@ const make = Effect.gen(function* () {
         link: yield* withLabel(link, peer.label),
         url,
         token: new TextDecoder().decode(stored.value),
+        serverVersion: peer.serverVersion,
         capabilities: peer.capabilities,
       };
     },

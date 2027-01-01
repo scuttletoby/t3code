@@ -96,6 +96,8 @@ const makeHarness = (
     readonly recordWithoutTask?: boolean;
     /** The record here is refused, as when the parent's run was stopped meanwhile. */
     readonly recordFails?: boolean;
+    /** The first launch runs there, but its answer cannot be read here. */
+    readonly firstAnswerUnreadable?: boolean;
     /** The stop sent there fails, as when the box stopped answering. */
     readonly stopFails?: boolean;
   } = {},
@@ -129,6 +131,18 @@ const makeHarness = (
             launches.push((params as { readonly clientRequestId: string }).clientRequestId);
           }).pipe(
             Effect.andThen(options.duringLaunch?.hold ?? Effect.void),
+            Effect.andThen(
+              Effect.suspend(() =>
+                options.firstAnswerUnreadable && launches.length === 1
+                  ? Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: "The answer could not be read.",
+                      }),
+                    )
+                  : Effect.void,
+              ),
+            ),
             Effect.as({ threadId: childThreadId, runId: null, modelSelection }),
           );
         }
@@ -324,6 +338,26 @@ it.effect("an uninterrupted delegate call launches, records and follows once", (
       assert.deepStrictEqual(result, { taskId });
       yield* Deferred.await(harness.following);
       assert.strictEqual(harness.launches.length, 1);
+      assert.deepStrictEqual(harness.followed, [taskId]);
+    }),
+  ),
+);
+
+it.effect("a launch whose answer was unreadable is asked for again by its key and recorded", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ firstAnswerUnreadable: true });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(harness.delegate)));
+      // It may run there, so it is neither stopped nor recorded on a guess.
+      assert.deepStrictEqual(harness.stops, []);
+      assert.deepStrictEqual(harness.records, []);
+
+      assert.deepStrictEqual(yield* harness.delegate, { taskId });
+      yield* Deferred.await(harness.following);
+      // The box replays a launch by this key, so the same one both times finds the same thread.
+      const key = `delegate:${parentThreadId}:review-on-box`;
+      assert.deepStrictEqual(harness.launches, [key, key]);
+      assert.deepStrictEqual(harness.records, ["delegated_task.remote.request"]);
       assert.deepStrictEqual(harness.followed, [taskId]);
     }),
   ),
