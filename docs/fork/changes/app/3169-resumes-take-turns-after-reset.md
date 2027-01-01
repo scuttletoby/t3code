@@ -2,4 +2,4 @@
 - Why: All of them resumed in the same moment, emptied the new window in minutes and stopped again.
 - Setting: `server.limitResumesPerAccount`
 - Default: 3
-- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)
+- PR: [#3351](https://github.com/scuttletoby/t3code/pull/3351)
