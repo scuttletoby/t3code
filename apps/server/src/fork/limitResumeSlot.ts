@@ -8,10 +8,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend, reasonHere } from "./agentSlotRoutes.ts";
 import * as LimitResumeHold from "./limitResumeHold.ts";
+import * as LimitResumeTurn from "./limitResumeTurn.ts";
 
 /**
  * Upstream's thread management, except that a usage-limit resume asks `gate` for a slot first
@@ -83,6 +85,23 @@ export const layerOver = Layer.effect(
   }),
 );
 
+/** Upstream's candidates in the order they resume, so the first in line takes the first turn. */
+export const layerOrdered = Layer.effect(
+  ProjectionStore.ProjectionStoreV2,
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const turn = yield* LimitResumeTurn.LimitResumeTurn;
+    return {
+      ...projections,
+      getLimitRecoveryCandidates: Effect.fn("LimitResumeSlot.orderedCandidates")(function* (
+        options: Parameters<typeof projections.getLimitRecoveryCandidates>[0],
+      ) {
+        return yield* turn.order(yield* projections.getLimitRecoveryCandidates(options));
+      }),
+    };
+  }),
+);
+
 /**
  * {@link layerOver} for upstream's usage-limit recovery worker (runtimeLayer.ts, first in its
  * pipe, as `WaitWorker.limitResumeSlot`), over the server's one gate (`SlotGate.layer`: layers
@@ -91,5 +110,7 @@ export const layerOver = Layer.effect(
  */
 export const layer = LimitResumeHold.layerOver.pipe(
   Layer.provide(layerOver),
+  Layer.merge(layerOrdered),
+  Layer.provide(LimitResumeTurn.layer),
   Layer.provide(SlotGate.layer),
 );

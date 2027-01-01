@@ -340,6 +340,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "limitResumesPerAccount",
+    default: 3,
+    off: false,
+    reason:
+      "On by default: after a usage reset, stopped threads resume only while fewer than 3 agents are live on their account, a person's threads first. If the account stays that busy, one still goes every 2 minutes, so none waits for ever. All at once they emptied the new window in minutes and stopped again. 0 resumes all at once, as upstream.",
+    decidedIn: "#3169",
+  },
+  {
+    scope: "server",
     key: "lanes",
     default: { enabled: false },
     fields: true,

@@ -32,6 +32,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import * as LimitResumeTurn from "./limitResumeTurn.ts";
 import { type AccountState, accountStateOf } from "../usage/accountOrder.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import { adapterRegistry } from "./handoff/handoff.testkit.ts";
@@ -303,6 +304,8 @@ interface World {
   readonly newerRunFromRead?: number;
   /** A real agent-slot gate over these running threads (none: no gate). */
   readonly running?: Array<{ readonly id: string; readonly instanceId: ProviderInstanceId }>;
+  /** Live threads that only the count per account sees (no gate); read at each sweep. */
+  readonly live?: Array<{ readonly id: string; readonly instanceId: ProviderInstanceId }>;
   /** Before each sweep (0-based), with the gate: other starts that ask, the clock moved. */
   readonly beforeSweep?: (sweep: number) => Effect.Effect<void, never, SlotGate.SlotGate>;
 }
@@ -363,6 +366,11 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
         }),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      getThreadShell: (threadId) =>
+        Effect.succeed({
+          id: threadId,
+          lineage: { relationshipToParent: null, parentThreadId: null },
+        } as never),
       dispatch: (command) =>
         Effect.suspend(() => {
           attempts++;
@@ -393,25 +401,29 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
     }),
   );
   const running = world.running;
+  const withShells = Layer.mergeAll(
+    services,
+    Layer.mock(ActiveRunShells.ActiveRunShells)({
+      read: Effect.sync(() => ({
+        schemaVersion: 1,
+        snapshotSequence: 1,
+        threads: [...(running ?? []), ...(world.live ?? [])].map((one) => ({
+          id: ThreadId.make(one.id),
+          providerInstanceId: one.instanceId,
+          activeRunId: `run:${one.id}`,
+        })),
+        archivedThreads: [],
+      })) as never,
+    }),
+  );
+  const withTurns = LimitResumeTurn.layerOver.pipe(Layer.provideMerge(withShells));
   const layer =
     running === undefined
-      ? services
+      ? withTurns
       : SlotGate.layerOver.pipe(
           Layer.provideMerge(
             Layer.mergeAll(
-              services,
-              Layer.mock(ActiveRunShells.ActiveRunShells)({
-                read: Effect.sync(() => ({
-                  schemaVersion: 1,
-                  snapshotSequence: 1,
-                  threads: running.map((one) => ({
-                    id: ThreadId.make(one.id),
-                    providerInstanceId: one.instanceId,
-                    activeRunId: `run:${one.id}`,
-                  })),
-                  archivedThreads: [],
-                })) as never,
-              }),
+              withTurns,
               Layer.mock(HostResources.HostResources)({
                 read: Effect.succeed({
                   sampledAt: 0,
@@ -743,5 +755,28 @@ describe("the sweep", () => {
         if (command.type !== "message.dispatch") return assert.fail("expected a send");
         assert.deepStrictEqual(command.modelSelection, { instanceId: SECOND, model: MODEL });
       }),
+  );
+
+  it.effect("moves only a few threads at a time onto the next account (#3169)", () =>
+    Effect.gen(function* () {
+      const stoppedAt = (name: string, minutesAgo: number) =>
+        armed({
+          id: ThreadId.make(name),
+          latestRunCompletedAt: DateTime.makeUnsafe(NOW_MS - minutesAgo * MINUTE),
+        });
+      const { sent } = yield* runSweeps(
+        {
+          providers: spentMain,
+          candidates: [stoppedAt("late", 1), stoppedAt("early", 9), stoppedAt("middle", 5)],
+          live: [{ id: "busy", instanceId: SECOND }],
+        },
+        1,
+      );
+      // Three live at most: the one there already and the two that stopped first.
+      assert.deepStrictEqual(
+        sent.map((command) => ("threadId" in command ? command.threadId : null)),
+        [ThreadId.make("early"), ThreadId.make("middle")],
+      );
+    }),
   );
 });

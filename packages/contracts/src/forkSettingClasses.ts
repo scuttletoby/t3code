@@ -110,6 +110,7 @@ export const SERVER_SETTING_CLASSES = {
   orchestratorState: machineMeaning("risky"),
   limitReportOnce: fleet(),
   limitResumeChildMaxAge: fleet(),
+  limitResumesPerAccount: fleet(),
   lanes: fleet(),
   armedSweep: fleet(),
   hostTools: fleet("guard"),
