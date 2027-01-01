@@ -356,23 +356,27 @@ const pageOf = (
   return { entries, ...(world.unavailable ? { unavailable: true } : {}) };
 };
 
-/** Threads here, not archived or deleted, with a pending request or waiting card. One extra detects truncation. */
+/**
+ * Threads here, not archived or deleted, with a pending request or waiting card. One extra detects
+ * truncation. Starts from the few open prompts: asking every thread for its own costs seconds on a
+ * large database.
+ */
 export const threadsWithOpenPrompts = Effect.fn("PromptIndex.threadsWithOpenPrompts")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly thread_id: string }>`
-    SELECT t.thread_id FROM orchestration_v2_projection_threads t
+    SELECT t.thread_id FROM (
+      SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
+        INDEXED BY orchestration_v2_projection_requests_recovery_idx
+      WHERE request.status = 'pending'
+      UNION
+      SELECT item.thread_id FROM orchestration_v2_projection_turn_items item
+        INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+      -- The index's own condition, then the one this needs.
+      WHERE item.status IN ('pending', 'running', 'waiting') AND item.status = 'waiting'
+        AND item.type IN ('secret_request', 'link_request')
+    ) AS prompted
+    CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = prompted.thread_id
     WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND (
-        EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_runtime_requests request
-          WHERE request.thread_id = t.thread_id AND request.status = 'pending'
-        )
-        OR EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items item
-          WHERE item.thread_id = t.thread_id
-            AND item.type IN ('secret_request', 'link_request') AND item.status = 'waiting'
-        )
-      )
     ORDER BY t.updated_at DESC
     LIMIT ${MAX_THREADS + 1}
   `;

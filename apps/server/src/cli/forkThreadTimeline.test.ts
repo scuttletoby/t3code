@@ -921,6 +921,11 @@ it.layer(
       assert.deepEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))).messages, []);
       yield* TestClock.adjust("5 minutes");
       assert.equal((yield* Effect.flip(store.verify(tokens[0]!)))._tag, "SessionTokenExpiredError");
+      // A sign-in the database refuses names the database's own reason.
+      yield* sql`CREATE TRIGGER refuse_sign_in BEFORE INSERT ON auth_sessions
+        BEGIN SELECT RAISE(FAIL, 'database is locked'); END`;
+      yield* show.pipe(connect(), Effect.flip);
+      assert.match(String((yield* TestConsole.errorLines).at(-1)), /database is locked/);
     }),
   );
 
