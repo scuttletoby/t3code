@@ -11,8 +11,9 @@
   gradle_cache.py publish --lock FILE G:A:V ...     by hand, after the version is in ~/.m2: uploads its jar, pom,
                                                      module and SNAPSHOT metadata to the lock's release and adds their
                                                      rows. A path the lock has with other bytes is refused (a version
-                                                     is never reused); an asset of a locked row that is gone or
-                                                     unfinished is uploaded again; a second run changes nothing.
+                                                     is never reused), and so is a new version a release has with other
+                                                     bytes, before or after the uploads; an asset of a locked row that
+                                                     is gone or unfinished is uploaded again; a second run changes nothing.
   gradle_cache.py prune-lock --lock FILE --keep G:A:V ...   drops the rows of every other version. Never deletes assets:
                                                      old commits still stage.
 
@@ -301,9 +302,17 @@ def release_assets(run, repo, tag):
     return {a['name']: a for a in map(json.loads, filter(None, lines.splitlines()))}
 
 
-def check_new_assets(lock, new, listed):
-    # The asset name omits the group and directory. Only a locked path on that release can explain another SHA.
-    explained = {(release_of(lock, row), asset_name(row)) for row in lock['files']}
+def finished(listed, row, size):
+    """The row's asset is on its release, whole and with the row's bytes."""
+    a = (listed[row['release']] or {}).get(asset_name(row))
+    return bool(a) and a.get('state', 'uploaded') == 'uploaded' and a.get('size', size) == size and \
+        a.get('digest') in (None, 'sha256:' + row['sha256'])
+
+
+def check_new_assets(lock, new, listed, remedy):
+    # The asset name omits the group and directory. Only a path on that release, locked or in this publish, can explain
+    # another SHA.
+    explained = {(release_of(lock, row), asset_name(row)) for row in [*lock['files'], *new]}
     by_name = {}
     for row in new:
         by_name.setdefault(os.path.basename(row['path']), []).append(row)
@@ -317,13 +326,15 @@ def check_new_assets(lock, new, listed):
                 if digest != row['sha256']:
                     raise Refused(
                         f'{row["path"]}: release {tag} already lists {name}, ~/.m2 has {row["sha256"]}. '
-                        'A version is never reused. Retry with the original bytes or publish a new version. '
+                        f'A version is never reused. {remedy} '
                         'If the asset belongs to another path, restore its lock row first.'
                     )
 
 
 def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_ASSETS):
     """Upload first, then the lock: a crash in between leaves assets nobody pins, and the next run only writes the rows.
+    The releases are listed before the uploads and again after them: of two publishes at once, the one that lists last
+    sees the other's files, so two contents of one version are never both locked (#2918).
     Every row is written with its release, so a later change of the lock's "release" moves only new uploads."""
     run = run or run_gh
     lock = read_lock(lock_file)
@@ -353,11 +364,16 @@ def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_
     if problems:
         raise Refused('the lock could not read these rows, so nothing is uploaded: ' + '; '.join(problems)
                       + ' (a version takes only [A-Za-z0-9._-])')
-    listed = {}   # the lock's release too: after it moved to a new tag, a repair of an older row still runs
-    for t in sorted({row['release'] for row, _, _ in want} | {tag}):
+    new = [row for row, _, _ in want if row['path'] not in have]
+    # The lock's release too: after it moved to a new tag, a repair of an older row still runs. A new version is looked
+    # for in every release a row names: a branch from before the move may have uploaded it to the old one (#2919).
+    tags = {row['release'] for row, _, _ in want} | {tag} | {release_of(lock, r) for r in lock['files'] if new}
+    listed = {}
+    for t in sorted(tags):
         listed[t] = release_assets(run, repo, t)
         if listed[t] is None and t != tag:
-            raise Refused(f'locked rows name the release {t}, which is gone: restore it by hand (README.md)')
+            raise Refused(f'locked rows name the release {t}, which is gone: restore it by hand, or drop its rows with '
+                          'prune-lock (README.md "Troubleshooting")')
     # A row without "release" is read from the lock's, and publish writes that tag into it. That is only true when its
     # asset is in the lock's release now: after the lock moved to a new tag the asset is in an older one, and which one
     # cannot be known here, so nothing is guessed, uploaded or written (lens S2 round 2).
@@ -368,16 +384,9 @@ def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_
                       f'{", ".join(unnamed[:10])}{" ..." if len(unnamed) > 10 else ""}. Write into each row the tag '
                       'that holds its asset ("release": "<tag>"), or set the lock\'s "release" back and publish a '
                       'locked version first (README.md "A full release"). Nothing was uploaded and the lock is unchanged')
-    new = [row for row, _, _ in want if row['path'] not in have]
-    if new:
-        check_new_assets(lock, new, listed)
-    uploads = []
-    for row, src, size in want:
-        a = (listed[row['release']] or {}).get(asset_name(row))
-        good = a and a.get('state', 'uploaded') == 'uploaded' and a.get('size', size) == size and \
-            a.get('digest') in (None, 'sha256:' + row['sha256'])
-        if not good:
-            uploads.append((row, src, a is not None))
+    check_new_assets(lock, new, listed, 'Retry with the original bytes or publish a new version.')
+    uploads = [(row, src, asset_name(row) in (listed[row['release']] or {}))
+               for row, src, size in want if not finished(listed, row, size)]
     for t in sorted({row['release'] for row, _, _ in uploads}):
         count = len(listed[t] or {})
         adds = sum(1 for row, _, clobber in uploads if row['release'] == t and not clobber)
@@ -388,12 +397,26 @@ def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_
         run(['gh', 'release', 'create', tag, '-R', repo, '--prerelease', '--latest=false', '--title', 'CI: Maven local jars',
              '--notes', 'The jars a Gradle build takes from a Maven local repository, named <sha256>-<file>. '
              'Pinned by a lock file; written only by fork-ci/actions/gradle-cache/gradle_cache.py publish.'])
+    failed = []   # not the end yet: another publish may have put the same file there, which the next listing shows
     with tempfile.TemporaryDirectory() as d:
         for row, src, clobber in uploads:
             named = os.path.join(d, asset_name(row))
             shutil.copyfile(src, named)
-            run(['gh', 'release', 'upload', row['release'], '-R', repo, *(['--clobber'] if clobber else []), named])
+            try:
+                run(['gh', 'release', 'upload', row['release'], '-R', repo, *(['--clobber'] if clobber else []), named])
+            except subprocess.CalledProcessError as e:
+                failed.append(f'{asset_name(row)}: {(e.stderr or "").strip()[:300] or e}')
+                continue
             say(f'uploaded {asset_name(row)} to {row["release"]}' + (' (replaced an unfinished or other one)' if clobber else ''))
+    if uploads:
+        listed = {t: release_assets(run, repo, t) for t in sorted(tags)}
+        check_new_assets(lock, new, listed, 'It came from another publish while this one ran, so the lock is unchanged: '
+                                            'publish a new version.')
+        missing = [asset_name(row) for row, _, size in want if not finished(listed, row, size)]
+        if missing:
+            raise Refused(f'after the uploads GitHub does not list {", ".join(missing)} as finished, '
+                          'so the lock is unchanged: run the same publish again'
+                          + (f' (gh: {"; ".join(failed)})' if failed else ''))
     for row in lock['files']:
         row.setdefault('release', tag)
     lock['files'].extend(new)
