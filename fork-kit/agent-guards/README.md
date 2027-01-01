@@ -687,8 +687,8 @@ py -3 fork-kit\agent-guards\sbin\speed-hooks-user-install         # Windows
 It copies the hooks to `~/.local/share/fork-kit/agent-guards` and adds their entries to the user's Claude Code
 settings file with the [claude-settings](../claude-settings/README.md) kit (a backup first; hooks already in the file
 stay). `--file SETTINGS`, once per settings folder, for a machine with more than one. Run it again after an update of
-the checkout; with nothing new it changes nothing. `--uninstall` takes the entries out. Sessions started afterwards see
-the change.
+the checkout: it replaces the entries an older version wrote, and with nothing new it changes nothing. `--uninstall`
+takes the entries out. Sessions started afterwards see the change.
 
 - The entries start Python directly (`args`, no shell), so they do not depend on Git Bash. A missing hook file lets
   the call run, with a line saying so.
