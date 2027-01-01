@@ -544,6 +544,8 @@ class UsageGuard(unittest.TestCase):
                 'mode': 'enforce',
                 'allow': [
                     {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'},
+                    # limited to named jobs (model-guard "roles"), so never named as a stand-in
+                    {'driver': 'antigravity', 'model': 'gemini-small', 'defaultEffort': 'high', 'roles': ['title']},
                     {'driver': 'antigravity', 'model': 'gemini-4-neon', 'defaultEffort': 'high'},
                     {'driver': 'codex', 'model': 'gpt-6.3-astra', 'defaultEffort': 'high'},
                 ],
