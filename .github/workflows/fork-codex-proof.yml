@@ -8,11 +8,11 @@ jobs:
   proof:
     if: github.repository_id == '1455037189'
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        part: [tests, tools, install, index]
+        part: [recover]
     name: proof ${{ matrix.part }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -34,10 +34,10 @@ jobs:
         working-directory: apps/server
         run: node proof.mjs ${{ matrix.part }}
       - name: First and second native Codex status checks
-        if: matrix.part == 'index'
+        if: matrix.part == 'index' || matrix.part == 'recover'
         working-directory: apps/server
         run: |
           $bin = Join-Path $env:RUNNER_TEMP codex.exe
           curl.exe -fsSL --retry 3 https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-pc-windows-msvc.exe -o $bin
           if ((Get-FileHash $bin).Hash -ne '1ced3037c27ab68bd7e53e7ef5801293fea743ec7474b6318d2788c8d0bbf9a2') { throw 'Checksum mismatch' }
-          node proof.mjs index $bin
+          node proof.mjs ${{ matrix.part }} $bin

@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -35,7 +35,7 @@ Object.assign(env,{HOME:home,USERPROFILE:home,LOCALAPPDATA:home+"\\AppData\\Loca
   TEMP:tmp,TMP:tmp,CODEX_HOME:home+"\\.codex",CODEX_RELEASE:"0.180.0",PATH:safePath});
 for(const dir of [env.LOCALAPPDATA,env.APPDATA,env.CODEX_HOME])fs.mkdirSync(dir,{recursive:true});
 const releases=path.join(env.CODEX_HOME,"packages","standalone","releases");
-process.chdir(process.argv[2]==="index"?env.CODEX_HOME:home);
+process.chdir(["index","recover"].includes(process.argv[2])?env.CODEX_HOME:home);
 process.env.PATH=safePath;
 Object.assign(process.env,env);
 const main=Effect.gen(function* () {
@@ -101,6 +101,30 @@ const main=Effect.gen(function* () {
       const session={timestamp,type:"session_meta",payload:{id,timestamp,cwd:home,originator:"codex_cli_rs",cli_version:"0.180.0",source:"cli",model_provider:"openai"}};
       const question={timestamp,type:"event_msg",payload:{type:"user_message",message:"test"}};
       fs.writeFileSync(path.join(folder,"rollout-2026-12-01T12-00-00-"+id+".jsonl"),JSON.stringify(session)+"\n"+JSON.stringify(question)+"\n");
+    }
+    const read=()=>{
+      const file=fs.readdirSync(env.CODEX_HOME).find(s=>/^state_\d+\.sqlite$/.test(s));
+      if(!file)return {rows:0,status:"none"};
+      const db=new DatabaseSync(file,{readOnly:true,timeout:5000});
+      try {
+        return {rows:db.prepare("select count(*) as n from threads").get().n,status:db.prepare("select status from backfill_state").get()?.status};
+      } catch(e) { if(/no such table/.test(e.message))return {rows:0,status:"none"}; throw e; }
+      finally { db.close(); }
+    };
+    if(process.argv[2]==="recover"){
+      // Kill a real writer part-way, then let T3 wait out Codex's own 15-minute lease. No clock or database edits.
+      const writer=spawn(cli,["app-server"],{env,stdio:["pipe","ignore","ignore"]});
+      writer.stdin.write(JSON.stringify({id:1,method:"initialize",params:{clientInfo:{name:"proof",version:"0.0.1"}}})+"\n");
+      const limit=Date.now()+90000;
+      let at=read();
+      while(at.rows<3000&&at.status!=="complete"&&Date.now()<limit){yield* Effect.sleep("100 millis");at=read();}
+      const gone=new Promise(done=>writer.once("exit",done));
+      writer.kill();
+      yield* Effect.promise(()=>gone);
+      at=read();
+      console.log("interrupted at rows",at.rows,"index status",at.status);
+      assert.ok(at.rows>0&&at.rows<count);
+      assert.equal(at.status,"running");
     }
     const settings=Schema.decodeSync(CodexSettings)({enabled:true,binaryPath:cli,homePath:env.CODEX_HOME});
     for(const mode of ["cold","warm"]){
