@@ -343,17 +343,152 @@ class ReleaseConflict(PublishBase):
     def test_a_lock_row_only_explains_the_asset_on_its_own_release(self):
         other = {'path': 'net/example/core/1.0/core-1.0.jar', 'sha256': sha(b'other'), 'release': 'older'}
         self.lock([other])
+        self.others['older'] = {}
         self.release[M.asset_name(other)] = b'other'
         with self.assertRaisesRegex(M.Refused, 'never reused'):
             self.publish()
         self.assertEqual(self.uploaded, [])
 
-    def test_a_listed_older_release_can_block_creation_of_the_new_one(self):
-        self.lock([dict(self.rows()[0], release='jars')], release='next')
-        self.release[f'{sha(b"old")}-core-1.0.pom'] = b'old'
-        with self.assertRaisesRegex(M.Refused, 'jars'):
+    def test_every_release_a_lock_row_names_can_block_creation_of_the_new_one(self):
+        # The row is of this version, or only of an older one this command does not name.
+        for path in (self.rows()[0]['path'], 'org/example/core/0.9/core-0.9.jar'):
+            with self.subTest(path):
+                self.lock([dict(self.rows()[0], path=path, release='jars')], release='next')
+                self.release[f'{sha(b"old")}-core-1.0.pom'] = b'old'
+                with self.assertRaisesRegex(M.Refused, 'release jars already lists'):
+                    self.publish()
+                self.assertEqual((self.created, self.uploaded), ([], []))
+
+    def test_a_release_only_other_rows_name_must_exist_for_a_new_version_but_not_for_a_repair(self):
+        gone = {'path': 'org/example/core/0.9/core-0.9.jar', 'sha256': sha(b'0.9'), 'release': 'gone'}
+        self.lock([gone])
+        with self.assertRaisesRegex(M.Refused, 'name the release gone, which is gone'):
             self.publish()
-        self.assertEqual((self.created, self.uploaded), ([], []))
+        self.assertEqual(self.uploaded, [])
+        self.lock([gone] + [dict(row, release='jars') for row in self.rows()])
+        self.publish()
+        self.assertEqual(len(self.uploaded), 2)
+
+    def other_branch(self, jar, pom=POM):
+        """Publish core 1.0 with these bytes from a branch with its own lock and ~/.m2. Returns (publish, lock file)."""
+        m2, lock_file = os.path.join(self.root, 'other-m2'), os.path.join(self.root, 'other-lock.json')
+        shutil.copytree(self.m2, m2)
+        for name, data in (('core-1.0.jar', jar), ('core-1.0.pom', pom)):
+            with open(os.path.join(m2, V, name), 'wb') as f:
+                f.write(data)
+        shutil.copyfile(self.lock_file, lock_file)
+        return lambda run: M.publish(lock_file, ['org.example:core:1.0'], 'example/repo', m2=m2, run=run,
+                                     say=lambda _: None), lock_file
+
+    def test_a_publish_that_finishes_between_the_check_and_the_upload_of_another_is_the_only_one_locked(self):
+        self.lock([])
+        publish_other, other_lock = self.other_branch(b'other build')
+        pending = [publish_other]
+
+        def other_runs_before_the_first_upload(cmd):
+            if cmd[:3] == ['gh', 'release', 'upload'] and pending:
+                pending.pop()(self.gh)
+            return self.gh(cmd)
+        with self.assertRaisesRegex(M.Refused, 'another publish.*new version'):
+            self.publish(run=other_runs_before_the_first_upload)
+        self.assertEqual(self.read_lock()['files'], [])
+        with open(other_lock) as f:
+            self.assertIn(sha(b'other build'), [r['sha256'] for r in json.load(f)['files']])
+        with self.assertRaisesRegex(M.Refused, 'never reused'):   # a second run does not get past it either
+            self.publish()
+
+    def test_two_publishes_in_step_never_both_write_their_lock(self):
+        self.lock([])
+        publish_other, other_lock = self.other_branch(b'other build', b'<other/>')
+        step, refused = threading.Barrier(2, timeout=10), []
+
+        def in_step():   # both checks end before the first upload, and both uploads before the next listing
+            uploading = []
+
+            def run(cmd):
+                upload = cmd[:3] == ['gh', 'release', 'upload']
+                if upload != bool(uploading) and (upload or '/releases/tags/' in cmd[2]):
+                    uploading[:] = [True] if upload else []
+                    step.wait()
+                return self.gh(cmd)
+            return run
+
+        def one(publish):
+            try:
+                publish(in_step())
+            except M.Refused as e:
+                refused.append(str(e))
+        threads = [threading.Thread(target=one, args=(p,)) for p in (self.publish, publish_other)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        locked = []
+        for lock_file in (self.lock_file, other_lock):
+            with open(lock_file) as f:
+                locked.append([r['sha256'][:8] for r in json.load(f)['files']])
+        self.assertEqual((locked, len(refused)), ([[], []], 2), refused)
+
+    def test_the_same_bytes_from_two_publishes_at_once_are_locked_by_both(self):
+        self.lock([])
+        publish_other, other_lock = self.other_branch(JAR)
+        pending = [publish_other]
+
+        def other_runs_before_the_first_upload(cmd):
+            if cmd[:3] == ['gh', 'release', 'upload'] and pending:
+                pending.pop()(self.gh)
+            return self.gh(cmd)
+        self.publish(run=other_runs_before_the_first_upload)
+        with open(other_lock) as f:
+            self.assertEqual(json.load(f), self.read_lock())
+        self.assertEqual(len(self.paths()), 2)
+
+    def test_a_failed_upload_writes_no_row_and_says_what_gh_said(self):
+        self.lock([])
+
+        def pom_upload_fails(cmd):
+            if cmd[:3] == ['gh', 'release', 'upload'] and cmd[-1].endswith('.pom'):
+                raise subprocess.CalledProcessError(1, cmd, stderr='HTTP 502')
+            return self.gh(cmd)
+        with self.assertRaisesRegex(M.Refused, 'core-1.0.pom as finished.*run the same publish again.*HTTP 502'):
+            self.publish(run=pom_upload_fails)
+        self.assertEqual(self.read_lock()['files'], [])
+
+    def test_a_listing_without_the_files_just_uploaded_proves_nothing_and_a_rerun_finishes(self):
+        self.lock([])
+        before = []
+
+        def stale(cmd):
+            out = self.gh(cmd)
+            if cmd[:3] == ['gh', 'api', '--paginate']:
+                before.append(out)
+                return before[0]
+            return out
+        with self.assertRaisesRegex(M.Refused, 'run the same publish again'):
+            self.publish(run=stale)
+        self.assertEqual(self.read_lock()['files'], [])
+        self.uploaded.clear()
+        self.publish()
+        self.assertEqual((self.uploaded, len(self.paths())), ([], 2))
+
+    def test_one_publish_of_two_groups_with_one_filename_is_no_conflict_even_after_a_stop(self):
+        folder = os.path.join(self.m2, 'net/example/core/1.0')
+        os.makedirs(folder)
+        for name, data in (('core-1.0.jar', b'net jar'), ('core-1.0.pom', POM)):
+            with open(os.path.join(folder, name), 'wb') as f:
+                f.write(data)
+        self.lock([])
+
+        def stops_after_the_first_upload(cmd):
+            out = self.gh(cmd)
+            if cmd[:3] == ['gh', 'release', 'upload']:
+                raise KeyboardInterrupt
+            return out
+        coords = ('org.example:core:1.0', 'net.example:core:1.0')
+        with self.assertRaises(KeyboardInterrupt):
+            self.publish(run=stops_after_the_first_upload, coords=coords[::-1])
+        self.publish(coords=coords)
+        self.assertEqual(len(self.paths()), 4)
 
     def test_only_a_whole_filename_after_a_sha256_matches(self):
         self.lock([])
