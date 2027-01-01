@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         # Each boundary gets its own fresh machine, so they run side by side and cannot help or harm each other.
-        boundary: [codex-write, codex-deny, srt-win, srt-deny, container-plain, container-nul]
+        boundary: [codex-write, codex-deny, srt-win, srt-deny, srt-drive, container-plain, container-nul]
     steps:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:

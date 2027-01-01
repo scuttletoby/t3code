@@ -17,6 +17,8 @@ const outside = {
   profile: path.join(os.homedir(), "probe-outside"),
   shared: "C:\\probe-outside-shared",
   everyone: "C:\\probe-outside-everyone",
+  // Another project on the same computer, opened under the same limit before this one.
+  sibling: path.join(lab, "other-project"),
 };
 const sh = (file, args, options = {}) =>
   cp.spawnSync(file, args, { encoding: "utf8", timeout: 240000, ...options });
@@ -191,16 +193,23 @@ if (boundary.startsWith("srt-")) {
   console.log("install", JSON.stringify(installed)?.slice(0, 800));
   await run(boundary, async () => {
     try {
-      await srt.SandboxManager.initialize({
-        network: { allowedDomains: [], deniedDomains: [] },
-        filesystem: {
-          allowRead: [runtime],
-          denyRead: boundary === "srt-deny" ? Object.values(outside) : [],
-          allowWrite: [project],
-          denyWrite: [],
-        },
-        windows: { backend: "srt-win", srtWin },
-      });
+      const open = (root, denyRead) =>
+        srt.SandboxManager.initialize({
+          network: { allowedDomains: [], deniedDomains: [] },
+          filesystem: { allowRead: [runtime], denyRead, allowWrite: [root], denyWrite: [] },
+          windows: { backend: "srt-win", srtWin },
+        });
+      const deny = {
+        "srt-deny": Object.values(outside).filter((dir) => dir !== outside.sibling),
+        "srt-drive": ["C:\\"],
+      };
+      if (boundary !== "srt-win") {
+        await open(outside.sibling, []);
+        await srt.SandboxManager.reset();
+      }
+      const began = Date.now();
+      await open(project, deny[boundary] ?? []);
+      console.log(`## limit ready in ${Date.now() - began} ms`);
       const wrapped = await srt.SandboxManager.wrapWithSandboxArgv(`"${node}" "${probe}"`);
       return await spawn(wrapped.argv[0], wrapped.argv.slice(1), wrapped.env);
     } catch (error) {
@@ -216,7 +225,8 @@ if (boundary.startsWith("srt-")) {
     }
   });
   await srt.SandboxManager.reset().catch((error) => console.log("reset", String(error)));
-  show("outside folder in the profile after", sh("icacls", [outside.profile]));
+  for (const dir of ["C:\\", outside.shared, outside.sibling])
+    show("permissions left behind on " + dir, sh("icacls", [dir]));
 }
 
 if (boundary.startsWith("container-")) {
