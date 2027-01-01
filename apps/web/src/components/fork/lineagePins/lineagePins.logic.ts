@@ -49,14 +49,17 @@ export function lineagePins<Thread extends PinnableThread>(input: {
 }
 
 /**
- * The orchestrator `threadId` works for, the reverse of its pin (fork issue 2714): its resolved
- * sub-orchestrator mark, so a stale or moved mark names none. The back link of a sub-orchestrator's
- * thread reads it, as a child's reads its lineage parent.
+ * The orchestrator `threadId` works for and as what, the reverse of its pin (fork issues 2714 and
+ * 3307): its resolved sub-orchestrator or gardener mark, so a stale or moved mark names none. The
+ * back link of such a thread reads it, as a child's reads its lineage parent.
  */
 export function pinnedUnder(
   threadId: ThreadId | null,
   roles: ResolvedThreadRoles | undefined,
-): ThreadId | null {
+): { readonly role: LineagePin["role"]; readonly leader: ThreadId } | null {
   if (threadId === null) return null;
-  return roles?.subOrchestrators?.get(threadId) ?? null;
+  const subOf = roles?.subOrchestrators?.get(threadId);
+  if (subOf !== undefined) return { role: "subOrchestrator", leader: subOf };
+  const gardenerOf = roles?.gardeners?.get(threadId);
+  return gardenerOf === undefined ? null : { role: "gardener", leader: gardenerOf };
 }

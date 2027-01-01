@@ -51,9 +51,9 @@ describe("lineagePins", () => {
     expect(lineagePins({ open: ORCH, threads, roles: undefined })).toEqual([]);
   });
 
-  it("leads a sub-orchestrator back to its orchestrator, and nothing else anywhere", () => {
-    expect(pinnedUnder(id("sub-a"), roles)).toBe(ORCH.id);
-    expect(pinnedUnder(id("gardener"), roles)).toBeNull();
+  it("leads a sub-orchestrator and a gardener back to their orchestrator, and nothing else anywhere", () => {
+    expect(pinnedUnder(id("sub-a"), roles)).toEqual({ role: "subOrchestrator", leader: ORCH.id });
+    expect(pinnedUnder(id("gardener"), roles)).toEqual({ role: "gardener", leader: ORCH.id });
     expect(pinnedUnder(ORCH.id, roles)).toBeNull();
     expect(pinnedUnder(id("sub-a"), undefined)).toBeNull();
   });

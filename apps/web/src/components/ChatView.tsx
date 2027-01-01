@@ -436,6 +436,7 @@ import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirro
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
 import { ForkAssistantCorner } from "./fork/assistantPanel/ForkAssistantCorner"; // Fork (assistant panel)
 import { useForkAssistantPanel } from "./fork/assistantPanel/useForkAssistantPanel"; // Fork (assistant panel)
+import { ForkOpenParentRow } from "./fork/lineagePins/ForkOpenParentRow"; // Fork (open parent)
 import { useForkOrchestratorLink } from "./fork/lineagePins/useForkOrchestratorLink"; // Fork (sub-orchestrator link)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
@@ -1254,7 +1255,7 @@ export default function ChatView(props: ChatViewProps) {
           }),
     };
   })();
-  const forkLead = useForkOrchestratorLink(activeThread); // Fork (sub-orchestrator link)
+  const forkLead = useForkOrchestratorLink(activeThread, parentPanel?.hostRef); // Fork (open parent)
   // The header's breadcrumb opens a parent in this environment only.
   const headerParentThreadLink =
     parentSubagentThreadRef === null
@@ -4531,6 +4532,7 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    <ForkOpenParentRow lead={forkLead} link={composerMounted && parentThreadLink} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
