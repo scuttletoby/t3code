@@ -22,6 +22,7 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -499,16 +500,18 @@ export const layer = layerOver.pipe(
 );
 
 /** The orchestrator's own service, with the gate told which command runs. */
-export const layerOrchestrator = Layer.effect(
-  Orchestrator.OrchestratorV2,
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const gate = yield* ThreadQueueGate;
-    return Orchestrator.OrchestratorV2.of({
-      ...orchestrator,
-      dispatch: Effect.fn("UsageHold.dispatch")(function* (command) {
-        return yield* gate.around(command, orchestrator.dispatch(command));
+export const aroundDispatch = Layer.flatMap(
+  (context: Context.Context<Orchestrator.OrchestratorV2>) =>
+    Layer.effect(
+      Orchestrator.OrchestratorV2,
+      Effect.map(ThreadQueueGate, (gate) => {
+        const orchestrator = Context.get(context, Orchestrator.OrchestratorV2);
+        return Orchestrator.OrchestratorV2.of({
+          ...orchestrator,
+          dispatch: Effect.fn("UsageHold.dispatch")(function* (command) {
+            return yield* gate.around(command, orchestrator.dispatch(command));
+          }),
+        });
       }),
-    });
-  }),
+    ),
 );

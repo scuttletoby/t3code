@@ -246,9 +246,11 @@
     "if ((waiting.length > 0 || tried) && turn.runAttemptId !== null)",
     "// Fork: a server that stops ends the turn without the run-end reaction above.",
     "yield* childWakes.reopenAtStart(threadDispatch.withLock, reopenUnreadDelegatedSteers);",
-    "forkQueueGate?.startsPastLimit(queuedRun) !== true // Fork: issue 3116",
+    "forkQueueGate?.startsPastLimit(queuedRun) !== true && // Fork: issue 3116",
     "!(failureClass === \"usage_limit\" && forkQueueGate?.startsPastLimit(queuedRun)) && // Fork",
+    "if (",
     "usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId) &&",
-    "!(selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun)) // Fork"
+    "!(selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun)) // Fork",
+    ") {"
   ]
 }

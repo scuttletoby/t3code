@@ -3064,12 +3064,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : Effect.void;
       // A limited provider would fail and consume every waiting message.
       if (
+        forkQueueGate?.startsPastLimit(queuedRun) !== true && // Fork: issue 3116
         usageLimitHoldsQueue(
           projection,
           queuedRun.providerInstanceId,
           options?.userStarted === true ? undefined : yield* DateTime.now,
-        ) &&
-        forkQueueGate?.startsPastLimit(queuedRun) !== true // Fork: issue 3116
+        )
       ) {
         yield* releaseBlockedGate();
         return;

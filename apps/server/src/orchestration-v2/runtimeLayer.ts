@@ -237,8 +237,8 @@ const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
   Layer.provide(layerCheckpointCaptureServiceProvided),
 );
 
-const layerOrchestratorProvided = ForkUsageHold.layerOrchestrator.pipe(
-  Layer.provide(Orchestrator.layer), // Fork: typed messages wait for their account's usage
+const layerOrchestratorProvided = Orchestrator.layer.pipe(
+  ForkUsageHold.aroundDispatch, // Fork: typed messages wait for their account's usage
   // Fork: the queue gate the handoff service owns (a due handoff runs first); memoized by reference.
   Layer.provide(ForkThreadQueueGate.layer),
   Layer.provide(

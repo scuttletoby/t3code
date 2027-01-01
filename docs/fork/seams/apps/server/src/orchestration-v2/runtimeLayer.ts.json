@@ -33,7 +33,6 @@
     "// Its end notices are thread items written through the event sink (they start no agent turn).",
     "PlaytestLayer.layer.pipe(",
     "import * as ForkUsageHold from \"../fork/usageHold.ts\";",
-    "const layerOrchestratorProvided = ForkUsageHold.layerOrchestrator.pipe(",
-    "Layer.provide(Orchestrator.layer), // Fork: typed messages wait for their account's usage"
+    "ForkUsageHold.aroundDispatch, // Fork: typed messages wait for their account's usage"
   ]
 }
