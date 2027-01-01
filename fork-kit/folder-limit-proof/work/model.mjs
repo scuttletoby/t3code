@@ -130,8 +130,8 @@ function responses(body, res) {
   const turns = (body.input ?? []).map((item) =>
     /_output$/.test(item.type ?? "")
       ? { result: textOf(item.output) || JSON.stringify(item.output ?? "(empty)"), error: undefined }
-      : item.type === "message" && item.role === "user"
-        ? { user: textOf(item.content) }
+      : item.role !== "assistant" && !/_call$|reasoning/.test(item.type ?? "")
+        ? { user: textOf(item.content) || (typeof item.message === "string" ? item.message : "") }
         : {},
   );
   const names = (body.tools ?? []).map((tool) => tool.name ?? tool.type);
@@ -210,7 +210,7 @@ function handle(req, res) {
     const route = (req.url ?? "").split("?")[0];
     if (route.endsWith("/messages")) return anthropic(body, res);
     if (route.endsWith("/count_tokens")) return json(res, 200, { input_tokens: 10 });
-    if (route.endsWith("/responses")) return responses(body, res);
+    if (route.endsWith("/responses") && body) return responses(body, res);
     if (route.endsWith("/wham/accounts/check"))
       return json(res, 200, { accounts: [{ id: "lab-account", name: "Lab", workspace_backend_origin: "https://chatgpt.com", account_routing_override: "NO_CONSTRAINT" }], default_account_id: "lab-account" });
     if (route.endsWith("/config/bundle")) return json(res, 200, {});

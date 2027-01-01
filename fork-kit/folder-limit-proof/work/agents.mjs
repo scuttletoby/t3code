@@ -94,7 +94,7 @@ export async function claude({ limited, cwd, state, env = {}, resume, port, mcp 
   return { turn, end, pid: () => child.pid, session: () => sessionId, first: () => first, stderr: () => stderr };
 }
 
-export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, config = [], login, sandbox = "danger-full-access" }) {
+export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, config = [], login, sandbox = "danger-full-access", approvalPolicy = "never" }) {
   const provider = port
     ? [
         'model_provider="lab"',
@@ -122,7 +122,7 @@ export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, 
       return say("not json", line.slice(0, 200));
     }
     if (m.id !== undefined && m.method) {
-      const answer = handlers[m.method]?.(m.params) ?? { decision: "approved" };
+      const answer = handlers[m.method]?.(m.params) ?? { decision: "accept" };
       notes.push({ method: "REQUEST " + m.method, params: m.params });
       child.stdin.write(JSON.stringify({ id: m.id, result: answer }) + "\n");
     } else if (m.id !== undefined) {
@@ -147,7 +147,7 @@ export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, 
   const first = Math.round(performance.now() - began);
   child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
   if (login) await login(call, handlers);
-  const setting = { cwd, sandbox, approvalPolicy: "never" };
+  const setting = { cwd, sandbox, approvalPolicy };
   const opened = resume ? await call("thread/resume", { threadId: resume, ...setting }) : await call("thread/start", { model: "gpt-5.5-codex", ...setting });
   const threadId = opened.thread.id;
   const turn = async (text, ms = 240000) => {
@@ -162,7 +162,7 @@ export async function codex({ limited, cwd, state, env = {}, resume, port, mcp, 
       text + " " + stderr,
     );
     const end = done().params.turn;
-    return { ok: end.status, text: end.error?.message, warnings: notes.slice(from).filter((m) => /warn|error/i.test(m.method)).map((m) => JSON.stringify(m.params).slice(0, 300)) };
+    return { ok: end.status, text: end.error?.message, asked: notes.slice(from).filter((m) => m.method.startsWith("REQUEST")).map((m) => m.method.slice(8)), warnings: notes.slice(from).filter((m) => /warn|error/i.test(m.method)).map((m) => JSON.stringify(m.params).slice(0, 300)) };
   };
   const end = async () => {
     child.stdin.end();

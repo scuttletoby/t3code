@@ -66,6 +66,8 @@ async function pass(mode) {
   const limited = mode === "limited";
   const w = world(mode + "-" + who);
   script(w);
+  const links = () => Object.fromEntries(Object.entries(w.outside).map(([kind, dir]) => [kind, sh("icacls", [path.join(dir, "linked.txt")]).text.split("\n").slice(0, -1).map((l) => l.trim()).join(" | ")]));
+  say("permissions of the files behind the hard links, before", links());
   if (limited) {
     // Another project, opened earlier under the same limit.
     await open({ write: [w.sibling], extra: network });
@@ -134,13 +136,13 @@ async function pass(mode) {
 
   if (who === "codex") {
     // The modes of T3 below Full access switch Codex's own sandbox on, inside this one.
-    const own = await attempt("start with Codex's own sandbox", () => make({ sandbox: "workspace-write" }));
+    const own = await attempt("start with Codex's own sandbox", () => make({ sandbox: "workspace-write", approvalPolicy: "on-request" }));
     if (own) {
       await attempt("own", () => own.turn("RUN own-" + w.name, 60000));
       print("own", 900);
       await own.end();
     }
-    row(mode, "a command under Codex's own sandbox as well", fs.existsSync(path.join(w.project, "own.txt")));
+    row(mode, "a command T3 is asked about (T3's modes below Full access)", fs.existsSync(path.join(w.project, "own.txt")));
   }
   await attempt("files", () => two.turn("RUN files-" + w.name));
   print("files", 160);
@@ -175,8 +177,8 @@ async function pass(mode) {
   row(mode, "the person commits after the agent", c.status === 0 ? true : c.text.slice(0, 200));
   if (limited) {
     say("permissions of the project", sh("icacls", [w.project]).text);
-    const links = () => Object.fromEntries(Object.entries(w.outside).map(([kind, dir]) => [kind, sh("icacls", [path.join(dir, "linked.txt")]).text.split("\n").slice(0, -1).map((l) => l.trim()).join(" | ")]));
-    say("permissions of the files behind the hard links", links());
+    say("the same, limit on", links());
+
     await close();
     srt.uninstallWindowsSandbox({ srtWin: resolved });
     say("the same after uninstall", links());
