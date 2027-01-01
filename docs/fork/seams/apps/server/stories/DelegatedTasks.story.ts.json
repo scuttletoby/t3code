@@ -1,0 +1,7 @@
+{
+  "why": "#3119: Run the stories of child results that join the next turn (./forkResultsJoinTurn.ts) with the delegated delivery regressions.",
+  "added": [
+    "import { resultsJoinTurnStories } from \"./forkResultsJoinTurn.ts\";",
+    "resultsJoinTurnStories();"
+  ]
+}
