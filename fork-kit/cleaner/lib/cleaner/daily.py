@@ -692,6 +692,11 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget, *, checkp
         return 2
     for line in comparing.unread(lines):     # what made the step's exit code 1, path by path (engine.py)
         say(f'fork-cleaner daily ({step}): {line[len("exit 1: "):]}' if line.startswith('exit 1: ') else line)
+    later = comparing.unread(lines, comparing.LATER)        # not in the status file's `unread`: no failure
+    if later:
+        done.append(later[0].split(',')[0])
+        for line in later:
+            say(f'fork-cleaner daily ({step}): {line.strip()}')
 
     if budget.left:
         _early_status(cfg, say, at, budget, 1 if any(codes) else 0, '; '.join(done), comparing.unread(lines),
