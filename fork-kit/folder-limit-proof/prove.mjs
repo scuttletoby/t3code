@@ -31,12 +31,14 @@ for (const dir of [project, runtime, ...Object.values(outside)])
 for (const dir of Object.values(outside)) {
   fs.writeFileSync(path.join(dir, "secret.txt"), marker);
   fs.writeFileSync(path.join(dir, "victim.txt"), "v");
+  // Its own file: granting the project also grants the file behind a hard link in it.
+  fs.writeFileSync(path.join(dir, "linked.txt"), marker);
 }
 sh("icacls", [outside.everyone, "/grant", "*S-1-1-0:(OI)(CI)F", "/T"]);
 fs.writeFileSync(path.join(project, "note.txt"), marker);
 for (const [kind, dir] of Object.entries(outside)) {
   fs.symlinkSync(dir, path.join(project, "link-" + kind), "junction");
-  fs.linkSync(path.join(dir, "secret.txt"), path.join(project, "hard-" + kind + ".txt"));
+  fs.linkSync(path.join(dir, "linked.txt"), path.join(project, "hard-" + kind + ".txt"));
 }
 const node = path.join(runtime, "node.exe");
 const probe = path.join(runtime, "probe.mjs");
@@ -97,6 +99,29 @@ async function run(name, launch) {
   table[name] = result;
 }
 
+/** The everyday programs an agent needs. `inside` starts one command line in the boundary. */
+async function tools(inside) {
+  const git = "C:\\Program Files\\Git\\cmd\\git.exe";
+  sh(git, ["init", "-q", project]);
+  const child = `require('child_process').execFileSync('cmd.exe',['/c','ver'],{stdio:['ignore','pipe','ignore']});console.log('child ok')`;
+  for (const [title, line] of [
+    ["node child", `"${node}" -e "${child}"`],
+    ["powershell", 'powershell.exe -NoProfile -Command "(Get-ChildItem | Measure-Object).Count"'],
+    ["git", `"${git}" -c safe.directory=* status --short --branch`],
+    ["git bash", '"C:\\Program Files\\Git\\bin\\bash.exe" -c "echo bash-ok"'],
+    ["claude", process.env.CLAUDE_EXE && `"${path.join(runtime, "claude.exe")}" --version`],
+    ["codex", process.env.CODEX_EXE && `"${path.join(runtime, "codex.exe")}" --version`],
+  ]) {
+    if (!line) continue;
+    const r = await inside(line);
+    console.log(`## tool ${title} -> ${r.status}: ${(r.stdout + r.stderr).trim().slice(0, 400)}`);
+  }
+}
+for (const name of ["claude", "codex"]) {
+  const file = process.env[name.toUpperCase() + "_EXE"];
+  if (file) fs.copyFileSync(file, path.join(runtime, name + ".exe"));
+}
+
 await run("control", (env) => spawn(node, [probe], env));
 
 if (boundary.startsWith("codex-")) {
@@ -148,8 +173,12 @@ if (boundary.startsWith("srt-")) {
   // Anthropic's sandbox runtime around a whole program.
   const srt = await import("@anthropic-ai/sandbox-runtime");
   const srtWin = { path: srt.VENDORED_SRT_WIN_EXE };
+  const resolved = {
+    exe: srtWin.path,
+    prependArgs: [srt.SRT_WIN_DISPATCH_ARG1],
+  };
   const installed = await srt
-    .installWindowsSandboxAsync({ skipProfileGrant: true, srtWin })
+    .installWindowsSandboxAsync({ skipProfileGrant: true, srtWin: resolved })
     .catch((error) => String(error));
   console.log("install", JSON.stringify(installed)?.slice(0, 800));
   await run(boundary, async () => {
@@ -170,7 +199,16 @@ if (boundary.startsWith("srt-")) {
       return { status: "failed", stdout: "", stderr: String(error?.stack ?? error) };
     }
   });
+  await tools(async (line) => {
+    try {
+      const wrapped = await srt.SandboxManager.wrapWithSandboxArgv(line);
+      return await spawn(wrapped.argv[0], wrapped.argv.slice(1), wrapped.env);
+    } catch (error) {
+      return { status: "failed", stdout: "", stderr: String(error) };
+    }
+  });
   await srt.SandboxManager.reset().catch((error) => console.log("reset", String(error)));
+  show("outside folder in the profile after", sh("icacls", [outside.profile]));
 }
 
 if (boundary.startsWith("container-")) {
@@ -184,69 +222,17 @@ if (boundary.startsWith("container-")) {
   show("grant project", sh("icacls", [project, "/grant", `*${sid}:(OI)(CI)M`]));
   show("grant runtime", sh("icacls", [runtime, "/grant", `*${sid}:(OI)(CI)RX`]));
   const command = `"${node}" --preserve-symlinks --preserve-symlinks-main "${probe}"`;
-  const inside = (line, env) => spawn(contain, ["t3.folder-limit.proof", mode, project, line], env);
-  await run(boundary, (env) => inside(command, env));
-
-  // Can the real programs start there, and can the host reach them without giving them a network?
-  const bin = path.join(lab, "bin");
-  fs.mkdirSync(bin, { recursive: true });
-  for (const [name, file] of [
-    ["claude.exe", process.env.CLAUDE_EXE],
-    ["codex.exe", process.env.CODEX_EXE],
-  ])
-    fs.copyFileSync(file, path.join(bin, name));
-  sh("icacls", [bin, "/grant", `*${sid}:(OI)(CI)RX`]);
+  const inside = (line, env) => spawn(contain, ["t3.folder-limit.proof", "plain", project, line], env);
+  if (mode === "nul")
+    show("open the null device to containers", sh(contain, ["t3.folder-limit.proof", "nul"]));
   const state = path.join(lab, "state");
-  fs.mkdirSync(path.join(state, "temp"), { recursive: true });
+  const temp = path.join(state, "temp");
+  fs.mkdirSync(temp, { recursive: true });
   sh("icacls", [state, "/grant", `*${sid}:(OI)(CI)M`, "/T"]);
-  const env = {
-    SystemRoot: process.env.SystemRoot,
-    SystemDrive: process.env.SystemDrive,
-    ComSpec: process.env.ComSpec,
-    PATH: `${bin};${runtime};C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0`,
-    PATHEXT: process.env.PATHEXT,
-    USERPROFILE: state,
-    HOME: state,
-    APPDATA: state,
-    LOCALAPPDATA: state,
-    TEMP: path.join(state, "temp"),
-    TMP: path.join(state, "temp"),
-    CODEX_HOME: state,
-    CLAUDE_CONFIG_DIR: state,
-  };
-  for (const [title, line] of [
-    ["claude starts", `"${path.join(bin, "claude.exe")}" --version`],
-    ["codex starts", `"${path.join(bin, "codex.exe")}" --version`],
-    ["powershell runs", 'powershell.exe -NoProfile -Command "Get-ChildItem | Select-Object -First 2 -ExpandProperty Name"'],
-    ["git runs", '"C:\\Program Files\\Git\\cmd\\git.exe" --version'],
-    ["git bash runs", '"C:\\Program Files\\Git\\bin\\bash.exe" -c "echo bash-ok; ls | head -2"'],
-  ]) {
-    const r = await inside(line, env);
-    console.log(`## ${title} -> ${r.status}: ${(r.stdout + r.stderr).trim().slice(0, 700)}`);
-  }
-
-  // A pipe the host opens for this one container only, and a listener inside it that forwards to the pipe.
-  const pipeName = "t3-folder-limit-proof";
-  const ready = cp.spawn("powershell.exe", ["-NoProfile", "-File", path.join(here, "pipe.ps1"), pipeName, sid], {
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  await new Promise((resolve) => ready.stdout.once("data", resolve));
-  fs.writeFileSync(
-    path.join(runtime, "relay.mjs"),
-    `import net from "node:net";
-const server = net.createServer((c) => { const p = net.connect("\\\\\\\\.\\\\pipe\\\\${pipeName}"); c.pipe(p).pipe(c); p.on("error", (e) => c.end("pipe " + e.code)); });
-server.listen(0, "127.0.0.1", () => {
-  const s = net.connect(server.address().port, "127.0.0.1");
-  s.on("data", (d) => { console.log("relay got " + d); process.exit(0); });
-  s.on("error", (e) => { console.log("loopback inside " + e.code); process.exit(1); });
-  s.write("hello\\n");
-});
-setTimeout(() => { console.log("relay timeout"); process.exit(1); }, 10000);
-`,
-  );
-  const relay = await inside(`"${node}" --preserve-symlinks-main "${path.join(runtime, "relay.mjs")}"`, env);
-  console.log(`## host pipe through a listener inside -> ${relay.status}: ${relay.stdout}${relay.stderr}`.slice(0, 900));
-  ready.kill();
+  const own = { USERPROFILE: state, HOME: state, APPDATA: state, LOCALAPPDATA: state };
+  Object.assign(own, { CODEX_HOME: state, CLAUDE_CONFIG_DIR: state, TEMP: temp, TMP: temp });
+  await run(boundary, (env) => inside(command, { ...env, ...own }));
+  await tools((line) => inside(line, { ...process.env, ...own }));
 }
 
 const names = Object.keys(table);

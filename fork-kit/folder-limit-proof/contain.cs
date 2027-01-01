@@ -32,6 +32,10 @@ static class Contain {
   [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
 
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFile(string n, uint access, uint share, IntPtr s, uint how, uint flags, IntPtr t);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string s, uint r, out IntPtr sd, IntPtr size);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetKernelObjectSecurity(IntPtr h, uint what, IntPtr sd);
+
   static void Check(bool ok, string what) {
     if (!ok) throw new Exception(what + " failed: " + Marshal.GetLastWin32Error());
   }
@@ -45,6 +49,17 @@ static class Contain {
     int made = CreateAppContainerProfile(args[0], args[0], args[0], IntPtr.Zero, 0, out sid);
     if (made != 0 && DeriveAppContainerSidFromAppContainerName(args[0], out sid) != 0) throw new Exception("no profile " + made);
     if (args[1] == "sid") { string text; Check(ConvertSidToStringSid(sid, out text), "sid"); Console.WriteLine(text); return 0; }
+
+    if (args[1] == "nul") {
+      // Needs an administrator and lasts until the next restart. Disposable runner only.
+      IntPtr device = CreateFile("\\\\.\\NUL", 0x60000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+      Check(device != (IntPtr)(-1), "open NUL");
+      IntPtr sd;
+      Check(ConvertStringSecurityDescriptorToSecurityDescriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)(A;;GRGWGX;;;AC)", 1, out sd, IntPtr.Zero), "descriptor");
+      Check(SetKernelObjectSecurity(device, 4, sd), "NUL permissions");
+      Console.WriteLine("ok");
+      return 0;
+    }
 
     IntPtr size = IntPtr.Zero;
     bool lpac = args[1] == "lpac";

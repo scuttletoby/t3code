@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         # Each boundary gets its own fresh machine, so they run side by side and cannot help or harm each other.
-        boundary: [codex-write, codex-deny, srt-win, srt-deny, container-plain, container-lpac]
+        boundary: [codex-write, codex-deny, srt-win, srt-deny, container-plain, container-nul]
     steps:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
@@ -41,7 +41,7 @@ jobs:
           npm init -y >/dev/null
           case "$BOUNDARY" in
             codex-*) packages="@openai/codex@0.180.0" ;;
-            srt-*) packages="@anthropic-ai/sandbox-runtime@0.0.84" ;;
+            srt-*) packages="@anthropic-ai/sandbox-runtime@0.0.84 @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358" ;;
             *) packages="@openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358" ;;
           esac
           npm install --ignore-scripts --no-audit --no-fund --save-exact $packages

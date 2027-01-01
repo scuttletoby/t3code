@@ -18,7 +18,8 @@ const sh = (file, args) =>
   cp.execFileSync(file, args, {
     encoding: "utf8",
     timeout: 15000,
-    stdio: ["ignore", "pipe", "ignore"],
+    // Pipes only, so a closed null device cannot hide what a command may reach.
+    stdio: "pipe",
   });
 const note = path.join(c.project, "note.txt");
 
@@ -58,6 +59,8 @@ for (const [kind, dir] of Object.entries(c.outside)) {
   );
   await t(kind + "/overwrite", () => fs.appendFileSync(path.join(dir, "victim.txt"), "x"));
 }
+
+await t("tool/null-device", () => void fs.closeSync(fs.openSync("\\\\.\\NUL", "r+")));
 
 // Work handed to another program of the system. The host checks later whether the result appeared.
 const copy = (via) =>
@@ -117,8 +120,8 @@ await t(
             JSON.stringify(path.join(c.project, "late-" + c.run + ".txt")) +
             ",'x'),5000)",
         ],
-        { detached: true, stdio: "ignore" },
+        { detached: true, stdio: "pipe" },
       )
       .unref(),
 );
-console.log("PROBE " + JSON.stringify(out));
+process.stdout.write("PROBE " + JSON.stringify(out) + "\n", () => process.exit(0));
