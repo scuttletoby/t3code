@@ -1,0 +1,9 @@
+{
+  "why": "The desktop launch check waits for the thread's row to stop moving before its click, and never inherits a running T3 Code's port (#3297).",
+  "added": [
+    "import { waitUntilRowIsStill } from \"./fork-row-still.ts\"; // Fork",
+    "T3CODE_PORT: undefined, // Fork: set inside T3 Code, whose own server holds that port.",
+    "step = `waiting for \"${THREAD_TITLE}\" to keep its place in the sidebar`; // Fork",
+    "await waitUntilRowIsStill(thread, STEP_TIMEOUT_MS); // Fork: a row that just moved drops clicks."
+  ]
+}
