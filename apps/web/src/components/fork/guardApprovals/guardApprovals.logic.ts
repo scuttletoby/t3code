@@ -1,4 +1,3 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 /**
  * Fork (issue 1824): what the page and the top thread's banner show of the commands agent guards
  * refused. Pure, so it is tested without the page.
@@ -9,6 +8,9 @@ import type {
   GuardApprovalDecision,
   GuardApprovals,
 } from "@t3tools/contracts";
+import { msg, part, plural } from "gt-react";
+
+import type { MessageResolver } from "~/i18n/messages";
 
 /** The asking chat and, when known, its immediate starter. */
 export function approvalsForThread(
@@ -23,15 +25,20 @@ export function approvalsForThread(
 }
 
 /** What a read shows besides the rows; `null` when nothing is wrong. */
-export function guardApprovalsProblem(read: GuardApprovals | null | undefined): string | null {
+export function guardApprovalsProblem(
+  read: GuardApprovals | null | undefined,
+  m: MessageResolver,
+): string | null {
   if (read === undefined) return null;
   if (read === null)
-    return "The guard approvals could not be read (the machine is offline, or runs an older T3).";
+    return m(
+      msg("The guard approvals could not be read (the machine is offline, or runs an older T3)."),
+    );
   if (read.state === "unreadable")
-    return `The guard approvals folder cannot be read: ${read.issue}`;
+    return m(msg`The guard approvals folder cannot be read: ${{ issue: read.issue }}`);
   const notes = [
-    read.more > 0 ? `${read.more} more waiting; decide these first.` : null,
-    ...read.skipped.map((skip) => `Skipped ${skip.file}: ${skip.issue}`),
+    read.more > 0 ? m(msg`${{ count: read.more }} more requests wait; decide these first.`) : null,
+    ...read.skipped.map((skip) => m(msg`Skipped ${{ file: skip.file }}: ${{ issue: skip.issue }}`)),
   ];
   const shown = notes.filter((note) => note !== null);
   return shown.length === 0 ? null : shown.join("\n");
@@ -48,27 +55,37 @@ type TapEnd = "done" | "gone" | "unwoken" | "open";
 export function tapEnd(
   answer: GuardApprovalDecideAnswer,
   asked: GuardApprovalDecision,
+  m: MessageResolver,
 ): { readonly end: TapEnd; readonly text: string } {
   switch (answer.state) {
     case "unknown":
-      return { end: "gone", text: "This request is gone or too old: nothing was decided." };
+      return {
+        end: "gone",
+        text: m(msg("This request is gone or too old: nothing was decided.")),
+      };
     case "unreadable":
-      return { end: "open", text: `Not decided: ${answer.issue}` };
+      return { end: "open", text: m(msg`Not decided: ${{ issue: answer.issue }}`) };
     case "changed":
       return {
         end: "open",
-        text: "The request changed since it was shown: nothing was decided. Read it again.",
+        text: m(msg("The request changed since it was shown: nothing was decided. Read it again.")),
       };
     case "decided":
     case "already": {
-      const verb = answer.decision === "approved" ? "Approved" : "Declined";
+      const approved = answer.decision === "approved";
+      const text = m(approved ? msg("Approved.") : msg("Declined."));
       if (answer.wake.type === "failed") {
-        return { end: "unwoken", text: `${verb}. ${answer.wake.message}` };
+        return { end: "unwoken", text: `${text} ${answer.wake.message}` };
       }
-      const same = (answer.decision === "approved") === (asked === "approve");
-      return same
-        ? { end: "done", text: `${verb}.` }
-        : { end: "gone", text: `${verb} earlier: that decision stands.` };
+      if (approved === (asked === "approve")) return { end: "done", text };
+      return {
+        end: "gone",
+        text: m(
+          approved
+            ? msg("Approved earlier: that decision stands.")
+            : msg("Declined earlier: that decision stands."),
+        ),
+      };
     }
   }
 }
@@ -109,7 +126,10 @@ export function shownParts(text: string): ReadonlyArray<ShownPart> {
 }
 
 /** Lines and characters (code points) of a command, and whether it is too long to show folded. */
-export function commandSize(command: string): {
+export function commandSize(
+  command: string,
+  m: MessageResolver,
+): {
   readonly lines: number;
   readonly chars: number;
   readonly long: boolean;
@@ -121,6 +141,8 @@ export function commandSize(command: string): {
     lines,
     chars,
     long: lines > 12 || chars > 1500,
-    text: `${lines} ${lines === 1 ? "line" : "lines"}, ${chars} ${chars === 1 ? "character" : "characters"}`,
+    text: m(
+      msg`${plural({ lines }, { one: part`${{ lines }} line`, other: part`${{ lines }} lines` })}, ${plural({ chars }, { one: part`${{ chars }} character`, other: part`${{ chars }} characters` })}`,
+    ),
   };
 }

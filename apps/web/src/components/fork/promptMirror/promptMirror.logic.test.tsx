@@ -24,13 +24,8 @@ vi.mock("../../../state/environments", () => ({
 vi.mock("../ownerViews/ownerViewsApi", () => rpc);
 
 const { readPromptMirror } = await import("./promptMirrorApi");
-const {
-  PROMPT_MIRROR_CARDS_SHOWN,
-  entriesNotShownHere,
-  promptIndexShownWhere,
-  promptStepTitle,
-  promptMirrorItems,
-} = await import("./promptMirrorItems");
+const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptMirrorItems } =
+  await import("./promptMirrorItems");
 const { PromptMirrorAnswer, PromptMirrorMachineName } = await import("./PromptMirrorAnswer");
 const {
   nextPromptMirrorRead,
@@ -141,30 +136,6 @@ describe("prompt mirror cards", () => {
     expect(offline).toBeUndefined();
     // The offline card was never offered an answer.
     expect(offered.map((value) => value.status)).toEqual(["open"]);
-  });
-
-  it("names the asking machine even when the linked step has no thread to display", () => {
-    const step = entry({
-      kind: "step",
-      task: null,
-      machine: { environmentId: "env-b", label: "Studio" },
-    });
-    expect(promptStepTitle(step)).toBe("Needs you at Studio");
-  });
-
-  it("a Waiting on you row says which thread shows it, or that none does", () => {
-    const launched = entry({ taskId: null, task: "nightly build" });
-    const reading = { environmentId: "env-a", threadId: "thread-orchestrator", title: "Fleet" };
-    expect(promptIndexShownWhere({ entry: launched, reading } as never)).toBe("Shown in “Fleet”.");
-    expect(promptIndexShownWhere({ entry: launched, reading: null })).toMatch(
-      /^No thread shows it/,
-    );
-    expect(
-      promptIndexShownWhere({
-        entry: entry({ taskId: null, status: "offline" }),
-        reading,
-      } as never),
-    ).toMatch(/^Machine offline, cannot be answered now/);
   });
 
   it("a secret or pairing card says only the owner answers it, and never asks for its value", () => {

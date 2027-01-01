@@ -49,6 +49,9 @@ export const MirrorEntry = Schema.Struct({
   link: Schema.optionalKey(Schema.String),
   code: Schema.optionalKey(Schema.String),
   why: Schema.optionalKey(Schema.String),
+  /** The asking thread's project title, and when it asked (ms); absent from older builds. */
+  project: Schema.optionalKey(Schema.String),
+  since: Schema.optionalKey(Schema.Number),
   /** `offline`: open when its machine last answered; it cannot be answered until it is back. */
   status: Schema.Literals(["open", "unknown", "offline"]),
   reason: Schema.NullOr(MirrorUnknownReason),
