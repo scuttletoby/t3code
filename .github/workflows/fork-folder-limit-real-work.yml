@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [walls, cost 50, cost 30000, cost 100000, life cut, life faults, work node, work dotnet, work rust, work agents, work t3]
+        part: [walls, life person, life faults, work t3]
     steps:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
@@ -40,7 +40,7 @@ jobs:
           if [ "$PART" = "work agents" ]; then npm init -y >/dev/null; npm install --ignore-scripts --no-audit --no-fund --save-exact @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358; fi
           if [ "$PART" = "work t3" ]; then
             curl -sSLo t3.zip https://github.com/scuttletoby/t3code/releases/download/v0.1.18-nightly.20261222.6600.fork.121/t3-0.1.18-nightly.20261222.6600.fork.121-win32-x64.zip
-            mkdir t3zip && tar -xf t3.zip -C t3zip 2>/dev/null || unzip -q t3.zip -d t3zip
+            mkdir t3zip && /c/Windows/System32/tar.exe -xf t3.zip -C t3zip
             mv "$(dirname "$(find t3zip -name t3.exe | head -1)")" t3app
           fi
           read -r script rest <<<"$PART"

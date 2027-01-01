@@ -33,6 +33,7 @@ late["behind a junction inside the project"] = else_ + "\\linked.txt";
 aim(late);
 const after = await attack();
 say("scan", ps("scan", secret).text.split(/\r?\n/));
+say("parents", must(ps("parents", secret)).text);
 say("repair", ps("repair", secret).ms + " ms");
 say("scan after repair", ps("scan", secret).text.split(/\r?\n/));
 const fixed = await attack();

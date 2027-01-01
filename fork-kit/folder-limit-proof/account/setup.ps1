@@ -63,6 +63,12 @@ switch ($Action) {
     if (-not (Test-Path $save)) { icacls $Folder /save "$save.part" /T /C /L /Q | Out-Null; Move-Item "$save.part" $save }
     icacls $Folder /inheritance:r /grant:r "*${Me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /deny "*$(FreeSid):(OI)(CI)F" /Q | Out-Null
   }
+  "parents" {
+    # The folders above: the free-time account may not rename or delete them, so nobody can put another folder in this place.
+    $up = Split-Path $Folder
+    while ($up -and $up -ne [IO.Path]::GetPathRoot($up)) { icacls $up /deny "*$(FreeSid):(DE,DC,WDAC,WO)" /Q; $up = Split-Path $up }
+  }
+  "right" { [Lab]::Right($Folder, "SeBatchLogonRight", $true) }
   "scan" { @([Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) | ForEach-Object { $_ } }
   "repair" { foreach ($x in [Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) { if ($x.StartsWith("open ")) { icacls $x.Substring(5) /reset /Q | Out-Null } } }
   "unprotect" {
@@ -74,7 +80,7 @@ switch ($Action) {
     Stop-ScheduledTask $Task -ErrorAction SilentlyContinue; Unregister-ScheduledTask $Task -Confirm:$false -ErrorAction SilentlyContinue
     $sid = FreeSid
     if ($sid) {
-      Get-CimInstance Win32_Process | Where-Object { (Invoke-CimMethod $_ GetOwner -ErrorAction SilentlyContinue).User -eq $Name } | ForEach-Object { Stop-Process $_.ProcessId -Force -ErrorAction SilentlyContinue }
+      Get-CimInstance Win32_Process | Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue).User -eq $Name } | ForEach-Object { Stop-Process $_.ProcessId -Force -ErrorAction SilentlyContinue }
       foreach ($r in "SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyRemoteInteractiveLogonRight", "SeDenyNetworkLogonRight") { [void][Lab]::Right($sid, $r, $false) }
       Start-Sleep 2
       Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid | Remove-CimInstance -ErrorAction Continue
