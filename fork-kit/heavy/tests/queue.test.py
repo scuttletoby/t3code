@@ -449,14 +449,14 @@ class QueueTests(unittest.TestCase):
         return self.other('big', 3072, since=self.clock.now() - 601)
 
     def test_tiny_pass_is_spent_once_even_after_restart_and_a_long_overrun(self):
-        big = self.tiny_queue()
+        big = self.tiny_queue(capacityCheck=False)
         os.makedirs(self.host.state, exist_ok=True)
         with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
             f.write('{')
         self.assertFalse(self.decide(257, keep=False, look=True)[0])
         small = self.q.enter('small', 128, 'heavy-small.scope', 'job', 0)
         self.clock.sleep(1000)
-        self.q = self.queue(tinyPass='on')
+        self.q = self.queue(tinyPass='on', capacityCheck=False)
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         self.hq().release(self.q, small)
         self.assertFalse(self.decide(128, keep=False, look=True)[0], 'no new pass after the first one ends')
@@ -465,7 +465,7 @@ class QueueTests(unittest.TestCase):
 
     def test_tiny_pass_requires_a_known_ticket_and_intact_credit(self):
         old = self.other('old', 64, 'admitted')
-        big = self.tiny_queue()
+        big = self.tiny_queue(capacityCheck=False)
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         self.hq().release(self.q, old)
         with open(self.q.credit(big.name), 'w') as f:
@@ -475,7 +475,7 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
 
     def test_tiny_pass_never_takes_the_first_or_run_alone_place(self):
-        self.q = self.queue(tinyPass='on')
+        self.q = self.queue(tinyPass='on', capacityCheck=False)
         self.other('running', 2048, 'admitted')
         for origin, size in (('first', 3072), ('next', 3072), (None, 4609), (None, 3600)):
             big = self.other('big', size, since=self.clock.now() - 601, origin=origin)
@@ -483,7 +483,7 @@ class QueueTests(unittest.TestCase):
             self.hq().release(self.q, big)
 
     def test_tiny_pass_keeps_shares_class_places_and_pressure_checks(self):
-        self.tiny_queue()
+        self.tiny_queue(capacityCheck=False)
         earlier = self.other('earlier', 2500)
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         self.hq().release(self.q, earlier)
@@ -521,6 +521,41 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.decide(128, keep=False, look=True)[0])
         cost = 768
         self.assertTrue(self.decide(128, look=True)[0])
+
+    def test_tiny_pass_proves_each_waiters_price_before_spending_credit(self):
+        big = self.tiny_queue()
+        self.assertFalse(self.decide(128, keep=False, look=True)[0], 'default capacity check is unavailable')
+        free = 40000
+
+        def check(kind, mb, step):
+            if kind == 'firstjob':
+                return False, 'budget', 'ok', 512, False, True, {'freeMb': 1024, 'costMb': 1536}
+            self.assertEqual(kind, 'me')
+            return True, 'free', 'ok', None, False, False, {'freeMb': free, 'costMb': 768}
+
+        check.price = mock.Mock(return_value=3072)
+        self.q.capacity = check
+        with self.subTest(queue='slice only'):
+            self.assertTrue(self.decide(128, keep=False, look=True)[0])
+        self.hq().release(self.q, big)
+        first = self.other('firstjob', 1536, since=self.clock.now() - 602)
+        with self.q:
+            self.q.look(first)
+        later = self.other('later', 3072, since=self.clock.now() - 601)
+        later.data['step'] = 'lint'
+        with self.q:
+            self.q.write(later)
+        for free, price, allowed in ((1024, 3072, False), (2048, None, False), (2048, 3200, False), (2048, 3072, True)):
+            with self.subTest(free=free, price=price):
+                check.price.return_value = price
+                self.assertEqual(self.decide(128, keep=False, look=True)[0], allowed)
+        check.price.assert_called_with('later', 3072, 'lint', timeout=mock.ANY)
+
+    def test_tiny_log_never_probes_an_unpriced_waiter(self):
+        self.tiny_queue('log')
+        self.q.capacity = mock.Mock()
+        self.assertFalse(self.decide(128, look=True)[0])
+        self.assertEqual(self.q.capacity.mock_calls, [])
 
     def test_tiny_log_leaves_decisions_alone_and_joins_real_ends_by_ticket(self):
         self.q = self.queue(tinyPass='log')
@@ -679,7 +714,11 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('pass limit', why, 'mode reserve: held, as before')
         real = self.queue(modeReal=True)
+        capped = self.queue(modeReal=True, classes={'build': {'kinds': ['big', 'me'], 'maxJobs': 1}})
         me = self.other('me', 512)
+        with self.subTest('the reserved job keeps its class place'), capped:
+            ok, _, _ = capped.decide(me, capped.tickets(), self.host.box.facts(capped.cfg))
+            self.assertFalse(ok)
         with real:
             ok, why, _ = real.decide(me, real.tickets(), self.host.box.facts(real.cfg))
         self.assertTrue(ok, why)
@@ -701,7 +740,14 @@ class QueueTests(unittest.TestCase):
         with real:
             ok, why, _ = real.decide(big, real.tickets(), self.host.box.facts(real.cfg))
         self.assertTrue(ok, why)
+        with capped:
+            me.data.update(state='waiting', admittedAt=None)
+            capped.write(me)
+            self.host.drop_scope(me.scope)
+            self.host.set_slice(used_mb=0)
+            self.assertTrue(capped.decide(big, capped.tickets(), self.host.box.facts(capped.cfg))[0])
         # the capacity rule's shortfall must come back from the jobs before it alone, beside the passer's charge
+        self.host.set_scope(running.scope, 1000)
         big.data.update(hookNo=True, capShortMb=300)
         self.assertTrue(real.passes(big, [running], 512 * MB))
         self.assertFalse(real.passes(big, [running], 800 * MB))
@@ -719,6 +765,11 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(real.passes(big, [running], 609 * MB, 608 * MB))
         big.data['shortAt'] = self.clock.now() - 15
         self.assertFalse(real.passes(big, [running], 512 * MB), 'a stale quote cannot credit a later start')
+        self.measured('running', [(60, 400)])
+        running.data['admittedAt'] = self.clock.now() - 1998
+        self.host.set_scope(running.scope, 400)
+        self.assertTrue(real.passes(big, [running], 100 * MB))
+        self.assertFalse(real.passes(big, [running], 512 * MB), '600 MB was already returned to the budget')
         big.data.update(capShortMb=None)
         self.assertFalse(real.passes(big, [running], 0), 'refused with no figure: held')
         big.data['origin'] = 'first'
@@ -744,6 +795,28 @@ class QueueTests(unittest.TestCase):
             self.q.write(t)
         self.host.set_scope(t.scope, used)
         return t
+
+    def test_a_job_keeps_its_booking_until_its_scope_can_be_measured(self):
+        self.measured('test', [(300, 100)] * 5)
+        t = self.other('test', 3072, 'admitted')
+        t.data['admittedAt'] = self.clock.now()
+        me = self.other('build', 2048)
+        real = self.queue(modeReal=True)
+        facts = dict(self.host.box.facts(real.cfg), budget=4096 * MB)
+        self.assertFalse(real.decide(me, [t, me], facts)[0])
+        self.assertEqual(real.owed([t]), 3072 * MB)
+        self.assertEqual(real.release_of([t]), 0)
+        self.host.set_scope(t.scope, 0)
+        self.assertEqual(real.owed([t]), 128 * MB)
+        self.assertTrue(real.decide(me, [t, me], facts)[0])
+        self.assertEqual(self.q.owed([t]), 3072 * MB)
+        self.host.drop_scope(t.scope)
+        self.host._cg(self.host.cg_root + '/docker/box', 100)
+        self.hq().note_containers(self.host.box, t.scope, ['/docker/box'])
+        t.data['admittedAt'] -= 1200
+        for queue in (self.q, real):
+            self.assertEqual(queue.owed([t]), 2972 * MB)
+        self.assertEqual(real.release_of([t]), 0)
 
     def test_mode_real_gives_back_what_a_running_job_no_longer_grows(self):
         # Four runs peaked by 60 s at 1000 MB, one at 300 s at 2000: at 100 s the job can still reach 2000 x 1.15,
@@ -1606,20 +1679,51 @@ class QueueTests(unittest.TestCase):
         slice passed for ever a job the capacity rule refused in another. Now neither a queued job nor a job without
         --kind of another slice passes it while a queued job runs; with none running it holds nobody."""
         hq = self.hq()
-        box = hq.Box('ci.slice', SLICE_CG, 5120 * MB, cg_root=self.host.cg_root, meminfo=self.host.meminfo,
+        ci_cg = os.path.dirname(SLICE_CG) + '/ci.slice'
+        box = hq.Box('ci.slice', ci_cg, 5120 * MB, cg_root=self.host.cg_root, meminfo=self.host.meminfo,
                      queue_root=self.host.queue_root, state_dir=self.host.state)
         ci = hq.Queue(box, self.cfg, now=self.clock.now, sleep=self.clock.sleep, monotonic=self.clock.monotonic,
                       out=self.lines.append)
         with ci:
+            first = ci.create('first', 1000, 'heavy-first-0.scope', 'first')
+            self.addCleanup(hq.close, first)
             x = ci.create('test', 1920, 'heavy-x-0.scope', 'x')
             x.data.update(since=self.clock.now() - 601, sinceMono=self.clock.now() - 601, hookNo=True)
             ci.write(x)
         self.addCleanup(hq.close, x)
         self.assertTrue(self.decide(1000, keep=False)[0], 'nothing runs: holding helps nobody')
-        self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        running = self.other('running', 1000, 'admitted', scope='heavy-run.scope')
         ok, why, _ = self.decide(1000, keep=False)
         self.assertFalse(ok)
         self.assertIn('test (1920 MB) in ci.slice has waited past the pass limit', why)
+        real = self.queue(modeReal=True)
+        self.host.set_scope(running.scope, 1000)
+        running.data['admittedAt'] = self.clock.now() - 400
+        with ci:
+            x.data.update(capShortMb=300, shortAt=self.clock.now() - 100)
+            ci.write(x)
+            first.data.update(state='admitted', admittedAt=self.clock.now() - 400)
+            first.data.pop('sinceMono')   # an older ticket in the waiter's own queue still has a sequence
+            ci.write(first)
+        me = self.other('small', 512)
+        self.host.set_scope(first.scope, 1000)
+        self.assertIsNotNone(real.held_across(0, me=me), 'a namesake in the wrong slice cannot supply credit')
+        self.host._cg(self.host.cg_root + ci_cg + '/' + first.scope, 100)
+        self.assertIsNone(real.held_across(0, me=me))
+        hq.close(first)
+        for seq in (1, 21):
+            running.seq = seq
+            for arrival in (None, x.sinceMono, x.sinceMono + 100, x.sinceMono - 100):
+                with self.subTest(seq=seq, arrival=arrival):
+                    running.data['sinceMono'] = arrival
+                    held = real.held_across(0, [running], me=me)
+                    self.assertEqual(held is None, arrival is not None and arrival < x.sinceMono)
+        self.host.set_scope(running.scope, 100)
+        self.assertIsNotNone(real.held_across(0, [running], me=me), 'the sibling never charged the unused 900 MB')
+        self.host._cg(self.host.cg_root + '/docker/pass', 712)
+        hq.note_containers(self.host.box, running.scope, ['/docker/pass'])
+        self.assertIsNone(real.held_across(0, [running], me=me), 'the measured container also ends')
+        self.hq().close(me)
         with self.assertRaises(hq.GaveUp) as e:     # a job without --kind: the capacity rule is not even asked
             hq.capacity_wait(lambda: self.fail('asked'), 3, 2, out=self.lines.append, monotonic=self.clock.monotonic,
                              sleep=self.clock.sleep, lock=self.q)
@@ -2356,6 +2460,139 @@ class QueueTests(unittest.TestCase):
         self.step_run('viewer', 'viewer', 11)
         self.assertEqual(hq.read_peaks(self.host.state)[0], {'viewer': [1711]})
         self.assertEqual(self.q.reservation('viewer', 3072, step='viewer')[0], 3072)
+
+    def test_a_restartable_docker_run_counts_its_container_while_it_runs_and_in_what_it_teaches(self):
+        """The same `docker run --rm` with and without --restartable, and restartable without a notes folder: a real
+        run of heavy's run_scope with a fake systemd-run and docker. Its 2000 MB container is the job's use (what it
+        still owes, what stopping it for --first brings back), and a good run never teaches the client's 30 MB."""
+        hq, kind = self.hq(), 'test.measure'
+        self.q = self.queue(modeReal=True, restartableKinds=[kind])
+        h = load_module('heavy_bin_run', HEAVY)
+        tools = os.path.join(self.host.dir, 'tools')
+        marks = os.path.join(self.host.dir, 'marks')
+        proc = h.PROC = os.path.join(self.host.dir, 'proc')
+        for folder in (tools, marks, proc):
+            os.mkdir(folder)
+        state, release = os.path.join(tools, 'docker.json'), os.path.join(tools, 'release')
+        docker, launcher = os.path.join(tools, 'docker'), os.path.join(tools, 'systemd-run')
+        fake = f'"{sys.executable}" -I -B "{os.path.join(KIT, "tests", "fake_tools.py")}" "{state}" docker "$@"'
+        for path, text in (
+            (
+                docker,
+                f'[ "$1" = run ] || exec {fake}\n{fake} >/dev/null || exit 9\n'
+                f'for i in $(seq 600); do [ -e "{release}" ] && exit 0; sleep 0.05; done\nexit 8\n',
+            ),
+            (launcher, 'while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'),
+        ):
+            with open(path, 'w') as f:
+                f.write('#!/bin/sh\n' + text)
+            os.chmod(path, 0o755)
+
+        def read():
+            with open(state) as f:
+                return json.load(f)
+
+        def run(name, restartable, folders):
+            unit, seen, looks = f'heavy-{name}.scope', {}, []
+            with open(state, 'w') as f:
+                json.dump({}, f)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(release)
+            with self.q:
+                ticket = self.q.create(kind, 3072, unit, 'docker', step=name)
+                ticket.data.update(state='admitted', restartable=restartable)
+                self.q.write(ticket)
+            self.addCleanup(hq.close, ticket)
+            self.host.set_scope(unit, 30, 30)
+            wait_signal = h.wait_signal
+
+            def wait(wanted, timeout=None):
+                looks.append(timeout)
+                if len(looks) == 1:  # the container is up before heavy's first look
+                    end = time.monotonic() + 30
+                    while not (os.path.exists(state) and read().get('containers')) and time.monotonic() < end:
+                        time.sleep(0.02)
+                    d = read()
+                    (c,) = d['containers']
+                    c['State']['Pid'] = 4242
+                    with open(state, 'w') as f:
+                        json.dump(d, f)
+                    os.makedirs(os.path.join(proc, '4242'), exist_ok=True)
+                    with open(os.path.join(proc, '4242', 'cgroup'), 'w') as f:
+                        f.write(f'0::/docker/{c["Id"]}\n')
+                    self.host._cg(f'{self.host.cg_root}/docker/{c["Id"]}', 2000)
+                    return None
+                if len(looks) == 2:  # heavy has looked once
+                    seen['containers'] = self.host.box.containers_used(unit) // MB
+                    seen['owed'] = self.q.owed([ticket]) // MB
+                    ticket.data['restartable'] = True  # only for the plan: would it bring enough back?
+                    with self.q:
+                        self.q.write(ticket)
+                    self.host.set_avail(1024 + 1600)
+                    self.request(2048)
+                    self.host.set_avail(16000)
+                    seen['stopped'] = self.q.requested(ticket)
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(self.host.box.queue_dir, 'stops.json'))
+                    ticket.data['restartable'] = restartable
+                    open(release, 'w').close()
+                return wait_signal(wanted, timeout)
+
+            sampler = hm().Measurer(
+                self.host.box,
+                unit,
+                kind,
+                os.path.join(self.host.dir, 'history'),
+                hq.cgroup_used,
+                inner=hq.Sampler(self.q, ticket),
+                containers=lambda: self.host.box.containers_used(unit),
+            )
+            guard = mock.Mock(own_unit=False, **{'pin_launcher.return_value': False})
+            mask, chld = signal.pthread_sigmask(signal.SIG_BLOCK, []), signal.getsignal(signal.SIGCHLD)
+            try:
+                with (
+                    mock.patch.object(h, 'docker_tool', return_value=docker),
+                    mock.patch.object(h, 'marks_dirs', return_value=folders),
+                    mock.patch.object(h, 'ScopeGuard', return_value=guard),
+                    mock.patch.object(h, 'scope_state', return_value=('', [])),
+                    mock.patch.object(h, 'wait_signal', side_effect=wait),
+                    mock.patch.object(h, 'say'),
+                ):
+                    code = h.run_scope(
+                        [docker, 'run', '--rm', 'image'],
+                        {'slice': 'heavy.slice'},
+                        dict(os.environb),
+                        'fake',
+                        launcher,
+                        False,
+                        unit,
+                        5,
+                        sampler,
+                        watch_box=self.host.box,
+                        hq=hq,
+                        queued=(self.q, ticket),
+                    )
+            finally:
+                signal.signal(signal.SIGCHLD, chld)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            hq.release(self.q, ticket)
+            self.host.drop_scope(unit)
+            self.assertEqual((code, read()['containers']), (0, []), 'the cleanup still asks Docker')
+            self.assertEqual(hq.container_cgroups(self.host.box.queue_dir, unit), [], 'the job ended')
+            self.assertEqual(os.listdir(marks), [])
+            seen['peak'] = hq.read_peaks(self.host.state)[0][kind][-1]
+            seen['next'] = self.q.reservation(kind, 3072, step=name)[0]
+            return seen
+
+        want = {'containers': 2000, 'owed': 1042, 'stopped': True, 'peak': 2030, 'next': 3072}
+        for name, restartable, folders in (('plain', False, (marks,)), ('again', True, (marks,)), ('bare', True, ())):
+            with self.subTest(name):
+                self.assertEqual(run(name, restartable, folders), want)
+        # a heavy without a notes folder that labelled nothing itself: no Docker call at every look
+        with open(state, 'w') as f:
+            json.dump({}, f)
+        h.ContainerWatch(hq, self.host.box, docker, 'heavy-none.scope', ()).look()
+        self.assertEqual(read(), {})
 
     def test_a_light_step_with_a_small_peak_starts_while_the_shared_default_waits(self):
         """The consumer's case: every light CI step shared one kind (start value 1536 MB), so a 25 s step that peaks

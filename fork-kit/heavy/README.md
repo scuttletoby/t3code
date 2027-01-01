@@ -112,7 +112,8 @@ of the user's: kept fail-closed) of the user's that no one else can write; an ol
 (heavy then skips it and says so):
 `sudo chown "$USER:" ~/.local && sudo chown -R "$USER:" ~/.local/state && chmod go-w ~/.local` gives them back;
 heavy tells `docker-label` which folders it reads in `HEAVY_MARKS`; without either folder heavy asks after every
-run), so a run with no containers costs no `docker ps`. No Docker, or none this user can reach (a
+run), so a run with no containers costs no `docker ps`. Before heavy starts a stopped job again (`--restartable`) it
+always asks: a missing note proves nothing. No Docker, or none this user can reach (a
 rootless Docker through `docker context use` counts as reachable): nothing to do, nothing said. Docker down: one
 line (`could not remove the containers of ...`); the leftover sweep looks again. `HEAVY_KEEP=1` keeps the scope's
 containers with it, unless heavy was stopped by a signal. When systemd cannot stop the scope, heavy stops what is
@@ -129,7 +130,9 @@ that waits for heavy. Its environment is the caller's without `RUNNER_TRACKING_I
 unit (an agent's stop kills what is left after 10 s) nor a CI runner's end-of-job kill of every process with that
 variable takes it down with heavy (#2605, #2624). Where its unit cannot be made it runs in heavy's cgroup as before.
 When heavy's own unit is being stopped, heavy passes the signal on and leaves the scope's stop to the guard at once
-(TERM now, KILL after the grace time), so the caller stops in time. It is not heavy's child (a double fork), so a
+(TERM now, KILL after the grace time), so the caller stops in time. When the command outlives that time, the guard
+kills it, sends the other processes in the scope one TERM and kills what is left a second later. If the guard is
+gone, heavy keeps the grace time and the clean-up itself. It is not heavy's child (a double fork), so a
 kill of heavy's process tree (`pkill -9 -P`, a tool that walks children) misses it. The command refuses to start
 when heavy is already gone. heavy tells the guard
 "done" after its own clean-up, and ends only once the guard has ended. When heavy goes away without that (`kill -9`,
@@ -340,7 +343,8 @@ its scope as a job).
   - Heavy writes the requests together under the queue lock. Each job's own heavy sees its ticket, scope and
     start time, sends TERM, gives the command its normal grace period and cleans up as usual. A command already
     ending finishes its cleanup. Only exact scope labels permit container removal. A process label is for
-    accounting only. If cleanup cannot be confirmed, heavy fails instead of starting another copy.
+    accounting only. With a Docker client, heavy always asks it before the new start. If cleanup cannot be
+    confirmed, heavy fails instead of starting another copy.
   - After cleanup the same heavy takes a fresh ticket, waits again (including any `--wait` or `--stall` limit)
     and runs the command from the beginning in a new scope. `HEAVY_RESTART_COUNT` is `0` initially, then `1`
     and `2`. After two stops the job runs to completion. An external stop cancels the restart.
@@ -582,7 +586,7 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 | Case                                                                 | What happens                                                                                                    |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
-| a job without containers                                             | no note, no Docker call                                                                                         |
+| a job without containers                                             | no note, no Docker call (one stopped to start again: a check before the new start)                              |
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
 | `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
 | `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
