@@ -13,8 +13,9 @@ only the handoff acts on it), or `compact` (the same as `off`, so one thread can
 of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
 500). `roles` (`handoff` on fresh installs; omitted on a saved profile falls back to `mode`) is the
 mode of a thread that holds a role in
-[`server.threadRoles`](server.threadRoles.md): the assistant, or its own project's orchestrator. It wins
-over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff:
+[`server.threadRoles`](server.threadRoles.md): the assistant, its own project's orchestrator, or a
+sub-orchestrator or gardener under that orchestrator. It wins over `mode`; a thread's own entry in
+`threads` wins over it. `source` says who writes the handoff:
 `none` (the default, using T3 state and the recent conversation), `agent` (the old
 session spends one extra model turn, possibly while idle, using the built-in prompt or `instructions`) or `command` (a program given as
 `command`, run without a shell in the project folder; it must only read and be safe to run twice;

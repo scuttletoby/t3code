@@ -26,6 +26,7 @@ import {
   type ServerProvider,
   type ScheduledTaskListResult,
   type ServerSettings as ServerSettingsValue,
+  ThreadId,
   TurnId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
@@ -2784,6 +2785,19 @@ describe("HandoffService", () => {
       settings: { roles: "compact", threads: { [threadId]: "handoff" } },
       sends: 1,
     },
+    { holds: "sub-orchestrator", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "gardener", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "a replaced orchestrator's sub", settings: { roles: "handoff" }, sends: 0 },
+    {
+      holds: "sub-orchestrator",
+      settings: { roles: "handoff", threads: { [threadId]: "off" } },
+      sends: 0,
+    },
+    {
+      holds: "sub-orchestrator",
+      settings: { roles: "off", threads: { [threadId]: "handoff" } },
+      sends: 1,
+    },
   ] as ReadonlyArray<{
     holds: string;
     assistantEnabled?: boolean;
@@ -2795,6 +2809,7 @@ describe("HandoffService", () => {
       Effect.gen(function* () {
         const data = projection({ usedTokens: 400_000 });
         const projectId = data.thread.projectId;
+        const lead = ThreadId.make("thread-lead");
         const threadRoles = {
           assistant: holds === "assistant" ? threadId : null,
           orchestrators:
@@ -2802,7 +2817,14 @@ describe("HandoffService", () => {
               ? { [projectId]: threadId }
               : holds === "another project's orchestrator"
                 ? { [ProjectId.make("project-other")]: threadId }
-                : {},
+                : holds === "no role"
+                  ? {}
+                  : { [projectId]: lead },
+          ...(holds === "sub-orchestrator" ? { subOrchestrators: { [threadId]: lead } } : {}),
+          ...(holds === "a replaced orchestrator's sub"
+            ? { subOrchestrators: { [threadId]: ThreadId.make("thread-old-lead") } }
+            : {}),
+          ...(holds === "gardener" ? { gardeners: { [threadId]: lead } } : {}),
         };
         const state = {
           data,

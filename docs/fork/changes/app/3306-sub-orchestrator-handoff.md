@@ -1,0 +1,5 @@
+- Change: The handoff mode for role threads (`handoff.roles`) also reaches a project's sub-orchestrators and its gardener, while the orchestrator they are marked under holds the role. A thread's own entry in `handoff.threads` still wins.
+- Why: Sub-orchestrators run as long as an orchestrator, but compacted unless a person listed each one by hand.
+- Setting: `server.handoff`
+- Default: as `server.handoff`: on for new installs, a saved profile without `roles` keeps its mode
+- PR: [#3306](https://github.com/scuttletoby/t3code/issues/3306)
