@@ -33,10 +33,11 @@ export function createAssistantHomeAtom(input: {
     const roles = get(input.rolesAtom);
     const next = assistantHomeView(
       Array.from(enabledEnvironmentIds(get(input.catalogValueAtom)), (environmentId) => {
-        const assistant = get(input.settingsValueAtom(environmentId))?.assistant;
+        const settings = get(input.settingsValueAtom(environmentId));
+        const assistant = settings?.assistant;
         return {
           environmentId,
-          enabled: assistant?.enabled === true,
+          enabled: settings === null ? null : assistant?.enabled === true,
           home: assistant?.home ?? null,
           hasAssistant: (roles.get(environmentId)?.assistant ?? null) !== null,
           alwaysOn: get(input.configValueAtom(environmentId))?.environment.alwaysOn,

@@ -482,7 +482,7 @@ it("isWaitingOnPerson follows the sidebar's approval, input and guest pills", ()
 describe("createThreadRolesAtom", () => {
   type Settings = {
     readonly threadRoles?: ThreadRoles;
-    readonly assistant?: { readonly enabled?: boolean };
+    readonly assistant?: { readonly enabled?: boolean; readonly home?: string | null };
   } | null;
 
   const catalog = (entries: ReadonlyArray<[EnvironmentId, boolean]>): EnvironmentCatalogState => ({
@@ -546,6 +546,7 @@ describe("createThreadRolesAtom", () => {
   it("reads no threads while no server names a role", () => {
     const { registry, rolesAtom, settingsAtoms, threadReads } = setup();
     registry.set(settingsAtoms.get(local)!, { threadRoles: roles(null) });
+    registry.set(settingsAtoms.get(linked)!, {});
     registry.get(rolesAtom);
     expect(threadReads()).toBe(0);
     registry.dispose();
@@ -642,6 +643,43 @@ describe("createThreadRolesAtom", () => {
       threadRoles: roles("assistant"),
     });
     expect(registry.get(rolesAtom).get(local)?.assistant).toBe(assistant.id);
+    registry.dispose();
+  });
+
+  it("reads the keeper's new thread as the assistant before the server has named it", () => {
+    const { registry, rolesAtom, settingsAtoms, threadAtoms } = setup();
+    const made = row("t3-assistant", site);
+    const second = row("t3-assistant-2", site);
+    const shown = (
+      threads: ReadonlyArray<Row>,
+      assistantSettings: NonNullable<NonNullable<Settings>["assistant"]> = { enabled: true },
+      pointer: string | null = null,
+    ) => {
+      registry.set(threadAtoms.get(local)!, index(...threads, plain));
+      registry.set(settingsAtoms.get(local)!, {
+        assistant: assistantSettings,
+        threadRoles: roles(pointer, { [game]: "orch" }),
+      });
+      return registry.get(rolesAtom).get(local)?.assistant ?? null;
+    };
+    // The saved thread list can come before the settings.
+    registry.set(threadAtoms.get(local)!, index(made, plain));
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBe(made.id);
+    expect(shown([])).toBeNull();
+    expect(shown([made])).toBe(made.id);
+    // The role arrives: the same thread, so nothing is drawn again.
+    const before = registry.get(rolesAtom);
+    expect(shown([made], { enabled: true }, made.id)).toBe(made.id);
+    expect(registry.get(rolesAtom)).toBe(before);
+    // The first id was used up by a deleted thread; an archived one is the keeper's to bring back.
+    expect(shown([second])).toBe(second.id);
+    const at = "2026-11-20T10:00:00.000Z";
+    expect(shown([{ ...made, archivedAt: at }, second])).toBeNull();
+    // Off, kept elsewhere or another thread named: an ordinary thread, as the keeper leaves it.
+    expect(shown([made], { enabled: false })).toBeNull();
+    expect(shown([made], { enabled: true, home: linked })).toBeNull();
+    expect(shown([made], {})).toBeNull();
+    expect(shown([made, assistant], { enabled: true }, assistant.id)).toBe(assistant.id);
     registry.dispose();
   });
 });

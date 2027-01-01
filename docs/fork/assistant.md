@@ -302,6 +302,10 @@ the settings again, and runs one at a time.
   never reused, so a deleted thread's receipt is never replayed).
 - **Stops half-way:** after the pick only, the next run makes the thread. After the thread is made
   but before the role, the next run finds it and names it the assistant.
+- **Between the thread and its role:** web, desktop and phone read a thread with a keeper id as the
+  assistant while the switch is on here and no thread is named yet, or the server's settings are
+  not loaded yet, so it is never an ordinary row on its way in ([#3340](https://github.com/scuttletoby/t3code/issues/3340)). The keeper clears a
+  pointer to a thread that is gone before it makes the next one, so that holds then too.
 - **A second machine:** each server keeps its own settings, so a machine makes an assistant only if
   the switch is on there. Moving the settings with the database keeps the thread: the pointer names
   a thread that exists. Copying only the settings to a machine without the thread is the next case.
