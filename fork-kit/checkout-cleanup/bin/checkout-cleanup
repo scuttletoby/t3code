@@ -256,8 +256,9 @@ def run_git(cwd, *args, stdin=None, binary=False):
         raise Unreadable(f'git {args[0]}: {ex}') from None
 
 
-def git(cwd, *args, stdin=None):
-    done = run_git(cwd, *args, stdin=stdin)
+def git(cwd, *args, stdin=None, bare=False):
+    """The output of a git command that must succeed. `bare`: `cwd` is the git directory itself."""
+    done = run_git(cwd, *(['--git-dir=.'] if bare else []), *args, stdin=stdin)
     if done.returncode:
         raise Unreadable(f'git {args[0]}: {(done.stderr.strip().splitlines() or ["failed"])[0][:200]}')
     return done.stdout

@@ -8,32 +8,28 @@ OBJECT = re.compile(r'(commit|tag|blob|tree) ([0-9a-f]{40}(?:[0-9a-f]{24})?)\n')
 class Local:
     """One inventory per common git directory per run. Even a refused lazy fetch can cost a partial clone a
     walk of its history, so never give git the remote's object names to look up. Each kit supplies its own
-    offline git runner and the exception its callers treat as a refusal."""
+    offline git runner (`bare`: the folder is the git directory itself) and the exception its callers treat as a refusal."""
 
     def __init__(self, git, unreadable):
         self.git, self.unreadable = git, unreadable
         self.lists = {}
 
-    def _common(self, cwd, **options):
+    def _store(self, cwd, **options):
         directory = self.git(cwd, 'rev-parse', '--git-common-dir', **options)
         if directory.count('\n') != 1 or not directory.endswith('\n') or directory == '\n':
             raise self.unreadable('git rev-parse: cannot tell the common git directory')
-        path = os.path.realpath(os.path.join(cwd, directory[:-1]))
-        return path.lower() if sys.platform == 'darwin' else os.path.normcase(path)
+        return os.path.realpath(os.path.join(cwd, directory[:-1]))
 
     def objects(self, cwd, **options):
-        common = self._common(cwd, **options)
+        store = self._store(cwd, **options)
+        common = store.lower() if sys.platform == 'darwin' else os.path.normcase(store)
         if common not in self.lists:
+            # Read the store itself. The folder can go or point at another repository at any moment, and its
+            # siblings share this answer.
             try:
-                self.lists[common] = self._read(cwd, **options)
+                self.lists[common] = self._read(store)
             except self.unreadable as ex:
-                # The folder can still exist after losing .git or search permission. Share a failed scan
-                # only if Git still finds the same store. The caller needs the original error and its cause.
-                try:
-                    if self._common(cwd, **options) == common:
-                        self.lists[common] = str(ex)
-                except self.unreadable:
-                    pass
+                self.lists[common] = str(ex)
                 raise
         answer = self.lists[common]
         if isinstance(answer, str):
@@ -61,9 +57,11 @@ class Local:
         return self._commits(self.git(cwd, 'cat-file', '--batch-check=%(objecttype) %(objectname)',
                                       stdin=''.join(f'{oid}\n' for oid in here), **options)).intersection(here)
 
-    def _read(self, cwd, **options):
-        listing = self.git(cwd, 'cat-file', '--batch-all-objects', '--unordered',
-                           '--batch-check=%(objecttype) %(objectname)', **options)
+    def _read(self, store):
+        # `bare` names the directory to git, which otherwise may refuse it (safe.bareRepository, safe.directory).
+        listing = self.git(
+            store, 'cat-file', '--batch-all-objects', '--unordered', '--batch-check=%(objecttype) %(objectname)', bare=True
+        )
         found = self._commits(listing)
         if not found:
             raise self.unreadable('git cat-file: no commits or tags listed')

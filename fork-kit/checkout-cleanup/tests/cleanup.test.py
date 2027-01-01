@@ -1162,27 +1162,51 @@ class Stops(Case):
         self.assertEqual(code, 0, text)
         self.assertIn(f'gone during the scan: {path}\n', text)
 
-        # All or part of a worktree goes after common directory discovery. Its sibling still needs the list.
-        def during_inventory(cwd, *args, **more):
-            if cwd == first and '--batch-all-objects' in args:
-                if partial:
-                    os.unlink(os.path.join(first, '.git'))
-                else:
-                    shutil.rmtree(first)
-            return git(cwd, *args, **more)
+        # A worktree goes, loses its .git or points at another repository after common directory discovery. Its
+        # sibling still needs the list of their own repository, from the one scan of the run.
+        other = self.at('home', 'other')
+        self.git(self.top, 'init', '-q', other)
+        self.commit(other, 'other.txt')
 
-        for partial, left, right in ((False, 'first', 'second'), (True, 'partial', 'sibling')):
-            first, second = self.worktree(left, left), self.worktree(right, right)
-            with mock.patch.object(tool, 'run_git', during_inventory):
-                code, text = self.run_tool()
-            self.assertFalse(os.path.exists(second), text)
-            if partial:
-                self.assertEqual(code, 1, text)
-                self.assertIn(f'kept {first}: could not read: git cat-file:', text)
-                shutil.rmtree(first)
-            else:
-                self.assertEqual(code, 0, text)
-                self.assertIn(f'gone during the scan: {first}\n', text)
+        def during_inventory(cwd, *args, **more):
+            if '--batch-all-objects' not in args:
+                return git(cwd, *args, **more)
+            scans.append(cwd)
+            if len(scans) == 1:
+                if what == 'gone':
+                    shutil.rmtree(first)
+                else:
+                    os.unlink(link)
+                if what.startswith('swapped'):
+                    self.write(link, f'gitdir: {other}/.git\n')
+            try:
+                return git(cwd, *args, **more)
+            finally:
+                if what == 'swapped and back':
+                    self.write(link, linked)
+
+        for what, left, right in (
+            ('gone', 'first', 'second'),
+            ('partial', 'partial', 'sibling'),
+            ('swapped', 'swapped', 'twin'),
+            ('swapped and back', 'back', 'brother'),
+        ):
+            with self.subTest(what):
+                first, second, scans = self.worktree(left, left), self.worktree(right, right), []
+                link = os.path.join(first, '.git')
+                with open(link, encoding='utf-8') as f:
+                    linked = f.read()
+                with mock.patch.object(tool, 'run_git', during_inventory):
+                    code, text = self.run_tool()
+                self.assertFalse(os.path.exists(second), text)
+                self.assertEqual(len(scans), 1, text)
+                if what in ('partial', 'swapped'):
+                    self.assertEqual(code, 1, text)
+                    self.assertIn(f'kept {first}: could not read: git ', text)
+                    shutil.rmtree(first)
+                else:
+                    self.assertEqual((code, os.path.exists(first)), (0, False), text)
+                    self.assertEqual(f'gone during the scan: {first}\n' in text, what == 'gone', text)
 
         path = self.clone('one')
         code, text = run(lambda: shutil.rmtree(os.path.join(path, '.git')))  # it is there, something inside is not
