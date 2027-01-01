@@ -463,7 +463,7 @@ describe("Pi folder questions", () => {
       const asked = prompts.length;
       for (const path of [
         "git/config",
-        ".github/README.md",
+        ".github/notes.md",
         "src/head.ts",
         "t3.json.md",
         ".gitignore",
