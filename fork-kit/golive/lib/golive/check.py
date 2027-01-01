@@ -510,6 +510,12 @@ SSH_OK_HELP = ('go on although SSH sessions hold connections to the T3 port (a T
                'start a server of its own while T3 is stopped; a switch stops such servers)')
 
 
+def _update_origin(parser):
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
+    origin.add_argument('--manual-update', action='store_true', help=argparse.SUPPRESS)
+
+
 def _seconds(text):
     value = int(text)
     if value <= 0:
@@ -586,7 +592,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--target', help='switch to this exact version instead of golive.targetVersion')
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
-    p.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
+    _update_origin(p)
     p = sub.add_parser('stage-plan', help='list staged releases a verified switch would remove, with byte counts')
     p.add_argument('--keep', type=int, help='preview keeping this many extra releases, even when cleanup is off')
     p.add_argument('--target', help='also protect this exact target version')
@@ -604,7 +610,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-rollout unit')
-    p.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
+    _update_origin(p)
     sub.add_parser('update-request', help='what T3 runs for an in-app update (bin/t3-golive-update, the fork setting '
                    'updateCommand): start the switch', description='Run by T3 (bin/t3-golive-update) for the button, '
                    'a client\'s request or automatic updates, with T3CODE_UPDATE_TARGET_VERSION and '
@@ -718,6 +724,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             return switch.follow(cfg, adapter, args.follow_tag, out, err)
         if args.command == 'update-request':
             return switch.update_request(cfg, adapter, os.environ, out, err)
+        if args.command in ('switch', 'rollout'):
+            cfg.manual_update = args.manual_update
         if args.command == 'rollout':
             return switch.main_rollout(cfg, adapter, args.here, args.owner_says_go, out, err,
                                        ssh_clients_ok=args.ssh_clients_ok, target=args.target,
