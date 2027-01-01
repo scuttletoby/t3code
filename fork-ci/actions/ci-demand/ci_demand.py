@@ -35,13 +35,15 @@ written is in the result (`cache_write_failed`), and then a stop does not say to
 that failed were not saved.
 
 Cache (--cache, a folder the caller owns): a page is saved only when it cannot change any more: a job page when the
-run and all its jobs are completed (keyed by run id and attempt, so a re-run is a new page); a run-list page when
+run is completed and all its jobs are final (job_final; keyed by run id and attempt, so a re-run is a new page). A job
+GitHub still has not finished UNSETTLED_AGE after its run was completed is final too, as "result unknown"
+(close_jobs): it is counted in `jobs_result_unknown`, without a time or result. A run-list page is saved when
 every run in it is completed and its window ended over an hour ago, and then reused for LIST_MAX_AGE (a later re-run
 changes the run). The same check (saved_ok) decides what is saved and what is read back, so a page it would refuse
 is never written: it is fetched and counted live, like an unfinished page. Where the OS has user ids (not Windows),
 a folder another user owns is refused and the folder is made 0700 (a filesystem where chmod has no effect is
 refused). Writes are a `.part-` file then a rename. A file that is unreadable, half-written, damaged (also nested
-too deep, a page field missing or of the wrong type, a run or job in it not completed or without a field the
+too deep, a page field missing or of the wrong type, a run or job in it not final or without a field the
 counting reads, or a list emptied while total_count is above 0), saved for another page or in another FORMAT is
 fetched again; a failed write only costs the cache; `.part-` files older than an hour go (one that cannot be removed
 is reported, also as `cache_cleanup_failed` in --json, and the run goes on).
@@ -57,6 +59,8 @@ except ImportError:   # Windows: no --share-file there
 MAX_WAIT = 120          # default --max-wait, seconds: a longer rate-limit wait stops the run (INCOMPLETE) instead
 MAX_SHARE = 10          # default --max-share: at most this share of X-RateLimit-Limit in one rate-limit window
 LIST_MAX_AGE = 12 * 3600
+UNSETTLED_AGE = 24 * 3600   # a job GitHub has not finished this long after its run was completed: it never will
+RESULT_UNKNOWN = 'result_unknown'   # the status close_jobs saves such a job with (not a status GitHub has)
 PART_AGE = 3600
 PAGE = 100
 SEARCH_CAP = 1000       # the runs list returns at most this many runs for one `created` query
@@ -439,13 +443,40 @@ def full_page(key, body, kind):
             or len(body[kind]) == min(PAGE, left))
 
 
+def job_final(j):
+    """The one rule for "this job cannot change any more", for a REST job and for a check run of a batch: closed by
+    close_jobs, or finished, which is `completed` or a conclusion with an end time (GitHub can leave the `status` of a
+    finished job behind for good). A job that ran (reached a runner; a check run: started) and was not skipped also
+    needs its start and end, else it would count as 0 seconds."""
+    if j.get('status') == RESULT_UNKNOWN:
+        return True
+    ended = is_date(j.get('completed_at'), needed=True)
+    if j.get('status') != 'completed' and not (j.get('conclusion') and ended):
+        return False
+    ran = j['runner_name'] if 'runner_name' in j else j.get('started_at')
+    return j.get('conclusion') == 'skipped' or not ran or ended and is_date(j.get('started_at'), needed=True)
+
+
+def close_jobs(body, run):
+    """The jobs page `body` of `run` as it is counted and saved. Once the run has been completed for UNSETTLED_AGE
+    (`updated_at`: never before its end), a job that is still not final gets the status RESULT_UNKNOWN and keeps
+    what GitHub did say. Not a job of a newer attempt than `run`: that re-run is not over."""
+    over = run.get('updated_at')
+    if run.get('status') != 'completed' or not is_date(over, needed=True) \
+            or now() - ts(over).timestamp() <= UNSETTLED_AGE:
+        return body
+    newest = run.get('run_attempt') or 1
+    return dict(body, jobs=[j if job_final(j) or (j.get('run_attempt') or 1) > newest
+                            else dict(j, status=RESULT_UNKNOWN) for j in body['jobs']])
+
+
 def saved_ok(body, kind):
-    """The rule a page is saved by, and checked again when it is read back (page_ok already): every run or job in it
-    completed, with every field the counting reads (the API always sends them, null where empty); a job's
-    `created_at` a date (else its queue wait is dropped) and, for a job that reached a runner and was not skipped, its
-    start and end (else it would count as 0 seconds); and a list that is empty only when `total_count` is 0 (the
-    paging never asks for a page past the end, so an emptied list would count as no runs or no jobs; should GitHub's
-    count ever run ahead of its list, that empty last page is fetched again each run: a request more, numbers right)."""
+    """The rule a page is saved by, and checked again when it is read back (page_ok already): every run in it
+    completed and every job final (job_final), with every field the counting reads (the API always sends them, null
+    where empty); a job's `created_at` a date (else its queue wait is dropped); and a list that is empty only when
+    `total_count` is 0 (the paging never asks for a page past the end, so an emptied list would count as no runs or no
+    jobs; should GitHub's count ever run ahead of its list, that empty last page is fetched again each run: a request
+    more, numbers right)."""
     if kind == 'run':
         return body.get('status') == 'completed' and all(k in body for k in SAVED_FIELDS['workflow_runs'])
     field = 'jobs' if kind == 'checkruns' else kind
@@ -454,15 +485,11 @@ def saved_ok(body, kind):
     if not body[field] and body['total_count'] > 0:
         return False
     for x in body[field]:
-        if x.get('status') != 'completed' or not all(k in x for k in SAVED_FIELDS[kind]):
+        if not all(k in x for k in SAVED_FIELDS[kind]):
             return False
-        if kind == 'checkruns' and x['conclusion'] != 'skipped' and x['started_at'] \
-                and not is_date(x['completed_at'], needed=True):
+        if not (x['status'] == 'completed' if kind == 'workflow_runs' else job_final(x)):
             return False
         if kind == 'jobs' and not is_date(x['created_at'], needed=True):
-            return False
-        if kind == 'jobs' and x['conclusion'] != 'skipped' and x['runner_name'] \
-                and not (is_date(x['started_at'], needed=True) and is_date(x['completed_at'], needed=True)):
             return False
     return True
 
@@ -598,6 +625,7 @@ def _run_jobs(api, repo, run, load, accepted):
         ep = f'repos/{repo}/actions/runs/{run["id"]}/jobs?filter=all&per_page={PAGE}&page={page}'
         key = f'{ep}#attempt={run.get("run_attempt", 1)}'
         body, live = load(key, 'jobs')
+        body = close_jobs(body, run) if live else body
         rows, n = body['jobs'], body['total_count']
         ids = [j['id'] for j in rows if 'id' in j]
         if (total is not None and n != total or len(rows) != min(PAGE, n - len(jobs))
@@ -646,6 +674,7 @@ def batch_jobs(api, repo, runs, out):
             raise ApiError('graphql: unexpected answer (not one node per run)')
         for r, node in zip(part, nodes):
             page = checkruns_page(node, r['id'])
+            page = page and close_jobs(page, r)
             if page is None or api.history and r.get('status') == 'completed' and not saved_ok(page, 'checkruns'):
                 rest.append(r)
                 continue
@@ -698,24 +727,28 @@ def label_key(job):
 def tally(jobs):
     """The numbers one run's jobs add to its day. Taken as soon as the jobs are read, so that the pages of only one run
     (one query with --jobs batch) are in memory at a time, not those of the whole range."""
-    t = {'seconds': 0, 'waits': {}, 'never_started': 0, 'still_queued': 0, 'no_queue_time': 0}
+    t = {'seconds': 0, 'waits': {}, 'never_started': 0, 'still_queued': 0, 'no_queue_time': 0, 'result_unknown': 0}
     for j in jobs:
         if j.get('conclusion') == 'skipped':
             continue
         created, started, completed = ts(j.get('created_at')), ts(j.get('started_at')), ts(j.get('completed_at'))
         batched = 'runner_name' not in j   # a check run of batch_jobs: no runner and no queue time
+        if j.get('status') == RESULT_UNKNOWN:
+            t['result_unknown'] += 1
+            if not j.get('runner_name'):   # nor does a check run say it ran: GitHub gives a queued one a start too
+                continue
         if batched and started:
             t['no_queue_time'] += 1
         # Never reached a runner: cancelled while queued, or queued now.
         if not (started if batched else j.get('runner_name')):
-            if j.get('status') == 'completed':
+            if job_final(j):
                 t['never_started'] += 1
             else:
                 t['still_queued'] += 1
             continue
         if created and started:
             t['waits'].setdefault(label_key(j), []).append(max(0, (started - created).total_seconds()))
-        if started and completed:
+        if started and completed and j.get('status') != RESULT_UNKNOWN:
             t['seconds'] += max(0, (completed - started).total_seconds())
     return t
 
@@ -728,7 +761,7 @@ def summarize(runs, tallies):
         day = r['created_at'][:10]
         d = days.setdefault(day, {'runs': 0, 'workflows': {}, 'completed': 0, 'cancelled': 0, 'failed': 0,
                                   'seconds': 0, 'waits': {}, 'never_started': 0, 'still_queued': 0,
-                                  'jobs_missing': 0, 'no_queue_time': 0})
+                                  'jobs_missing': 0, 'no_queue_time': 0, 'result_unknown': 0})
         d['runs'] += 1
         wf = os.path.basename(r.get('path') or '') or shown(r.get('name', '?'))
         d['workflows'][wf] = d['workflows'].get(wf, 0) + 1
@@ -740,7 +773,7 @@ def summarize(runs, tallies):
         if t is None:
             d['jobs_missing'] += r.get('conclusion') != 'skipped'
             continue
-        for k in ('seconds', 'never_started', 'still_queued', 'no_queue_time'):
+        for k in ('seconds', 'never_started', 'still_queued', 'no_queue_time', 'result_unknown'):
             d[k] += t[k]
         for lab, values in t['waits'].items():
             d['waits'].setdefault(lab, []).extend(values)
@@ -786,7 +819,8 @@ def row(d):
             'cancelled_pct': share(d['cancelled']), 'failed_pct': share(d['failed']),
             'queue_wait_s': {lab: wait_stats(v) for lab, v in sorted(d['waits'].items())},
             'never_started_jobs': d['never_started'], 'still_queued_jobs': d['still_queued'],
-            'runs_without_jobs': d['jobs_missing'], 'jobs_without_queue_time': d['no_queue_time']}
+            'runs_without_jobs': d['jobs_missing'], 'jobs_without_queue_time': d['no_queue_time'],
+            'jobs_result_unknown': d['result_unknown']}
 
 
 def fmt_s(s):
@@ -806,6 +840,8 @@ def text(out):
                          f'max {fmt_s(w["max"])}')
         if r['jobs_without_queue_time']:
             lines.append(f'  queue wait not known for {r["jobs_without_queue_time"]} jobs (read in batches)')
+        if r['jobs_result_unknown']:
+            lines.append(f'  jobs GitHub never finished (result unknown): {r["jobs_result_unknown"]}')
         if r['never_started_jobs'] or r['still_queued_jobs']:
             lines.append(f'  jobs that never reached a runner: {r["never_started_jobs"]} (cancelled in queue), '
                          f'{r["still_queued_jobs"]} still queued')

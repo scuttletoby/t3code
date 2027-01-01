@@ -124,14 +124,15 @@ class History:
         self.begin(repo)
         api = demand.Api(args.cache, args.max_requests, None, max_wait=args.max_wait, share_file=args.share_file)
         api.history = self
-        keys = [key for key, in self.db.execute(
-            "SELECT key FROM ci_page WHERE repo=? AND key LIKE '%/jobs?via=graphql#attempt=1' "
+        keys = [row for row in self.db.execute(
+            "SELECT key,saved FROM ci_page WHERE repo=? AND key LIKE '%/jobs?via=graphql#attempt=1' "
             "ORDER BY key<=?, key", (repo, self.cursor('enrich')))]
         done, incomplete = 0, False
         try:
-            for key in keys:
+            for key, saved in keys:
                 rid = int(key.split('/')[-2])
-                run = dict(id=rid, run_attempt=1, status='completed')
+                over = dt.datetime.fromtimestamp(saved, dt.timezone.utc)   # its run was completed by then
+                run = dict(id=rid, run_attempt=1, status='completed', updated_at=demand.iso(over))
                 try:
                     demand.run_jobs(api, repo, run)
                 except demand.Gap as e:
@@ -259,6 +260,7 @@ class History:
                     ledger.add(stats, 'rows')
                     ledger.add(stats, 'retries', run['attempts'] - 1)
                     ledger.add(stats, 'incomplete', int(run['no_jobs']))
+                    ledger.add(stats, 'unknownResult', run['unknown'])
                     if run['refresh']:
                         self.db.execute('INSERT OR REPLACE INTO ci_retry VALUES(?,?,?,?)',
                                         (self.repo, rid, day, max(run['attempts'], run['observed_attempt'])))
