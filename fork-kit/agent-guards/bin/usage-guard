@@ -506,7 +506,7 @@ def _load_policy_rows(cfg):
         return None
     rows = []
     for row in allow:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or "roles" in row:  # a model for named small jobs only (model-guard): no stand-in
             continue
         raw_drv = row.get("driver")
         drv = _normalize_driver(raw_drv) or (raw_drv.strip() if isinstance(raw_drv, str) and raw_drv.strip() else None)

@@ -19,6 +19,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -26,6 +27,7 @@ import {
   type ServerProvider,
   type ScheduledTaskListResult,
   type ServerSettings as ServerSettingsValue,
+  ThreadId,
   TurnId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
@@ -432,20 +434,20 @@ const harness = (state: {
     const dependencies = Layer.mergeAll(
       Layer.mock(Orchestrator.OrchestratorV2)({
         streamDomainEvents: Stream.fromQueue(events),
+        // Upstream's read: the stored events, then, without `throughSequence`, live ones (none here).
         streamStoredEventsFrom: (input) =>
           Stream.fromIterable(
             (state.storedEvents ?? [])
+              .map((event, index) => ({ sequence: index + 1, commandId: null, event }))
               .filter(
-                (event) =>
+                ({ sequence, event }) =>
+                  sequence > (input?.afterSequence ?? 0) &&
+                  sequence <= (input?.throughSequence ?? Infinity) &&
                   (input?.threadId === undefined || event.threadId === input.threadId) &&
                   (input?.eventType === undefined || event.type === input.eventType),
-              )
-              .map((event, index) => ({
-                sequence: index + 1,
-                commandId: null,
-                event,
-              })),
-          ),
+              ),
+          ).pipe(Stream.concat(input?.throughSequence === undefined ? Stream.never : Stream.empty)),
+        getThreadEventSequence: () => Effect.sync(() => state.storedEvents?.length ?? 0),
         // The relay's view: the thread as its records show it, no live children.
         getAgentAwarenessSnapshot: () =>
           state.view === "fails"
@@ -2086,45 +2088,66 @@ describe("HandoffService", () => {
           }),
       );
 
-      it.effect(
-        "after a restart mid-handoff-run, recovers start size from stored events so size guard still refuses past hard line",
-        () =>
-          Effect.gen(function* () {
-            const handoffRunId = RunId.make("run-handoff");
-            const attemptId = RunAttemptId.make("attempt-handoff");
-            const at54k = sized(54_000);
-            const at160k = sized(160_000);
-            const firstTurn = { ...at54k.providerTurns[0]!, runAttemptId: attemptId };
-            const currentTurn = { ...at160k.providerTurns[0]!, runAttemptId: attemptId };
-            const { sizeGuard } = yield* harness({
-              data: {
-                ...at160k,
-                runs: [
-                  run({
-                    id: handoffRunId,
-                    ordinal: 2,
-                    status: "running",
-                    userMessageId: handoffMessageId,
-                    activeAttemptId: attemptId,
-                    completedAt: null,
-                  }),
-                ],
-                providerTurns: [currentTurn],
-              },
-              storedEvents: [
-                {
-                  id: EventId.make("event:stored:54k"),
-                  type: "provider-turn.updated",
-                  threadId,
-                  runId: handoffRunId,
-                  occurredAt: at(-MINUTE_MS),
-                  payload: firstTurn,
-                } as OrchestrationV2DomainEvent,
+      // The first size is read from what is stored; an open read would wait for the thread's next
+      // event, on an idle thread forever, and with it a send's dispatch.
+      it.effect.each([
+        {
+          name: "its first size stored: still refuses past the hard line",
+          stored: "first",
+          kind: "hold",
+        },
+        { name: "only another session's size stored", stored: "other", kind: "run" },
+        { name: "nothing stored", stored: "none", kind: "run" },
+      ] as const)("after a restart mid-handoff-run, $name, at once and once", ({ stored, kind }) =>
+        Effect.gen(function* () {
+          const handoffRunId = RunId.make("run-handoff");
+          const attemptId = RunAttemptId.make("attempt-handoff");
+          const at54k = sized(54_000);
+          const at160k = sized(160_000);
+          const firstTurn = { ...at54k.providerTurns[0]!, runAttemptId: attemptId };
+          const currentTurn = { ...at160k.providerTurns[0]!, runAttemptId: attemptId };
+          const state: Parameters<typeof harness>[0] = {
+            data: {
+              ...at160k,
+              runs: [
+                run({
+                  id: handoffRunId,
+                  ordinal: 2,
+                  status: "running",
+                  userMessageId: handoffMessageId,
+                  activeAttemptId: attemptId,
+                  completedAt: null,
+                }),
               ],
-              settings: on,
-            });
-            expect((yield* sizeGuard(bash)).kind).toBe("hold");
-          }),
+              providerTurns: [currentTurn],
+            },
+            storedEvents:
+              stored === "none"
+                ? []
+                : [
+                    {
+                      id: EventId.make("event:stored:54k"),
+                      type: "provider-turn.updated",
+                      threadId,
+                      runId: handoffRunId,
+                      occurredAt: at(-MINUTE_MS),
+                      payload:
+                        stored === "first"
+                          ? firstTurn
+                          : {
+                              ...firstTurn,
+                              providerThreadId: ProviderThreadId.make("provider-thread-old"),
+                            },
+                    } as OrchestrationV2DomainEvent,
+                  ],
+            settings: on,
+          };
+          const { sizeGuard } = yield* harness(state);
+          expect((yield* sizeGuard(bash)).kind).toBe(kind);
+          // Read once per session: a second turn's guard gives the same answer without it.
+          state.storedEvents = [];
+          expect((yield* sizeGuard(bash)).kind).toBe(kind);
+        }),
       );
     });
 
@@ -2784,6 +2807,19 @@ describe("HandoffService", () => {
       settings: { roles: "compact", threads: { [threadId]: "handoff" } },
       sends: 1,
     },
+    { holds: "sub-orchestrator", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "gardener", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "a replaced orchestrator's sub", settings: { roles: "handoff" }, sends: 0 },
+    {
+      holds: "sub-orchestrator",
+      settings: { roles: "handoff", threads: { [threadId]: "off" } },
+      sends: 0,
+    },
+    {
+      holds: "sub-orchestrator",
+      settings: { roles: "off", threads: { [threadId]: "handoff" } },
+      sends: 1,
+    },
   ] as ReadonlyArray<{
     holds: string;
     assistantEnabled?: boolean;
@@ -2795,6 +2831,7 @@ describe("HandoffService", () => {
       Effect.gen(function* () {
         const data = projection({ usedTokens: 400_000 });
         const projectId = data.thread.projectId;
+        const lead = ThreadId.make("thread-lead");
         const threadRoles = {
           assistant: holds === "assistant" ? threadId : null,
           orchestrators:
@@ -2802,7 +2839,14 @@ describe("HandoffService", () => {
               ? { [projectId]: threadId }
               : holds === "another project's orchestrator"
                 ? { [ProjectId.make("project-other")]: threadId }
-                : {},
+                : holds === "no role"
+                  ? {}
+                  : { [projectId]: lead },
+          ...(holds === "sub-orchestrator" ? { subOrchestrators: { [threadId]: lead } } : {}),
+          ...(holds === "a replaced orchestrator's sub"
+            ? { subOrchestrators: { [threadId]: ThreadId.make("thread-old-lead") } }
+            : {}),
+          ...(holds === "gardener" ? { gardeners: { [threadId]: lead } } : {}),
         };
         const state = {
           data,

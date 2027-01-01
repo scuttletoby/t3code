@@ -33,6 +33,9 @@ LARGE = {'driver': 'claudeAgent', 'model': 'example-large-1', 'efforts': ['mediu
          'aliases': ['large'], 'useFor': 'most work'}
 DEEP = {'driver': 'claudeAgent', 'model': 'example-deep-2', 'efforts': ['high'], 'aliases': ['deep']}
 PLAIN = {'driver': 'otherDriver', 'model': 'example-plain', 'aliases': ['plain']}
+# a cheap model for named small jobs only (#3342)
+HELPER = {'driver': 'claudeAgent', 'model': 'example-small-3', 'efforts': ['high'], 'aliases': ['small'],
+          'roles': ['title', 'small-code']}
 POLICY = {'mode': 'enforce', 'allow': [LARGE, DEEP, PLAIN]}
 # ultracode: false is named because T3 may turn ultracode on for a Claude model when the call leaves it out
 GOOD_TARGET = {'model': 'example-large-1', 'options': {'effort': 'high', 'ultracode': False}}
@@ -199,6 +202,13 @@ class Guard(unittest.TestCase):
             'default not in efforts': ({'mode': 'off', 'allow': [dict(LARGE, defaultEffort='max')]},
                                        "'max' is not one of its efforts"),
             'same row twice': ({'mode': 'off', 'allow': [LARGE, LARGE]}, 'is also in allow[0]'),
+            **{f'roles {roles!r}': ({'mode': 'off', 'allow': [LARGE, dict(HELPER, roles=roles)]}, why)
+               for roles, why in ((None, 'allow[1].roles: must be list'), ('title', 'must be list'),
+                                  ([], 'one or more'), ([1], 'non-empty texts'), (['title', 'title'], 'twice'),
+                                  (['Title'], 'not a role word'), (['small code'], 'not a role word'),
+                                  (['title '], 'not a role word'), (['title\n'], 'not a role word'),
+                                  (['title', 'review'], "'review' is never a role"), (['lens'], 'never a role'),
+                                  (['lead'], 'never a role'), (['code-reviewer'], 'never a role'))},
             'alias of two rows': ({'mode': 'off', 'allow': [LARGE, dict(DEEP, aliases=['large'])]},
                                   'is also in allow[0]'),
             'alias is another model': ({'mode': 'off', 'allow': [LARGE, dict(DEEP, aliases=['example-large-1'])]},
@@ -771,6 +781,59 @@ class Guard(unittest.TestCase):
         self.refused('Agent', {'subagent_type': 'fork', 'prompt': 'x'}, 'names no model')
         self.refused('Agent', {'subagent_type': 'fork', 'model': 'large'}, 'names no effort')
         self.passed('Agent', {'subagent_type': 'fork', 'model': 'deep', 'effort': 'high'})
+
+    def test_a_row_with_roles_allows_only_a_child_call_with_one_of_its_roles(self):
+        self.policy(dict(POLICY, allow=[LARGE, HELPER]))
+        pick = {'model': 'example-small-3', 'options': {'effort': 'high', 'ultracode': False}}
+        flow = "agent('x', {model: 'small', effort: 'high', %s})"
+        calls = {
+            'Agent': lambda text: {'model': 'small', 'effort': 'high', 'description': text},
+            'Workflow': lambda text: self.workflow(flow % f'label: {json.dumps(text)}'),
+            'mcp__t3-code__delegate_task': lambda text: dict(self.delegate(pick), title=text),
+        }
+        for tool, call in calls.items():
+            with self.subTest(tool):
+                self.passed(tool, call('role:title Name the thread'))
+                self.passed(tool, call('role:small-code Fix a typo'))
+                for text in ('Name the thread', '', 'role:', 'role:title', ' role:title x', 'Role:title x',
+                             'role: title x', 'role:Title x', 'x role:title x'):
+                    self.refused(tool, call(text), "names no role for ", 'title|small-code', '"role:<word> "')
+                for word in ('review', 'small', 'titles', 'small-code-review'):
+                    self.refused(tool, call(f'role:{word} x'), f"role '{word}' is not allowed",
+                                 'only child agents with role:title or role:small-code')
+        self.refused('Agent', {'model': 'small', 'effort': 'high'}, 'names no role')
+        self.refused('Agent', {'model': 'small', 'effort': 'high', 'description': ['role:title x']}, 'names no role')
+        self.refused('Agent', {'model': 'small', 'effort': 'max', 'description': 'role:title x'}, "effort 'max'")
+        # a label the guard cannot read as one plain text names no role; a row without roles needs none
+        for label in ("phase: 'x'", "label: `role:title ${1}`", "label: 'role:title ' + 1",
+                      "label: 'role:review x', label: 'role:title x'", "label: 'role:title x', label: y"):
+            self.refused('Workflow', self.workflow(flow % label), 'names no role')
+            self.passed('Workflow', self.workflow((flow % label).replace("'small'", "'large'")))
+        # T3's own role of the task says review: the title cannot make it another job
+        self.refused('mcp__t3-code__delegate_task', dict(self.delegate(pick), title='role:title x', role='review'),
+                     "role 'review' is not allowed")
+        # a call that starts or changes a thread, or sets a default, starts no child agent, whatever its title says
+        for tool, call in (('create_threads', {'threads': [{'title': 'role:title x', 'target': pick}]}),
+                           ('t3_thread_launch', {'title': 'role:title x', 'modelSelection': pick}),
+                           ('t3_thread_configure', {'title': 'role:title x', 'modelSelection': pick}),
+                           ('t3_project_create', {'title': 'role:title x', 'defaultModelSelection': pick})):
+            self.refused(f'mcp__t3-code__{tool}', call, 'only for a child agent with a role (title|small-code)')
+        # the same model in another driver's row without roles: a pick without a driver must pass both rows
+        self.policy(dict(POLICY, allow=[HELPER, {'driver': 'otherDriver', 'model': 'example-small-3',
+                                                 'efforts': ['high'], 'effortOptionIds': ['effort']}]))
+        self.refused('mcp__t3-code__t3_thread_launch', {'modelSelection': pick}, 'only for a child agent')
+
+    def test_a_t3_lock_that_allows_a_role_model_for_any_work_is_no_lock(self):
+        # T3's rows have no roles, so T3 would run the model for any job: the guard keeps its own check
+        self.policy(dict(POLICY, allow=[LARGE, HELPER]))
+        plain = {'driver': 'claudeAgent', 'model': 'example-large-1', 'efforts': ['high']}
+        call = self.delegate({'model': 'example-small-3', 'options': {'effort': 'high', 'ultracode': False}})
+        self.t3_lock(rows=[plain, {'driver': 'claudeAgent', 'model': 'example-small-3', 'efforts': ['high']}])
+        self.t3_server()
+        self.refused('mcp__t3-code__delegate_task', call, 'names no role')
+        self.t3_lock(rows=[plain])   # T3 refuses the model itself
+        self.t3_server()
+        self.assertIsNone(self.hook('mcp__t3-code__delegate_task', call))
 
     # ---- tools that run a thread's existing model
 
@@ -2230,6 +2293,9 @@ class ManagedSettings(unittest.TestCase):
                                        'ANTHROPIC_DEFAULT_OPUS_MODEL': 'example-opus-5'})
         self.assertEqual(self.m.model_settings(self.policy(allow=[dict(LARGE, efforts=['max', 'low'], defaultEffort='low')]))
                          ['maxEffortLevel'], 'max')
+        # Claude Code runs a child only on a model of its own list, so a row with roles is in it (#3342)
+        self.assertEqual(self.m.model_settings(self.policy(allow=[LARGE, HELPER]))['availableModels'],
+                         ['example-large-1', 'example-small-3'])
         for allow in ([dict(LARGE, efforts=['turbo'], defaultEffort='turbo')], [{'driver': 'claudeAgent', 'model': 'm'}]):
             self.assertNotIn('maxEffortLevel', self.m.model_settings(self.policy(allow=allow)))
 
@@ -2707,6 +2773,22 @@ MUTATIONS = {
                                   'test_delegate_task_model_and_effort_must_be_in_a_row'),
     'driver must match': ("(driver is None or r['driver'] == driver)", 'True',
                           'test_delegate_task_driver_kind_must_match_the_row'),
+    'a role row refuses a call without one of its roles': ("    if row['roles'] is None or role in row['roles']:",
+        "    if True:", 'test_a_row_with_roles_allows_only_a_child_call_with_one_of_its_roles'),
+    'a role starts the text': ("found = ROLE_PREFIX.match(text)", "found = ROLE_PREFIX.search(text)",
+        'test_a_row_with_roles_allows_only_a_child_call_with_one_of_its_roles'),
+    'a label is read only when plain and given once': ("found['label'] = value[0][1] if plain else ''",
+        "found['label'] = value[0][1]", 'test_a_row_with_roles_allows_only_a_child_call_with_one_of_its_roles'),
+    "T3's review role stays a review": ("role='review' if review else role_in(", "role=role_in(",
+        'test_a_row_with_roles_allows_only_a_child_call_with_one_of_its_roles'),
+    'a role row takes no thread call': ("selection=False, role=None):", "selection=False, role='title'):",
+        'test_a_row_with_roles_allows_only_a_child_call_with_one_of_its_roles'),
+    'no role for reviewing or leading': ("        if any(part.startswith(NEVER_ROLES) for part in word.split('-')):",
+        "        if False:", 'test_an_invalid_policy_refuses_in_every_mode_and_names_the_reason'),
+    'a role is one word': ("        if not re.fullmatch(ROLE_WORD, word):", "        if False:",
+        'test_an_invalid_policy_refuses_in_every_mode_and_names_the_reason'),
+    'a role row covers no T3 row': ("    if h.get('roles') is not None or h['driver']", "    if h['driver']",
+        'test_a_t3_lock_that_allows_a_role_model_for_any_work_is_no_lock'),
     'aliases only for Agent': ("(agent and model in (r['aliases'] or ()))", "(model in (r['aliases'] or ()))",
                                'test_delegate_task_aliases_are_only_for_the_agent_tool'),
     'Agent is Claude only': ('else [effort], CLAUDE_DRIVER, rows,\n', 'else [effort], None, rows,\n',
@@ -2736,7 +2818,8 @@ MUTATIONS = {
                                  'test_policy_file_others_can_write_or_a_link_refuses'),
     'Workflow is checked': ("'Task': 'agent', 'Workflow': 'workflow',", "'Task': 'agent',",
                             'test_workflow_every_agent_call_is_checked'),
-    'Workflow agent() calls checked': ('                check_pick(where, model,', '                (where, model,',
+    'Workflow agent() calls checked': ('                check_pick(where, model,',
+                                       '                (lambda *a, **k: None)(where, model,',
                                        'test_workflow_every_agent_call_is_checked'),
     'Workflow it cannot read is refused': ('    except ScriptError as e:\n        problems.append(',
                                            '    except ScriptError as e:\n        (',
@@ -3088,7 +3171,7 @@ class OwnerOverride(unittest.TestCase):
         self.policy = self.m.parse_policy(json.dumps({
             'version': 1,
             'mode': 'enforce',
-            'allow': [{'driver': 'claudeAgent', 'model': 'claude-opus-4-6', 'efforts': ['high']}],
+            'allow': [{'driver': 'claudeAgent', 'model': 'claude-opus-4-6', 'efforts': ['high']}, HELPER],
         }), self.cfg['policyFile'])
 
     def test_enforce_passes_once_with_verified_override_and_logs(self):
@@ -3133,6 +3216,8 @@ class OwnerOverride(unittest.TestCase):
             'no model': ({'effort': 'high'}, False),
             'model inherit': ({'model': 'inherit', 'effort': 'high'}, False),
             'not allowed': ({'model': 'claude-opus-4-6', 'effort': 'low'}, True),
+            'no role': ({'model': 'small', 'effort': 'high', 'description': 'x'}, False),
+            'another role': ({'model': 'small', 'effort': 'high', 'description': 'role:helper x'}, True),
         }
         for name, (inp, asks) in cases.items():
             with self.subTest(name):
