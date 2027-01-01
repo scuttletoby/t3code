@@ -32,6 +32,7 @@
     "agents": [
       "project-defaults",
       "default-permissions",
+      "pi-folder-limit",
       "new-threads",
       "snooze-options",
       "auto-settle-inactive-threads",

@@ -6,7 +6,7 @@ declare const __T3CODE_PI_MCP_EXTENSION__: string;
 const FOLDER_IMPORT = 'import { folderGuard } from "./forkFolderExtension.ts";\n';
 
 /** mcpExtension.ts with forkFolderExtension.ts in it, as Pi loads one file without T3's sources. */
-export function piExtensionText() {
+function piExtensionText() {
   const read = (name: string) =>
     NodeFS.readFileSync(new URL(name, import.meta.url), "utf8").replaceAll("\r\n", "\n");
   const main = read("./mcpExtension.ts");

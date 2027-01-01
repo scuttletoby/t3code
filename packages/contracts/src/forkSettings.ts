@@ -573,7 +573,8 @@ const nullReadsAsUnset = <S extends Schema.Top>(value: S) =>
 
 /** A project's overrides of fork settings, as the settings file holds them. */
 export const ForkProjectOverrideFields = {
-  piFolderLimit: Schema.optionalKey(PiFolderLimit),
+  /** A hand-written `null` still stops Pi: its limits are read from the file by themselves. */
+  piFolderLimit: nullReadsAsUnset(PiFolderLimit),
   /** Bad entries are dropped on read; the settings patch refuses them. */
   waitChecks: Schema.optionalKey(WaitChecksFromSettingsFile),
   /** Absent or empty: the server's `mcpProfile`. Read leniently, as the server's. */

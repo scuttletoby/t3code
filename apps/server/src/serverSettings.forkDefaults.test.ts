@@ -325,7 +325,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
 
   it.effect("shows a lost limit as Only the project and keeps it on an unrelated save", () =>
     Effect.gen(function* () {
-      const { fs, settingsPath, service, recorded, read } = yield* piLimit;
+      const { fs, settingsPath, service, recorded, write, read } = yield* piLimit;
       yield* fs.writeFileString(piLimitRecord(settingsPath), "");
       assert.equal((yield* service.getSettings).piFolderLimit, "only");
       yield* service.updateSettings({ enableAgentBrowserAccess: false });
@@ -333,6 +333,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
       yield* service.updateSettings({ piFolderLimit: "anywhere" });
       assert.equal(yield* read, "anywhere");
       assert.isFalse(yield* recorded);
+      // A project's null written by hand is no answer either.
+      yield* write('{"projectSettingsOverrides":{"p1":{"piFolderLimit":null}}}');
+      assert.include(yield* read, "projectSettingsOverrides.p1.piFolderLimit");
+      yield* service.updateSettings({ enableAgentBrowserAccess: true });
+      assert.equal(yield* read, "only");
     }).pipe(Effect.provide(layerServerSettings())),
   );
 

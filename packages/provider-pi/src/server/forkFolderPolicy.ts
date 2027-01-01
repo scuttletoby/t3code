@@ -318,7 +318,7 @@ interface PiLaunch {
  * around the process tree could admit the "only" policy. The flag goes last: Pi takes the last trust
  * flag, and --no-approve beats saved trust and Pi's default.
  */
-export function limitedPiLaunch(
+function limitedPiLaunch(
   policy: PiFolderPolicy | undefined,
   launchArgs: readonly string[],
 ): { readonly stopped?: string; readonly launchArgs?: readonly string[] } {
