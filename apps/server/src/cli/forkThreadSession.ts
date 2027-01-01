@@ -15,6 +15,13 @@ import {
 
 const ttl = Duration.minutes(5);
 
+/** What went wrong at the bottom, such as SQLite's "database is locked"; the wrappers hide it. */
+const rootReason = (error: Error): string => {
+  let root = error;
+  for (let depth = 0; depth < 10 && root.cause instanceof Error; depth++) root = root.cause;
+  return root.message.replace(/\.$/, "");
+};
+
 export const connect = Effect.fn("cli.thread.connect")(function* (
   origin: string,
   access: "read-only" | "full-access",
@@ -24,13 +31,23 @@ export const connect = Effect.fn("cli.thread.connect")(function* (
   const store = yield* SessionStore;
   const open = Effect.gen(function* () {
     const issued = yield* Effect.acquireRelease(
-      auth.issueMcpClientSession({
-        label: "t3 thread cli",
-        access,
-        ttl,
-        peerLink: false,
-        client: { deviceType: "bot" },
-      }),
+      auth
+        .issueMcpClientSession({
+          label: "t3 thread cli",
+          access,
+          ttl,
+          peerLink: false,
+          client: { deviceType: "bot" },
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new AcpMcpBridgeError({
+                message: `Could not sign in through the database: ${rootReason(cause)}.`,
+                cause,
+              }),
+          ),
+        ),
       ({ sessionId }) =>
         auth
           .revokeSession(sessionId)

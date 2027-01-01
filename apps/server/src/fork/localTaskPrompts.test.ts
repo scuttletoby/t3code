@@ -7,6 +7,7 @@ import { NodeId, RunId, RuntimeRequestId, ThreadId, TurnItemId } from "@t3tools/
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
@@ -271,12 +272,30 @@ describe("the tasks read for it", () => {
         status: "running",
         origin: "provider_native",
       });
-      const all = yield* LocalTaskPrompts.openLocalTasks();
+      let compiled: readonly [string, ReadonlyArray<unknown>] | undefined;
+      const all = yield* LocalTaskPrompts.openLocalTasks().pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          compiled = statement.compile();
+          return Effect.succeed(statement);
+        }),
+      );
       assert.deepStrictEqual(
         all.map((task) => [task.parentThreadId, task.taskId, task.childThreadId]),
         [
           ["thread:p1", "task-a", "thread:c1"],
           ["thread:p2", "task-b", "thread:c2"],
+        ],
+      );
+      // A settled task's row holds its whole result: only the open ones may be read.
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${compiled![0]}`,
+        compiled![1],
+      );
+      assert.deepStrictEqual(
+        plan.map((row) => row.detail).filter((detail) => /^(SCAN|SEARCH)/.test(detail)),
+        [
+          "SCAN orchestration_v2_projection_subagents USING COVERING INDEX orchestration_v2_projection_subagents_settled_idx",
+          "SEARCH task USING INTEGER PRIMARY KEY (rowid=?)",
         ],
       );
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

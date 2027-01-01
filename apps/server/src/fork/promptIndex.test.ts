@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, type HttpServerRequest } from "effect/http";
 
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -847,8 +848,27 @@ describe("the prompt index", () => {
         yield* item("i:2", "t:link", "link_request", "waiting");
         yield* item("i:3", "t:answered", "secret_request", "completed");
         yield* item("i:4", "t:message", "assistant_message", "waiting");
-        const ids = yield* PromptIndex.threadsWithOpenPrompts();
+        yield* request("r:5", "t:link", "pending");
+        let compiled: readonly [string, ReadonlyArray<unknown>] | undefined;
+        const ids = yield* PromptIndex.threadsWithOpenPrompts().pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            compiled = statement.compile();
+            return Effect.succeed(statement);
+          }),
+        );
         expect([...ids].toSorted()).toEqual(["t:link", "t:question", "t:secret"]);
+        // Starts from the open prompts, never from every thread.
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${compiled![0]}`,
+          compiled![1],
+        );
+        const steps = plan.map((row) => row.detail);
+        expect(steps.filter((step) => /^SCAN/.test(step))).toEqual([
+          "SCAN request USING COVERING INDEX orchestration_v2_projection_requests_recovery_idx",
+          "SCAN item USING INDEX orchestration_v2_projection_turn_items_active_run_idx",
+          "SCAN prompted",
+        ]);
+        expect(steps.some((step) => /^SEARCH t .*\(thread_id=\?\)/.test(step))).toBe(true);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });
