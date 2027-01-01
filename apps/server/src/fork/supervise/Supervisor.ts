@@ -94,7 +94,7 @@ export const LEDGER_FILE = "supervisor-ledger.json";
 /** The owner's events (level 3), for the machine's alert channel (fork-kit/heartbeat). */
 export const ALERTS_FILE = "supervisor-alerts.json";
 /** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
-const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+export const HEARTBEAT_FILE = "supervisor-heartbeat.json";
 /**
  * Since when reports are checked (fork issue 810): written at the first tick that checks, so runs
  * that ended before the check existed are never judged by it.
@@ -252,11 +252,26 @@ export const make = Effect.fn("Supervisor.make")(function* (
 
   const quiet = <A>(fallback: A) => Effect.orElseSucceed(() => fallback);
 
-  const writeFile = (target: string, contents: string) =>
-    writeFileStringAtomically({ filePath: target, contents }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    );
+  /** What this process last wrote to each file. */
+  const written = new Map<string, string>();
+  /**
+   * Each write syncs the disk twice and most ticks change nothing, so a file that still holds what
+   * this process wrote is left alone. Gone or changed by someone else: written again. No reader
+   * takes a file's age as a sign of life: the heartbeat and the rows carry their own time.
+   */
+  const writeFile = Effect.fnUntraced(
+    function* (target: string, contents: string) {
+      if (written.get(target) === contents) {
+        const onDisk = yield* fs.readFileString(target).pipe(quiet(undefined));
+        if (onDisk === contents) return;
+      }
+      written.delete(target);
+      yield* writeFileStringAtomically({ filePath: target, contents });
+      written.set(target, contents);
+    },
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+  );
 
   /** None without a file; one that is there but unreadable fails, so it is never written over. */
   const readLedger = Effect.gen(function* () {

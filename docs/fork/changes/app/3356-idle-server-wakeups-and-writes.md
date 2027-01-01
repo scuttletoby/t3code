@@ -1,0 +1,5 @@
+- Change: On Linux the server reads the kernel's small files (`/proc/meminfo`, `/proc/stat`, `/proc/pressure`, `/proc/self`, cgroups) on the event loop instead of through the thread pool. On every system the Supervisor leaves a file alone that still holds what it last wrote. The heartbeat and the rows, whose time says the Supervisor lives, are still written at every tick.
+- Why: An idle server woke about 90 times a second, 40 of them for those reads, and synced three unchanged small files to disk every minute.
+- Setting: none
+- Default: always
+- PR: [#3356](https://github.com/scuttletoby/t3code/pull/3356)
