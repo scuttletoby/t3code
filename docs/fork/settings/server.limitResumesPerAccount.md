@@ -25,6 +25,9 @@ stopped thread resumes by itself only while fewer than this many agents are live
 - The early resume on the next account in the [account order](server.accountOrder.md) follows the
   same rule on that account.
 
+Automatic messages and scheduled runs that waited for the same reset take turns under the same limit
+([`agentSlots`](server.agentSlots.md), #3118).
+
 A waiting thread shows "Waiting for its turn on" and the account. Nothing about the wait is stored:
 the thread stays failed and armed, and the order comes from its own records, so a restart finds both
 again. An agent slot ([`agentSlots`](server.agentSlots.md)) is asked for only once its turn has come.
