@@ -126,7 +126,8 @@ The hook leaves `delegate_task` and `create_threads` to T3 only while all of the
 
 - the file is root-owned, not writable by group or others, and not a link;
 - it locks `modelPolicy` at the hook's mode or a stricter one, with no row or effort the hook's own
-  rows do not cover (a locked row without `efforts` is covered only by a hook row without them);
+  rows do not cover (a locked row without `efforts` is covered only by a hook row without them, and
+  a hook row with `roles` covers none: T3 would allow that model for any job);
 - T3 reads the locked value as written: only `mode` and `allow`, both given, and rows with only
   T3's keys (`driver`, `model`, `efforts`, `defaultEffort`, `useFor`; not the hook's `aliases` or
   option ids), at least one effort in a row's `efforts`, a `defaultEffort` among them, and no

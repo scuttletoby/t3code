@@ -349,6 +349,7 @@ What v0 does not check:
 | `ultracodeOption` | no       | `false`: T3 offers this Claude model no ultracode option (default `true`)    |
 | `effortOptionIds` | no       | other drivers only: their own reasoning option ids, checked as efforts       |
 | `otherOptionIds`  | no       | other drivers only: option ids that change neither model nor reasoning       |
+| `roles`           | no       | the only jobs the row is for, as role words (see **Rows for named jobs**)    |
 
 Rules of the file: JSON with no key given twice and no unknown key; lists not empty and without repeats; texts not
 empty. Option ids have no spaces around them (T3 trims them) and are never `ultracode`, and an effort id (one of
@@ -357,6 +358,30 @@ the five, the row's own, or its built-in driver's) is never an `otherOptionIds` 
 key holds an `opencode` row's `agent` or a `kiro` row's `mode` (see **Agent options**). A `driver` that is a built-in
 kind in another case or with spaces around it is refused (see **Driver kinds are exact**). The file must be owned by root, not writable by group or others, and not a link (the same rules as the
 machine file), so an agent cannot widen its own policy.
+
+**Rows for named jobs** (#3342). A row with `"roles": ["title", "commit-message"]` allows its model only for a call
+that starts a child agent and whose text starts with `role:<word> `, for a word of the list:
+
+| Call                      | The text it reads                                                    |
+| ------------------------- | -------------------------------------------------------------------- |
+| `Agent` (`Task`)          | `description`                                                        |
+| a Workflow `agent()` call | `label`, one plain text given once (no `${}`, no `+`)                |
+| `delegate_task`           | `title`; with T3's own `"role": "review"` the job is always `review` |
+
+Every other call (`create_threads`, `t3_thread_launch`, `t3_thread_configure`, a project's default model) starts or
+changes a thread, so such a row never allows it. The refusal names the row's words. A role word is small letters and
+digits with single `-` between parts; a word with a part that starts with `review`, `lens` or `lead` makes the policy
+invalid. The guard reads what the call says its job is, not the prompt: it stops honest mistakes, not a false label.
+
+- **Install the kit first, then the policy.** A kit from before #3342 refuses `roles` as an unknown key, and so every
+  checked call, in every mode. Before adding a row, run the new kit's self-check. Going back is the other way round:
+  first a policy without `roles`, then the older kit.
+- **Claude Code's own list:** the self-check wants the row's model in `availableModels` too, as Claude Code runs a
+  child only on a model of that list. Write both files in one step.
+- **T3's own policy** has no `roles`, and a row with that key makes a locked `modelPolicy` unreadable. Leave these
+  models out of it: a T3 row would allow them for any job. With T3's policy in `enforce`, T3 then refuses the model on
+  `delegate_task` and on the `Agent` tool of its own sessions, whatever the role; in `advise` it only logs the pick.
+  A locked T3 policy that does allow such a model is wider than the guard's, so the guard keeps its own check.
 
 ## Paste-ready install: the fork's start rows, in advise mode
 
@@ -542,7 +567,7 @@ mode Advise in T3; both count from the next call.
    some efforts itself (for example `xhigh` runs as `max` on some models), so start a T3 thread on each Claude row
    and check that it runs. Make the delegate instructions name the model and effort (the guard fills in
    `"ultracode": false`, see [Rules](#rules)), then set `"mode": "enforce"`. The change counts from the next call; nothing needs restarting.
-7. In each T3 on the machine, set its own model policy with the same rows: **Settings → Fork → Model policy**, mode
+7. In each T3 on the machine, set its own model policy with the same rows (without those with `roles`): **Settings → Fork → Model policy**, mode
    `advise`, then **Edit allowed models** (with no rows saved it starts from the fork's start rows, the ones of step 1 in the short way above)
    and save. T3 then checks each agent pick on the server (a person's own pick is never refused; Settings marks one
    outside the rows), and a child whose pick names its model keeps only the options the pick names (see
