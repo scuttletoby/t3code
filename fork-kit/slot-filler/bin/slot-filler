@@ -6426,6 +6426,17 @@ class Filler:
             return os.path.join(os.path.dirname(expand(u['cacheDir']).rstrip('/')), 'userdata', 'usage-readings')
         return expand('~/.t3/userdata/usage-readings')
 
+    def _usage_history_files(self, u, meter):
+        """The meter's existing history files: T3's present name (`historyFileName` in UsageReadingsHistory.ts) and the
+        `<meter>.jsonl` of older versions, by exact listed name: a volume that ignores case opens another meter's."""
+        folder = self._usage_readings_dir(u)
+        present = re.sub('[A-Z]', lambda m: '~' + m.group().lower(), meter) + '~.jsonl'
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            return []
+        return [os.path.join(folder, n) for n in (present, meter + '.jsonl') if n in names]
+
     def _parse_antigravity_reading(self, lim):
         if not isinstance(lim, dict):
             return None, 'not an object'
@@ -6453,7 +6464,6 @@ class Filler:
     def _read_antigravity_sources(self, u, meter):
         """Read Antigravity usage from T3's cache JSON and/or usage-readings JSONL. Fails closed on corrupt files."""
         cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), meter + '.json')
-        readings_path = os.path.join(self._usage_readings_dir(u), meter + '.jsonl')
         readings = []
         if os.path.exists(cache_path):
             try:
@@ -6465,7 +6475,11 @@ class Filler:
             if err:
                 return None, f'corrupt usage reading for {meter} ({err})'
             readings.append(parsed)
-        if os.path.exists(readings_path):
+        try:
+            history_files = self._usage_history_files(u, meter)
+        except OSError:
+            return None, f'corrupt usage reading for {meter}'
+        for readings_path in history_files:
             try:
                 with open(readings_path, encoding='utf-8') as f:
                     lines = [ln.strip() for ln in f if ln.strip()]
@@ -6480,17 +6494,14 @@ class Filler:
             readings.append(parsed)
         if not readings:
             return None, f'no usage reading for {meter}'
-        if len(readings) == 1:
-            return readings[0], None
-        # Both exist: newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
-        a, b = readings[0], readings[1]
-        if a['checked'] is None or b['checked'] is None:
-            return (a if a['unavailable'] else b), None
-        if a['checked'] > b['checked']:
-            return a, None
-        if b['checked'] > a['checked']:
-            return b, None
-        return (a if a['unavailable'] else b), None
+        # Newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
+        best = readings[0]
+        for r in readings[1:]:
+            if best['checked'] is None or r['checked'] is None or best['checked'] == r['checked']:
+                best = best if best['unavailable'] else r
+            elif r['checked'] > best['checked']:
+                best = r
+        return best, None
 
     def _has_antigravity_meter(self, u, name, account):
         env = self.cfg['machines'][name].get('environmentId')
@@ -6499,8 +6510,10 @@ class Filler:
                 return True
             return bool(((u.get('remoteAccounts') or {}).get(env) or {}).get(account))
         cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), account + '.json')
-        readings_path = os.path.join(self._usage_readings_dir(u), account + '.jsonl')
-        return os.path.exists(cache_path) or os.path.exists(readings_path)
+        try:
+            return os.path.exists(cache_path) or bool(self._usage_history_files(u, account))
+        except OSError:
+            return True                                # an unreadable folder is a meter that cannot be read, not no meter
 
     def antigravity_usage_problem(self, u, name, instance, model):
         """None when Antigravity `instance` has usage left under cap and pace line, else why not (fails closed)."""
