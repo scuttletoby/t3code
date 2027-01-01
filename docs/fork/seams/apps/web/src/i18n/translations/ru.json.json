@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
   "added": [
     "\"a135458db20815f8\": \"Локальная модель\",",
     "\"2ff1149c36eb04b0\": \"Запускать на этом компьютере\",",
@@ -50,6 +50,9 @@
     "\"4603c6f7308ad3a8\": \"Обновлять фоновую службу только при бездействии агентов и терминалов. При выборе программы обновления автоматические обновления отключаются.\",",
     "\"32c11c5169b43b3a\": \"Укажите полный путь к программе для ручного обновления, чтобы отключить автоматические обновления.\",",
     "\"0efb4454314fd41a\": \"При достижении лимита перейти на другой аккаунт того же провайдера. Заданный порядок аккаунтов имеет приоритет.\",",
-    "\"1815b06d5c649004\": \"Сбросить автоматическое переключение аккаунтов\","
+    "\"1815b06d5c649004\": \"Сбросить автоматическое переключение аккаунтов\",",
+    "\"f809f708e9efd0d7\": \"Папки проекта\",",
+    "\"48fd40460fa6204f\": \"Изменения применяются ко всем веткам этого проекта. Агенты также могут получать доступ к другим папкам.\",",
+    "\"e9500a8df9584e76\": \"Текущая папка\","
   ]
 }

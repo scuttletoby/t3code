@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
   "added": [
     "\"a135458db20815f8\": \"ローカルモデル\",",
     "\"2ff1149c36eb04b0\": \"このコンピューターで実行\",",
@@ -50,6 +50,9 @@
     "\"4603c6f7308ad3a8\": \"エージェントとターミナルがアイドル状態のときだけバックグラウンドサービスを更新します。更新プログラムを指定すると自動更新は無効になります。\",",
     "\"32c11c5169b43b3a\": \"手動更新に使うプログラムのフルパスを入力すると、自動更新は無効になります。\",",
     "\"0efb4454314fd41a\": \"利用上限に達したら、同じプロバイダーの別のアカウントに切り替えます。指定したアカウント順が優先されます。\",",
-    "\"1815b06d5c649004\": \"アカウントの自動切り替えをリセット\","
+    "\"1815b06d5c649004\": \"アカウントの自動切り替えをリセット\",",
+    "\"f809f708e9efd0d7\": \"プロジェクトのフォルダー\",",
+    "\"48fd40460fa6204f\": \"変更はこのプロジェクトのすべてのスレッドに適用されます。エージェントは他のフォルダーにもアクセスできる場合があります。\",",
+    "\"e9500a8df9584e76\": \"現在のフォルダー\","
   ]
 }

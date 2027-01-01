@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
   "added": [
     "\"a135458db20815f8\": \"本地模型\",",
     "\"2ff1149c36eb04b0\": \"在此计算机上运行\",",
@@ -50,6 +50,9 @@
     "\"4603c6f7308ad3a8\": \"仅在智能体和终端空闲时更新后台服务。指定更新程序后将停用自动更新。\",",
     "\"32c11c5169b43b3a\": \"输入用于手动更新的程序的完整路径，同时停用自动更新。\",",
     "\"0efb4454314fd41a\": \"达到用量上限时，切换到同一提供商的其他账号。优先使用自定义账号顺序。\",",
-    "\"1815b06d5c649004\": \"重置自动切换账号\","
+    "\"1815b06d5c649004\": \"重置自动切换账号\",",
+    "\"f809f708e9efd0d7\": \"项目文件夹\",",
+    "\"48fd40460fa6204f\": \"更改将应用于此项目的所有对话。智能体也可能访问其他文件夹。\",",
+    "\"e9500a8df9584e76\": \"当前文件夹\","
   ]
 }

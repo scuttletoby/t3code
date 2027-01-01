@@ -1,3 +1,4 @@
+import { ProjectFoldersButton } from "../fork/ProjectFoldersButton";
 import { showSetupHint } from "../fork/firstStart/setupHint";
 import { copySnapshot } from "./copySnapshot";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
@@ -3447,6 +3448,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : expandedControlsIconOnlyBlockCount;
   const composerControls = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
+      <ProjectFoldersButton env={environmentId} id={activeProjectId} cwd={gitCwd} />
       <ComposerControlsBar
         environmentId={environmentId}
         workspaceCwd={gitCwd}

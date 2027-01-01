@@ -1,3 +1,4 @@
+import { testProjectFolders } from "../fork/testProjectFolders";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { ProjectId, WS_METHODS } from "@t3tools/contracts";
@@ -107,3 +108,5 @@ it("lays a right-to-left project name out right to left in the project tooltip",
   });
   expect(tooltip.element().closest("[dir]")?.getAttribute("dir")).toBe("rtl");
 });
+
+testProjectFolders();

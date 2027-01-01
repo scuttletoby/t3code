@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
   "added": [
     "\"a135458db20815f8\": \"Lokal modell\",",
     "\"2ff1149c36eb04b0\": \"Kör på den här datorn\",",
@@ -50,6 +50,9 @@
     "\"4603c6f7308ad3a8\": \"Uppdatera bara bakgrundstjänsten när agenter och terminaler är inaktiva. Om du anger ett uppdateringsprogram stängs automatiska uppdateringar av.\",",
     "\"32c11c5169b43b3a\": \"Ange den fullständiga sökvägen till ett program som hanterar manuella uppdateringar och stänger av automatiska uppdateringar.\",",
     "\"0efb4454314fd41a\": \"Byt till ett annat konto hos samma leverantör när användningsgränsen nås. En anpassad kontoordning har företräde.\",",
-    "\"1815b06d5c649004\": \"Återställ automatiskt kontobyte\","
+    "\"1815b06d5c649004\": \"Återställ automatiskt kontobyte\",",
+    "\"f809f708e9efd0d7\": \"Projektmappar\",",
+    "\"48fd40460fa6204f\": \"Ändringarna gäller alla trådar i det här projektet. Agenter kan även komma åt andra mappar.\",",
+    "\"e9500a8df9584e76\": \"Aktuell mapp\","
   ]
 }

@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
   "added": [
     "\"a135458db20815f8\": \"Model lokalny\",",
     "\"2ff1149c36eb04b0\": \"Uruchom na tym komputerze\",",
@@ -50,6 +50,9 @@
     "\"4603c6f7308ad3a8\": \"Aktualizuj usługę w tle tylko wtedy, gdy agenci i terminale są bezczynni. Ustawienie programu aktualizującego wyłącza automatyczne aktualizacje.\",",
     "\"32c11c5169b43b3a\": \"Podaj pełną ścieżkę programu do obsługi ręcznych aktualizacji, aby wyłączyć automatyczne aktualizacje.\",",
     "\"0efb4454314fd41a\": \"Po osiągnięciu limitu użycia przełącz się na inne konto u tego samego dostawcy. Własna kolejność kont ma pierwszeństwo.\",",
-    "\"1815b06d5c649004\": \"Resetuj automatyczne przełączanie kont\","
+    "\"1815b06d5c649004\": \"Resetuj automatyczne przełączanie kont\",",
+    "\"f809f708e9efd0d7\": \"Foldery projektu\",",
+    "\"48fd40460fa6204f\": \"Zmiany dotyczą wszystkich wątków w tym projekcie. Agenci mogą też mieć dostęp do innych folderów.\",",
+    "\"e9500a8df9584e76\": \"Bieżący folder\","
   ]
 }
