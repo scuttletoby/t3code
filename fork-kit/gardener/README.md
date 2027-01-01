@@ -323,8 +323,10 @@ All report only, and none needs root. Options as in each script's header.
   runs. Never fixes.
 - **efficiency-done**: efficiency work (issues with one of `labels`, required) closed in the last `days` (30) is done
   only when it is merged, runs on this machine and is enforced. Owner questions are excluded from the checks and
-  counts if labelled `status:needs-owner-decision` or titled “Approve #123 …?” for a numbered pull request.
-  Each one closed as completed needs: the event that
+  counts, by the rule of the [owner-questions action](../../fork-ci/actions/owner-questions/README.md#the-rule)
+  (its own code, copied into the install as `owner-questions/`; the project's `.t3code/issues.json` may rename it).
+  That action takes its label off an answered or closed question, so every label the issue was ever given counts.
+  A question that a merge closed became work, and is checked. Each one closed as completed needs: the event that
   closed it a merged pull request's or a commit's (else `efficiency-done.not-merged`, error); a line `Enforced by:
   <path>` in the issue, a comment or the closing pull request's description, naming a file on the project's
   origin/HEAD (else `efficiency-done.not-enforced`, error); and every kit the merge changed (`fork-kit/<kit>/`,

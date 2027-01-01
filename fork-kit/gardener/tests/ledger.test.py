@@ -159,6 +159,38 @@ class CIHistoryTests(unittest.TestCase):
             self.report()
             self.assertEqual(self.db.execute("SELECT status FROM ci_day").fetchone(), ('complete',))
 
+    def test_a_gap_left_for_a_job_github_never_finishes_clears_once_and_is_counted(self):
+        # #3305. The state a version without the limit left: an old open day, its run in ci_gap and no jobs page.
+        row = self.run_row(1, 1, node_id='1', conclusion='failure', updated_at='2026-11-01T00:05:00Z')
+        self.history.keep(self.day(1), dict(total_count=1, workflow_runs=[row]), 1)
+        self.history.gap(1, 'unsettled jobs for completed run 1')
+        for day in (2, 3, 4):
+            self.history.keep(self.day(day), dict(total_count=0, workflow_runs=[]), 1)
+        self.assertTrue(self.report()[1]['1']['no_jobs'])
+        job = dict(id=1, run_attempt=1, status='completed', conclusion='failure', labels=[], runner_name='r',
+                   created_at='2026-11-01T00:00:00Z', started_at='2026-11-01T00:01:00Z',
+                   completed_at='2026-11-01T00:03:00Z')
+        stuck = dict(job, id=2, status='queued', conclusion=None, runner_name=None, completed_at=None)
+        calls = []
+
+        def get(api, key, kind):
+            calls.append(kind)
+            if kind == 'jobs':
+                return dict(total_count=2, jobs=[job, stuck])
+            return dict(total_count=int(key == self.day(1)), workflow_runs=[row][:int(key == self.day(1))])
+
+        for args in (['--jobs', 'batch'], ['--jobs', 'rest']):   # the second pass reads the saved page
+            with mock.patch.object(self.api.Api, 'get', get), mock.patch('sys.stdout'), mock.patch('sys.stderr'):
+                self.assertEqual(self.api.main(['--repo', self.repo, '--cache', self.cache, '--days', '4', *args],
+                                               self.history), 0)
+            run = self.report()[1]['1']
+            self.assertEqual((run['no_jobs'], run['unknown'], run['minutes']), (False, 1, 2))
+        self.assertEqual((calls.count('jobs'), self.history.read_gaps()), (1, {}))
+        self.assertEqual(self.db.execute('SELECT DISTINCT status FROM ci_day').fetchall(), [('complete',)])
+        stats = self.module.unpack(self.db.execute(
+            "SELECT stats FROM hour WHERE kind='day' ORDER BY hour").fetchone()[0])
+        self.assertEqual((stats['jobs'], stats['unknownResult'], stats['incomplete']), (1, 1, 0))
+
     def test_current_jobs_precede_rotating_repairs_and_old_receipts_cannot_close_a_bad_day(self):
         self.history.begin(self.repo, dt.date(2026, 11, 1), dt.date(2026, 11, 4))
         for day in range(1, 4):
@@ -260,7 +292,7 @@ class CIHistoryTests(unittest.TestCase):
             api.requests += 1
             rid = int(key.split('/')[-2])
             calls.append(rid)
-            return dict(total_count=1, jobs=[dict(rest, status='queued') if rid == 41 else rest])
+            return dict(total_count=1, jobs=[dict(rest, status='queued', completed_at=None) if rid == 41 else rest])
 
         with mock.patch.object(self.api.Api, 'get', get), mock.patch('sys.stdout'), \
                 mock.patch('sys.stderr', new_callable=io.StringIO) as err:
@@ -271,6 +303,11 @@ class CIHistoryTests(unittest.TestCase):
             self.assertEqual(calls, [41, 43, 41])
             self.assertIn('unsettled jobs for completed run 41', err.getvalue())
             self.assertTrue(self.report()[1]['41']['no_jobs'])
+            self.api.now.return_value += 86401   # its run was completed when the batch page was saved (#3305)
+            for _ in range(2):
+                self.assertEqual(self.module.main(args), 0)
+            self.assertEqual(calls, [41, 43, 41, 41])
+            self.assertEqual([self.report()[1]['41'][k] for k in ('no_jobs', 'unknown')], [False, 0])
 
     def test_shorter_refresh_keeps_the_facts_and_marks_the_interval_until_repaired(self):
         good = dict(total_count=2, workflow_runs=[self.run_row(1, 4), self.run_row(2, 4)])

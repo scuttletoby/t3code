@@ -1292,17 +1292,34 @@ class EfficiencyDone(Check):
         """)
 
     def test_owner_questions_are_not_efficiency_work(self):
+        def once(*names):       # labels it was given and no longer has: the labeler takes its own off (#3329)
+            return {'labelled': {'nodes': [{'label': {'name': n}} for n in names]}, 'labels': {'nodes': []}}
+        asked = once('area:speed', 'status:needs-owner-decision')
         gh = self.fake_gh([
             dict(self.issue(41), labels={'nodes': [{'name': 'status:needs-owner-decision'}]}),
-            dict(self.issue(42), title="Approve #37's changes to the queue?"),
-            dict(self.issue(43), title='Why does the queue read each job twice?'),
+            dict(self.issue(42), title="Approve #37's changes to the queue?", **asked),
+            dict(self.issue(43), title='Why does the queue read each job twice?', **once('area:speed')),
+            dict(self.issue(44), title='Owner question: one queue or two?'),
+            dict(self.issue(45, self.pr(55, self.kit_merge)), **asked),     # answered, then built: work
+            dict(self.issue(46), **once('needs-decision')),
         ])
-        found = self.run_check('efficiency-done', {'labels': ['area:speed']}, gh=gh)
-        self.assertEqual([(f['id'], f['where']) for f in found],
-                         [('efficiency-done.not-merged', '#43'), ('efficiency-done.summary', '')])
-        self.assertIn('0 done of 1 closed', found[-1]['text'])
+        def errors():
+            found = self.run_check('efficiency-done', {'labels': ['area:speed']}, gh=gh)
+            return [(f['id'].split('.')[1], f['where']) for f in found if f['severity'] == 'error'], found[-1]['text']
+        got, text = errors()
+        self.assertEqual(got, [('not-merged', '#43'), ('not-enforced', '#45'), ('not-merged', '#46')])
+        self.assertIn('0 done of 3 closed', text)
         with open(self.calls) as f:
-            self.assertIn('labels(', json.loads(f.readline())[3])
+            query = json.loads(f.readline())[3]
+        self.assertIn('labels(', query)
+        self.assertIn('LABELED_EVENT', query)
+        # the project's own rule, as the owner-questions action reads it
+        self.write('.t3code/issues.json', '{"ownerQuestions": {"label": "needs-decision"}}')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', 'rename the rule')
+        self.git(self.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.assertEqual(errors()[0], [('not-merged', '#41'), ('not-merged', '#42'), ('not-merged', '#43'),
+                                       ('not-enforced', '#45')])
 
     def test_rewritten_source_counts_the_closing_pr_but_not_mentions_or_reverts(self):
         guard = 'Enforced by: fork-kit/kit-a/tests/guard.test.py'

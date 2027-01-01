@@ -13,6 +13,14 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: a job GitHub never finishes no longer keeps the scorecard incomplete (#3305)
+
+A job with a conclusion and an end time is finished whatever its `status` says. A job without them 24 hours after its
+run was completed is saved as `result_unknown`, not asked for again and counted in `jobs_result_unknown` (`ci_demand.py`
+days, the snapshot's `ci`), with no time or result made up; it is no gap and no reason for exit 3. Younger runs are as
+before. Gaps an older version left in the ledger clear on the next `demand --days` passes (up to three older open days
+each), or at once with `--since DAY --until DAY`.
+
 ### test-select/trace: `wrapper` runs the whole trace behind one command (SkyRPG #2064)
 
 With `wrapper: <command>` the trace command runs once at the end of that command: one place in a queue or one capped
