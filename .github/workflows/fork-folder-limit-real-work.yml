@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: fork-folder-limit-real-work
+  group: fork-folder-limit-real-work-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
