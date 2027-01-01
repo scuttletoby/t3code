@@ -5,38 +5,12 @@ on:
 permissions:
   contents: read
 jobs:
-  proof:
+  diag:
     if: github.repository_id == '1455037189'
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-      - name: Install dependencies
-        id: deps
-        run: vp install
-      - name: Windows PowerShell download, verification, repair and offline reuse
-        working-directory: apps/server
-        run: vp test run src/fork/codexInstall.test.ts --reporter=verbose
-      - name: Missing Git for Windows and missing curl in Git Bash
-        if: always() && steps.deps.outcome == 'success' && !cancelled()
-        working-directory: apps/server
-        run: node proof.mjs tools
-      - name: Real Codex installation and offline reuse
-        if: always() && steps.deps.outcome == 'success' && !cancelled()
-        working-directory: apps/server
-        run: node proof.mjs install
-      - name: First and second native Codex status checks
-        if: always() && steps.deps.outcome == 'success' && !cancelled()
-        working-directory: apps/server
-        run: |
-          $bin = Join-Path $env:RUNNER_TEMP codex.exe
-          curl.exe -fsSL --retry 3 https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-pc-windows-msvc.exe -o $bin
-          if ((Get-FileHash $bin).Hash -ne '1ced3037c27ab68bd7e53e7ef5801293fea743ec7474b6318d2788c8d0bbf9a2') { throw 'Checksum mismatch' }
-          node proof.mjs index $bin
+      - run: node diag/diag.mjs
