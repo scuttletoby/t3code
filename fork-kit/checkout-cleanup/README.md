@@ -117,7 +117,10 @@ py -3 fork-kit\checkout-cleanup\bin\checkout-cleanup-user-install --config FILE 
 As the user whose checkouts these are, never root. It does a dry run first and installs nothing when the settings are
 refused, and copies the tool to `~/.local/share/fork-kit/checkout-cleanup`; it starts no timer. The daily job an
 earlier install started (a systemd user timer, a launchd agent, a scheduled task) is stopped and its files removed.
-It prints the command the machine's event sources run. Run it again to update; `--uninstall` removes the copy.
+It prints the command the machine's event sources run. Run it again to update (the whole folder is switched at once),
+or list the kit in
+[fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it
+follows each release; `--uninstall` removes the copy.
 
 ### Events from T3 Code
 

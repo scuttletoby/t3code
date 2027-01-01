@@ -5,6 +5,7 @@
 import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 loader = SourceFileLoader('gh_cache_install', os.path.join(KIT, 'bin', 'gh-cache-user-install'))
@@ -37,6 +38,15 @@ class Install(unittest.TestCase):
                               env={'HOME': home, 'PATH': '/usr/bin:/bin'})
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)['real_gh'], real)
+        with open(tool.SOURCE, 'rb') as f:
+            code = f.read()
+        bad = os.path.join(home, 'bad')
+        with open(bad, 'wb') as f:
+            f.write(code.replace(b'import ', b'import no_such_module, ', 1))
+        with mock.patch.object(tool, 'SOURCE', bad), self.assertRaisesRegex(tool.Refused, 'does not run'):
+            tool.install(home, platform='linux', search_path=search)
+        with open(p['copy'], 'rb') as f:
+            self.assertEqual(f.read().split(b'\n', 1)[1], code.split(b'\n', 1)[1])      # the old one still runs
         os.unlink(gh)
         with open(gh, 'w') as f:
             f.write('someone else\n')
