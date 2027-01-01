@@ -1,4 +1,5 @@
 import * as CodexStartup from "../fork/codexStartup.ts";
+import { logFailedUsageRead } from "../fork/codexUsageRead.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
@@ -1119,6 +1120,7 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
           }),
         ),
       ),
+      Effect.tap(logFailedUsageRead),
     );
 });
 

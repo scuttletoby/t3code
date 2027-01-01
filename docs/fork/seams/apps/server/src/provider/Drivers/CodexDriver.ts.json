@@ -1,9 +1,10 @@
 {
-  "why": "An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. The driver takes upstream's inherited home settings and gets the instance's own from the fork module; upstream's own lines then pass them to the layout and to the adapter (config: homeConfig), so threads run on the instance's sign-in too. It reports the shadow home as runtime paths, as managed accounts do. Upstream's `const homeConfig =` is renamed `const inheritedHome =` (the one lost line).",
+  "why": "An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. The driver takes upstream's inherited home settings and gets the instance's own from the fork module; upstream's own lines then pass them to the layout and to the adapter (config: homeConfig), so threads run on the instance's sign-in too. It reports the shadow home as runtime paths, as managed accounts do. Upstream's `const homeConfig =` is renamed `const inheritedHome =` (the one lost line). An idle account's limits are reread on the interval (#3331): upstream stopped checking healthy Codex instances, which also stopped their limits reads.",
   "added": [
     "import * as ForkCodexHome from \"../../fork/codexInstanceHome.ts\";",
     "const inheritedHome =",
     "const homeConfig = yield* ForkCodexHome.config(inheritedHome, instanceId, config, environment);",
-    "...ForkCodexHome.runtimePaths(homeLayout),"
+    "...ForkCodexHome.runtimePaths(homeLayout),",
+    "refreshUsageOnInterval: checkUsageLimits,"
   ]
 }
