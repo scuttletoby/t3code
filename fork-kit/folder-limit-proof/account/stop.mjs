@@ -2,6 +2,8 @@
 import * as fs from "node:fs";
 import { free, must, ps, say, sh, wait } from "./lib.mjs";
 const posh = (c) => sh("powershell.exe", ["-NoProfile", "-Command", c]).text;
+const rights = () => posh("secedit /export /areas USER_RIGHTS /cfg C:\\lab-tools\\r.inf | Out-Null; (Get-Content C:\\lab-tools\\r.inf | Select-String '^Se.*(Batch|Deny)') -join ' ; '");
+const first = rights();
 must(ps("install"));
 free("stop-free.mjs", [], 100000);
 const beat = (n) => { try { return Date.now() - fs.statSync(`C:\\T3FreeTime\\projects\\beat-${n}`).mtimeMs < 1500; } catch { return false; } };
@@ -15,4 +17,5 @@ say("registry loaded", posh("(Get-ChildItem Registry::HKEY_USERS).PSChildName -j
 say("profile list", posh("Get-CimInstance Win32_UserProfile | ForEach-Object { $_.LocalPath + ' loaded=' + $_.Loaded }"));
 say("locked file", posh("Remove-Item -Recurse -Force C:\\Users\\t3-free 2>&1 | Select-Object -First 3 | Out-String"));
 say("left after a plain delete", posh("(Get-ChildItem C:\\Users -Directory).Name -join ','"));
+say("rights before", first); say("rights after", rights());
 process.exit(0);
