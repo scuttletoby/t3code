@@ -4,7 +4,7 @@
  * what was not stays with the reason, here and on its row.
  */
 import { DEFAULT_OWNER_QUESTION_RULE, type OwnerQuestionEntry } from "@t3tools/contracts";
-import { part, plural, T, useGT, useMessages } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -108,13 +108,9 @@ export function AcceptAllDialog({
       <DialogPopup>
         <DialogHeader>
           <DialogTitle>
-            {gt`${plural(
-              { count: left.length },
-              {
-                one: part`Accept ${{ count: left.length }} recommendation`,
-                other: part`Accept ${{ count: left.length }} recommendations`,
-              },
-            )}`}
+            {left.length === 1
+              ? gt`Accept 1 recommendation`
+              : gt`Accept ${{ count: left.length }} recommendations`}
           </DialogTitle>
           <DialogDescription>
             <T>Each ticked answer is posted on its own issue.</T>
@@ -163,17 +159,11 @@ export function AcceptAllDialog({
             {posting ? <T context="verb, stops posting">Stop</T> : <T>Cancel</T>}
           </Button>
           <Button disabled={posting || count === 0} onClick={() => void post()}>
-            {posting ? (
-              <T>Posting…</T>
-            ) : (
-              gt`${plural(
-                { count },
-                {
-                  one: part`Post ${{ count }} answer`,
-                  other: part`Post ${{ count }} answers`,
-                },
-              )}`
-            )}
+            {posting
+              ? gt`Posting…`
+              : count === 1
+                ? gt`Post 1 answer`
+                : gt`Post ${{ count }} answers`}
           </Button>
         </DialogFooter>
       </DialogPopup>

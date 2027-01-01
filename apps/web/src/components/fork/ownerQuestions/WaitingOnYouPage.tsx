@@ -3,7 +3,7 @@
  * work first, then the longest waiting, and apart from that the questions a yes settles.
  */
 import { OWNER_QUESTION_LIST_LIMIT, type OwnerQuestionEntry } from "@t3tools/contracts";
-import { part, plural, T, useGT } from "gt-react";
+import { T, useGT } from "gt-react";
 import { CircleCheckIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
@@ -91,21 +91,11 @@ export function WaitingOnYouList({ list }: { readonly list: WaitingList }) {
     count === 0
       ? (status ?? gt`Nothing is waiting on you.`)
       : [
-          gt`${plural(
-            { count },
-            {
-              one: part`${{ count }} thing waits on you`,
-              other: part`${{ count }} things wait on you`,
-            },
-          )}`,
+          count === 1 ? gt`1 thing waits on you` : gt`${{ count }} things wait on you`,
           stopped > 0
-            ? gt`${plural(
-                { count: stopped },
-                {
-                  one: part`${{ count: stopped }} stops work now`,
-                  other: part`${{ count: stopped }} stop work now`,
-                },
-              )}`
+            ? stopped === 1
+              ? gt`1 stops work now`
+              : gt`${{ count: stopped }} stop work now`
             : null,
           status,
         ]
@@ -250,9 +240,16 @@ function Problems({ problems }: { readonly problems: ListProblems }) {
     ...problems.messages,
     ...problems.cut.map(({ host, scope, labelled }) => {
       const where = host === "" ? scope : `${scope} (${host})`;
-      return labelled
-        ? gt`${{ where }}: only the ${{ limit }} most recently updated open issues marked for your attention were checked. Older questions may be missing.`
-        : gt`${{ where }}: only the ${{ limit }} most recently updated open issues were checked for questions. Older issues appear only if marked for your attention.`;
+      const [checked, older] = labelled
+        ? [
+            gt`Only the newest ${{ limit }} marked issues were checked.`,
+            gt`Older questions may be missing.`,
+          ]
+        : [
+            gt`Only the newest ${{ limit }} open issues were checked for questions.`,
+            gt`Older issues appear only if marked for your attention.`,
+          ];
+      return `${where}: ${checked} ${older}`;
     }),
     problems.staleAnswers
       ? gt`Some answers couldn’t be checked again. Those questions use the last known answers.`

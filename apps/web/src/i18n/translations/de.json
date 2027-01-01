@@ -23206,10 +23206,7 @@
   "bce0c83baa62d691": "Einmal genehmigen",
   "408f0e91cab12625": "Anfragen von Agenten-Wächtern",
   "ef134a2c2ef34880": "keiner (kein T3-Code-Thread)",
-  "6113fc7c5d4340e7": [
-    "In der Sitzung des Agenten angegebener Grund (nicht geprüft): ",
-    { "i": 1, "v": "v" }
-  ],
+  "1f0eb2e84a18bdcc": "Im Chat des Agenten genannter Grund (nicht geprüft):",
   "2829882e67967ff5": ["Thread ", { "i": 1, "v": "v" }],
   "202cfadb0401fa4e": ["Werkzeug ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
   "73f70a205799532f": "Ganzen Befehl zeigen, um ihn zu genehmigen",
@@ -23231,26 +23228,16 @@
   "707009a1bca6163e": "Abgelehnt.",
   "5a236fd01fc685eb": "Schon vorher genehmigt: Diese Entscheidung gilt.",
   "5f6bda97ed03d9ec": "Schon vorher abgelehnt: Diese Entscheidung gilt.",
-  "639bfb5fe4aca4cd": [
-    ["lines", "plural", { "one": [["lines"], " Zeile"], "other": [["lines"], " Zeilen"] }],
-    ", ",
-    ["chars", "plural", { "one": [["chars"], " Zeichen"], "other": [["chars"], " Zeichen"] }]
-  ],
-  "2b382b4c1a9e59c2": [
-    [
-      "count",
-      "plural",
-      { "one": [["count"], " Empfehlung annehmen"], "other": [["count"], " Empfehlungen annehmen"] }
-    ]
-  ],
+  "1cff88cbf420853d": "1 Zeile",
+  "015b51f934e60310": [["lines"], " Zeilen"],
+  "8029f3a90fe85700": "1 Zeichen",
+  "64ffa2c9e7ecc56e": [["chars"], " Zeichen"],
+  "de1f549c0029e29c": "1 Empfehlung annehmen",
+  "311a221cf60bf4d2": [["count"], " Empfehlungen annehmen"],
   "6b86a14ded382be0": ["Deine Antwort: ", ["answer"]],
-  "cb59b1159c85e4e9": [
-    [
-      "count",
-      "plural",
-      { "one": [["count"], " Antwort posten"], "other": [["count"], " Antworten posten"] }
-    ]
-  ],
+  "32b9a8aee18479fd": "Wird gepostet …",
+  "d9908a20f8e8a25b": "1 Antwort posten",
+  "0ff17971984a61cf": [["count"], " Antworten posten"],
   "85972148c3889150": "Jede angehakte Antwort wird in ihrem eigenen Issue gepostet.",
   "ab7d503a405b6c6a": "Stoppen",
   "560a4b6f36799c09": "Wird gepostet …",
@@ -23258,30 +23245,13 @@
   "a7b237ea07c75137": ["Bis dahin läuft keine ", ["provider"], "-Arbeit auf ", ["machine"]],
   "4d6c49f0ab3aaf10": ["Dieses Gerät auf ", ["machine"], " genehmigen"],
   "8e856f3c371df820": ["Bis dahin kann dieses Gerät ", ["machine"], " nicht nutzen"],
-  "5fbab6eb4ace6d30": [
-    "Das geht auf ",
-    ["machine"],
-    " unter Einstellungen → Verbindungen oder auf einem anderen dort angemeldeten Gerät."
-  ],
+  "5a4cbabc65786024": ["Öffne Einstellungen → Verbindungen auf ", ["machine"], "."],
   "f716e08d39a8a699": [["linked"], " neu mit ", ["host"], " verknüpfen"],
-  "f1340c5d8395e29a": [
-    "Bis dahin können Agenten auf ",
-    ["host"],
-    " nicht auf ",
-    ["linked"],
-    " arbeiten"
-  ],
-  "47328a571d39490f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Die Verknüpfung endet in ", ["count"], " Tag"],
-        "other": ["Die Verknüpfung endet in ", ["count"], " Tagen"]
-      }
-    ]
-  ],
+  "f1340c5d8395e29a": ["Bis dahin erreichen Agenten auf ", ["host"], " ", ["linked"], " nicht"],
+  "c8633e162c936f88": "Die Verknüpfung endet in 1 Tag",
+  "a6aab0204119b0c4": ["Die Verknüpfung endet in ", ["count"], " Tagen"],
   "4bfe603b7dcac995": "Verbindungen",
+  "568c188684c6cfc8": "Ein anderes dort angemeldetes Gerät geht auch.",
   "ba400c7c3881af91": "einem Thread",
   "d2fbf5796a829c67": "Ein Schritt, den nur du machen kannst",
   "a98104eb15d946e8": ["Beantworte die Frage in „", ["thread"], "“"],
@@ -23292,11 +23262,8 @@
   "c01ed258f3f0c8e9": "Antworten",
   "13392ea7d64b130b": ["T3 Code auf ", ["machine"], " aktualisieren"],
   "84fbb4ba156dfa7d": ["Bis dahin läuft dort ", ["version"], ", nicht ", ["target"]],
-  "e1dd5867a0128a75": [
-    "Kopiere den Befehl, führe ihn auf ",
-    ["machine"],
-    " aus und starte T3 Code dort neu."
-  ],
+  "2295be695ed3f96a": ["Führe diesen Befehl auf ", ["machine"], " aus."],
+  "753d7c343e466fe5": "Starte T3 Code dort danach neu.",
   "abe3fe0f6f3bd800": "Diese Maschine konnte ihre Liste der Schritte nicht lesen oder speichern.",
   "cd1294815a0fa89e": ["Auf ", ["machine"], ": ", ["step"]],
   "db112f42aa660463": ["Nicht gespeichert: ", ["problem"]],
@@ -23318,43 +23285,19 @@
   "fbb808f584cf4a24": "Es wird geprüft, was auf dich wartet …",
   "7090324eb777743a": "Einige Anfragen konnten nicht geprüft werden.",
   "63a6e6f43bf1dfcb": "Nichts wartet auf dich.",
-  "ac4841a5b75928fb": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " Sache wartet auf dich"],
-        "other": [["count"], " Sachen warten auf dich"]
-      }
-    ]
-  ],
-  "082c4f9818f8f239": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " hält gerade Arbeit auf"],
-        "other": [["count"], " halten gerade Arbeit auf"]
-      }
-    ]
-  ],
+  "4455d983c5e30646": "1 Sache wartet auf dich",
+  "719a3ba7f1191387": [["count"], " Sachen warten auf dich"],
+  "291c3278cfa3fb79": "1 hält gerade Arbeit auf",
+  "796f4529dfb64795": [["count"], " halten gerade Arbeit auf"],
   "57d10acda9f5499a": "Navigationspfad „Wartet auf dich“",
   "cd1b5a1022a110b7": "Aktualisieren, was auf dich wartet",
   "1efc61a645ea0350": "Braucht deine Überlegung",
   "670f43c74cdf187e": "Schnelles Ja",
   "9c022aaffc7ef778": ["Alle ", ["count"], " annehmen …"],
-  "bc8aab55569310c3": [
-    ["where"],
-    ": Nur die ",
-    ["limit"],
-    " zuletzt geänderten offenen Issues, die für dich markiert sind, wurden geprüft. Ältere Fragen können fehlen."
-  ],
-  "fa86319e31be4144": [
-    ["where"],
-    ": Nur die ",
-    ["limit"],
-    " zuletzt geänderten offenen Issues wurden auf Fragen geprüft. Ältere Issues erscheinen nur, wenn sie für dich markiert sind."
-  ],
+  "8e4dc158493046c0": ["Nur die neuesten ", ["limit"], " markierten Issues wurden geprüft."],
+  "dc4c5831e5c9ef67": "Ältere Fragen können fehlen.",
+  "3d1757e5e1c71f86": ["Nur die neuesten ", ["limit"], " offenen Issues wurden geprüft."],
+  "c36cc7b4aac49143": "Ältere Issues erscheinen nur, wenn sie für dich markiert sind.",
   "d2cc512708205db1": "Einige Antworten konnten nicht neu geprüft werden. Diese Fragen nutzen die zuletzt bekannten Antworten.",
   "1c4cf36e84ec0acd": "Einige Fragen sind ausgeblendet, weil ihre Antworten nicht geprüft werden konnten.",
   "52d590ff488562ab": ["Auf ", ["machines"], " konnte nicht alles geprüft werden."],
@@ -23362,13 +23305,8 @@
   "e06e58198ac4dab6": "Wenn ein Agent deine Hilfe braucht, siehst du hier die Frage oder den nächsten Schritt.",
   "73a48d391e30f558": ["wartet seit ", ["count"], " Min."],
   "d1004d2626191a03": ["wartet seit ", ["count"], " Std."],
-  "07ff0ebfa8113697": [
-    [
-      "count",
-      "plural",
-      { "one": ["wartet seit ", ["count"], " Tag"], "other": ["wartet seit ", ["count"], " Tagen"] }
-    ]
-  ],
+  "2b7d5234a4f581de": "wartet seit 1 Tag",
+  "c3e5e7a3def85e5d": ["wartet seit ", ["count"], " Tagen"],
   "0d26efcabffbdbd7": "Nicht gepostet: Das Issue konnte direkt vor dem Posten nicht noch einmal gelesen werden.",
   "bc794d4a156ddcc1": "Nicht gepostet: Dieses Issue wurde geschlossen.",
   "5de55a5be6721538": "Nicht gepostet: Diese Frage ist schon beantwortet.",
@@ -23376,11 +23314,7 @@
   "cd2425bb5249b572": "Nicht gepostet: Du kannst dieses Issue von hier aus nicht kommentieren.",
   "7eef1022e62df76a": "Die Verbindung brach ab, bevor die Antwort bestätigt war. Versuche es noch einmal: Sie wird nie doppelt gepostet.",
   "d0d91ad3bac47ea6": ["Nicht gepostet: ", ["problem"]],
-  "6cbed7290b2d66e4": [
-    "Antwort gepostet, aber ",
-    ["issue"],
-    " ist noch als unbeantwortet markiert"
-  ],
+  "6cbed7290b2d66e4": ["Gepostet, aber ", ["issue"], " ist noch als offen markiert"],
   "b168d2ff1cdedc15": "Du darfst die Labels dieses Issues nicht ändern.",
   "890b403d88d95060": "„Erledigt“ wurde nicht gespeichert.",
   "3d9a5f0a58c2fd27": "Thread öffnen",

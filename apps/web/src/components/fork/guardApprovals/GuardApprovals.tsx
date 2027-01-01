@@ -316,12 +316,7 @@ function OverrideDetails(props: RowActions) {
     <div className="flex min-w-0 flex-col gap-1">
       {approval.reason === "" ? null : (
         <p className="text-xs break-words text-muted-foreground">
-          <T>
-            Reason given in the agent's session (not checked):{" "}
-            <Var>
-              <Shown text={approval.reason} />
-            </Var>
-          </T>
+          <T>Reason given in the agent's session (not checked):</T> <Shown text={approval.reason} />
         </p>
       )}
       <p className="text-xs break-all text-muted-foreground">

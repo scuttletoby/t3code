@@ -23126,10 +23126,7 @@
   "bce0c83baa62d691": "Aprobar una vez",
   "408f0e91cab12625": "Solicitudes de los guardianes de agentes",
   "ef134a2c2ef34880": "ninguno (no es un hilo de T3 Code)",
-  "6113fc7c5d4340e7": [
-    "Motivo dado en la sesión del agente (sin comprobar): ",
-    { "i": 1, "v": "v" }
-  ],
+  "1f0eb2e84a18bdcc": "Motivo dado en la sesión del agente (sin comprobar):",
   "2829882e67967ff5": ["Hilo ", { "i": 1, "v": "v" }],
   "202cfadb0401fa4e": ["herramienta ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
   "73f70a205799532f": "Mostrar el comando completo para aprobarlo",
@@ -23151,67 +23148,30 @@
   "707009a1bca6163e": "Rechazado.",
   "5a236fd01fc685eb": "Aprobado antes: esa decisión se mantiene.",
   "5f6bda97ed03d9ec": "Rechazado antes: esa decisión se mantiene.",
-  "639bfb5fe4aca4cd": [
-    ["lines", "plural", { "one": [["lines"], " línea"], "other": [["lines"], " líneas"] }],
-    ", ",
-    ["chars", "plural", { "one": [["chars"], " carácter"], "other": [["chars"], " caracteres"] }]
-  ],
-  "2b382b4c1a9e59c2": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Aceptar ", ["count"], " recomendación"],
-        "other": ["Aceptar ", ["count"], " recomendaciones"]
-      }
-    ]
-  ],
+  "1cff88cbf420853d": "1 línea",
+  "015b51f934e60310": [["lines"], " líneas"],
+  "8029f3a90fe85700": "1 carácter",
+  "64ffa2c9e7ecc56e": [["chars"], " caracteres"],
+  "de1f549c0029e29c": "Aceptar 1 recomendación",
+  "311a221cf60bf4d2": ["Aceptar ", ["count"], " recomendaciones"],
   "6b86a14ded382be0": ["Tu respuesta: ", ["answer"]],
-  "cb59b1159c85e4e9": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Publicar ", ["count"], " respuesta"],
-        "other": ["Publicar ", ["count"], " respuestas"]
-      }
-    ]
-  ],
+  "32b9a8aee18479fd": "Publicando…",
+  "d9908a20f8e8a25b": "Publicar 1 respuesta",
+  "0ff17971984a61cf": ["Publicar ", ["count"], " respuestas"],
   "85972148c3889150": "Cada respuesta marcada se publica en su propia issue.",
   "ab7d503a405b6c6a": "Detener",
   "560a4b6f36799c09": "Publicando…",
   "26e0357aa9504bdc": ["Inicia sesión en ", ["provider"], " en ", ["machine"]],
-  "a7b237ea07c75137": [
-    "Hasta entonces no se ejecuta trabajo de ",
-    ["provider"],
-    " en ",
-    ["machine"]
-  ],
+  "a7b237ea07c75137": ["Hasta entonces ", ["provider"], " no trabaja en ", ["machine"]],
   "4d6c49f0ab3aaf10": ["Aprueba este dispositivo en ", ["machine"]],
   "8e856f3c371df820": ["Hasta entonces este dispositivo no puede usar ", ["machine"]],
-  "5fbab6eb4ace6d30": [
-    "Está en Ajustes → Conexiones de ",
-    ["machine"],
-    ", o en otro dispositivo con sesión iniciada allí."
-  ],
+  "5a4cbabc65786024": ["Abre Ajustes → Conexiones en ", ["machine"], "."],
   "f716e08d39a8a699": ["Vuelve a vincular ", ["linked"], " con ", ["host"]],
-  "f1340c5d8395e29a": [
-    "Hasta entonces los agentes de ",
-    ["host"],
-    " no pueden trabajar en ",
-    ["linked"]
-  ],
-  "47328a571d39490f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["El vínculo termina en ", ["count"], " día"],
-        "other": ["El vínculo termina en ", ["count"], " días"]
-      }
-    ]
-  ],
+  "f1340c5d8395e29a": ["Hasta entonces ", ["host"], " no puede trabajar en ", ["linked"]],
+  "c8633e162c936f88": "El vínculo termina en 1 día",
+  "a6aab0204119b0c4": ["El vínculo termina en ", ["count"], " días"],
   "4bfe603b7dcac995": "Conexiones",
+  "568c188684c6cfc8": "También sirve otro dispositivo con sesión iniciada allí.",
   "ba400c7c3881af91": "un hilo",
   "d2fbf5796a829c67": "Un paso que solo tú puedes hacer",
   "a98104eb15d946e8": ["Responde la pregunta en «", ["thread"], "»"],
@@ -23222,7 +23182,8 @@
   "c01ed258f3f0c8e9": "Responder",
   "13392ea7d64b130b": ["Actualiza T3 Code en ", ["machine"]],
   "84fbb4ba156dfa7d": ["Hasta entonces usa ", ["version"], ", no ", ["target"]],
-  "e1dd5867a0128a75": ["Copia el comando, ejecútalo en ", ["machine"], " y reinicia T3 Code allí."],
+  "2295be695ed3f96a": ["Ejecuta este comando en ", ["machine"], "."],
+  "753d7c343e466fe5": "Después reinicia T3 Code allí.",
   "abe3fe0f6f3bd800": "Esa máquina no pudo leer o guardar su lista de pasos.",
   "cd1294815a0fa89e": ["En ", ["machine"], ": ", ["step"]],
   "db112f42aa660463": ["No guardado: ", ["problem"]],
@@ -23244,40 +23205,19 @@
   "fbb808f584cf4a24": "Comprobando qué te espera…",
   "7090324eb777743a": "No se pudieron comprobar algunas solicitudes.",
   "63a6e6f43bf1dfcb": "Nada te espera.",
-  "ac4841a5b75928fb": [
-    [
-      "count",
-      "plural",
-      { "one": [["count"], " cosa te espera"], "other": [["count"], " cosas te esperan"] }
-    ]
-  ],
-  "082c4f9818f8f239": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " detiene trabajo ahora"],
-        "other": [["count"], " detienen trabajo ahora"]
-      }
-    ]
-  ],
+  "4455d983c5e30646": "1 cosa te espera",
+  "719a3ba7f1191387": [["count"], " cosas te esperan"],
+  "291c3278cfa3fb79": "1 detiene trabajo ahora",
+  "796f4529dfb64795": [["count"], " detienen trabajo ahora"],
   "57d10acda9f5499a": "Ruta de navegación de Esperándote",
   "cd1b5a1022a110b7": "Actualizar lo que te espera",
   "1efc61a645ea0350": "Necesita que lo pienses",
   "670f43c74cdf187e": "Sí rápido",
   "9c022aaffc7ef778": ["Aceptar las ", ["count"], "…"],
-  "bc8aab55569310c3": [
-    ["where"],
-    ": solo se comprobaron las ",
-    ["limit"],
-    " issues abiertas marcadas para ti y actualizadas más recientemente. Pueden faltar preguntas más antiguas."
-  ],
-  "fa86319e31be4144": [
-    ["where"],
-    ": solo se buscaron preguntas en las ",
-    ["limit"],
-    " issues abiertas actualizadas más recientemente. Las más antiguas solo aparecen si están marcadas para ti."
-  ],
+  "8e4dc158493046c0": ["Solo se comprobaron los ", ["limit"], " issues marcados más recientes."],
+  "dc4c5831e5c9ef67": "Pueden faltar preguntas más antiguas.",
+  "3d1757e5e1c71f86": ["Solo se comprobaron los ", ["limit"], " issues abiertos más recientes."],
+  "c36cc7b4aac49143": "Los issues más antiguos solo aparecen si están marcados para ti.",
   "d2cc512708205db1": "No se pudieron volver a comprobar algunas respuestas. Esas preguntas usan las últimas respuestas conocidas.",
   "1c4cf36e84ec0acd": "Algunas preguntas están ocultas porque no se pudieron comprobar sus respuestas.",
   "52d590ff488562ab": ["No se pudo comprobar todo en ", ["machines"], "."],
@@ -23285,16 +23225,8 @@
   "e06e58198ac4dab6": "Cuando un agente necesite tu ayuda, verás aquí la pregunta o el siguiente paso.",
   "73a48d391e30f558": ["espera desde hace ", ["count"], " min"],
   "d1004d2626191a03": ["espera desde hace ", ["count"], " h"],
-  "07ff0ebfa8113697": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["espera desde hace ", ["count"], " día"],
-        "other": ["espera desde hace ", ["count"], " días"]
-      }
-    ]
-  ],
+  "2b7d5234a4f581de": "espera desde hace 1 día",
+  "c3e5e7a3def85e5d": ["espera desde hace ", ["count"], " días"],
   "0d26efcabffbdbd7": "No publicado: no se pudo volver a leer la issue justo antes de publicar.",
   "bc794d4a156ddcc1": "No publicado: esta issue se cerró.",
   "5de55a5be6721538": "No publicado: esta pregunta ya tiene respuesta.",
@@ -23302,11 +23234,7 @@
   "cd2425bb5249b572": "No publicado: no puedes comentar en esta issue desde aquí.",
   "7eef1022e62df76a": "La conexión se cerró antes de confirmar la respuesta. Inténtalo de nuevo: nunca se publica dos veces.",
   "d0d91ad3bac47ea6": ["No publicado: ", ["problem"]],
-  "6cbed7290b2d66e4": [
-    "Respuesta publicada, pero ",
-    ["issue"],
-    " sigue marcada como pendiente de respuesta"
-  ],
+  "6cbed7290b2d66e4": ["Publicada, pero ", ["issue"], " sigue marcada como pendiente"],
   "b168d2ff1cdedc15": "No tienes permiso para cambiar las etiquetas de esta issue.",
   "890b403d88d95060": "No se guardó «Hecho».",
   "3d9a5f0a58c2fd27": "Abrir su hilo",

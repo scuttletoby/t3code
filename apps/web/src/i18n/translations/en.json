@@ -22831,11 +22831,7 @@
   "bce0c83baa62d691": "Approve once",
   "408f0e91cab12625": "Requests from agent guards",
   "ef134a2c2ef34880": "none (not a T3 Code thread)",
-  "6113fc7c5d4340e7": [
-    "Reason given in the agent's session (not checked):",
-    " ",
-    { "i": 1, "v": "v" }
-  ],
+  "1f0eb2e84a18bdcc": "Reason given in the agent's session (not checked):",
   "2829882e67967ff5": ["Thread", " ", { "i": 1, "v": "v" }],
   "202cfadb0401fa4e": ["tool", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
   "73f70a205799532f": "Show the whole command to approve it",
@@ -22857,29 +22853,16 @@
   "707009a1bca6163e": "Declined.",
   "5a236fd01fc685eb": "Approved earlier: that decision stands.",
   "5f6bda97ed03d9ec": "Declined earlier: that decision stands.",
-  "639bfb5fe4aca4cd": [
-    ["lines", "plural", { "one": [["lines"], " line"], "other": [["lines"], " lines"] }],
-    ", ",
-    ["chars", "plural", { "one": [["chars"], " character"], "other": [["chars"], " characters"] }]
-  ],
-  "2b382b4c1a9e59c2": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Accept ", ["count"], " recommendation"],
-        "other": ["Accept ", ["count"], " recommendations"]
-      }
-    ]
-  ],
+  "1cff88cbf420853d": "1 line",
+  "015b51f934e60310": [["lines"], " lines"],
+  "8029f3a90fe85700": "1 character",
+  "64ffa2c9e7ecc56e": [["chars"], " characters"],
+  "de1f549c0029e29c": "Accept 1 recommendation",
+  "311a221cf60bf4d2": ["Accept ", ["count"], " recommendations"],
   "6b86a14ded382be0": ["Your answer: ", ["answer"]],
-  "cb59b1159c85e4e9": [
-    [
-      "count",
-      "plural",
-      { "one": ["Post ", ["count"], " answer"], "other": ["Post ", ["count"], " answers"] }
-    ]
-  ],
+  "32b9a8aee18479fd": "Posting…",
+  "d9908a20f8e8a25b": "Post 1 answer",
+  "0ff17971984a61cf": ["Post ", ["count"], " answers"],
   "85972148c3889150": "Each ticked answer is posted on its own issue.",
   "ab7d503a405b6c6a": "Stop",
   "560a4b6f36799c09": "Posting…",
@@ -22887,24 +22870,13 @@
   "a7b237ea07c75137": ["Until then no ", ["provider"], " work runs on ", ["machine"]],
   "4d6c49f0ab3aaf10": ["Approve this device on ", ["machine"]],
   "8e856f3c371df820": ["Until then this device cannot use ", ["machine"]],
-  "5fbab6eb4ace6d30": [
-    "It is in ",
-    ["machine"],
-    "’s Settings → Connections, or on another device signed in to it."
-  ],
+  "5a4cbabc65786024": ["Open Settings → Connections on ", ["machine"], "."],
   "f716e08d39a8a699": ["Link ", ["linked"], " to ", ["host"], " again"],
   "f1340c5d8395e29a": ["Until then agents on ", ["host"], " cannot work on ", ["linked"]],
-  "47328a571d39490f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["The link ends in ", ["count"], " day"],
-        "other": ["The link ends in ", ["count"], " days"]
-      }
-    ]
-  ],
+  "c8633e162c936f88": "The link ends in 1 day",
+  "a6aab0204119b0c4": ["The link ends in ", ["count"], " days"],
   "4bfe603b7dcac995": "Connections",
+  "568c188684c6cfc8": "Another device signed in to it works too.",
   "ba400c7c3881af91": "a thread",
   "d2fbf5796a829c67": "A step only you can take",
   "a98104eb15d946e8": ["Answer the question in “", ["thread"], "”"],
@@ -22915,11 +22887,8 @@
   "c01ed258f3f0c8e9": "Answer",
   "13392ea7d64b130b": ["Update T3 Code on ", ["machine"]],
   "84fbb4ba156dfa7d": ["Until then it runs ", ["version"], ", not ", ["target"]],
-  "e1dd5867a0128a75": [
-    "Copy the command, run it on ",
-    ["machine"],
-    ", then restart T3 Code there."
-  ],
+  "2295be695ed3f96a": ["Run this command on ", ["machine"], "."],
+  "753d7c343e466fe5": "Then restart T3 Code there.",
   "abe3fe0f6f3bd800": "That machine could not read or write its list of steps.",
   "cd1294815a0fa89e": ["On ", ["machine"], ": ", ["step"]],
   "db112f42aa660463": ["Not saved: ", ["problem"]],
@@ -22941,37 +22910,19 @@
   "fbb808f584cf4a24": "Checking what’s waiting on you…",
   "7090324eb777743a": "Some requests couldn’t be checked.",
   "63a6e6f43bf1dfcb": "Nothing is waiting on you.",
-  "ac4841a5b75928fb": [
-    [
-      "count",
-      "plural",
-      { "one": [["count"], " thing waits on you"], "other": [["count"], " things wait on you"] }
-    ]
-  ],
-  "082c4f9818f8f239": [
-    [
-      "count",
-      "plural",
-      { "one": [["count"], " stops work now"], "other": [["count"], " stop work now"] }
-    ]
-  ],
+  "4455d983c5e30646": "1 thing waits on you",
+  "719a3ba7f1191387": [["count"], " things wait on you"],
+  "291c3278cfa3fb79": "1 stops work now",
+  "796f4529dfb64795": [["count"], " stop work now"],
   "57d10acda9f5499a": "Waiting on you breadcrumb",
   "cd1b5a1022a110b7": "Refresh what waits on you",
   "1efc61a645ea0350": "Needs your thought",
   "670f43c74cdf187e": "Quick yes",
   "9c022aaffc7ef778": ["Accept all ", ["count"], "…"],
-  "bc8aab55569310c3": [
-    ["where"],
-    ": only the ",
-    ["limit"],
-    " most recently updated open issues marked for your attention were checked. Older questions may be missing."
-  ],
-  "fa86319e31be4144": [
-    ["where"],
-    ": only the ",
-    ["limit"],
-    " most recently updated open issues were checked for questions. Older issues appear only if marked for your attention."
-  ],
+  "8e4dc158493046c0": ["Only the newest ", ["limit"], " marked issues were checked."],
+  "dc4c5831e5c9ef67": "Older questions may be missing.",
+  "3d1757e5e1c71f86": ["Only the newest ", ["limit"], " open issues were checked for questions."],
+  "c36cc7b4aac49143": "Older issues appear only if marked for your attention.",
   "d2cc512708205db1": "Some answers couldn’t be checked again. Those questions use the last known answers.",
   "1c4cf36e84ec0acd": "Some questions are hidden because their answers couldn’t be checked.",
   "52d590ff488562ab": ["Not everything could be checked on ", ["machines"], "."],
@@ -22979,13 +22930,8 @@
   "e06e58198ac4dab6": "When an agent needs your help, you’ll see the question or next step here.",
   "73a48d391e30f558": ["waiting ", ["count"], " min"],
   "d1004d2626191a03": ["waiting ", ["count"], " h"],
-  "07ff0ebfa8113697": [
-    [
-      "count",
-      "plural",
-      { "one": ["waiting ", ["count"], " day"], "other": ["waiting ", ["count"], " days"] }
-    ]
-  ],
+  "2b7d5234a4f581de": "waiting 1 day",
+  "c3e5e7a3def85e5d": ["waiting ", ["count"], " days"],
   "0d26efcabffbdbd7": "Not posted: the issue could not be read again just before posting.",
   "bc794d4a156ddcc1": "Not posted: this issue was closed.",
   "5de55a5be6721538": "Not posted: this question was answered already.",

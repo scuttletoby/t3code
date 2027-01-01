@@ -8,7 +8,7 @@ import type {
   GuardApprovalDecision,
   GuardApprovals,
 } from "@t3tools/contracts";
-import { msg, part, plural } from "gt-react";
+import { msg } from "gt-react";
 
 import type { MessageResolver } from "~/i18n/messages";
 
@@ -141,8 +141,6 @@ export function commandSize(
     lines,
     chars,
     long: lines > 12 || chars > 1500,
-    text: m(
-      msg`${plural({ lines }, { one: part`${{ lines }} line`, other: part`${{ lines }} lines` })}, ${plural({ chars }, { one: part`${{ chars }} character`, other: part`${{ chars }} characters` })}`,
-    ),
+    text: `${m(lines === 1 ? msg`1 line` : msg`${{ lines }} lines`)}, ${m(chars === 1 ? msg`1 character` : msg`${{ chars }} characters`)}`,
   };
 }

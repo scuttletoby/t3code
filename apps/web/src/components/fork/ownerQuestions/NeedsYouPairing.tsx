@@ -7,7 +7,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { connectionErrorText } from "@t3tools/client-runtime/connection";
 import { useNavigate } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
-import { part, plural, T, useGT } from "gt-react";
+import { T, useGT } from "gt-react";
 import { LinkIcon, MonitorSmartphoneIcon } from "lucide-react";
 import { useState } from "react";
 
@@ -85,7 +85,8 @@ export function DeviceRow({
     >
       {row.detail ? <p className="text-xs text-muted-foreground">{row.detail}</p> : null}
       <p className="text-xs text-muted-foreground">
-        {gt`It is in ${{ machine }}’s Settings → Connections, or on another device signed in to it.`}
+        {gt`Open Settings → Connections on ${{ machine }}.`}{" "}
+        <T>Another device signed in to it works too.</T>
       </p>
     </WaitingRow>
   );
@@ -103,13 +104,9 @@ export function LinkRow({ place, row }: { readonly place: WaitingPlace; readonly
       until={
         count === null
           ? gt`Until then agents on ${{ host }} cannot work on ${{ linked }}`
-          : gt`${plural(
-              { count },
-              {
-                one: part`The link ends in ${{ count }} day`,
-                other: part`The link ends in ${{ count }} days`,
-              },
-            )}`
+          : count === 1
+            ? gt`The link ends in 1 day`
+            : gt`The link ends in ${{ count }} days`
       }
       button={<ConnectionsButton />}
     />

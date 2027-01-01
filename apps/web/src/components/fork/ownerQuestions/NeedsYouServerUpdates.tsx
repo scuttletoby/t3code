@@ -4,7 +4,7 @@
  * copy-the-command) button. serverUpdates.logic.ts decides the rows.
  */
 import { useAtomValue } from "@effect/atom-react";
-import { useGT } from "gt-react";
+import { T, useGT } from "gt-react";
 import { CircleArrowUpIcon } from "lucide-react";
 
 import { APP_VERSION } from "~/branding";
@@ -80,7 +80,7 @@ export function UpdateRow({
       ) : null}
       {row.route === "manual" && row.kind !== "running" ? (
         <p className="text-xs text-muted-foreground">
-          {gt`Copy the command, run it on ${{ machine }}, then restart T3 Code there.`}
+          {gt`Run this command on ${{ machine }}.`} <T>Then restart T3 Code there.</T>
         </p>
       ) : null}
     </WaitingRow>

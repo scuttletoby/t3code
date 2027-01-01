@@ -23238,10 +23238,7 @@
   "bce0c83baa62d691": "Approuver une fois",
   "408f0e91cab12625": "Demandes des gardes d’agents",
   "ef134a2c2ef34880": "aucun (pas un fil T3 Code)",
-  "6113fc7c5d4340e7": [
-    "Raison donnée dans la session de l’agent (non vérifiée) : ",
-    { "i": 1, "v": "v" }
-  ],
+  "1f0eb2e84a18bdcc": "Raison donnée dans la session de l’agent (non vérifiée) :",
   "2829882e67967ff5": ["Fil ", { "i": 1, "v": "v" }],
   "202cfadb0401fa4e": ["outil ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
   "73f70a205799532f": "Afficher toute la commande pour l’approuver",
@@ -23263,29 +23260,16 @@
   "707009a1bca6163e": "Refusé.",
   "5a236fd01fc685eb": "Déjà approuvé : cette décision reste valable.",
   "5f6bda97ed03d9ec": "Déjà refusé : cette décision reste valable.",
-  "639bfb5fe4aca4cd": [
-    ["lines", "plural", { "one": [["lines"], " ligne"], "other": [["lines"], " lignes"] }],
-    ", ",
-    ["chars", "plural", { "one": [["chars"], " caractère"], "other": [["chars"], " caractères"] }]
-  ],
-  "2b382b4c1a9e59c2": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Accepter ", ["count"], " recommandation"],
-        "other": ["Accepter ", ["count"], " recommandations"]
-      }
-    ]
-  ],
+  "1cff88cbf420853d": "1 ligne",
+  "015b51f934e60310": [["lines"], " lignes"],
+  "8029f3a90fe85700": "1 caractère",
+  "64ffa2c9e7ecc56e": [["chars"], " caractères"],
+  "de1f549c0029e29c": "Accepter 1 recommandation",
+  "311a221cf60bf4d2": ["Accepter ", ["count"], " recommandations"],
   "6b86a14ded382be0": ["Ta réponse : ", ["answer"]],
-  "cb59b1159c85e4e9": [
-    [
-      "count",
-      "plural",
-      { "one": ["Publier ", ["count"], " réponse"], "other": ["Publier ", ["count"], " réponses"] }
-    ]
-  ],
+  "32b9a8aee18479fd": "Publication…",
+  "d9908a20f8e8a25b": "Publier 1 réponse",
+  "0ff17971984a61cf": ["Publier ", ["count"], " réponses"],
   "85972148c3889150": "Chaque réponse cochée est publiée sur son propre ticket.",
   "ab7d503a405b6c6a": "Arrêter",
   "560a4b6f36799c09": "Publication…",
@@ -23293,50 +23277,25 @@
   "a7b237ea07c75137": ["D’ici là, aucun travail ", ["provider"], " ne tourne sur ", ["machine"]],
   "4d6c49f0ab3aaf10": ["Approuve cet appareil sur ", ["machine"]],
   "8e856f3c371df820": ["D’ici là, cet appareil ne peut pas utiliser ", ["machine"]],
-  "5fbab6eb4ace6d30": [
-    "C’est dans Paramètres → Connexions de ",
-    ["machine"],
-    ", ou sur un autre appareil qui y est connecté."
-  ],
+  "5a4cbabc65786024": ["Ouvre Paramètres → Connexions sur ", ["machine"], "."],
   "f716e08d39a8a699": ["Relie de nouveau ", ["linked"], " à ", ["host"]],
-  "f1340c5d8395e29a": [
-    "D’ici là, les agents de ",
-    ["host"],
-    " ne peuvent pas travailler sur ",
-    ["linked"]
-  ],
-  "47328a571d39490f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Le lien se termine dans ", ["count"], " jour"],
-        "other": ["Le lien se termine dans ", ["count"], " jours"]
-      }
-    ]
-  ],
+  "f1340c5d8395e29a": ["D’ici là, ", ["host"], " ne peut pas travailler sur ", ["linked"]],
+  "c8633e162c936f88": "Le lien se termine dans 1 jour",
+  "a6aab0204119b0c4": ["Le lien se termine dans ", ["count"], " jours"],
   "4bfe603b7dcac995": "Connexions",
+  "568c188684c6cfc8": "Un autre appareil qui y est connecté convient aussi.",
   "ba400c7c3881af91": "un fil",
   "d2fbf5796a829c67": "Une étape que toi seul peux faire",
   "a98104eb15d946e8": ["Réponds à la question dans « ", ["thread"], " »"],
   "7092496562839906": ["Approuve ou refuse une demande dans « ", ["thread"], " »"],
   "6eb61e677939332e": ["Donne « ", ["label"], " » à « ", ["thread"], " »"],
-  "a4aa1d903043dd59": [
-    "Donne à « ",
-    ["thread"],
-    " » un code d’association pour « ",
-    ["label"],
-    " »"
-  ],
+  "a4aa1d903043dd59": ["Donne à « ", ["thread"], " » un code pour « ", ["label"], " »"],
   "3e74c12894ffde9d": "D’ici là, ce fil est à l’arrêt",
   "c01ed258f3f0c8e9": "Répondre",
   "13392ea7d64b130b": ["Mets à jour T3 Code sur ", ["machine"]],
   "84fbb4ba156dfa7d": ["D’ici là, il utilise ", ["version"], ", pas ", ["target"]],
-  "e1dd5867a0128a75": [
-    "Copie la commande, exécute-la sur ",
-    ["machine"],
-    ", puis redémarre T3 Code là-bas."
-  ],
+  "2295be695ed3f96a": ["Exécute cette commande sur ", ["machine"], "."],
+  "753d7c343e466fe5": "Redémarre ensuite T3 Code là-bas.",
   "abe3fe0f6f3bd800": "Cette machine n’a pas pu lire ou enregistrer sa liste d’étapes.",
   "cd1294815a0fa89e": ["Sur ", ["machine"], " : ", ["step"]],
   "db112f42aa660463": ["Non enregistré : ", ["problem"]],
@@ -23358,40 +23317,19 @@
   "fbb808f584cf4a24": "Vérification de ce qui t’attend…",
   "7090324eb777743a": "Certaines demandes n’ont pas pu être vérifiées.",
   "63a6e6f43bf1dfcb": "Rien ne t’attend.",
-  "ac4841a5b75928fb": [
-    [
-      "count",
-      "plural",
-      { "one": [["count"], " chose t’attend"], "other": [["count"], " choses t’attendent"] }
-    ]
-  ],
-  "082c4f9818f8f239": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " bloque du travail maintenant"],
-        "other": [["count"], " bloquent du travail maintenant"]
-      }
-    ]
-  ],
+  "4455d983c5e30646": "1 chose t’attend",
+  "719a3ba7f1191387": [["count"], " choses t’attendent"],
+  "291c3278cfa3fb79": "1 bloque du travail maintenant",
+  "796f4529dfb64795": [["count"], " bloquent du travail maintenant"],
   "57d10acda9f5499a": "Fil d’Ariane En attente de toi",
   "cd1b5a1022a110b7": "Actualiser ce qui t’attend",
   "1efc61a645ea0350": "Demande réflexion",
   "670f43c74cdf187e": "Oui rapide",
   "9c022aaffc7ef778": ["Accepter les ", ["count"], "…"],
-  "bc8aab55569310c3": [
-    ["where"],
-    " : seuls les ",
-    ["limit"],
-    " tickets ouverts marqués pour toi et mis à jour le plus récemment ont été vérifiés. Des questions plus anciennes peuvent manquer."
-  ],
-  "fa86319e31be4144": [
-    ["where"],
-    " : seules les ",
-    ["limit"],
-    " dernières mises à jour de tickets ouverts ont été vérifiées. Les tickets plus anciens n’apparaissent que s’ils sont marqués pour toi."
-  ],
+  "8e4dc158493046c0": ["Seules les ", ["limit"], " dernières issues marquées ont été vérifiées."],
+  "dc4c5831e5c9ef67": "Des questions plus anciennes peuvent manquer.",
+  "3d1757e5e1c71f86": ["Seules les ", ["limit"], " dernières issues ouvertes ont été vérifiées."],
+  "c36cc7b4aac49143": "Les issues plus anciennes n’apparaissent que si elles sont marquées pour toi.",
   "d2cc512708205db1": "Certaines réponses n’ont pas pu être revérifiées. Ces questions utilisent les dernières réponses connues.",
   "1c4cf36e84ec0acd": "Certaines questions sont masquées car leurs réponses n’ont pas pu être vérifiées.",
   "52d590ff488562ab": ["Tout n’a pas pu être vérifié sur ", ["machines"], "."],
@@ -23399,16 +23337,8 @@
   "e06e58198ac4dab6": "Quand un agent a besoin de ton aide, tu verras ici la question ou la prochaine étape.",
   "73a48d391e30f558": ["attend depuis ", ["count"], " min"],
   "d1004d2626191a03": ["attend depuis ", ["count"], " h"],
-  "07ff0ebfa8113697": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["attend depuis ", ["count"], " jour"],
-        "other": ["attend depuis ", ["count"], " jours"]
-      }
-    ]
-  ],
+  "2b7d5234a4f581de": "attend depuis 1 jour",
+  "c3e5e7a3def85e5d": ["attend depuis ", ["count"], " jours"],
   "0d26efcabffbdbd7": "Non publié : le ticket n’a pas pu être relu juste avant la publication.",
   "bc794d4a156ddcc1": "Non publié : ce ticket a été fermé.",
   "5de55a5be6721538": "Non publié : cette question a déjà une réponse.",
@@ -23416,11 +23346,7 @@
   "cd2425bb5249b572": "Non publié : tu ne peux pas commenter ce ticket d’ici.",
   "7eef1022e62df76a": "La connexion s’est coupée avant la confirmation de la réponse. Réessaie : elle n’est jamais publiée deux fois.",
   "d0d91ad3bac47ea6": ["Non publié : ", ["problem"]],
-  "6cbed7290b2d66e4": [
-    "Réponse publiée, mais ",
-    ["issue"],
-    " est toujours marqué comme en attente d’une réponse"
-  ],
+  "6cbed7290b2d66e4": ["Publiée, mais ", ["issue"], " est toujours marquée en attente"],
   "b168d2ff1cdedc15": "Tu n’as pas le droit de changer les étiquettes de ce ticket.",
   "890b403d88d95060": "« Fait » n’a pas été enregistré.",
   "3d9a5f0a58c2fd27": "Ouvrir son fil",

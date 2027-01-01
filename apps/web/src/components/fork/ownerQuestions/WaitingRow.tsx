@@ -4,7 +4,7 @@
  */
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { part, plural, useGT } from "gt-react";
+import { useGT } from "gt-react";
 import type { LucideIcon } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 
@@ -82,10 +82,7 @@ function useWaitingAge(since: number | null): string | null {
   const { count, unit } = waitingAge(since, now);
   if (unit === "min") return gt`waiting ${{ count }} min`;
   if (unit === "h") return gt`waiting ${{ count }} h`;
-  return gt`${plural(
-    { count },
-    { one: part`waiting ${{ count }} day`, other: part`waiting ${{ count }} days` },
-  )}`;
+  return count === 1 ? gt`waiting 1 day` : gt`waiting ${{ count }} days`;
 }
 
 const LINK = "underline underline-offset-2 hover:text-foreground";
