@@ -722,7 +722,7 @@ class UserKits(Base):
         def run(args, **kw):
             if not args[3:4] or not args[3].endswith('-user-install'):
                 return fake(args, **kw)
-            self.installs.append(args[3].split('fork-')[1].split('/')[0])
+            self.installs.append(args[3].split('/fork-kit/')[0][-40:])        # <tmp>/fork-<sha>/fork-kit/...
             if self.stop:
                 raise KeyboardInterrupt
             return subprocess.run(args, cwd=kw['cwd'], capture_output=True, text=True)
