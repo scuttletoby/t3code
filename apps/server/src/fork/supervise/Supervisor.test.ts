@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -333,6 +334,7 @@ const files = Effect.gen(function* () {
     waits: path.join(stateDir, WAIT_STORE_FILE),
     ledger: path.join(stateDir, Supervisor.LEDGER_FILE),
     alerts: path.join(stateDir, Supervisor.ALERTS_FILE),
+    heartbeat: path.join(stateDir, Supervisor.HEARTBEAT_FILE),
     steps: path.join(stateDir, NEEDS_YOU_STEPS_FILE),
     reportCheck: path.join(stateDir, Supervisor.REPORT_CHECK_FILE),
     read: readDryRun(dryRun).pipe(Effect.map((run) => run!)),
@@ -367,6 +369,38 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
       assert.deepStrictEqual((yield* read).silence, silence);
       assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 2, wouldSend: true }]);
     }).pipe(Effect.provide(world(new Set()))),
+  );
+
+  it.effect("leaves an unchanged file alone, but not a missing, changed or earlier one", () =>
+    Effect.gen(function* () {
+      const { fs, dryRun, ledger, alerts, heartbeat } = yield* files;
+      const inodes = Effect.forEach([ledger, alerts, dryRun, heartbeat], (file) =>
+        fs.stat(file).pipe(Effect.map((info) => Option.getOrThrow(info.ino))),
+      );
+      const supervisor = yield* Supervisor.make();
+      yield* supervisor.tick();
+      const first = yield* inodes;
+      const texts = yield* Effect.forEach([ledger, alerts], (file) => fs.readFileString(file));
+      yield* TestClock.adjust("1 minute");
+      yield* supervisor.tick();
+      const second = yield* inodes;
+      assert.deepStrictEqual(second.slice(0, 2), first.slice(0, 2));
+      // The two files whose time says the supervisor lives are written at every tick.
+      assert.notStrictEqual(second[2], first[2]);
+      assert.notStrictEqual(second[3], first[3]);
+      assert.include(yield* fs.readFileString(heartbeat), "1970-01-01T00:01:00.000Z");
+
+      yield* fs.remove(alerts);
+      yield* fs.writeFileString(ledger, "");
+      yield* supervisor.tick();
+      assert.deepStrictEqual(
+        yield* Effect.forEach([ledger, alerts], (file) => fs.readFileString(file)),
+        texts,
+      );
+      const third = yield* inodes;
+      yield* (yield* Supervisor.make()).tick();
+      assert.notStrictEqual((yield* inodes)[1], third[1]);
+    }).pipe(Effect.provide(world(new Set(), undefined, { ...threadsState(), delivered: true }))),
   );
 
   it.effect("names what it cannot read, and gives no row from it", () => {
