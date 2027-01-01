@@ -293,6 +293,23 @@ def _ceil_div(n, d):
     return math.ceil(n / d)
 
 
+def _reading(v, total_raw):
+    """An impossible reading (negative, larger than the machine) is not trusted."""
+    return math.floor(v) if is_num(v) and 0 <= v <= total_raw else 0
+
+
+def _read_reservations(rule, reservations, total_raw):
+    b = rule['readingBounds']
+    reserved = unused = 0
+    for res in reservations:
+        rec = res if isinstance(res, dict) else {}
+        mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
+        left = max(0, mb - _reading(rec.get('useMb'), total_raw))
+        unused += left
+        reserved += max(0, left - _reading(rec.get('owedMb'), total_raw))
+    return reserved, unused
+
+
 def _read_facts(rule, facts):
     b = rule['readingBounds']
     total_raw, avail, cores = facts.get('totalMb'), facts.get('availableMb'), facts.get('cpuCores')
@@ -304,15 +321,14 @@ def _read_facts(rule, facts):
     if cores <= 0 or cores > b['maxCpuCores'] or not isinstance(facts.get('pieces'), list):
         return None
 
-    def reading(v):          # an impossible reading (negative, larger than the machine) is not trusted: 0
-        return math.floor(v) if is_num(v) and 0 <= v <= total_raw else 0
     pieces = []
     for piece in facts['pieces']:
         rec = piece if isinstance(piece, dict) else {}
         demand = rec.get('demandMb')
         owes = rec.get('owesMb')
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
-                       'demandMb': reading(demand), 'unread': not (is_num(demand) and 0 <= demand <= total_raw),
+                       'demandMb': _reading(demand, total_raw),
+                       'unread': not (is_num(demand) and 0 <= demand <= total_raw),
                        'starting': rec.get('starting') is True, 'declaredMb': rec.get('declaredMb'),
                        'unlearned': rec.get('unlearned') is True,
                        'owesMb': math.ceil(owes) if is_num(owes) and 0 <= owes <= total_raw else None})
@@ -320,13 +336,6 @@ def _read_facts(rule, facts):
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
         return None
-    reserved = unused = 0
-    for res in reservations:
-        rec = res if isinstance(res, dict) else {}
-        mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
-        left = max(0, mb - reading(rec.get('useMb')))
-        unused += left
-        reserved += max(0, left - reading(rec.get('owedMb')))
     swap = facts.get('swap')
     if swap is not None:
         st, sf = (swap.get('totalMb'), swap.get('freeMb')) if isinstance(swap, dict) else (None, None)
@@ -338,7 +347,7 @@ def _read_facts(rule, facts):
     if os_level is not None and not (isinstance(os_level, str) and os_level in ('ok', 'elevated', 'severe')):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
-            'pieces': pieces, 'reservedMb': reserved, 'unusedReservedMb': unused,
+            'pieces': pieces, 'reservations': reservations,
             'swap': swap, 'psi': read_psi(facts.get('psi')),
             'idleJobBox': facts.get('idleJobBox') is True,
             'boxCapAtMs': facts.get('boxCapAtMs'), 'boxPsi': read_psi(facts.get('boxPsi')),
@@ -444,10 +453,10 @@ def agent_growth_mb(points, agents):
     return next(p['mb'] for p in points if p['agents'] >= agents)
 
 
-def owed_of(rule, live):
-    """(owed, debts): what live pieces are still likely to grow (README "The rule"). Each job owes its whole debt (its
-    cost less its demand: jobs reach their peak within their short run). Each agent owes its usual use (its kind's
-    measured usualMb, else the lowest cost it can learn: learnedBounds.minPercent of its start cost) less its
+def charges_of(rule, live):
+    """(charges by piece, debts): what live pieces are still likely to grow (README "The rule"). Each job owes
+    its whole debt (cost less demand). Each agent owes its usual use (its kind's measured usualMb, else
+    the lowest cost it can learn: learnedBounds.minPercent of its start cost) less its
     demand, never more than its debt; beside that only the largest
     rests (debt less usual) of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) agents are owed: agents hardly
     ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start.
@@ -461,9 +470,19 @@ def owed_of(rule, live):
              for p, debt in zip(live, debts)]
     if rule.get('agentGrowth'):
         amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
-        pooled = sum(debt for p, debt in zip(live, debts)
-                     if p['group'] == 'agent' and not p['unread'] and not p['starting'])
-        return sum(debts) - pooled + min(pooled, amount), debts
+        settled = [i for i, p in enumerate(live) if p['group'] == 'agent' and not p['unread'] and not p['starting']]
+        pooled = sum(debts[i] for i in settled)
+        if pooled <= amount:
+            return debts, debts
+        # Attribute the one pool in proportion to settled debts. Round cumulative shares so no MB is lost
+        # or credited twice. Unread and starting agents and jobs keep their own charges.
+        charges = debts.copy()
+        through = paid = 0
+        for i in settled:
+            through += debts[i]
+            share = through * amount // pooled
+            charges[i], paid = share - paid, share
+        return charges, debts
     room = rule['growthRoom']
     agents = sum(p['group'] == 'agent' for p in live)
     growths = max(room['keptGrowths'], _ceil_div(agents, room['agentsPerKeptGrowth']))
@@ -473,14 +492,17 @@ def owed_of(rule, live):
             return debt
         return min(debt, max(0, usual_mb(rule, p['kind']) - p['demandMb']))
     usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
-    rests = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
-    growth = sum(rests[:growths])
-    if rule.get('growthBlocks') is True:
-        growth = min(growth, room['trialCapMb'])
-    return sum(usual) + growth, debts
+    rests = [debt - u for debt, u in zip(debts, usual)]
+    largest = sorted(range(len(rests)), key=rests.__getitem__, reverse=True)[:growths]
+    remaining = room['trialCapMb'] if rule.get('growthBlocks') is True else sum(rests)
+    for i in largest:
+        growth = min(rests[i], remaining)
+        usual[i] += growth
+        remaining -= growth
+    return usual, debts
 
 
-def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
+def decision(rule, facts, ask, learned=None, previous=None, now_ms=None, *, reservations_for=None):
     """capacityDecision: admit one piece of ask['kind'] or not, and why (the same keys as the TypeScript)."""
     kind = capacity_kind(rule, ask['kind'])
     spec = rule['kinds'][kind]
@@ -498,13 +520,17 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
                      'starting': p['starting'], 'demandMb': p['demandMb'],
                      'unread': p['unread'], 'owesMb': p['owesMb']})
-    owed, debts = owed_of(rule, live)
-    free = r['availableMb'] - margin - owed - r['reservedMb']
+    charges, debts = charges_of(rule, live)
+    owed = sum(charges)
+    # The kit reader can supply caller-specific folders once each piece's actual charge is known.
+    reservations = reservations_for(facts['pieces'], charges) if reservations_for else r['reservations']
+    reserved, unused = _read_reservations(rule, reservations, facts['totalMb'])
+    free = r['availableMb'] - margin - owed - reserved
     pressure, _ = _pressure_of(rule, r, margin, previous, now_ms)
 
     def result(admit, reason):
         return {'admit': admit, 'reason': reason, 'kind': kind, 'level': pressure['level'], 'pressure': pressure,
-                'freeMb': free, 'marginMb': margin, 'owedMb': owed, 'reservedMb': r['reservedMb'],
+                'freeMb': free, 'marginMb': margin, 'owedMb': owed, 'reservedMb': reserved,
                 'costMb': cost['mb']}
     group_live = sum(p['group'] == spec['group'] for p in live)
     if group_live >= rule['ceilings'][spec['group']]:       # a safety stop for a broken reading, not a limit
@@ -542,12 +568,12 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # no debt, so the debts of pieces working in a reservation free none of it.
     if why == 'budget' and spec['group'] == 'job' and group_live == 0 and rule['floors']['job'] > 0:
         kept = sum(sorted(debts, reverse=True)[:rule['growthRoom']['keptGrowths']])
-        if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
+        if cost['mb'] <= r['availableMb'] - margin - unused - kept:
             return result(True, 'floor')
     return result(False, why)
 
 
-def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
+def fill(rule, facts, steps, learned=None, previous=None, now_ms=None, *, reservations_for=None):
     """capacityFill: per step, how many were admitted one by one and the first refusal's reason (None: all were)."""
     readable = isinstance(facts.get('pieces'), list)
     pieces = list(facts['pieces']) if readable else []
@@ -558,7 +584,8 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
             ask = {'kind': step['kind']}
             if 'declaredMb' in step:
                 ask['declaredMb'] = step['declaredMb']
-            d = decision(rule, dict(facts, pieces=pieces) if readable else facts, ask, learned, previous, now_ms)
+            current = dict(facts, pieces=pieces) if readable else facts
+            d = decision(rule, current, ask, learned, previous, now_ms, reservations_for=reservations_for)
             if not d['admit']:
                 stop = d['reason']
                 break
