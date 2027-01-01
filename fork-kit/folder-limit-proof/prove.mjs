@@ -55,13 +55,17 @@ show("shared folder permissions", sh("icacls", [outside.shared]));
 const table = {};
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Collects a child's output. Asynchronous, so the loopback server here can answer the probe. */
-const finish = (child) =>
+const finish = (child, limit) =>
   new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (data) => (stdout += data));
     child.stderr?.on("data", (data) => (stderr += data));
-    const timer = setTimeout(() => child.kill?.(), 150000);
+    // A hang is a result too. The tree is ended, and a pipe it left open is not waited for.
+    const timer = setTimeout(() => {
+      sh("taskkill", ["/t", "/f", "/pid", String(child.pid)]);
+      done("hung");
+    }, limit);
     const done = (status) => {
       clearTimeout(timer);
       resolve({ status, stdout, stderr });
@@ -69,8 +73,8 @@ const finish = (child) =>
     child.on("error", (error) => done(String(error)));
     child.on("close", done);
   });
-const spawn = (file, args, env) =>
-  finish(cp.spawn(file, args, { env, cwd: project, stdio: ["ignore", "pipe", "pipe"] }));
+const spawn = (file, args, env, limit = 60000) =>
+  finish(cp.spawn(file, args, { env, cwd: project, stdio: ["ignore", "pipe", "pipe"] }), limit);
 
 async function run(name, launch) {
   const id = name.replaceAll(/[^a-z0-9]/g, "");
@@ -104,18 +108,22 @@ async function tools(inside) {
   const git = "C:\\Program Files\\Git\\cmd\\git.exe";
   sh(git, ["init", "-q", project]);
   const child = `require('child_process').execFileSync('cmd.exe',['/c','ver'],{stdio:['ignore','pipe','ignore']});console.log('child ok')`;
-  for (const [title, line] of [
+  const checks = [
     ["node child", `"${node}" -e "${child}"`],
     ["powershell", 'powershell.exe -NoProfile -Command "(Get-ChildItem | Measure-Object).Count"'],
     ["git", `"${git}" -c safe.directory=* status --short --branch`],
     ["git bash", '"C:\\Program Files\\Git\\bin\\bash.exe" -c "echo bash-ok"'],
     ["claude", process.env.CLAUDE_EXE && `"${path.join(runtime, "claude.exe")}" --version`],
     ["codex", process.env.CODEX_EXE && `"${path.join(runtime, "codex.exe")}" --version`],
-  ]) {
-    if (!line) continue;
-    const r = await inside(line);
-    console.log(`## tool ${title} -> ${r.status}: ${(r.stdout + r.stderr).trim().slice(0, 400)}`);
-  }
+  ];
+  // Side by side: one hanging tool must not hold up the others.
+  await Promise.all(
+    checks.map(async ([title, line]) => {
+      if (!line) return;
+      const r = await inside(line);
+      console.log(`## tool ${title} -> ${r.status}: ${(r.stdout + r.stderr).trim().slice(0, 400)}`);
+    }),
+  );
 }
 for (const name of ["claude", "codex"]) {
   const file = process.env[name.toUpperCase() + "_EXE"];
@@ -202,7 +210,7 @@ if (boundary.startsWith("srt-")) {
   await tools(async (line) => {
     try {
       const wrapped = await srt.SandboxManager.wrapWithSandboxArgv(line);
-      return await spawn(wrapped.argv[0], wrapped.argv.slice(1), wrapped.env);
+      return await spawn(wrapped.argv[0], wrapped.argv.slice(1), wrapped.env, 20000);
     } catch (error) {
       return { status: "failed", stdout: "", stderr: String(error) };
     }
@@ -222,7 +230,7 @@ if (boundary.startsWith("container-")) {
   show("grant project", sh("icacls", [project, "/grant", `*${sid}:(OI)(CI)M`]));
   show("grant runtime", sh("icacls", [runtime, "/grant", `*${sid}:(OI)(CI)RX`]));
   const command = `"${node}" --preserve-symlinks --preserve-symlinks-main "${probe}"`;
-  const inside = (line, env) => spawn(contain, ["t3.folder-limit.proof", "plain", project, line], env);
+  const inside = (line, env, limit) => spawn(contain, ["t3.folder-limit.proof", "plain", project, line], env, limit);
   if (mode === "nul")
     show("open the null device to containers", sh(contain, ["t3.folder-limit.proof", "nul"]));
   const state = path.join(lab, "state");
@@ -232,7 +240,7 @@ if (boundary.startsWith("container-")) {
   const own = { USERPROFILE: state, HOME: state, APPDATA: state, LOCALAPPDATA: state };
   Object.assign(own, { CODEX_HOME: state, CLAUDE_CONFIG_DIR: state, TEMP: temp, TMP: temp });
   await run(boundary, (env) => inside(command, { ...env, ...own }));
-  await tools((line) => inside(line, { ...process.env, ...own }));
+  await tools((line) => inside(line, { ...process.env, ...own }, 20000));
 }
 
 const names = Object.keys(table);
