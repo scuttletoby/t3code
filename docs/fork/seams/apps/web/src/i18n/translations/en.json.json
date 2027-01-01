@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Local model\",",
     "\"2ff1149c36eb04b0\": \"Run on this computer\",",
@@ -53,6 +53,14 @@
     "\"1815b06d5c649004\": \"Reset automatic account switching\",",
     "\"f809f708e9efd0d7\": \"Project folders\",",
     "\"48fd40460fa6204f\": \"Changes apply to all threads in this project. Agents may also access other folders.\",",
-    "\"e9500a8df9584e76\": \"Current folder\","
+    "\"e9500a8df9584e76\": \"Current folder\",",
+    "\"502fb54cdb033b06\": \"Anywhere\",",
+    "\"1db94f7eb7583b57\": \"Use the thread’s permission mode without a folder check.\",",
+    "\"fb86219b19ce20c2\": \"Ask outside the project\",",
+    "\"88dd3eb619639fd7\": \"Pi’s file tools ask before they use files outside the project and its added repositories, and before they change project files that something runs later, such as .git and .pi. Every command asks, and an approved command can reach everything. Project extensions, T3 tools and subagents are off.\",",
+    "\"4f971446b9e6f153\": \"Only the project\",",
+    "\"14ca9a7611ad3694\": \"Unavailable on this computer. Pi needs a verified operating system sandbox for every process it starts.\",",
+    "\"6fb444fd8490c4a2\": \"Pi only. Other providers have different file controls. This check helps prevent mistakes. Build scripts and similar project files can still run later. With your home folder as the project, everything in it counts as inside. Online models receive the files they read. For confidential work, check your organization’s rules.\",",
+    "\"0d1e5e946c661a03\": \"Pi folder limit\","
   ]
 }

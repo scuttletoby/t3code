@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Lokal modell\",",
     "\"2ff1149c36eb04b0\": \"Kör på den här datorn\",",
@@ -53,6 +53,14 @@
     "\"1815b06d5c649004\": \"Återställ automatiskt kontobyte\",",
     "\"f809f708e9efd0d7\": \"Projektmappar\",",
     "\"48fd40460fa6204f\": \"Ändringarna gäller alla trådar i det här projektet. Agenter kan även komma åt andra mappar.\",",
-    "\"e9500a8df9584e76\": \"Aktuell mapp\","
+    "\"e9500a8df9584e76\": \"Aktuell mapp\",",
+    "\"502fb54cdb033b06\": \"Överallt\",",
+    "\"1db94f7eb7583b57\": \"Använder trådens behörighetsläge utan mappkontroll.\",",
+    "\"fb86219b19ce20c2\": \"Fråga utanför projektet\",",
+    "\"88dd3eb619639fd7\": \"Pis filverktyg frågar innan de använder filer utanför projektet och dess tillagda kodförråd, och innan de ändrar projektfiler som något kör senare, till exempel .git och .pi. Varje kommando frågar, och ett godkänt kommando kan nå allt. Projekttillägg, T3-verktyg och underagenter är avstängda.\",",
+    "\"4f971446b9e6f153\": \"Bara projektet\",",
+    "\"14ca9a7611ad3694\": \"Inte tillgängligt på den här datorn. Pi behöver en verifierad sandlåda i operativsystemet för varje process den startar.\",",
+    "\"6fb444fd8490c4a2\": \"Gäller bara Pi. Andra leverantörer har egna filkontroller. Kontrollen hjälper till att undvika misstag. Byggskript och liknande projektfiler kan fortfarande köras senare. Om din hemmapp är projektet räknas allt i den som innanför. Onlinemodeller får de filer de läser. Kontrollera din organisations regler för konfidentiellt arbete.\",",
+    "\"0d1e5e946c661a03\": \"Mappgräns för Pi\","
   ]
 }

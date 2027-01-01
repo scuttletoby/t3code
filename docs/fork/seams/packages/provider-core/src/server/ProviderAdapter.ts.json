@@ -1,0 +1,8 @@
+{
+  "why": "Expose a callback for the current thread folder policy without persisting it in a session. (#3229)",
+  "added": [
+    "type PiFolderPolicy,",
+    "/** Fork: read again on each call, including calls from an existing session. */",
+    "readonly folderPolicy?: (threadId: ThreadId) => Effect.Effect<PiFolderPolicy | undefined>;"
+  ]
+}

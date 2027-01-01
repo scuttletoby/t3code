@@ -1,0 +1,4 @@
+{
+  "why": "The test host answers that no folder limit is set. (#3229)",
+  "added": ["piFolderPolicyAt: () => Effect.succeed({ limit: \"anywhere\", roots: [] }), // Fork"]
+}

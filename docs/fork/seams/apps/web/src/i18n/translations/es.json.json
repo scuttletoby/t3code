@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Modelo local\",",
     "\"2ff1149c36eb04b0\": \"Ejecutar en este equipo\",",
@@ -53,6 +53,14 @@
     "\"1815b06d5c649004\": \"Restablecer el cambio automático de cuenta\",",
     "\"f809f708e9efd0d7\": \"Carpetas del proyecto\",",
     "\"48fd40460fa6204f\": \"Los cambios se aplican a todos los hilos de este proyecto. Los agentes también pueden acceder a otras carpetas.\",",
-    "\"e9500a8df9584e76\": \"Carpeta actual\","
+    "\"e9500a8df9584e76\": \"Carpeta actual\",",
+    "\"502fb54cdb033b06\": \"En cualquier lugar\",",
+    "\"1db94f7eb7583b57\": \"Usa el modo de permisos del hilo sin comprobar carpetas.\",",
+    "\"fb86219b19ce20c2\": \"Preguntar fuera del proyecto\",",
+    "\"88dd3eb619639fd7\": \"Las herramientas de archivos de Pi preguntan antes de usar archivos fuera del proyecto y de sus repositorios añadidos, y antes de cambiar archivos del proyecto que algo ejecuta después, como .git y .pi. Cada comando pregunta, y un comando aprobado puede llegar a todo. Las extensiones del proyecto, las herramientas de T3 y los subagentes están desactivados.\",",
+    "\"4f971446b9e6f153\": \"Solo el proyecto\",",
+    "\"14ca9a7611ad3694\": \"No disponible en este equipo. Pi necesita un entorno aislado verificado del sistema operativo para cada proceso que inicia.\",",
+    "\"6fb444fd8490c4a2\": \"Solo para Pi. Otros proveedores tienen sus propios controles de archivos. Esta comprobación ayuda a evitar errores. Los scripts de compilación y archivos similares del proyecto aún pueden ejecutarse después. Si tu carpeta personal es el proyecto, todo lo que contiene cuenta como dentro. Los modelos en línea reciben los archivos que leen. Para trabajo confidencial, consulta las reglas de tu organización.\",",
+    "\"0d1e5e946c661a03\": \"Límite de carpetas de Pi\","
   ]
 }

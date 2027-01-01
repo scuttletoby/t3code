@@ -196,6 +196,9 @@ export function planMobileScopedSettingsClear(
       target.projectId,
       keys,
     );
+    // Omission preserves this key for older clients. A reset must explicitly clear it.
+    if (keys.includes("piFolderLimit") && target.sources.piFolderLimit === "project")
+      overrides[target.projectId] = { ...Object(overrides[target.projectId]), piFolderLimit: null };
     writes.set(target.environment.environmentId, overrides);
   }
   return [...writes].map(([environmentId, projectSettingsOverrides]) => ({

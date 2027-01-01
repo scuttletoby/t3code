@@ -213,8 +213,16 @@ export function keepLeftOutForkProjectKeys(
     current.projectSettingsOverrides;
   let projects: Record<string, ProjectOverrides> | undefined;
   for (const [projectId, entry] of Object.entries(patch.projectSettingsOverrides ?? {})) {
-    if (!isRecord(entry)) continue;
     const stored = Object.hasOwn(storedProjects, projectId) ? storedProjects[projectId] : undefined;
+    // Older clients also send null when they clear the last override they know.
+    // Only an explicit field reset can drop a folder permission.
+    if (!isRecord(entry)) {
+      if (stored?.piFolderLimit !== undefined) {
+        projects ??= { ...next.projectSettingsOverrides };
+        projects[projectId] = { piFolderLimit: stored.piFolderLimit };
+      }
+      continue;
+    }
     const kept: Record<string, unknown> = {};
     const cleared: string[] = [];
     for (const key of KEPT_KEYS) {
@@ -257,7 +265,7 @@ export function clearProjectSettingsOverridesWithForkKeys(
   const next: Record<string, unknown> = { ...current };
   for (const key of keys) delete next[key];
   // Everything cleared: upstream removes the project's entry (`null`), which keeps nothing.
-  if (Object.keys(next).length === 0) return null;
+  if (Object.keys(next).length === 0 && current.piFolderLimit === undefined) return null;
   for (const key of keys) {
     if (KEPT_KEYS.includes(key) && isSet(current[key])) next[key] = CLEAR_VALUES[key];
   }

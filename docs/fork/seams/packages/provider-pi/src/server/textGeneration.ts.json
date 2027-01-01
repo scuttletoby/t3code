@@ -1,0 +1,11 @@
+{
+  "why": "Titles and commit texts follow the Pi folder limit: project extensions stay off, or Pi does not start. (#3229)",
+  "added": [
+    "// Fork: this Pi starts in the project too, so the project's folder limit applies.",
+    "const folderPolicyAt = yield* PiFolderPolicyAt; // Fork",
+    "...limited,",
+    "import { PiFolderPolicyAt, piLaunchUnder } from \"./forkFolderPolicy.ts\";",
+    "const stop = (detail: string) => new TextGenerationError({ operation, detail });",
+    "const limited = yield* piLaunchUnder(folderPolicyAt, cwd, resolvedLaunchArgs.args, stop);"
+  ]
+}

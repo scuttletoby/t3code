@@ -1264,6 +1264,7 @@ describe("__fork-report settings", () => {
       "read-only commands whose output state_now and the handoff show; it changes no work",
     autoUnlinkFinishedPullRequests:
       "hides finished PR links by default (#3168) without starting agent work",
+    piFolderLimit: "only makes Pi ask more or refuse to start; it starts no agent work (#3229)",
     hiddenUsageWindows: "display-only filter on the Usage · Limits screen; changes no agent work",
     usagePlanLabels:
       "display-only plan label overrides on the Usage · Limits screen; changes no agent work",

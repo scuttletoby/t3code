@@ -172,6 +172,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "piFolderLimit",
+    default: "anywhere",
+    off: true,
+    reason: "Keep current Pi permissions until a folder limit is chosen.",
+    decidedIn: "#3229",
+  },
+  {
+    scope: "server",
     key: "reviewRules",
     default: { preset: "off" },
     off: true,
@@ -457,6 +465,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "A project without its own handoff settings uses the server's.",
     decidedIn: "#215",
+  },
+  {
+    scope: "projectOverride",
+    key: "piFolderLimit",
+    default: undefined,
+    off: true,
+    reason: "Use the environment’s Pi folder limit unless the project has its own.",
+    decidedIn: "#3229",
   },
   {
     scope: "projectOverride",

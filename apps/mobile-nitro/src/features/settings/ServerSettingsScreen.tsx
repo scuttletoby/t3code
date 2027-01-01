@@ -1,3 +1,4 @@
+import { PiFolderLimitSection } from "./forkPiFolderLimit.tsx";
 import {
   T3_TOOLS_TITLE,
   alwaysAllowedCount,
@@ -75,6 +76,7 @@ const PAGE_PROJECT_KEYS: Record<ServerSettingsPage, readonly ProjectScopedServer
   threads: [
     "defaultThreadEnvMode",
     "defaultRuntimeMode",
+    "piFolderLimit",
     "responseStreamingMode",
     "enableAgentBrowserAccess",
     "sidebarAutoSettleOnMerge",
@@ -586,6 +588,13 @@ export function ServerSettingsScreen() {
     (projectSelected &&
       !PROJECT_SCOPED_SERVER_SETTING_KEYS.includes(key as ProjectScopedServerSettingKey));
 
+  const piFolders = {
+    selected: uniform("piFolderLimit"),
+    managed: managed("piFolderLimit"),
+    disabled: disabledFor("piFolderLimit"),
+    write, // Pi folder permissions
+  } as const;
+
   const managedOrganizations = [
     ...new Set(
       displayTargets.flatMap((target) => {
@@ -725,6 +734,7 @@ export function ServerSettingsScreen() {
           <>
             {choices("defaultThreadEnvMode", m(msg("Default workspace")), WORKSPACE_CHOICES, true)}
             {choices("defaultRuntimeMode", m(msg("Default permissions")), RUNTIME_MODE_CHOICES)}
+            <PiFolderLimitSection {...piFolders} />
             {choices("responseStreamingMode", m(msg("Response streaming")), STREAMING_CHOICES)}
             {projectSelected ? null : (
               <GroupedSection>

@@ -162,6 +162,7 @@ describe("settings saved by an older build", () => {
       "handoff",
       "mcpProfile",
       "mcpSubagentProfile",
+      "piFolderLimit",
       "placementNeeds",
       "playtest",
       "pullRequestHold",
