@@ -668,6 +668,38 @@ describe("usage-limit resumes take turns on their account (#3169)", () => {
     }),
   );
 
+  it.effect(
+    "an account that stays over the limit still lets one go every 2 minutes, in order",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(RESET_MS);
+        const world = makeWorld();
+        stopped(world, "child", 3000, true);
+        stopped(world, "late", 1000, false);
+        stopped(world, "early", 2000, false);
+        for (const name of ["a", "b", "c", "d"]) world.live.set(`thread:busy-${name}`, INSTANCE);
+        const gate = countingGate(10);
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("115 seconds");
+          expect(resumesOf(world)).toEqual([]);
+          // The turn came, but no agent slot is free: it is given back and costs no 2 minutes.
+          gate.state.free = 0;
+          yield* TestClock.adjust("30 seconds");
+          expect(gate.state.asks.length).toBeGreaterThan(0);
+          expect(resumesOf(world)).toEqual([]);
+          gate.state.free = 10;
+          yield* tick;
+          expect(resumesOf(world)).toEqual(["thread:early"]);
+          yield* TestClock.adjust("115 seconds");
+          expect(resumesOf(world)).toHaveLength(1);
+          yield* tick;
+          expect(resumesOf(world)).toEqual(["thread:early", "thread:late"]);
+          yield* TestClock.adjust("2 minutes");
+          expect(resumesOf(world)).toEqual(["thread:early", "thread:late", "thread:child"]);
+        }).pipe(Effect.provide(heldWorker(world, gate.layer, DAY_MS, 3)));
+      }),
+  );
+
   it.effect("a resume a person switched on does not wait; 0 resumes all at once", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(RESET_MS);
@@ -869,6 +901,37 @@ describe("automatic messages and the account's usage (#3118)", () => {
       }),
     );
   });
+
+  it.effect(
+    "one goes every 2 minutes on an account that stays busy, never while it is spent",
+    () => {
+      const world = makeAccountWorld();
+      world.threads.set(ThreadId.make("thread:busy"), {
+        instanceId: CLAUDE,
+        model: "claude-opus-5-5",
+        running: true,
+      });
+      return withAccounts(
+        world,
+        Effect.gen(function* () {
+          // Spent for longer than 2 minutes: only the time after the reset counts.
+          for (const before of [180_000, 60_000, 5_000]) {
+            yield* TestClock.setTime(OPENS - before);
+            assert.equal(yield* ask(world, A), "spent");
+            assert.equal(yield* ask(world, B), "spent");
+          }
+          yield* TestClock.setTime(OPENS);
+          assert.equal(yield* ask(world, A), "turn");
+          assert.equal(yield* ask(world, B), "turn");
+          yield* TestClock.adjust("2 minutes");
+          assert.equal(yield* ask(world, A), "sent");
+          assert.equal(yield* ask(world, B), "turn");
+          yield* TestClock.adjust("2 minutes");
+          assert.equal(yield* ask(world, B), "sent");
+        }),
+      );
+    },
+  );
 
   it.effect("a refused slot gives the turn back to the next one", () => {
     const world = makeAccountWorld();

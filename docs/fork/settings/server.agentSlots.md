@@ -138,7 +138,8 @@ These routes start a new agent run and go through the same gate, with the same c
   child's result, a PR-watch wake-up, a scheduled run, a webhook delivery. While the
   account's last usage reading shows a window used up that has a reset time, for the thread's model,
   it is refused with no place in the line, so nothing starts that the provider would refuse, and its
-  asker keeps it as for a full machine. After the reset the ones that waited go a few at a time
+  asker keeps it as for a full machine. After the reset the ones that waited go a few at a time, and
+  one at least every 2 minutes on an account that stays busy
   ([`limitResumesPerAccount`](server.limitResumesPerAccount.md)). An earlier reset, a fresh reading
   with room or a thread moved to another account lets it go at its next ask. A scheduled run's
   history says `Waiting for its account: ` and the reason; an open thread shows a chip with the

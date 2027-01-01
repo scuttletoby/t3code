@@ -14,6 +14,12 @@ stopped thread resumes by itself only while fewer than this many agents are live
 - **The next one** goes at the recovery worker's next tick (5 s) after a live agent ends, if the
   account still has room. A thread that stops on the limit again waits for its new reset and holds
   no place.
+- **Nobody waits for ever**: new launches, delegated tasks and typed messages never wait for a turn,
+  so they can keep an account at the limit. Once no waiting thread has gone on the account for 2
+  minutes, the next one goes anyway, one per 2 minutes, in the same order. This is kept in memory:
+  after a restart the 2 minutes start at the first thread that has to wait. A turn that came to
+  nothing (no agent slot, a failed send) does not use them up, and nothing goes on an account that
+  still reads out of usage.
 - **A person goes first**: a typed message, and a resume a person switched on for one thread
   ("Resume now", "Resume at reset"), do not wait for a turn. They do count as live.
 - The early resume on the next account in the [account order](server.accountOrder.md) follows the
