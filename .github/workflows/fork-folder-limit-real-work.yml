@@ -1,0 +1,44 @@
+name: Fork folder limit real work
+
+# Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, without any sign-in.
+on:
+  push:
+    branches: [research/folder-limit-windows-real-work-3229]
+
+permissions: {}
+
+concurrency:
+  group: fork-folder-limit-real-work
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: ${{ matrix.part }}
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [work claude, work codex]
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/folder-limit-proof
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Work inside the limit and try to leave it
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+          LAB_RUNTIME: 'C:\lab-runtime'
+        run: |
+          set -euo pipefail
+          lab=/c/lab-runtime; mkdir -p "$lab/lab"
+          cp fork-kit/folder-limit-proof/work/* "$lab/lab/"; cd "$lab"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact @anthropic-ai/sandbox-runtime@0.0.84 @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358 @anthropic-ai/claude-agent-sdk@0.3.326 zod@4
+          read -r script rest <<<"$PART"
+          cd lab; node "$script.mjs" $rest
