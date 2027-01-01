@@ -512,8 +512,10 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
 - **Following newer releases (`golive.releaseBaseUrl` set):** any newer exact version T3 asks for is accepted
   (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
   live build, `update-request` starts `t3-golive switch` detached (both: once every run is paused at the
-  update barrier; manual: SSH clients included, as `--ssh-clients-ok`. A live build without the barrier: manual goes
-  now, as `--owner-says-go`; automatic waits for the quiet point, which needs `quietCommand`). An automatic one runs
+  update barrier, with SSH clients accepted for manual requests). Each copy and switch checks the running build
+  under its lock. When an upstream or older fork release has no barrier, a manual update skips the quiet wait and
+  an automatic update needs `quietCommand`. Only an explicit `--owner-says-go` can override a busy or unreadable
+  barrier. An automatic update runs
   with `--automatic`: when runs are still busy after `pauseWaitSeconds`, it lifts the barrier, waits until the calls it
   named end (T3 says so from its own events, `POST /api/fork/update-barrier/ended`; no timer, and nobody is paused
   meanwhile) and starts the switch again. A live build without that question: it refuses, naming them. Otherwise, once
@@ -1326,8 +1328,12 @@ The state question. _Paused twice:_ the hooks run again (each must be safe to ru
 the same owner's newer run and time replace the older. _Killed half-way:_ the watch starts under the lock before the
 marker is written and looks only after it, so no owned marker is ever without a watch; killed between the post hooks
 and the marker's end, it runs the hooks again. _A run killed inside a held pause:_ its guard keeps the pause, and
-`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ the next run takes it over
-and its post hooks end it. _An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
+`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ once a copy or switch
+attempts to stop T3, its normal post hooks can take over and end an earlier run's pause. Before that point, a
+refusal or error leaves earlier and manual pauses alone. The worker and its guard check the marker's command and
+run ID under the hooks lock. If the run only wrote its marker and never entered its first pre hook, cleanup
+removes just that marker. Older journals without this distinction keep their original recovery rules.
+_An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
 reboot:_ the marker stays, but systemd starts the paused units that are enabled again, so the jobs run although the
 marker says paused. An owned pause is then ended by its watch, which starts at boot (its owner's run is gone). One
 without an owner stays as it is: run `pause` again to stop the jobs again, or `resume`. _The pause ends while nobody
