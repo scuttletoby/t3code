@@ -1,0 +1,49 @@
+name: Fork folder limit proof
+
+# Research for #3229. This branch is never merged: one evidence run per push, on disposable hosted runners only.
+on:
+  push:
+    branches: [research/folder-limit-windows-3229]
+
+permissions: {}
+
+concurrency:
+  group: fork-folder-limit-proof
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: ${{ matrix.boundary }}
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each boundary gets its own fresh machine, so they run side by side and cannot help or harm each other.
+        boundary: [codex-elevated, codex-mxc, codex-unelevated, srt-win, srt-mxc]
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/folder-limit-proof
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Try to leave the project folder, with and without the boundary
+        shell: bash
+        env:
+          BOUNDARY: ${{ matrix.boundary }}
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/proof"; mkdir -p "$lab"
+          cp fork-kit/folder-limit-proof/* "$lab/"; cd "$lab"
+          npm init -y >/dev/null
+          case "$BOUNDARY" in
+            codex-*) packages="@openai/codex@0.180.0" ;;
+            *) packages="@anthropic-ai/sandbox-runtime@0.0.84 @microsoft/mxc-sdk@1.3.0" ;;
+          esac
+          npm install --ignore-scripts --no-audit --no-fund --save-exact $packages
+          exe="$(find "$PWD/node_modules" -name codex.exe | head -1)"
+          if [ -n "$exe" ]; then CODEX_EXE="$(cygpath -w "$exe")"; export CODEX_EXE; fi
+          node prove.mjs "$BOUNDARY"
