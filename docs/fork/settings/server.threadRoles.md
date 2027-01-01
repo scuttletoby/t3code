@@ -48,7 +48,8 @@ only link from a sub-orchestrator to its orchestrator (its thread is a top threa
 Every reader takes it from here: the prompt index's walk (a question, step, secret or pairing card
 shows in the orchestrator's thread), the guard approvals (a guard card of the sub-orchestrator or of
 its children shows in the orchestrator's thread too, and in its own), the web's back link (header
-breadcrumb and the timeline's parent row "Sub-orchestrator of", as a child has), the Lineage pins and
+breadcrumb, the timeline's parent row "Sub-orchestrator of" or "Gardener of", and the **Open parent**
+button above the message box, [#3307](https://github.com/scuttletoby/t3code/issues/3307)), the Lineage pins and
 `t3_thread_roles` (a `subOrchestrator` row with `orchestratorThreadId`). The back link and pins read
 the resolved mark; the guard walk follows it only to an orchestrator thread that is there, not
 deleted and not archived, so a stale mark leaves a card in the sub-orchestrator's own thread. An

@@ -1,0 +1,5 @@
+- Change: A thread that works for another one and keeps its message box (a sub-orchestrator, a gardener, an agent started through T3) has the same Open parent button as a built-in subagent, in a row above the message box, at every window width.
+- Why: Such a thread had only the parent's name in the header, which shrinks to "..." when space is short, and a row above its very first message.
+- Setting: none
+- Default: always
+- PR: [#3307](https://github.com/scuttletoby/t3code/issues/3307)
