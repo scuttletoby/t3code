@@ -8,7 +8,10 @@ import * as KernelFiles from "./kernelFiles.ts";
 
 const paths = [
   "/proc/self/stat",
-  "/proc/self/no-such-file",
+  "/sys/fs/cgroup/no-such-file",
+  "/proc/self/fd/0",
+  "/proc/self/root/etc/hostname",
+  "/sys/fs/cgroup/../../../etc/hostname",
   `/proc/${process.pid}/stat`,
   "/processes/list",
 ];

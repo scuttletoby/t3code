@@ -10,7 +10,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
-const KERNEL_FILE = /^\/(?:proc\/(?:(?:meminfo|stat)$|pressure\/|self\/)|sys\/fs\/cgroup\/)/;
+// Named one by one: others under /proc/self can block (fd/0) or lead to any file (root/), as can `..`.
+const KERNEL_FILE =
+  /^(?!.*\/\.\.(?:\/|$))\/(?:proc\/(?:meminfo|stat|pressure\/(?:cpu|io|memory)|self\/(?:cgroup|mountinfo|stat|status))$|sys\/fs\/cgroup\/)/;
 
 export const layer = Layer.effect(
   FileSystem.FileSystem,
