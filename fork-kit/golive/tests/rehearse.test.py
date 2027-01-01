@@ -1500,6 +1500,12 @@ class Links(Base):
                 mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # below clone + 2*db + floor
             self.refused('needs', copy_dir=dest)
 
+    def test_its_restore_keeps_the_whole_reserve_free(self):
+        floor = coldcopy.floor_bytes(config.load(), self.m.backups)[0]
+        with mock.patch.object(coldcopy, 'restore', side_effect=coldcopy.restore) as restore:
+            self.rehearse()
+        self.assertEqual(restore.call_args.kwargs['floor_bytes'], floor)
+
     def test_a_migration_that_would_eat_the_disk_reserve_is_stopped_and_gives_its_space_back(self):
         self.mode(fx.TARGET, rewrites=True)
         size, clone = live.database_bytes(self.copy_dir), os.path.join(self.root(), 'home')

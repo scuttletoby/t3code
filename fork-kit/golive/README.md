@@ -284,8 +284,10 @@ Restore primitive (`coldcopy.restore(run, copy_dir, home, from_home=..., version
 and `back`; only inside a journalled step, with the home's server stopped): takes only a copy whose manifest
 names that home and live version (else `WrongCopy`), reads the copy back against its manifest first, refuses
 while any server holds the ownership lock, and needs free disk for the copy's files plus a kept copy of each
-home file they replace plus the floor (all these checks run again under the ownership lock, just before the
-first change). In order, each step fsynced:
+home file they replace plus the floor (for W1, whose T3 is down, only a 1 GiB margin; all these checks run again
+under the ownership lock, the disk once the temp files below are gone). A file that turns out not to be a reflink is
+checked again as a plain copy: without room, this run's temp files go and the home stays as it is. In order, each
+step fsynced:
 
 1. temp files a restore stopped half-way left (`.<name>.golive-restore-<time>...`) are removed: a temp is only
    renamed to its real name once whole, and the copy folder still holds what it held;
@@ -305,7 +307,7 @@ a stop in steps 5-7 finds the record: the home is then half-way (for example the
 WAL), not the old home, so the rerun names the old home from the record (`movedAside` in its result) and keeps
 again only home files that hold something new (`alsoKept`: what a T3 started after the stop wrote). The record
 is rewritten to name those too before anything leaves the home, so a third run still names them. Free disk for
-a rerun counts only the files it will keep. A record that cannot be read refuses the restore before any
+a rerun counts only the files it will keep, and the temp files a stopped restore left only once they are removed. A record that cannot be read refuses the restore before any
 data changes. A record whose kept files were all moved back by hand (a kept `-shm` need not go back) is replaced,
 and the home is taken as the old home (`staleRecord` in the result; `staleKept` names that record's kept files
 still on disk, such as what earlier reruns kept, which stay until the owner removes them). Kept files copied back
@@ -389,8 +391,8 @@ this target **and** the live build and ended less than `rehearsalMaxAgeHours` ag
 ended after the clock's now refuses); the target would run exactly the migrations the rehearsal ran; the home has
 no kit leftovers; the old runtime can be kept (`keptruntime.plan_keep`); every disk keeps `freeFloorMb` free after
 what lands on it (the copy on `backupDir`, the kept runtime on `stateDir`, the installed target in the home,
-summed when they share a disk; with reflinks also the way back and the migration writes, see
-[Disk space with reflinks](#disk-space-with-reflinks)); and (without `--owner-says-go`) the machine is quiet. `switch.passed_rehearsal`
+and the migration writes, summed when they share a disk) and the way back after that, see
+[Room for the way back](#room-for-the-way-back) (looked at again just before the stop); and (without `--owner-says-go`) the machine is quiet. `switch.passed_rehearsal`
 reads the record `rehearse` writes: a `rehearse` run that ended "ok" whose step `result` is done with
 `{fromVersion, targetVersion, targetSha256, migrations, migrateSeconds, readySeconds}`; the rehearsal's time is
 migrate plus ready, rounded up. Then, each a journalled step (first the `pre-copy` into the new copy folder, as
@@ -869,8 +871,8 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   mark `.golive-rehearsal` (or is empty), with no folder in it that is the live home or on another device, no mount
   point at or under it in the system's mount list (`/proc/self/mountinfo`: a bind mount of the same filesystem keeps
   its device id), and no link to another home's ownership lock; no server holds it; the copy is not inside it (nor
-  a link into it); the port is free and is neither the live port nor 3773; `backupDir` holds 3 x the copy plus the
-  floor (with reflinks: the starting reserve plus the floor, see [Disk space with reflinks](#disk-space-with-reflinks)); the copy's `settings.json` and database (with its `-wal` and `-journal`) are not links out of the copy
+  a link into it); the port is free and is neither the live port nor 3773; `backupDir` holds the clone, the
+  migration writes, a restore as plain copies and the floor (with reflinks: the starting reserve plus the floor, see [Disk space with reflinks](#disk-space-with-reflinks)); the copy's `settings.json` and database (with its `-wal` and `-journal`) are not links out of the copy
   (below). Where the mount list cannot be read or is empty (any OS but Linux, no `/proc`), every run is refused before
   any step: rehearse cannot run on that system at all (it cannot tell a bind mount), and removing an old rehearsal
   folder by hand does not change that. Where reading it failed this time (too many open files, say), the refusal
@@ -1043,12 +1045,25 @@ always on top of the machine's reserve (`disk`, `freeFloorMb`, `freeFloorPct`, `
 - **The switch** reserves 1.5 x what the passed rehearsal wrote (`bytesWritten`: database, WAL and temporary files,
   every rewrite counted), scaled up to today's database size, at least the starting reserve. A record without the
   figure (an older kit's), or a database more than 25% larger than the rehearsed one, reserves the database's full size.
-- **The way back** (W1) needs only the reflinks' overhead, and the switch keeps that free too.
 
 The rehearsal and the switch never hold their space at the same time: a disk needs the larger of the two. If the
 rehearsal's folder could not be removed, the switch's own check counts the space really free, before T3 stops. A refusal
-names the figure and whether it is measured, the starting reserve or the full size. Disks without reflinks keep the
-older sums.
+names the figure and whether it is measured, the starting reserve or the full size.
+
+### Room for the way back
+
+All room for W1 is judged before T3 stops, by `space.short`, for `rollout`, `switch` and W1 itself. What it can write
+at most, as plain copies: the copy's files, a kept copy of every file they replace (WAL and `-shm` included, grown by
+what the migration may write), the old runtime when it must be put back, and 1 GiB for records, settings and small
+files. After the copy, the runtimes and the migration, a disk must keep free:
+
+- where the data's files can be reflinks: the larger of the floor with the reflinks' overhead, and those bytes. A way
+  back is what the reserve is for, so it may use it, but it must fit on the disk;
+- elsewhere: the floor and those bytes.
+
+The switch looks again just before its stop, and W1 once the runtime is back and the pre hooks ran: file sizes and free
+space only. From the stop on, W1 asks for what its restore writes and a 1 GiB margin, never the floor. A rehearsal's
+restore keeps the whole floor.
 
 ## `t3-golive back [--way w1|w2|w3] [--lose-work-since <time>] [--here]`
 

@@ -307,40 +307,36 @@ def _copy_extras(cfg, unit_path, dest, deadline):
     return entries
 
 
-def _tree_bytes(path):
-    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
-
-
-def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, reflink=None, rehearsal=None):
-    """Refused unless each disk keeps the effective floor/reserve free after what lands on it: the copy (or its
-    reflink overhead), the kept old runtime (stateDir), the installed target (the home), and with reflinks what the
-    way back W1 takes and, when migrations will run, what they write (space.measured on the passed `rehearsal`)."""
+def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, reflink=None, rehearsal=None,
+          runtime_bytes=0, floors=None, copied=False):
+    """Refused unless each disk has room (space.short) for what lands on it and then for the way back W1: the copy (or
+    its reflink overhead; nothing once `copied`), the kept old runtime (stateDir), the installed target (the home) and,
+    when migrations will run, what they write (space.measured on the passed `rehearsal`). runtime_bytes: the old
+    runtime, which the update prunes and W1 puts back."""
     if reflink is None:
         reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
-    backup_need = coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
+    backup_need = 0 if copied else coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
     backup_label = (f'reflink overhead {backup_need // MB} MB for {copy_bytes // MB} MB copy'
                     if reflink else f'{os.path.basename(cfg.backup_dir)} {backup_need // MB} MB')
-    items = [(cfg.backup_dir, backup_need, backup_label),
-             (cfg.state_dir, keep_bytes, f'{os.path.basename(cfg.state_dir)} {keep_bytes // MB} MB'),
-             (cfg.home, install_bytes, f'{os.path.basename(cfg.home)} {install_bytes // MB} MB')]
-    if reflink:
-        items.append((cfg.home, space.way_back(copy_bytes), f'way back {space.way_back(copy_bytes) // MB} MB'))
-    if reflink and has_migrations:
-        items.append((cfg.home, *space.measured(rehearsal, live.database_bytes(cfg.home) or 0)))
-    need = {}
-    for folder, size, label in items:
-        path = coldcopy._existing(folder)
-        dev = coldcopy._device(path)
-        if dev not in need:
-            fl, fl_why = coldcopy.floor_bytes(cfg, path)
-            need[dev] = [path, fl, fl_why, []]
-        need[dev][1] += size
-        need[dev][3].append(label)
-    for path, want, fl_why, what in need.values():
-        free = coldcopy._free_bytes(path)
-        if free < want:
-            raise journal.Refused(f'{path}: {free // MB} MB free, needs {want // MB} MB ({", ".join(what)}, '
-                                  f'{fl_why}); nothing was changed')
+    writes = space.measured(rehearsal, live.database_bytes(cfg.home) or 0) if has_migrations else (0, 'no migrations')
+    work = [(cfg.backup_dir, backup_need, backup_label),
+            (cfg.state_dir, keep_bytes, f'{os.path.basename(cfg.state_dir)} {keep_bytes // MB} MB'),
+            (os.path.join(cfg.home, 'runtime'), install_bytes,
+             f'{os.path.basename(cfg.home)} {install_bytes // MB} MB'),
+            (os.path.join(cfg.home, 'userdata'), *writes)]
+    why = space.short(cfg, work, space.rollback(cfg, copy_bytes, runtime_bytes, writes[0]), reflink,
+                      {} if floors is None else floors)
+    if why is not None:
+        raise journal.Refused(f'{why}; nothing was changed')
+
+
+def _room_gone(cfg, p):
+    """Why there is no room any more for what is left to do and for the way back, or None: the copy and the pause took
+    time. Just before the stop, so it only looks at file sizes and free space."""
+    try:
+        return p['room'](0, copied=True)
+    except (journal.Refused, OSError) as e:
+        return str(e).removesuffix('; nothing was changed')
 
 
 def _install_target(run, cfg, archive, sha):
@@ -553,15 +549,20 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
         keep_bytes = keptruntime.plan_keep(cfg, server['version'], coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:
         raise journal.Refused(f'{e}; nothing was changed') from None
-    install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
-    has_migs = bool(rehearsal['migrations'])
-    _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs, rehearsal=rehearsal)
+    install_bytes = space.tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
+    known = {'has_migrations': bool(rehearsal['migrations']), 'rehearsal': rehearsal, 'floors': {},
+             'reflink': coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir),
+             'runtime_bytes': space.old_runtime(cfg, server['version'])}
+
+    def room(keep, copied=False):
+        _disk(cfg, coldcopy._plan_total(cfg), keep, install_bytes, copied=copied, **known)
+    room(keep_bytes)
     with_barrier = barrier.usable(cfg, server, owner_says_go, say)
     if cfg.quiet_command is None and not owner_says_go and not with_barrier:
         raise journal.Refused(barrier.NO_QUIET)
     if not owner_says_go and not with_barrier:
         coldcopy.wait_quiet(cfg, server['version'], say)
-        _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs, rehearsal=rehearsal)
+        room(keep_bytes)
     # the wait may have taken hours: again
     why = check_mod.server_changed(cfg, adapter, server) or _blind(cfg, adapter, server)
     if why is not None:
@@ -570,7 +571,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     if os.path.lexists(dest):
         raise journal.Refused(f'{dest} already exists; a copy never goes over another: try again in a second')
     return {'server': server, 'binary': binary, 'archive': archive, 'sha': sha, 'rehearsal': rehearsal, 'dest': dest,
-            'features': result['features'], 'sshClientsOk': ssh_clients_ok, 'barrier': with_barrier}
+            'features': result['features'], 'sshClientsOk': ssh_clients_ok, 'barrier': with_barrier, 'room': room}
 
 
 def features_changed(cfg, binary, server, features):
@@ -737,7 +738,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         failed = barrier.changed(run, cfg, server, p['barrier'], lambda: coldcopy.quiet_now(cfg, old))
     failed = failed or check_mod.server_changed(cfg, adapter, server)
     # Read beside the running T3 only, as check's (fork #180): the server is checked again after the read.
-    failed = (failed or features_changed(cfg, p['binary'], server, p['features'])
+    failed = (failed or _room_gone(cfg, p) or features_changed(cfg, p['binary'], server, p['features'])
               or check_mod.server_changed(cfg, adapter, server) or coldcopy._home_problem(cfg)
               or check_mod.clients_problem(cfg, server, p.get('sshClientsOk'), lambda *_: True))
     if failed is None:  # check asked too, but the wait for quiet may have been long (a VPN address can go)
@@ -1363,8 +1364,8 @@ def _rollout_precheck(cfg, adapter, asked, manual):
 def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, has_migrations=False, reflink=None,
                          rehearsal=None):
     """Upfront free-space check for the whole rollout BEFORE any pre-copy or T3 stop. Accounts for copy, rehearsal
-    (if needed), and switch (copy + runtimes + way back + live migration writes if any), respecting the effective
-    floor/disk reserve on each filesystem. With reflinks a disk needs the larger of the two, never their sum:
+    (if needed), and switch (copy + runtimes + live migration writes if any, then the way back: space.short),
+    respecting the effective floor/disk reserve on each filesystem. A disk needs the larger of the two, never their sum:
     run_rollout removes the rehearsal's folder before the switch's first step, and where that failed, or a killed run
     left one, the switch's own _disk counts the space really free then, before T3 stops. Migration writes: from
     `rehearsal` (the passed one's record), or the starting reserve while one is still to come; _disk asks for its
@@ -1377,58 +1378,33 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
         keep_bytes = keptruntime.plan_keep(cfg, live_version, coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:
         raise journal.Refused(f'{e}; nothing was changed') from None
-    install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
+    install_bytes = space.tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
     overhead = coldcopy.reflink_overhead(copy_bytes)
 
-    # Peak 1: during rehearsal (if needed) — optional new rehearsal copy + rehearsal clone/migration/restore.
-    # Peak 2: during switch (after rehearsal scratch is removed) — optional rehearsal copy still on disk + switch copy
-    #         + kept runtime + installed target + live migration writes (if pending migrations).
+    # Peak 1, the rehearsal (if needed): an optional new copy for it, its clone, migration and restore.
+    # Peak 2, the switch (the rehearsal's scratch is gone): that copy still on disk, the switch's copy, the kept
+    # runtime, the installed target, the live migration writes, then the way back.
     copy_cost = overhead if reflink else copy_bytes
     reh_copy_cost = copy_cost if (need_rehearsal and existing_copy is None) else 0
+    writes = (0, 'no migrations')
+    if has_migrations:
+        writes = space.start(db_bytes) if need_rehearsal else space.measured(rehearsal, db_bytes)
+    copies = reh_copy_cost + copy_cost
+    peaks = [([(cfg.backup_dir, copies, f'{"reflink overhead" if reflink else "copies"} {copies // MB} MB'),
+               (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
+               (os.path.join(cfg.home, 'runtime'), install_bytes, f'target runtime {install_bytes // MB} MB'),
+               (os.path.join(cfg.home, 'userdata'), *writes)],
+              space.rollback(cfg, copy_bytes, space.old_runtime(cfg, live_version), writes[0]))]
     if need_rehearsal:
-        reh_work = copy_bytes + 2 * db_bytes
-        backup_peak = max(reh_copy_cost + reh_work, reh_copy_cost + copy_cost)
-        backup_why = f'rehearsal copy + clone + restore {backup_peak // MB} MB'
-    else:
-        backup_peak = copy_cost
-        backup_why = f'switch rollback copy {backup_peak // MB} MB'
-
-    items = [
-        (cfg.backup_dir, backup_peak, backup_why),
-        (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
-        (cfg.home, install_bytes, f'target runtime {install_bytes // MB} MB'),
-    ]
-    peaks = [items]
-    if reflink:
-        back = space.way_back(copy_bytes)
-        copies = reh_copy_cost + copy_cost
-        items[0] = (cfg.backup_dir, copies, f'reflink overhead {copies // MB} MB')
-        items.append((cfg.home, back, f'way back {back // MB} MB'))
-        if has_migrations:
-            writes = space.start(db_bytes) if need_rehearsal else space.measured(rehearsal, db_bytes)
-            items.append((cfg.home, *writes))
-        if need_rehearsal:
-            writes, why = space.start(db_bytes)
-            peaks.append([(cfg.backup_dir, reh_copy_cost + overhead + writes, f'rehearsal: {why}')])
-    need = {}
-    for peak in peaks:
-        disks = {}
-        for folder, size, label in peak:
-            path = coldcopy._existing(folder)
-            dev = coldcopy._device(path)
-            if dev not in disks:
-                fl, fl_why = coldcopy.floor_bytes(cfg, path)
-                disks[dev] = [path, fl, fl_why, []]
-            disks[dev][1] += size
-            disks[dev][3].append(label)
-        for dev, disk in disks.items():
-            need[dev] = max(need.get(dev, disk), disk, key=lambda d: d[1])
-    for path, want, fl_why, what in need.values():
-        free = coldcopy._free_bytes(path)
-        if free < want:
-            raise journal.Refused(
-                f'{path}: {free // MB} MB free, needs {want // MB} MB for rollout '
-                f'({", ".join(what)}, {fl_why}); nothing was changed')
+        grow, why = space.start(db_bytes)
+        back = 0 if reflink else space.rollback_bytes(copy_bytes, copy_bytes + grow)
+        peaks.append(([(cfg.backup_dir, copies + grow, f'rehearsal: {why}')],
+                      [(cfg.backup_dir, back, f'its restore {back // MB} MB')]))
+    floors = {}
+    for work, back in peaks:
+        why = space.short(cfg, work, back, reflink, floors)
+        if why is not None:
+            raise journal.Refused(f'for the rollout, {why}; nothing was changed')
 
 
 def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, automatic=False):

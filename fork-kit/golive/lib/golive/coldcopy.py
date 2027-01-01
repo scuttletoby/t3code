@@ -266,10 +266,10 @@ def _hash_stream(f, deadline=None):
     return size, h.hexdigest()
 
 
-def _copy_file(src, dst, deadline, mode):
+def _copy_file(src, dst, deadline, mode, room=None):
     """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. Uses a
     copy-on-write reflink (FICLONE on Linux, clonefile on macOS) where the filesystem supports it, falling back to a
-    plain chunked copy."""
+    plain chunked copy. room: called before the first byte of a plain copy; it raises when there is no room."""
     if _try_clonefile(src, dst):
         os.chmod(dst, mode)
         fd = os.open(dst, os.O_RDONLY | os.O_CLOEXEC)
@@ -290,6 +290,8 @@ def _copy_file(src, dst, deadline, mode):
                 reflinked = True
                 size, digest = _hash_stream(f, deadline)
             else:
+                if room is not None:
+                    room()
                 for chunk in iter(lambda: f.read(CHUNK), b''):
                     _in_time(deadline)
                     h.update(chunk)
@@ -1294,16 +1296,23 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     ({path: manifest entry}, [files to put back]); raises Incomplete (no finished manifest, no database, a file
     that differs from the manifest), ValueError (a name that is not a top-level userdata file), RuntimeError (the
     record of a restore stopped half-way cannot be read or was put back only in part, see stopped_restore) or
-    OSError (not enough free disk: the copy's files plus a kept copy of each home file restore() will keep (see
-    _to_keep), or only their reflink overhead where both can be reflinks, plus the floor; the temp files of a restore stopped half-way count as free, since restore() removes
-    them first; the refusal names the files earlier restores kept that may be removed, and apart from them the
-    kept files the record of a restore stopped half-way names, which must stay). A caller runs it as a
-    pre-check before its restore step, so a refusal changes nothing and needs no settling; restore() runs it
-    again under the ownership lock (so the disk check and the record check hold for the restore itself)."""
+    OSError (not enough free disk, see _restore_room; the temp files of a restore stopped half-way do not count as
+    free; floor_bytes=None leaves the disk to restore(), which removes them first). A caller runs it as a pre-check
+    before its restore step, so a refusal changes nothing and needs no settling; restore() checks all of it again
+    under the ownership lock (so the disk check and the record check hold for the restore itself)."""
+    files, want, record, stale = _checked_restore(copy_dir, home, from_home, version, names)
+    if floor_bytes is not None:
+        userdata, prior = os.path.join(home, 'userdata'), None if stale else record
+        _restore_room(copy_dir, home, files, want, _to_keep(userdata, names, prior, files, want)[0], prior, floor_bytes)
+    return files, want
+
+
+def _checked_restore(copy_dir, home, from_home, version, names):
+    """plan_restore but for the disk: ({path: manifest entry, 'bytes' those of the file just verified}, [files to put
+    back], the record of a restore stopped half-way or None, whether that is stale)."""
     m = read_manifest(copy_dir, from_home, version)
     files = {e.get('path'): e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'}
-    userdata = os.path.join(home, 'userdata')
-    prior = stopped_restore(home, copy_dir)
+    record, stale = _read_record(home, copy_dir)
     want = []
     for name in names:
         if '/' in name or name in ('', '.', '..'):
@@ -1312,17 +1321,32 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
             raise Incomplete(f'{copy_dir} holds no {name}')
         want += [n for n in _family(name) if n in files]
     for n in want:
-        got = _hash(os.path.join(copy_dir, 'userdata', n), drop_cache=True)
-        if got != files[n].get('sha256'):
+        path = os.path.join(copy_dir, 'userdata', n)
+        if _hash(path, drop_cache=True) != files[n].get('sha256'):
             raise Incomplete(f'{copy_dir}/userdata/{n} does not match its manifest: the copy is not used')
-    keep = _to_keep(userdata, names, prior, files, want)[0]
-    kept = sum(os.lstat(os.path.join(userdata, n)).st_size for n in keep)
-    leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
-    put = sum(files[n]['bytes'] for n in want)
-    if _restores_by_reflink(copy_dir, userdata):  # all share blocks, the leftovers too: no room to win from them
-        put, kept, leftover = reflink_overhead(put), reflink_overhead(kept), 0
+        files[n] = {**files[n], 'bytes': _size(path)}
+    return files, want, record, stale
+
+
+def _size(path):
+    """A file's (or link's) size; 0 when it is gone (T3 may run)."""
+    try:
+        return os.lstat(path).st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes):
+    """OSError unless the disk has room for the copy's files plus a kept copy of each home file in `keep`, or only
+    their reflink overhead where both can be reflinks, plus the floor. The refusal names the files earlier restores
+    kept that may be removed, and apart from them the kept files the record of a restore stopped half-way names,
+    which must stay."""
+    userdata = os.path.join(home, 'userdata')
+    put, kept = sum(files[n]['bytes'] for n in want), sum(_size(os.path.join(userdata, n)) for n in keep)
+    if _restores_by_reflink(copy_dir, userdata):
+        put, kept = reflink_overhead(put), reflink_overhead(kept)
     need = put + kept + floor_bytes
-    if _free_bytes(userdata) + leftover < need:
+    if _free_bytes(userdata) < need:
         named = [os.path.join(userdata, n) for n in _record_names(prior)]
         note = _room_note((), [(p, b) for p, b in kept_files(home) if p not in named])
         if named:
@@ -1330,7 +1354,6 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
                      f'reruns kept): they must stay until it is done: {", ".join(named)}')
         raise OSError(f'not enough free disk in {userdata} for the restore ({need // MB} MB needed: the copy, a '
                       f'kept copy of each file it replaces that holds something not kept yet, the floor){note}')
-    return files, want
 
 
 def _companions(name):
@@ -1405,24 +1428,23 @@ def _write_mark(userdata, record, stamp):
     _fsync_dir(userdata)
 
 
-def _keep(userdata, n, stamp):
-    """Keep home file n as <n>.golive-aside-<time>: an independent copy, written under a temp name, fsynced and read
-    back, then renamed (a link is kept as a link). Not a hard link: a T3 started on the home after a restore stopped
-    half-way writes to the home's files, and must not change the kept ones. Returns (kept name, its SHA256 or None
-    for a link)."""
+def _keep(userdata, n, stamp, made, room):
+    """The copy of home file n that restore() keeps as <n>.golive-aside-<time>, still under a temp name (added to
+    made): independent, fsynced and read back (a link is kept as a link). Not a hard link: a T3 started on the home
+    after a restore stopped half-way writes to the home's files, and must not change the kept ones. Returns (the temp
+    file, its SHA256 or None for a link). room: see _copy_file."""
     src = os.path.join(userdata, n)
     st = os.lstat(src)
     tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}-aside'))
+    made.append(tmp)
     digest = None
     if stat.S_ISLNK(st.st_mode):
         os.symlink(os.readlink(src), tmp)
     else:
-        size, digest = _copy_file(src, tmp, None, stat.S_IMODE(st.st_mode))
+        size, digest = _copy_file(src, tmp, None, stat.S_IMODE(st.st_mode), room)
         if size != st.st_size or _hash(tmp, drop_cache=True) != digest:
             raise RuntimeError(f'{tmp} does not read back as {src}')
-    name = _free_name(userdata, f'{n}{ASIDE}{stamp}')
-    os.rename(tmp, os.path.join(userdata, name))
-    return name, digest
+    return tmp, digest
 
 
 def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, floor_bytes=0):
@@ -1432,10 +1454,13 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
 
     Order, so that a stop at any point loses nothing and never leaves a WAL without its database or a database
     with another database's WAL:
-    0. temp files of an earlier restore stopped half-way are removed (see _leftover_temps);
+    0. temp files of an earlier restore stopped half-way are removed (see _leftover_temps), then the free disk is
+       checked (see _restore_room); a file that cannot be a reflink after all is checked again as a plain copy, and
+       without room for it and the rest this run's temp files go and the home stays as it is;
     1. the copy's files are copied in under temp names (.<name>.golive-restore-<time>), then read back from disk;
-    2. every home file this replaces is kept first: an fsynced copy <name>.golive-aside-<time> (see _keep). From
-       here on the old files are kept whatever happens, even if T3 starts on the home before the restore ends;
+    2. every home file this replaces is kept first: an fsynced copy <name>.golive-aside-<time> (see _keep), all of
+       them written and read back under temp names before the first gets its name. From here on the old files are
+       kept whatever happens, even if T3 starts on the home before the restore ends;
     3. RESTORE_MARK is written: it names the kept files that are the old home;
     4. the database's -shm, -journal and -wal leave the home, then the files the copy does not hold. The home now
        has its own database file without its WAL: older, and not a database to serve (the WAL may hold commits,
@@ -1463,29 +1488,47 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     held = handoff.held(home)  # W1 holds it since its stop (handoff.py): the home is never free in between
     lock, done = held or hold_owner_lock(userdata, 0), False
     try:  # the checks (disk included) under the lock, so nothing changes between them and the restore
-        files, want = plan_restore(copy_dir, home, from_home=from_home, version=version, names=names,
-                                   floor_bytes=floor_bytes)
-        prior, stale = _read_record(home, copy_dir)
+        files, want, prior, stale = _checked_restore(copy_dir, home, from_home, version, names)
         stale_kept = [n for n in _record_names(prior) if os.path.lexists(os.path.join(userdata, n))] if stale else []
         prior = None if stale else prior
         stamp, temps, kept, sums = _stamp(), {}, [], {}
         cleaned = _leftover_temps(userdata)
         for n in cleaned:
             os.unlink(os.path.join(userdata, n))
+        if cleaned:
+            _syncfs(userdata)  # btrfs gives the space back only with its next commit
+        keep, already = _to_keep(userdata, names, prior, files, want)  # nothing new in the others
+        _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes)
+        made, left = [], [files[n]['bytes'] for n in want] + [_size(os.path.join(userdata, n)) for n in keep]
+
+        def room():  # no reflink after all: this file and the rest as plain copies
+            if _free_bytes(userdata) < sum(left) + floor_bytes:
+                for tmp in made:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(tmp)
+                _fsync_dir(userdata)
+                raise OSError(f'not enough free disk in {userdata} for the rest of the restore as plain copies '
+                              f'({(sum(left) + floor_bytes) // MB} MB needed): the home is unchanged')
         for n in want:
             tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}'))
-            _, digest = _copy_file(os.path.join(copy_dir, 'userdata', n), tmp, None, files[n]['mode'])
+            made.append(tmp)
+            _, digest = _copy_file(os.path.join(copy_dir, 'userdata', n), tmp, None, files[n]['mode'], room)
             if digest != files[n]['sha256'] or _hash(tmp, drop_cache=True) != digest:
                 raise Incomplete(f'{tmp} does not read back as the manifest says')
             temps[n] = tmp
+            left.pop(0)
         _fsync_dir(userdata)
-        keep, already = _to_keep(userdata, names, prior, files, want)  # nothing new in the others
+        asides = []
         for n in keep:
-            name, digest = _keep(userdata, n, stamp)
+            asides.append((n, *_keep(userdata, n, stamp, made, room)))
+            left.pop(0)
+        for n, tmp, digest in asides:
+            name = _free_name(userdata, f'{n}{ASIDE}{stamp}')
+            os.rename(tmp, os.path.join(userdata, name))
             kept.append(name)
             if digest:
                 sums[name] = digest
-            _fsync_dir(userdata)
+        _fsync_dir(userdata)
         if prior is None:
             _write_mark(userdata, {'oldHome': kept, 'at': stamp, 'copy': copy_dir, 'names': list(names),
                                    'sums': sums}, stamp)

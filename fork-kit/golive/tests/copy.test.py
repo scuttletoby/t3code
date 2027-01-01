@@ -1213,7 +1213,12 @@ class Restore(CopyBase):
         need = (sum(files[n]['bytes'] for n in want)
                 + sum(os.path.getsize(os.path.join(self.userdata, n)) for n in coldcopy._replaced(self.userdata,
                                                                                                coldcopy.DEFAULT_RESTORE)))
-        with mock.patch.object(coldcopy, '_free_bytes', return_value=need - 5 * coldcopy.MB):
+
+        def free(_path, room=need - 5 * coldcopy.MB):  # they count once they are gone, never before
+            return room + sum(3 * coldcopy.MB for n in leftover if not os.path.exists(os.path.join(self.userdata, n)))
+        with mock.patch.object(coldcopy, '_free_bytes', free):
+            with self.assertRaises(OSError):
+                coldcopy.plan_restore(self.dest, self.m.home, from_home=self.m.home, version=fx.LIVE)
             facts = self.restore()
         self.assertEqual(facts['removedTemps'], sorted(leftover))
         self.assertFalse([n for n in os.listdir(self.userdata) if coldcopy.RESTORE_TEMP in n])

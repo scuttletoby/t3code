@@ -9,7 +9,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
 import back_fixture as bx  # noqa: E402
-from golive import back, check, coldcopy, config, journal, keptruntime, launchers, live  # noqa: E402
+from golive import back, check, coldcopy, config, journal, keptruntime, launchers, live, space  # noqa: E402
 
 # A back run in its own process, SIGKILLed where `setup` says.
 KILLED = '''import os, sys
@@ -562,6 +562,46 @@ class W1(BackBase):
         self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
         self.assertEqual(self.db(), self.copied)
         self.assertTrue(any('backup-reserve.json' in line and 'own floor' in line for line in self.said), self.said)
+
+    def test_room_for_all_it_can_write_is_asked_before_the_stop_and_only_the_margin_after_it(self):
+        data = self.m.path('home/userdata')
+        kept = space.tree_bytes(os.path.join(keptruntime.kept_dir(config.load(), fx.LIVE), 'runtime'))
+        self.assertGreater(kept, 0)
+        files, want = coldcopy.plan_restore(self.copy, self.m.home, from_home=self.m.home, version=fx.LIVE)
+        plain = (sum(files[n]['bytes'] for n in want) + space.ROLLBACK_MARGIN
+                 + sum(os.path.getsize(os.path.join(data, n)) for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
+        floor, room = coldcopy.floor_bytes(config.load(), data)[0], {}
+
+        def free(_path):
+            calls = self.calls()[before:]
+            return room['stopped' if 'disable' in calls else 'paused' if 'pre' in calls else 'first']
+        self.m.write('bin/pre', f'#!/bin/sh\necho \'["pre"]\' >> {self.m.path("fake-adapter-calls.jsonl")}\n', mode=0o755)
+        self.m.config(preHooks=[self.m.path('bin/pre')])
+        with mock.patch.object(coldcopy, '_free_bytes', free), \
+                mock.patch.object(coldcopy, 'supports_reflink', return_value=False):
+            for name, short, steps in (('the runtime is still to come', 'first', []),
+                                       ('it is back, and the pre hooks took the room', 'paused',
+                                        ['plan', 'runtime', 'pre-hooks', 'post-hooks'])):
+                with self.subTest(name):
+                    before = len(self.calls())
+                    room = {'first': floor + plain + kept, 'paused': floor + plain, 'stopped': 0}
+                    room[short] -= 1
+                    with self.assertRaisesRegex(journal.Refused, 'way back'):
+                        self.back('w1', lose_work_since=self.at)
+                    self.assertEqual(self.started(), steps)
+                    self.assertFalse({'stop', 'disable'} & set(self.calls()[before:]))
+                    self.assertEqual(self.live_version(), fx.TARGET)
+                    shutil.rmtree(self.m.path(f'home/runtime/versions/{fx.LIVE}'), ignore_errors=True)
+            before = len(self.calls())
+            room = {'first': floor + plain + kept, 'paused': floor + plain, 'stopped': plain}
+            with self.assertRaisesRegex(Exception, 'full'), \
+                    mock.patch.object(coldcopy, '_write_mark', side_effect=OSError('full')):
+                self.back('w1', lose_work_since=self.at)
+            # T3 is down now. The leftovers are no reason to refuse: restore() removes them, then looks.
+            self.assertTrue(coldcopy._leftover_temps(data))
+            room = dict.fromkeys(room, plain)
+            self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
+        self.assertEqual(self.db(), self.copied)
 
     def test_the_user_s_script_launcher_goes_back_to_the_old_build(self):
         """Upstream's script launcher, moved to the fork build by the switch: W1 points it at the build it verified."""
