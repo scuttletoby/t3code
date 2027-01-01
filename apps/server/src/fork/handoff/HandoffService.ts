@@ -1102,15 +1102,19 @@ export const make = Effect.gen(function* () {
       (recorded === undefined || recorded >= facts.usedTokens) &&
       typeof orchestrator.streamStoredEventsFrom === "function"
     ) {
-      // After a restart, the handoff run's single providerTurn holds only its latest size (and a
-      // post-restart update may already have landed in memory): read its first stored measurement
-      // once and cache it for the session.
-      const first = yield* Stream.suspend(() =>
-        orchestrator.streamStoredEventsFrom({
-          threadId: records.thread.id,
-          afterSequence: 0,
-          eventType: "provider-turn.updated",
-        }),
+      // After a restart the handoff run's providerTurn holds only its latest size: read its first
+      // stored one once per session. Only what is stored now: an open read follows live events, so
+      // with no stored size it would hold the caller (a send's dispatch) until the thread's next
+      // event, on an idle thread forever.
+      const first = yield* Stream.unwrap(
+        Effect.map(orchestrator.getThreadEventSequence(records.thread.id), (throughSequence) =>
+          orchestrator.streamStoredEventsFrom({
+            threadId: records.thread.id,
+            afterSequence: 0,
+            throughSequence,
+            eventType: "provider-turn.updated",
+          }),
+        ),
       ).pipe(
         Stream.filter(
           ({ event }) =>
