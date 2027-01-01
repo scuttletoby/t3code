@@ -69,6 +69,26 @@ class Case(fx.Case):
     def journal(self, cfg):
         return self.c.engine.read_journal(cfg)
 
+    def live(self, processes, again=None, pauses=None, services=None, locks=('', '')):
+        """Facts readers with a fake /proc of `processes` (and the cleaner itself, pid 100). `again`: what /proc holds
+        after the pause before the second look (the same when not given; `100: None` leaves the cleaner out); `pauses`
+        gets each pause asked for. `services`: what the system manager says of a system service, {unit: (main pid,
+        User=)} (it cannot tell of any other). `locks`: the lock list of the first and of the second look."""
+        root = self.fake_proc({100: {'cwd': '/'}, **processes}, locks=locks[0])
+
+        def sleep(seconds):
+            if pauses is not None:
+                pauses.append(seconds)
+            if again is not None:
+                self.fake_proc({pid: p for pid, p in {100: {'cwd': '/'}, **again}.items() if p is not None},
+                               locks=locks[1])
+
+        def show(unit):
+            if unit not in (services or {}):
+                raise self.c.facts.Unreadable(f'no unit {unit}')
+            return services[unit]
+        return {'processes': lambda: self.c.facts.read_processes(root, 100, sleep=sleep, show=show)}
+
     def boom(self, text='/proc: Permission denied'):
         def read():
             raise self.c.facts.Unreadable(text)
@@ -330,26 +350,6 @@ class Refusals(Case):
         path = self.session(files={'scratchpad/notes.md': REPORT, 'scratchpad/clone/yarn.lock': ''})
         self.assertDeletes(self.plan(self.scfg()), path)                   # deeper: a clone's own, not the session's
 
-    def live(self, processes, again=None, pauses=None, services=None, locks=('', '')):
-        """Facts readers with a fake /proc of `processes` (and the cleaner itself, pid 100). `again`: what /proc holds
-        after the pause before the second look (the same when not given; `100: None` leaves the cleaner out); `pauses`
-        gets each pause asked for. `services`: what the system manager says of a system service, {unit: (main pid,
-        User=)} (it cannot tell of any other). `locks`: the lock list of the first and of the second look."""
-        root = self.fake_proc({100: {'cwd': '/'}, **processes}, locks=locks[0])
-
-        def sleep(seconds):
-            if pauses is not None:
-                pauses.append(seconds)
-            if again is not None:
-                self.fake_proc({pid: p for pid, p in {100: {'cwd': '/'}, **again}.items() if p is not None},
-                               locks=locks[1])
-
-        def show(unit):
-            if unit not in (services or {}):
-                raise self.c.facts.Unreadable(f'no unit {unit}')
-            return services[unit]
-        return {'processes': lambda: self.c.facts.read_processes(root, 100, sleep=sleep, show=show)}
-
     def test_a_process_with_a_handle_or_its_folder_in_it_keeps_it(self):
         path = self.session()
         cfg = self.scfg()
@@ -386,7 +386,7 @@ class Refusals(Case):
         path = self.session()
         cfg = self.scfg()
         live = self.live({200: {'comm': 'node', 'hidden': True}})
-        self.assertKept(self.plan(cfg, **live), path, 'could not read', 'process 200 (node)')
+        self.assertKept(self.plan(cfg, **live), path, 'hidden process', 'process 200 (node)')
         for name in ('gpg-agent', 'systemd'):                                      # helpers that hide on purpose
             with self.subTest(name=name):
                 self.assertDeletes(self.plan(cfg, **self.live({200: {'comm': name, 'hidden': True}})), path)
@@ -416,16 +416,16 @@ class Refusals(Case):
             ('works in it', {300: {**shell, 'cwd': os.path.join(path, 'scratchpad')}, 200: {**codex, 'parent': 300}},
              'in use'),
             # no readable ancestor short of pid 1 or the user's service manager: nothing can be said
-            ('under pid 1', {200: {**codex, 'parent': 1}}, 'could not read'),
-            ('under the service manager', {250: manager, 200: {**codex, 'parent': 250}}, 'could not read'),
-            ('under a hidden service manager', {250: {**manager, 'hidden': True}, 200: {**codex, 'parent': 250}}, 'could not read'),
-            ('its parent ended', {200: {**codex, 'parent': 4321}}, 'could not read'),
-            ('a parent that is its own child', {200: {**codex, 'parent': 201}, 201: {**codex, 'parent': 200}}, 'could not read'),
+            ('under pid 1', {200: {**codex, 'parent': 1}}, 'hidden process'),
+            ('under the service manager', {250: manager, 200: {**codex, 'parent': 250}}, 'hidden process'),
+            ('under a hidden service manager', {250: {**manager, 'hidden': True}, 200: {**codex, 'parent': 250}}, 'hidden process'),
+            ('its parent ended', {200: {**codex, 'parent': 4321}}, 'hidden process'),
+            ('a parent that is its own child', {200: {**codex, 'parent': 201}, 201: {**codex, 'parent': 200}}, 'hidden process'),
             # a root daemon's helper handed to the user (sshd's session process): the daemon's, no agent's
             ('sshd\'s session process', {150: priv, 200: sshd}, None),
-            ('the parent is root only in part', {150: {**priv, 'uid': (os.getuid(), 0, 0, 0)}, 200: sshd}, 'could not read'),
-            ('the parent has another name', {150: {**priv, 'comm': 'sudo'}, 200: sshd}, 'could not read'),
-            ('the parent started after it', {150: {**priv, 'start': self.now - 1 * DAY}, 200: sshd}, 'could not read'),
+            ('the parent is root only in part', {150: {**priv, 'uid': (os.getuid(), 0, 0, 0)}, 200: sshd}, 'hidden process'),
+            ('the parent has another name', {150: {**priv, 'comm': 'sudo'}, 200: sshd}, 'hidden process'),
+            ('the parent started after it', {150: {**priv, 'start': self.now - 1 * DAY}, 200: sshd}, 'hidden process'),
             ('OpenSSH 9.8 and later', {150: {**priv, 'comm': 'sshd-session'}, 200: {**sshd, 'comm': 'sshd-session'}},
              None),
             ('Tailscale SSH', {150: tailscaled, 200: helper}, None),
@@ -433,27 +433,27 @@ class Refusals(Case):
              {150: tailscaled, 200: {**helper, 'cmdline': [*ssh, '--cmd=echo --sftp', '--env-fd=3']}}, None),
             *((f'Tailscale SSH with {flag}',
               {150: tailscaled, 200: {**helper, 'cmdline': [*ssh, flag, '--cmd=tailscaled be-child sftp']}},
-              'could not read') for flag in ('--sftp', '-sftp', '--sftp=true', '-sftp=1')),
+              'hidden process') for flag in ('--sftp', '-sftp', '--sftp=true', '-sftp=1')),
             ('Tailscale SFTP server',
-             {150: tailscaled, 200: {**helper, 'cmdline': ['tailscaled', 'be-child', 'sftp']}}, 'could not read'),
-            ('empty helper command', {150: tailscaled, 200: {**helper, 'cmdline': []}}, 'could not read'),
-            ('unreadable helper command', {150: tailscaled, 200: {**helper, 'cmdline': None}}, 'could not read'),
+             {150: tailscaled, 200: {**helper, 'cmdline': ['tailscaled', 'be-child', 'sftp']}}, 'hidden process'),
+            ('empty helper command', {150: tailscaled, 200: {**helper, 'cmdline': []}}, 'hidden process'),
+            ('unreadable helper command', {150: tailscaled, 200: {**helper, 'cmdline': None}}, 'hidden process'),
             ('Tailscale SSH shell in this session',
              {150: tailscaled, 200: helper, 300: {**shell, 'parent': 200, 'start': self.now, 'cwd': path}}, 'in use'),
             ('user-run tailscaled', {150: manager, 200: {**helper, 'cmdline': ['tailscaled', '--tun=userspace-networking']}},
-             'could not read'),
+             'hidden process'),
             # hidden for another reason than "not dumpable" (a root id or capability kept): it may have run a program
             ('it kept a root user id', {150: priv, 200: {**sshd, 'uid': (os.getuid(), os.getuid(), 0, os.getuid())}},
-             'could not read'),
-            ('it kept root\'s group', {150: priv, 200: {**sshd, 'gid': 0}}, 'could not read'),
-            ('it kept capabilities', {150: priv, 200: {**sshd, 'cap': 0x3fffffffff}}, 'could not read'),
-            ('its own status unread', {150: priv, 200: {**sshd, 'status': False}}, 'could not read'),
+             'hidden process'),
+            ('it kept root\'s group', {150: priv, 200: {**sshd, 'gid': 0}}, 'hidden process'),
+            ('it kept capabilities', {150: priv, 200: {**sshd, 'cap': 0x3fffffffff}}, 'hidden process'),
+            ('its own status unread', {150: priv, 200: {**sshd, 'status': False}}, 'hidden process'),
             ('a root python3 starts python3 as the user',
-             {150: {**priv, 'comm': 'python3'}, 200: {**sshd, 'comm': 'python3', 'gid': 0}}, 'could not read'),
+             {150: {**priv, 'comm': 'python3'}, 200: {**sshd, 'comm': 'python3', 'gid': 0}}, 'hidden process'),
             # only the known privilege-separated helpers: another root service's session child stays unknown
-            ('a vsftpd session', {150: {**priv, 'comm': 'vsftpd'}, 200: {**sshd, 'comm': 'vsftpd'}}, 'could not read'),
+            ('a vsftpd session', {150: {**priv, 'comm': 'vsftpd'}, 200: {**sshd, 'comm': 'vsftpd'}}, 'hidden process'),
             # what the helper forks again (an internal-sftp worker) is the user's helper's, not root's
-            ('under the helper', {150: priv, 200: {**sshd, 'parent': 201}, 201: sshd}, 'could not read'),
+            ('under the helper', {150: priv, 200: {**sshd, 'parent': 201}, 201: sshd}, 'hidden process'),
         )
         for name, processes, code in cases:
             with self.subTest(case=name):
@@ -479,18 +479,18 @@ class Refusals(Case):
             # (the guard read the list before the second look: the second look's answer is "session alive")
             ('hidden then readable and using the folder', {200: {**shown, 'cwd': os.path.join(path, 'scratchpad')}},
              'session alive'),
-            ('still hidden', {200: node}, 'could not read'),
+            ('still hidden', {200: node}, 'hidden process'),
             # another process under the pid: judged by its own read (its own start time: it began after this
             # session was left, so working in another session of the project says nothing of this one)
             ('pid reused by a new process', {200: {**shown, 'start': self.now, 'fd': [on_other]}}, None),
-            ('pid reused by a new hidden process', {200: {**node, 'start': self.now}}, 'could not read'),
+            ('pid reused by a new hidden process', {200: {**node, 'start': self.now}}, 'hidden process'),
             # the first read had this one's start: the same process, now readable, works there since before
             ('the same process, readable', {200: {**shown, 'fd': [on_other]}}, 'session alive'),
             # a process that started in the pause is read too
             ('a new process uses the folder', {300: {'cmdline': ['/opt/agent/bin/claude'], 'start': self.now,
                                                      'cwd': os.path.join(path, 'scratchpad')}}, 'session alive'),
             # a second list without the cleaner itself is no list: the first answer stands
-            ('the second list does not show the cleaner', {100: None}, 'could not read'),
+            ('the second list does not show the cleaner', {100: None}, 'hidden process'),
         )
         for name, again, code in cases:
             with self.subTest(case=name):
@@ -512,8 +512,8 @@ class Refusals(Case):
         pauses = []
         plan = self.plan(cfg, **self.live({200: node, 201: {**node, 'comm': 'python3'}}, None, pauses))
         self.assertEqual(pauses, [self.c.facts.HIDDEN_PAUSE])
-        self.assertKept(plan, path, 'could not read')
-        self.assertKept(plan, second, 'could not read')
+        self.assertKept(plan, path, 'hidden process')
+        self.assertKept(plan, second, 'hidden process')
         # Nothing hidden: no pause.
         pauses = []
         self.assertDeletes(self.plan(cfg, **self.live({200: shown}, None, pauses)), path)
@@ -577,37 +577,37 @@ class Refusals(Case):
             ('User= by its id', {200: tunnel}, {'tunnel.service': (200, str(os.getuid()))}, None),
             ('what it shows still counts', {200: {**tunnel, 'cmdline': ['ssh', '-o', f'ControlPath={path}/sock']}},
              main, 'in use'),
-            ('not the main process', {200: tunnel}, {'tunnel.service': (999, me)}, 'could not read'),
-            ('User= another user', {200: tunnel}, {'tunnel.service': (200, 'root')}, 'could not read'),
-            ('no User= (root)', {200: tunnel}, {'tunnel.service': (200, '')}, 'could not read'),
-            ('the system manager cannot tell', {200: tunnel}, {}, 'could not read'),
+            ('not the main process', {200: tunnel}, {'tunnel.service': (999, me)}, 'hidden process'),
+            ('User= another user', {200: tunnel}, {'tunnel.service': (200, 'root')}, 'hidden process'),
+            ('no User= (root)', {200: tunnel}, {'tunnel.service': (200, '')}, 'hidden process'),
+            ('the system manager cannot tell', {200: tunnel}, {}, 'hidden process'),
             ('a transient unit (systemd-run)', {200: {**tunnel, 'cgroup': '/system.slice/run-u7.service'}},
-             {'run-u7.service': (200, me)}, 'could not read'),
+             {'run-u7.service': (200, me)}, 'hidden process'),
             ('a readable process of the user in it', {200: {**tunnel, 'cgroup': '/system.slice/runner.service'},
                                                       300: {'comm': 'node', 'cmdline': ['node', 'server.js'],
                                                             'cgroup': '/system.slice/runner.service'}},
-             {'runner.service': (200, me)}, 'could not read'),
+             {'runner.service': (200, me)}, 'hidden process'),
             ('a readable process of the user with no cgroup known',
              {200: tunnel, 300: {'comm': 'node', 'cmdline': ['node', 'server.js'], 'cgroup': None}}, main,
-             'could not read'),
-            ('a user service', {200: {**tunnel, 'cgroup': f'{user}/tunnel.service'}}, main, 'could not read'),
+             'hidden process'),
+            ('a user service', {200: {**tunnel, 'cgroup': f'{user}/tunnel.service'}}, main, 'hidden process'),
             # (a name that is installed: only the main cgroup counts, not one a service made below its own)
             ('a sub-cgroup of a service', {200: {**tunnel, 'cgroup': '/system.slice/runner.service/tunnel.service'}},
-             {'runner.service': (200, me), 'tunnel.service': (200, me)}, 'could not read'),
+             {'runner.service': (200, me), 'tunnel.service': (200, me)}, 'hidden process'),
             ('a service of another slice', {200: {**tunnel, 'cgroup': '/machine.slice/tunnel.service'}}, main,
-             'could not read'),
-            ('no cgroup known', {200: {**tunnel, 'cgroup': None}}, main, 'could not read'),
+             'hidden process'),
+            ('no cgroup known', {200: {**tunnel, 'cgroup': None}}, main, 'hidden process'),
             # what a service starts for the user may be an agent: only its own `ssh` tunnel is excused
             ('a codex alone in cron.service', {200: {**codex, 'cgroup': '/system.slice/cron.service'}},
-             {'cron.service': (50, '')}, 'could not read'),
+             {'cron.service': (50, '')}, 'hidden process'),
             ('an ssh cron.service started', {200: {**tunnel, 'cgroup': '/system.slice/cron.service'}},
-             {'cron.service': (50, '')}, 'could not read'),
+             {'cron.service': (50, '')}, 'hidden process'),
             ('a codex as the main process of a unit with User=', {200: {**codex, 'cgroup': '/system.slice/agents.service'}},
-             {'agents.service': (200, me)}, 'could not read'),
+             {'agents.service': (200, me)}, 'hidden process'),
             ('a vsftpd session', {150: priv, 200: {'comm': 'vsftpd', 'cmdline': ['vsftpd'], 'hidden': True,
                                                    'uid': os.getuid(), 'start': self.now - 2 * DAY, 'parent': 150,
                                                    'cgroup': '/system.slice/vsftpd.service'}},
-             {'vsftpd.service': (150, '')}, 'could not read'),
+             {'vsftpd.service': (150, '')}, 'hidden process'),
         )
         with mock.patch.object(self.c.facts, 'SYSTEM_UNIT_DIRS', (units,)):
             for name, processes, services, code in cases:
@@ -927,6 +927,112 @@ class KeepFirst(Case):
                 self.scfg({'archive': archive})
 
 
+@unittest.skipIf(os.geteuid() == 0, 'root reads every process')
+class HiddenDays(Case):
+    """#3330: a folder that only a hidden process keeps waits for a later run. That is no failure, until the same
+    folder has waited on three daily runs in a row."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.session()
+        self.config = self.cfg(
+            agentScratch={'enabled': True, 'root': self.scratch, 'keepFirst': {'archive': self.archive}},
+            daily={'mode': 'run', 'outDir': self.path('state', 'daily')})
+        self.counts = self.path('state', 'daily', 'hidden-process.json')
+
+    def hidden(self, again=None):
+        return self.live({200: {'comm': 'apport', 'hidden': True, 'parent': 1, 'start': self.now - DAY}}, again)
+
+    def day(self, n, cfg=None, **over):
+        """(exit code, lines, status file) of the daily run of day `n`."""
+        self.settle()
+        lines = []
+        code = self.c.daily.daily(cfg or self.config, lines.append, now=lambda: self.now + n * DAY,
+                                  facts=lambda cfg: self.facts(cfg, **{'now': self.now + n * DAY, **over}),
+                                  report=lambda cfg, say, out=None: 0)
+        return code, lines, self.c.daily.read_status(self.config)
+
+    def test_hidden_once_then_gone_is_deleted_in_the_same_run(self):
+        code, lines, _ = self.day(0, **self.hidden(again={}))
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(self.old))
+        self.assertFalse(os.path.lexists(self.counts))
+
+    def test_hidden_for_the_whole_run_is_kept_and_shown_and_no_failure(self):
+        code, lines, status = self.day(0, **self.hidden())
+        self.assertEqual((code, status['exit'], status['unread']), (0, 0, []), lines)
+        self.assertTrue(os.path.isdir(self.old))
+        self.assertIn('left for a later run: 1 path', status['summary'])
+        self.assertTrue(any(self.old in line and 'process 200 (apport)' in line for line in lines), lines)
+
+    def test_hidden_on_three_daily_runs_in_a_row_fails(self):
+        self.assertEqual([self.day(n, **self.hidden())[0] for n in (0, 0, 1, 1)], [0, 0, 0, 0])     # days, not runs
+        code, lines, status = self.day(2, **self.hidden())
+        self.assertEqual((code, status['exit']), (1, 1), lines)
+        self.assertTrue(any(self.old in line and 'daily run 3 in a row' in line for line in status['unread']), status)
+        self.assertEqual(self.day(3, **self.hidden())[0], 1)                # it goes on failing
+        self.assertTrue(os.path.isdir(self.old))                            # and never deletes
+
+    def test_a_run_that_sees_no_hidden_process_starts_the_count_again(self):
+        self.assertEqual([self.day(n, **self.hidden())[0] for n in (0, 1)], [0, 0])
+        self.texts = [f'claude --resume {SID}']                             # kept, for another reason
+        self.assertEqual(self.day(2)[0], 0)
+        self.texts = []
+        self.assertEqual([self.day(n, **self.hidden())[0] for n in (3, 4, 5)], [0, 0, 1])
+
+    def test_a_plan_by_hand_counts_nothing(self):
+        self.assertEqual(self.run_cleaner(self.config, really=False, **self.hidden())[0], 0)
+        self.assertFalse(os.path.lexists(self.counts))
+
+    def test_the_temp_batch_keeps_the_count_of_a_folder_it_did_not_look_at(self):
+        self.assertEqual([self.day(n, **self.hidden())[0] for n in (0, 1)], [0, 0])
+        def batch(**over):
+            self.settle()
+            return self.c.engine.execute(self.config, self.facts(self.config, **over), True, say=lambda line: None,
+                                         budget=self.c.engine.Budget(300), temp_only=True)
+        with mock.patch.object(self.c.rules, 'plan_scratch', lambda *args, **kw: None):
+            self.assertEqual(batch(), 0)
+        self.assertEqual(self.day(2, **self.hidden())[0], 1)
+
+    def test_a_broken_or_older_count_file_starts_again_and_one_that_cannot_be_written_fails(self):
+        self.mkdir('state', 'daily')
+        entry = {self.old: {'days': 9, 'last': '2020-01-01'}}
+        for text in ('', '{', '[]', json.dumps({'paths': entry}), json.dumps({'version': 1, 'paths': [1]}),
+                     json.dumps({'version': 1, 'paths': {self.old: 9}}),
+                     json.dumps({'version': 1, 'paths': {self.old: {'days': 'x'}}})):
+            with self.subTest(text=text):
+                self.file(self.counts, text)
+                self.assertEqual(self.day(0, **self.hidden())[0], 0)
+                with open(self.counts) as f:
+                    self.assertEqual(json.load(f)['paths'][self.old]['days'], 1)
+        write = self.c.daily.write_json
+
+        def full(folder, name, data):
+            if name == 'hidden-process.json':
+                raise OSError(28, 'No space left on device')
+            write(folder, name, data)
+        with mock.patch.object(self.c.daily, 'write_json', full):
+            self.assertEqual(self.day(1, **self.hidden())[0], 1)
+
+    def test_a_real_read_or_delete_error_still_fails(self):
+        code, lines, status = self.day(0, processes=self.boom())
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(any('could not read' in line for line in status['unread']), status)
+
+        def fails(item):
+            raise OSError(5, 'Input/output error')
+        with mock.patch.object(self.c.rules, 'delete', fails):
+            self.assertEqual(self.day(0)[0], 1)
+
+    def test_a_half_deleted_folder_waits_too(self):
+        HalfDone.stop_half_way(self, self.config, self.old)
+        code, lines, _ = self.day(0, **self.hidden())
+        self.assertEqual(code, 0, lines)
+        self.assertEqual([e['path'] for e in self.journal(self.config)], [self.old])
+        self.assertEqual(self.day(1)[0], 0)                                 # the process is gone: finished
+        self.assertFalse(os.path.lexists(self.old))
+
+
 class HalfDone(Case):
     def stop_half_way(self, cfg, path):
         """A run whose delete stops after one file: the journal names the folder."""
@@ -1140,8 +1246,8 @@ MUTATIONS = {
     'session alive: when a process started': ('facts', 'one.start, one.parent = _stat(base, self.boot)',
                                               'one.start, one.parent = None, _stat(base, self.boot)[1]',
                                               Refusals, 'test_a_session_cleared_into_a_new_id_is_kept_by_its_process'),
-    'could not read: a hidden process of the user': ('rules', "    if unread:\n        return Refusal('could not read'",
-                                                     "    if False:\n        return Refusal('could not read'",
+    'could not read: a hidden process of the user': ('rules', "    if unread:\n        return Refusal(HIDDEN",
+                                                     "    if False:\n        return Refusal(HIDDEN",
                                                      Refusals, 'test_a_process_of_the_user_that_cannot_be_read_keeps_it'),
     'could not read: helpers that hide on purpose': ('rules', 'p.hidden and p.name not in HIDDEN_OK', 'p.hidden',
                                                      Refusals, 'test_a_process_of_the_user_that_cannot_be_read_keeps_it'),
@@ -1149,8 +1255,18 @@ MUTATIONS = {
                                           'fds = []', Refusals, 'test_a_process_of_the_user_that_cannot_be_read_keeps_it'),
     'could not read: a hidden process is its readable ancestor\'s': ('rules', 'and _judged_by(p, processes.own) is None]', ']',
                                                                     Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
-    'second look': ('rules', "refusal.code == 'could not read' and processes.look_again():",
-                    "refusal.code == 'could not read' and False:", Refusals, AGAIN),
+    'hidden process: no failure': ('engine', '(unread if days >= HIDDEN_DAYS else later)', '(unread if days else later)', HiddenDays,
+                                   'test_hidden_for_the_whole_run_is_kept_and_shown_and_no_failure'),
+    'hidden process: a failure on the third day': ('engine', '(unread if days >= HIDDEN_DAYS else later)', '(later)', HiddenDays,
+                                                   'test_hidden_on_three_daily_runs_in_a_row_fails'),
+    'hidden process: days are counted, not runs': ('engine', "+ (entry.get('last') != day)", '+ 1', HiddenDays,
+                                                   'test_hidden_on_three_daily_runs_in_a_row_fails'),
+    'hidden process: a look without one starts again': ('engine', 'if not looked_at(path)}', '}', HiddenDays,
+                                                        'test_a_run_that_sees_no_hidden_process_starts_the_count_again'),
+    'hidden process: a folder not looked at keeps its count': ('engine', 'if not looked_at(path)}', 'if False}', HiddenDays,
+                                                               'test_the_temp_batch_keeps_the_count_of_a_folder_it_did_not_look_at'),
+    'second look': ('rules', "refusal.code == HIDDEN and processes.look_again():",
+                    "refusal.code == HIDDEN and False:", Refusals, AGAIN),
     'second look: once for all': ('facts', '        again, self.again = self.again, None\n',
                                   '        again = self.again\n', Refusals, AGAIN),
     'second look: a process that started in the pause': ('facts', '            reading.read(pid)\n        merged',

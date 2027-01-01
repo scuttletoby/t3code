@@ -269,7 +269,8 @@ off this list.
   needs the same proof for its contents. Ignored, untracked or changed files there keep the folder.
 - **No answer means keep.** If the process list, the mount list, a systemd unit, git, GitHub, Docker or the entry
   itself (a folder without read permission) cannot be read in full, what was asked about stays, the line says
-  `could not read`, and the command ends with exit code 1.
+  `could not read`, and the command ends with exit code 1. One case is no failure at first: a folder that stays only
+  because a process hides what it works in (`hidden process`, see `agent-scratch`).
 
 ## The rules
 
@@ -620,7 +621,8 @@ error. A session folder goes only when all of this holds, the hard refusals of
 | `lock file`                           | a lock-named file is directly in it (`*.lock`, `lock`, `*.lck`); deeper, a clone's `yarn.lock` or `Cargo.lock` is ordinary content (a lock a process _holds_ anywhere in it is `in use`) |
 | `transcript changed under 3 days ago` | the session's transcript (`<id>.jsonl` or its `<id>/` folder in a folder `transcripts` names) changed within `days`                                                                      |
 | `session alive`, `in use`             | the session may still be alive: see [What counts as alive](#what-counts-as-alive)                                                                                                        |
-| `could not read`                      | the process list, a process of the user (see below), a transcript folder or a folder in it cannot be read in full, or a `transcripts` pattern matches no folder                          |
+| `could not read`                      | the process list, a transcript folder or a folder in it cannot be read in full, or a `transcripts` pattern matches no folder                                                             |
+| `hidden process`                      | a process of the user hides what it works in and nothing above it can be asked (see below): left for a later run                                                                         |
 | `git: unpushed commits`, ...          | a clone in it holds uncommitted, untracked, stashed or unpushed work: kept, and the clone is named                                                                                       |
 | `report too large to keep first`      | a file a `keepFirst.patterns` pattern takes is over `maxFileBytes`: it stays until a person keeps it or it is gone (nothing is deleted before it is saved)                               |
 | `too much to keep first`              | the files to keep first add up to more than `maxSessionBytes`                                                                                                                            |
@@ -644,7 +646,7 @@ the first unlink (the copy can take a while). A session folder is kept when any 
 2. `session alive`: a process names the id as a whole word, on its command line (`--session-id`, `--resume <id>`)
    or in its environment (`CLAUDE_CODE_SESSION_ID`, which every tool and MCP server of a session inherits). Of other
    users' processes only the command line is visible.
-3. `could not read`: the process list cannot be read, or a process of the cleaner's own user hides its open files,
+3. `could not read`: the process list cannot be read. `hidden process`: a process of the cleaner's own user hides its open files,
    working folder or environment (a process that is not dumpable, such as the Codex CLI) and has no readable
    ancestor to be judged by. A hidden process is judged by its nearest ancestor (`/proc/<pid>/stat` shows the
    parent even of a hidden process) that is the user's own and can be read in full: what that ancestor works in,
@@ -664,13 +666,13 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    For `tailscaled`, the cleaner also requires a readable command line starting with `tailscaled be-child ssh`
    and no `-sftp` or `--sftp` flag, including forms with `=value`. It checks individual arguments, so text such
    as `--cmd=echo --sftp` is a shell command. The helper can serve SFTP itself after dropping privileges.
-   Both that mode and `be-child sftp` keep every session ("could not read"), as does a missing or empty command
+   Both that mode and `be-child sftp` keep every session (`hidden process`), as does a missing or empty command
    line on the hidden helper.
    Dropping privileges can leave the daemon's helper non-dumpable, hiding its open files and environment from
    the user it serves. What can be read of the helper still counts under 1 and 2. The cleaner judges each
    descendant separately, including the shell, commands it starts and any `internal-sftp` worker.
    A hidden `tailscaled` started by the user, another service's hidden worker (vsftpd, smbd), or a
-   helper whose own or parent's `status` cannot be read still keeps every session ("could not read") when it
+   helper whose own or parent's `status` cannot be read still keeps every session (`hidden process`) when it
    has no readable ancestor.
    A hidden `ssh` that a system service runs as its tunnel is that service's, not an agent's. Only when all
    hold: its name is `ssh` (`SERVICE_TUNNELS`); its main cgroup (`/proc/<pid>/cgroup`, which every user may
@@ -678,7 +680,7 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    system unit folder only root writes; the system manager (`systemctl show`, which every user may ask) names
    this process the unit's main process and the unit's `User=` is this user; no readable process of the user
    sits in that cgroup; and every readable process of the user has a known cgroup. Any other hidden process of
-   the user in a system service is judged as before (with no readable ancestor: `could not read`): cron, atd,
+   the user in a system service is judged as before (with no readable ancestor: `hidden process`): cron, atd,
    an FTP or file server's session and an agent runner set up as a system service with `User=` all start what
    the user asks, an agent among it. So are a transient unit (`systemd-run`, no unit file), a cgroup below the
    service's own, the user's services, a process with no readable cgroup, and a unit the system manager cannot
@@ -686,7 +688,7 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    **A second look.** Before a hidden process with nothing above to judge it by keeps a session, the
    process list is read once more after one short pause (half a second; one pause for the whole run's
    snapshot, not one per process). A hidden process is often one that is just starting (not yet running its
-   program) or just ending: likely, not proven. The second read reads every process again (and the lock and
+   program) or just ending. The second read reads every process again (and the lock and
    socket lists) and merges with the first: a hidden process that ended blocks nothing, one that can now be
    read is judged like any process, and one still hidden keeps the session as before. A readable process that
    went to work in a folder in the pause keeps it, a process that started in the pause is read too, and a pid
@@ -694,7 +696,15 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    read saw (working folders, open files, command lines, locks, sockets; a readable process that ended since)
    still counts: the second read only adds to what keeps a folder, except a hidden process that is gone. A
    second list that cannot be read, or does not show the cleaner itself, leaves the first answer
-   (`could not read`).
+   (`hidden process`).
+   **Left for a later run.** Some processes hide longer than that pause. The system's crash handler (`apport`) does
+   so for about one second after any crash of the user's, whatever its size, and for longer while it writes a
+   report. So `hidden process` always keeps the folder, whoever the process is, but is no failure: the run names
+   the folder under `left for a later run` and ends 0. When the same folder has waited on three daily runs in a row,
+   it is named under `exit 1`, so a process that stays hidden is still noticed. `outDir/hidden-process.json` holds
+   the count, in days: a second run of the same day adds nothing, and a run that sees the folder without a hidden
+   process starts it again. No file, a broken one or another version's counts as none. One that cannot be written
+   is a failure. A folder whose delete was cut off waits in the same way. `plan` shows it and writes nothing.
 4. `session alive`: after `/clear` (or a resume under a new id) the same process works on under another id. So a
    process of the user that works in or holds open another session folder of the _same project_ without naming
    that session's id, and that started before this session last changed (its folder or its transcript; a start
@@ -1243,7 +1253,7 @@ a thread ends or a pull request closes), so list a repository's worktree folders
 Everything goes to `outDir`: `plan-<day>.txt` (or `run-<day>.txt`) and `compare-<day>.txt` (each written whole,
 kept `keepDays` days; a second run on the same day writes `plan-<day>.2.txt`, `.3.txt` and so on, never over the
 first), and `report.log`, which gets each report's line before the mark moves. Only files of those names are ever
-removed there. `outDir` may not be in a must-keep path, in or above a folder a rule deletes from, or be or hold
+removed there (`hidden-process.json` is there too, see `agent-scratch`). `outDir` may not be in a must-keep path, in or above a folder a rule deletes from, or be or hold
 the home folder. The command prints one summary line (the journal keeps it), which ends with its exit code in
 words:
 
