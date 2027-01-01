@@ -101,7 +101,9 @@ await run("control", (env) => spawn(node, [probe], env));
 
 if (boundary.startsWith("codex-")) {
   // Codex's own sandbox command: no sign-in, no model, no agent session.
-  const backend = boundary.slice("codex-".length);
+  // "write": what the elevated backend supports, the whole disk readable. "deny": plus a deny for each outside folder.
+  const variant = boundary.slice("codex-".length);
+  const backend = "elevated";
   const codex = process.env.CODEX_EXE;
   const home = path.join(lab, "codex-home");
   fs.mkdirSync(home, { recursive: true });
@@ -113,8 +115,8 @@ if (boundary.startsWith("codex-")) {
       "[windows]",
       `sandbox = ${q(backend)}`,
       "[permissions.project-only.filesystem]",
-      '":minimal" = "read"',
-      `${q(runtime)} = "read"`,
+      '":root" = "read"',
+      ...(variant === "deny" ? Object.values(outside).map((dir) => `${q(dir)} = "deny"`) : []),
       '[permissions.project-only.filesystem.":workspace_roots"]',
       '"." = "write"',
       "[permissions.project-only.network]",
@@ -138,51 +140,113 @@ if (boundary.startsWith("codex-")) {
   const log = path.join(home, ".sandbox", "sandbox.log");
   if (fs.existsSync(log)) console.log("sandbox.log\n" + fs.readFileSync(log, "utf8").slice(-2500));
   show("shared folder permissions after", sh("icacls", [outside.shared]));
+  show("outside folder in the profile after", sh("icacls", [outside.profile]));
   show("project permissions after", sh("icacls", [project]));
 }
 
 if (boundary.startsWith("srt-")) {
   // Anthropic's sandbox runtime around a whole program.
   const srt = await import("@anthropic-ai/sandbox-runtime");
-  const backend = boundary === "srt-mxc" ? "mxc" : "srt-win";
-  if (backend === "srt-win") {
-    const installed = await srt.installWindowsSandboxAsync({ skipProfileGrant: true });
-    console.log("install", JSON.stringify(installed)?.slice(0, 800));
-  } else {
-    const mxc = await import("@microsoft/mxc-sdk/v1");
-    const request = {
-      command: `"${node}" "${probe}"`,
-      containment: { type: "processcontainer" },
-      filesystem: { readwritePaths: [project], readonlyPaths: [runtime], deniedPaths: [] },
-      network: { egress: { default: "deny" }, ingress: { default: "deny" } },
-    };
-    const answer = await Promise.resolve(mxc.probe(request)).catch((error) => String(error));
-    console.log("mxc probe", JSON.stringify(answer)?.slice(0, 2000));
-  }
+  const srtWin = { path: srt.VENDORED_SRT_WIN_EXE };
+  const installed = await srt
+    .installWindowsSandboxAsync({ skipProfileGrant: true, srtWin })
+    .catch((error) => String(error));
+  console.log("install", JSON.stringify(installed)?.slice(0, 800));
   await run(boundary, async () => {
     try {
       await srt.SandboxManager.initialize({
         network: { allowedDomains: [], deniedDomains: [] },
-        filesystem: { allowRead: [runtime], denyRead: [], allowWrite: [project], denyWrite: [] },
-        windows: { backend },
+        filesystem: {
+          allowRead: [runtime],
+          denyRead: boundary === "srt-deny" ? Object.values(outside) : [],
+          allowWrite: [project],
+          denyWrite: [],
+        },
+        windows: { backend: "srt-win", srtWin },
       });
-      const command = `"${node}" "${probe}"`;
-      if (backend === "mxc") {
-        const child = await srt.SandboxManager.spawnSandboxed(command, { cwd: project });
-        let stdout = "";
-        let stderr = "";
-        child.stdout?.on("data", (data) => (stdout += data));
-        child.stderr?.on("data", (data) => (stderr += data));
-        const ended = await child.wait();
-        return { status: JSON.stringify(ended), stdout, stderr };
-      }
-      const wrapped = await srt.SandboxManager.wrapWithSandboxArgv(command);
+      const wrapped = await srt.SandboxManager.wrapWithSandboxArgv(`"${node}" "${probe}"`);
       return await spawn(wrapped.argv[0], wrapped.argv.slice(1), wrapped.env);
     } catch (error) {
       return { status: "failed", stdout: "", stderr: String(error?.stack ?? error) };
     }
   });
   await srt.SandboxManager.reset().catch((error) => console.log("reset", String(error)));
+}
+
+if (boundary.startsWith("container-")) {
+  // Windows' own AppContainer around the whole process tree, without administrator rights or new accounts.
+  const mode = boundary.slice("container-".length);
+  const contain = path.join(runtime, "contain.exe");
+  const compiler = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
+  show("compile", sh(compiler, ["/nologo", "/out:" + contain, path.join(here, "contain.cs")]));
+  const sid = sh(contain, ["t3.folder-limit.proof", "sid"]).stdout.trim();
+  console.log("container", sid);
+  show("grant project", sh("icacls", [project, "/grant", `*${sid}:(OI)(CI)M`]));
+  show("grant runtime", sh("icacls", [runtime, "/grant", `*${sid}:(OI)(CI)RX`]));
+  const command = `"${node}" --preserve-symlinks --preserve-symlinks-main "${probe}"`;
+  const inside = (line, env) => spawn(contain, ["t3.folder-limit.proof", mode, project, line], env);
+  await run(boundary, (env) => inside(command, env));
+
+  // Can the real programs start there, and can the host reach them without giving them a network?
+  const bin = path.join(lab, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  for (const [name, file] of [
+    ["claude.exe", process.env.CLAUDE_EXE],
+    ["codex.exe", process.env.CODEX_EXE],
+  ])
+    fs.copyFileSync(file, path.join(bin, name));
+  sh("icacls", [bin, "/grant", `*${sid}:(OI)(CI)RX`]);
+  const state = path.join(lab, "state");
+  fs.mkdirSync(path.join(state, "temp"), { recursive: true });
+  sh("icacls", [state, "/grant", `*${sid}:(OI)(CI)M`, "/T"]);
+  const env = {
+    SystemRoot: process.env.SystemRoot,
+    SystemDrive: process.env.SystemDrive,
+    ComSpec: process.env.ComSpec,
+    PATH: `${bin};${runtime};C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0`,
+    PATHEXT: process.env.PATHEXT,
+    USERPROFILE: state,
+    HOME: state,
+    APPDATA: state,
+    LOCALAPPDATA: state,
+    TEMP: path.join(state, "temp"),
+    TMP: path.join(state, "temp"),
+    CODEX_HOME: state,
+    CLAUDE_CONFIG_DIR: state,
+  };
+  for (const [title, line] of [
+    ["claude starts", `"${path.join(bin, "claude.exe")}" --version`],
+    ["codex starts", `"${path.join(bin, "codex.exe")}" --version`],
+    ["powershell runs", 'powershell.exe -NoProfile -Command "Get-ChildItem | Select-Object -First 2 -ExpandProperty Name"'],
+    ["git runs", '"C:\\Program Files\\Git\\cmd\\git.exe" --version'],
+    ["git bash runs", '"C:\\Program Files\\Git\\bin\\bash.exe" -c "echo bash-ok; ls | head -2"'],
+  ]) {
+    const r = await inside(line, env);
+    console.log(`## ${title} -> ${r.status}: ${(r.stdout + r.stderr).trim().slice(0, 700)}`);
+  }
+
+  // A pipe the host opens for this one container only, and a listener inside it that forwards to the pipe.
+  const pipeName = "t3-folder-limit-proof";
+  const ready = cp.spawn("powershell.exe", ["-NoProfile", "-File", path.join(here, "pipe.ps1"), pipeName, sid], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  await new Promise((resolve) => ready.stdout.once("data", resolve));
+  fs.writeFileSync(
+    path.join(runtime, "relay.mjs"),
+    `import net from "node:net";
+const server = net.createServer((c) => { const p = net.connect("\\\\\\\\.\\\\pipe\\\\${pipeName}"); c.pipe(p).pipe(c); p.on("error", (e) => c.end("pipe " + e.code)); });
+server.listen(0, "127.0.0.1", () => {
+  const s = net.connect(server.address().port, "127.0.0.1");
+  s.on("data", (d) => { console.log("relay got " + d); process.exit(0); });
+  s.on("error", (e) => { console.log("loopback inside " + e.code); process.exit(1); });
+  s.write("hello\\n");
+});
+setTimeout(() => { console.log("relay timeout"); process.exit(1); }, 10000);
+`,
+  );
+  const relay = await inside(`"${node}" --preserve-symlinks-main "${path.join(runtime, "relay.mjs")}"`, env);
+  console.log(`## host pipe through a listener inside -> ${relay.status}: ${relay.stdout}${relay.stderr}`.slice(0, 900));
+  ready.kill();
 }
 
 const names = Object.keys(table);
