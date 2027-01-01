@@ -5,12 +5,39 @@ on:
 permissions:
   contents: read
 jobs:
-  diag:
+  proof:
     if: github.repository_id == '1455037189'
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, tools, install, index]
+    name: proof ${{ matrix.part }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: node diag/diag.mjs
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+      - name: Install dependencies
+        run: vp install
+      - name: Windows PowerShell download, verification, repair and offline reuse
+        if: matrix.part == 'tests'
+        working-directory: apps/server
+        run: vp test run src/fork/codexInstall.test.ts --reporter=verbose
+      - name: Missing Git, missing curl; or real install, interruption and offline reuse
+        if: matrix.part == 'tools' || matrix.part == 'install'
+        working-directory: apps/server
+        run: node proof.mjs ${{ matrix.part }}
+      - name: First and second native Codex status checks
+        if: matrix.part == 'index'
+        working-directory: apps/server
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP codex.exe
+          curl.exe -fsSL --retry 3 https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-pc-windows-msvc.exe -o $bin
+          if ((Get-FileHash $bin).Hash -ne '1ced3037c27ab68bd7e53e7ef5801293fea743ec7474b6318d2788c8d0bbf9a2') { throw 'Checksum mismatch' }
+          node proof.mjs index $bin

@@ -50,6 +50,7 @@ const makeHarness = Effect.fn("CodexInstall.test.makeHarness")(function* (
           SystemRoot: root,
           ComSpec: root + "\\System32\\cmd.exe",
           PATHEXT: ".EXE;.CMD",
+          PSModulePath: root + "\\System32\\WindowsPowerShell\\v1.0\\Modules",
           PATH: tools + ";" + root + "\\System32\\WindowsPowerShell\\v1.0;" + root + "\\System32",
         }
       : { HOME: home, PATH: tools },
@@ -130,7 +131,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "win32")("Codex Windows 
               if (!(Test-Path -LiteralPath response)) { throw 'offline' }
               Get-Content -LiteralPath response -Raw
             }
-            Set-Alias irm TestDownload -Force
+            Set-Alias irm TestDownload -Option AllScope -Force
             ${vendorCliInstallCommand("codex", "windows")}`,
       ],
     }),
