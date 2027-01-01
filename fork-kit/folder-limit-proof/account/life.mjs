@@ -16,7 +16,7 @@ if (part === "person") {
   // A person without administrator rights starts and stops the task from their own program, and may not change it.
   say("batch right", ps("right", process.env.LAB_PERSON_SID).text);
   fs.writeFileSync("C:\\lab-life\\p.cmd", "whoami /groups | findstr S-1-5-32-544\r\nschtasks /run /tn T3FreeTime\r\nschtasks /query /tn T3FreeTime\r\nschtasks /end /tn T3FreeTime\r\nschtasks /delete /tn T3FreeTime /f\r\n");
-  say("prepare", posh("icacls C:\\lab-life /grant 'labperson:(CI)(OI)M' /Q; Register-ScheduledTask LabPerson -User labperson -Password 'Lab-Person-1!x' -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c C:\\lab-life\\p.cmd > C:\\lab-life\\start.txt 2>&1') | Out-Null; Start-ScheduledTask LabPerson; Start-Sleep 6; (Get-ScheduledTaskInfo LabPerson).LastTaskResult"));
+  say("prepare", posh("icacls C:\\lab-life /grant 'labperson:(CI)(OI)M' /Q; Register-ScheduledTask LabPerson -User labperson -Password 'Lab-Person-1!x' -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c C:\\lab-life\\p.cmd > C:\\lab-life\\start.txt 2>&1') | Out-Null; Start-ScheduledTask LabPerson; for($i=0;$i -lt 40 -and (Get-ScheduledTask LabPerson).State -eq 'Running';$i++){Start-Sleep 1}; (Get-ScheduledTaskInfo LabPerson).LastTaskResult"));
   say("person without administrator rights", fs.existsSync("C:\\lab-life\\start.txt") ? fs.readFileSync("C:\\lab-life\\start.txt", "utf8") : "did not run");
   posh("icacls C:\\lab-life /remove labperson /Q");
   must(ps("protect", root));

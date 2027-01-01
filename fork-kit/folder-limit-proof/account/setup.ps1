@@ -82,8 +82,12 @@ switch ($Action) {
     if ($sid) {
       Get-CimInstance Win32_Process | Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue).User -eq $Name } | ForEach-Object { Stop-Process $_.ProcessId -Force -ErrorAction SilentlyContinue }
       foreach ($r in "SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyRemoteInteractiveLogonRight", "SeDenyNetworkLogonRight") { [void][Lab]::Right($sid, $r, $false) }
-      Start-Sleep 2
-      Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid | Remove-CimInstance -ErrorAction Continue
+      # Windows lets go of the account's settings a moment after its last program ended.
+      for ($i = 0; $i -lt 15; $i++) {
+        $profile_ = Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid
+        if (-not $profile_) { break }
+        try { $profile_ | Remove-CimInstance -ErrorAction Stop; "profile removed after $i waits"; break } catch { Start-Sleep 2 }
+      }
       Remove-LocalUser $Name
     }
   }

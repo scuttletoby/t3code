@@ -50,6 +50,6 @@ if (part === "agents") {
   process.exit(0);
 }
 if (part === "t3") {
-  const r = cp.spawnSync("C:\\lab-tools\\t3app\\t3.exe", ["serve", "--host", "127.0.0.1", "--port", "18990", "--base-dir", home + "\\T3"], { encoding: "utf8", timeout: 62000, env, cwd: root });
+  const r = cp.spawnSync("C:\\lab-tools\\t3app\\t3.exe", ["serve", "--host", "127.0.0.1", "--port", "18990", "--base-dir", home + "\\T3"], { encoding: "utf8", timeout: 140000, env, cwd: root });
   console.log((r.stdout + r.stderr).slice(-2500).replace(/[A-Za-z0-9_-]{24,}/g, "***"));
 }
