@@ -71,6 +71,7 @@ import {
   type CurrentPullRequest,
   currentPullRequest,
   loopGoOnAfter,
+  newestRuns,
   reportRuns,
   runStatus,
   type SourceInput,
@@ -880,8 +881,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
     }
     // Runs in start order per thread (forEach may finish threads out of order; each thread's own
     // runs stay in order).
-    const newest = new Map<string, Omit<SourceRun, "finalMessage">>();
-    for (const run of runs) newest.set(run.thread, run);
+    const newest = newestRuns(runs);
     const running = [...newest.values()].filter((run) => runStatus(run.status) === "running");
 
     const finalsDue = new Set(reportRuns(tasks, runs).map((entry) => entry.run));

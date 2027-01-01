@@ -84,6 +84,8 @@ interface Threads {
   }>;
   /** Override run status per thread (`running` exercises ended-only selection). */
   readonly runStatus: Map<string, string>;
+  /** Runs of `runs` that were cancelled while queued: they never started. */
+  readonly neverStarted: Set<string>;
 }
 const threadsState = (): Threads => ({
   sent: [],
@@ -100,6 +102,7 @@ const threadsState = (): Threads => ({
   liveSessions: new Map(),
   extraTasks: [],
   runStatus: new Map(),
+  neverStarted: new Set(),
 });
 
 /**
@@ -177,7 +180,11 @@ const world = (
             : fields.includes("providerThreads")
               ? {
                   providerThreads: state.providerThreads.get(threadId) ?? [],
-                  ...(fields.includes("providerSessions") ? { providerSessions: [] } : {}),
+                  ...(fields.includes("providerSessions")
+                    ? {
+                        providerSessions: [...state.liveSessions.keys()].map((id) => ({ id })),
+                      }
+                    : {}),
                 }
               : fields.includes("turnItems")
                 ? {
@@ -199,13 +206,16 @@ const world = (
                     runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map(
                       (id, idx, all) => ({
                         id,
-                        status:
-                          idx === all.length - 1
+                        status: state.neverStarted.has(id)
+                          ? "cancelled"
+                          : idx === all.findLastIndex((other) => !state.neverStarted.has(other))
                             ? (state.runStatus.get(threadId) ?? "completed")
                             : "completed",
-                        startedAt: DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
+                        startedAt: state.neverStarted.has(id)
+                          ? null
+                          : DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
                         completedAt:
-                          idx === all.length - 1 && state.runStatus.get(threadId) === "running"
+                          !state.neverStarted.has(id) && state.runStatus.get(threadId) === "running"
                             ? null
                             : DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
                         delegatedTaskId: threadId === C ? "t" : null,
@@ -802,6 +812,38 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         assert.isDefined(unreadable);
         assert.include(unreadable!.evidence, "Not confirmed:");
       }).pipe(Effect.provide(holdWorld));
+    },
+  );
+
+  it.effect(
+    "reads the session of the run that works when a newer queued run was cancelled (#3170)",
+    () => {
+      const state = threadsState();
+      state.runs.set(C, ["c-r2", "c-r3"]);
+      state.neverStarted.add("c-r3");
+      state.runStatus.set(C, "running");
+      // Switched provider: the old session is gone, the run works on the new one.
+      state.providerThreads.set(C, [
+        { appThreadId: C, providerSessionId: "sess-old" },
+        { appThreadId: C, providerSessionId: "sess-new" },
+      ]);
+      state.liveSessions.set("sess-old", false);
+      state.liveSessions.set("sess-new", true);
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        const dead = read.pipe(
+          Effect.map((run) =>
+            run.rows.filter((row) => row.kind === "child_dead").map((row) => row.evidence),
+          ),
+        );
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* dead, []);
+
+        state.liveSessions.set("sess-new", false);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* dead, ["Run c-r2 is open but has no provider session."]);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
 
