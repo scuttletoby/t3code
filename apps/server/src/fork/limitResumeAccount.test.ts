@@ -374,6 +374,7 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
     Layer.mock(ServerSettings.ServerSettingsService)({
       getSettings: Effect.succeed({
         ...DEFAULT_SERVER_SETTINGS,
+        handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const },
         providerInstances: INSTANCES,
         accountOrder: [MAIN, SECOND],
         ...world.settings,

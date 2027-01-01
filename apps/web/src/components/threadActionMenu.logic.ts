@@ -499,6 +499,7 @@ export function buildSidebarThreadMenuItems(
         },
         organize,
       ),
+      ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (sidebar roles)
     ],
     [
       ...(state.canPopout

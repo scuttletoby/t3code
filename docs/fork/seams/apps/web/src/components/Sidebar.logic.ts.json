@@ -1,0 +1,8 @@
+{
+  "added": [
+    "projectScopeSize?: number,",
+    "// Fork: a global action always offers Sources, even with only one available project.",
+    "if (projectScopeSize === 0) return false;"
+  ],
+  "why": "Global New thread opens Sources and existing projects, even with zero or one project. Explicit project actions still create directly."
+}

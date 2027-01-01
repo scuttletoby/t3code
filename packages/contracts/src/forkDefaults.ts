@@ -127,19 +127,20 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "proactiveDelegation",
-    default: false,
-    off: true,
-    reason: "Ask agents to do the task themselves unless the person asks for another agent.",
-    decidedIn: "#3231",
+    default: true,
+    off: false,
+    reason:
+      "Suggest delegating reviews and re-checks in new sessions. Review rules remain optional.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
     key: "waitFor",
-    default: { enabled: false },
+    default: { enabled: true },
     fields: true,
-    off: true,
-    reason: "Agents cannot register waits or trigger reminder and supervisor turns until enabled.",
-    decidedIn: "#3231",
+    off: false,
+    reason: "Agents can register waits and receive results, reminders and supervisor turns.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -162,12 +163,12 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "handoff",
-    default: { mode: "off", roles: "handoff", source: "none" },
+    default: { mode: "handoff", roles: "handoff", source: "none" },
     fields: true,
     off: false,
     reason:
-      "Role threads hand off with recent context and state. Writing a note costs an extra model turn and requires opt-in.",
-    decidedIn: "#2955",
+      "Ordinary and role threads hand off with recent context and state. Writing a note costs an extra model turn and requires opt-in.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",

@@ -27,6 +27,7 @@ export { inactiveAutomation, prepareDefaults } from "./installDefaults.ts";
 
 const SPARSE_DEFAULT_KEYS = [
   "handoff",
+  "waitFor",
   "agentSlots",
   "reviewRules",
   "modelPolicy",
@@ -40,6 +41,9 @@ const decodeSparseReviewRules = Schema.decodeUnknownSync(
 );
 const decodeSparseHandoff = Schema.decodeUnknownSync(
   Schema.Struct({ handoff: ServerSettings.fields.handoff }),
+);
+const decodeSparseWaitFor = Schema.decodeUnknownSync(
+  Schema.Struct({ waitFor: ServerSettings.fields.waitFor }),
 );
 const decodeSparseAgentSlots = Schema.decodeUnknownSync(
   Schema.Struct({ agentSlots: ServerSettings.fields.agentSlots }),
@@ -59,6 +63,7 @@ const SPARSE_FIELD_DECODERS: {
 } = {
   reviewRules: (input) => decodeSparseReviewRules(input).reviewRules,
   handoff: (input) => decodeSparseHandoff(input).handoff,
+  waitFor: (input) => decodeSparseWaitFor(input).waitFor,
   agentSlots: (input) => decodeSparseAgentSlots(input).agentSlots,
   modelPolicy: (input) => decodeSparseModelPolicy(input).modelPolicy,
   placement: (input) => decodeSparsePlacement(input).placement,

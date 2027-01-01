@@ -582,7 +582,7 @@ const harness = (state: {
         getSettings: Effect.sync(() => ({
           ...DEFAULT_SERVER_SETTINGS,
           providerInstances: state.providerInstances ?? {},
-          handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.settings },
+          handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const, ...state.settings },
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
           assistant: state.assistant ?? DEFAULT_SERVER_SETTINGS.assistant,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
@@ -601,7 +601,13 @@ const harness = (state: {
                   [state.data.thread.projectId]: {
                     ...(state.project === undefined
                       ? {}
-                      : { handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.project } }),
+                      : {
+                          handoff: {
+                            ...DEFAULT_HANDOFF_SETTINGS,
+                            mode: "off" as const,
+                            ...state.project,
+                          },
+                        }),
                     ...(state.projectProviderInstances === undefined
                       ? {}
                       : { providerInstances: state.projectProviderInstances }),
@@ -979,7 +985,7 @@ const freshPastBackstop = () => {
 };
 
 describe("HandoffService", () => {
-  it.effect("default off reads the queue only and sends nothing", () =>
+  it.effect("off reads the queue only and sends nothing", () =>
     Effect.gen(function* () {
       const state = { data: projection({ usedTokens: 400_000 }), settings: {} };
       const { sent, emit, reads } = yield* harness(state);
@@ -3590,7 +3596,7 @@ describe("HandoffService: the `command` source", () => {
   );
 
   it.effect.each([
-    ["off (the default) with a command set", { ...fromCommand, mode: "off" }, 0],
+    ["off with a command set", { ...fromCommand, mode: "off" }, 0],
     ["the agent source with a command set", { ...fromCommand, source: "agent" }, 1],
   ] as const)("%s: runs no command", ([, settings, n]) =>
     Effect.gen(function* () {
@@ -6002,7 +6008,7 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
     { name: "last touched over an hour before", settings: on, touchedAgoMs: 61, reads: 1 },
     { name: "last touched over a week before", settings: on, touchedAgoMs: 10_081, reads: 0 },
     // Its queue only, for a handoff queued before it was switched off.
-    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1, reads: 1 },
+    { name: "with handoff off", settings: {}, touchedAgoMs: 1, reads: 1 },
   ])(
     "a thread $name the start is read $reads times",
     ({ settings, touchedAgoMs, reads: expected }) =>

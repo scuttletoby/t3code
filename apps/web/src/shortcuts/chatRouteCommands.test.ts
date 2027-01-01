@@ -63,6 +63,13 @@ describe("new thread commands", () => {
     storedProject.mockReturnValue("local:idle");
     commands[scenario.command]!(event);
 
+    // Fork: check the global action first, then the current-project shortcut.
+    if (!scenario.picker && scenario.command === "chat.new") {
+      expect(openPicker).toHaveBeenCalledExactlyOnceWith({ open: "new-thread-in" });
+      expect(startLocal).toHaveBeenCalledTimes(0);
+      openPicker.mockClear();
+      commands["chat.newLocal"]!(event);
+    } // End the global action check.
     if (scenario.picker) {
       expect(openPicker).toHaveBeenCalledWith({ open: "new-thread-in" });
       expect(startLocal).not.toHaveBeenCalled();
