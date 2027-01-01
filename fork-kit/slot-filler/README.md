@@ -1414,7 +1414,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **Usage & pacing:** Claude, Codex, and Antigravity readings fail closed on missing, stale, future-dated,
   corrupt, all-expired, or `probeFailed` data (preserving Codex's explicit `unsupported` cooldown fallback).
   Antigravity reads T3's usage cache (`<cacheDir>/<meter>.json`) and/or history
-  (`<usageReadingsDir>/<meter>.jsonl`) and requires fresh matching bucket evidence for the requested model
+  (`<usageReadingsDir>/<meter>~.jsonl`, each capital as `~` plus its lowercase letter; also the
+  `<meter>.jsonl` of older T3 versions, newest reading wins) and requires fresh matching bucket evidence for the requested model
   (`gemini-*`, `gemini-argon-*`, `gemini-carbon-*`, or `3p-*`). Pace math matches T3's `UsagePacer` (no window
   duration inference, `burnFirstWindows: []` applies even pace to all windows). Repeat runs stay quiet while held
   even when usage or pace percentages tick under the same hold reason.

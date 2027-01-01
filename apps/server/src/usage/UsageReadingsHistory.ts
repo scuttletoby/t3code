@@ -8,7 +8,7 @@ import {
   TrimmedNonEmptyString,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { ATOMIC_WRITE_TEMP_PREFIX, writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { providerAccountIdentity } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -399,8 +399,31 @@ function retainLines(
 
 const encodeLine = (reading: UsageReading) => `${JSON.stringify(reading)}\n`;
 const HISTORY_FILE = /^(.+)\.jsonl$/;
-/** The temp folder `writeFileStringAtomically` makes beside a history file. */
+/** The temp folder older versions made beside a history file; now it is `ATOMIC_WRITE_TEMP_PREFIX`. */
 const COMPACTION_TEMP = /^(.+)\.jsonl\.[^.]+$/;
+
+/**
+ * File name of an instance's history. Ids may differ only by case or name a Windows device (`aux`),
+ * so each capital is written as `~` plus its lowercase letter and every name ends in `~`. Ids have
+ * no `~`: no name equals one of older versions (`<id>.jsonl`), on any volume.
+ * The slot filler (fork-kit/slot-filler) builds the same name.
+ */
+export const historyFileName = (instanceId: ProviderInstanceId) =>
+  `${instanceId.replace(/[A-Z]/g, (capital) => `~${capital.toLowerCase()}`)}~.jsonl`;
+
+const legacyFileName = (instanceId: ProviderInstanceId) => `${instanceId}.jsonl`;
+
+/** The instance a history file belongs to, named by this version or an older one. */
+function instanceOfFile(name: string): ProviderInstanceId | undefined {
+  const stem = HISTORY_FILE.exec(name)?.[1];
+  if (stem === undefined) return undefined;
+  const id = decodeInstanceId(
+    stem.endsWith("~")
+      ? stem.slice(0, -1).replace(/~([a-z])/g, (_, letter: string) => letter.toUpperCase())
+      : stem,
+  );
+  return id._tag === "Some" ? id.value : undefined;
+}
 
 export class UsageReadingsHistory extends Context.Service<
   UsageReadingsHistory,
@@ -435,6 +458,8 @@ export class UsageReadingsHistory extends Context.Service<
 
 export const make = Effect.fn("UsageReadingsHistory.make")(function* (options: {
   readonly directory: string;
+  /** Every configured instance, to tell whether two of them shared one file of an older version. */
+  readonly instanceIds?: Effect.Effect<ReadonlyArray<ProviderInstanceId>>;
   readonly retentionMs?: number;
   readonly heartbeatMs?: number;
   readonly maxReadingsPerInstance?: number;
@@ -468,11 +493,70 @@ export const make = Effect.fn("UsageReadingsHistory.make")(function* (options: {
   let newestMs = Number.NEGATIVE_INFINITY;
 
   const fileOf = (instanceId: ProviderInstanceId) =>
-    path.join(options.directory, `${instanceId}.jsonl`);
+    path.join(options.directory, historyFileName(instanceId));
+
+  /** Whether another configured instance, whose id differs only by case, opens the same old file. */
+  const sharesLegacyFile = Effect.fnUntraced(function* (
+    instanceId: ProviderInstanceId,
+    names: ReadonlyArray<string>,
+  ) {
+    for (const other of yield* options.instanceIds ?? Effect.succeed([])) {
+      if (other === instanceId || other.toLowerCase() !== instanceId.toLowerCase()) continue;
+      const name = legacyFileName(other);
+      // Not listed yet found: the volume ignores case, so both wrote to the one listed file.
+      if (!names.includes(name) && (yield* fs.exists(path.join(options.directory, name)))) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  /**
+   * Moves the file an older version left for this instance to its present name. A rename, so a stop
+   * half-way leaves one or the other. A file two instances shared says nothing about whose readings
+   * it holds: it is set aside, kept but never read.
+   */
+  const adoptLegacyFile = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+    const names = yield* fs.readDirectory(options.directory);
+    const name = legacyFileName(instanceId);
+    if (!names.includes(name)) return;
+    const legacy = path.join(options.directory, name);
+    if (yield* sharesLegacyFile(instanceId, names)) {
+      const taken = new Set(names.map((entry) => entry.toLowerCase()));
+      let aside = `${instanceId}.shared.jsonl`;
+      for (let count = 2; taken.has(aside.toLowerCase()); count++) {
+        aside = `${instanceId}.shared-${count}.jsonl`;
+      }
+      yield* fs.rename(legacy, path.join(options.directory, aside));
+      yield* Effect.logWarning(
+        "usage readings: two instances shared one history file; kept aside, both start a new one",
+        { instanceId, aside },
+      );
+      return;
+    }
+    const file = fileOf(instanceId);
+    if (!names.includes(historyFileName(instanceId))) return yield* fs.rename(legacy, file);
+    // An older version ran again after this one and started a new file. Its readings follow ours;
+    // lines already there came from a run that stopped before the remove.
+    const lines = (yield* fs.readFileString(file)).split("\n").filter(Boolean);
+    const known = new Set(lines);
+    const later = (yield* fs.readFileString(legacy))
+      .split("\n")
+      .filter((line) => line !== "" && !known.has(line));
+    yield* writeFileStringAtomically({
+      filePath: file,
+      contents: [...lines, ...later].map((line) => `${line}\n`),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    yield* fs.remove(legacy);
+  });
 
   /** File contents; a missing file is empty, any other read error is not. */
   const readContents = (instanceId: ProviderInstanceId) =>
-    fs.readFileString(fileOf(instanceId)).pipe(
+    adoptLegacyFile(instanceId).pipe(
+      Effect.andThen(fs.readFileString(fileOf(instanceId))),
       Effect.catchTags({
         PlatformError: (error) =>
           error.reason._tag === "NotFound"
@@ -574,7 +658,12 @@ export const make = Effect.fn("UsageReadingsHistory.make")(function* (options: {
       names,
       (name) => {
         const match = COMPACTION_TEMP.exec(name);
-        if (match === null || decodeInstanceId(match[1])._tag !== "Some") return Effect.void;
+        if (
+          !name.startsWith(ATOMIC_WRITE_TEMP_PREFIX) &&
+          (match === null || decodeInstanceId(match[1])._tag !== "Some")
+        ) {
+          return Effect.void;
+        }
         const leftover = path.join(options.directory, name);
         return fs.stat(leftover).pipe(
           Effect.flatMap((info) =>
@@ -594,11 +683,7 @@ export const make = Effect.fn("UsageReadingsHistory.make")(function* (options: {
       const nowMs = yield* Clock.currentTimeMillis;
       // Read every history before writing any: retention counts back from the newest of all.
       const parsed: Array<readonly [ProviderInstanceId, Array<HistoryLine>]> = [];
-      for (const name of names) {
-        const match = HISTORY_FILE.exec(name);
-        const instanceId = match ? decodeInstanceId(match[1]) : null;
-        if (instanceId?._tag !== "Some") continue;
-        const id = instanceId.value;
+      for (const id of new Set(names.flatMap((name) => instanceOfFile(name) ?? []))) {
         // An unreadable file is skipped, never treated as empty: compaction would delete it.
         yield* readContents(id).pipe(
           Effect.flatMap((contents) =>
@@ -727,7 +812,12 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig;
     const path = yield* Path.Path;
     const registry = yield* ProviderRegistry;
-    const history = yield* make({ directory: path.join(config.stateDir, HISTORY_DIRECTORY) });
+    const history = yield* make({
+      directory: path.join(config.stateDir, HISTORY_DIRECTORY),
+      instanceIds: registry.getProviders.pipe(
+        Effect.map((providers) => providers.map((provider) => provider.instanceId)),
+      ),
+    });
     // Subscribe before reading, so no snapshot published in between is missed. One published
     // just before the read is then seen twice; `record` stores a snapshot it already has once.
     // One published earlier than the snapshot read is replayed after it; `record` never marks
