@@ -88,6 +88,7 @@
     "apps/web/src/components/settings/WaitsAndSlotsSettings*",
     "apps/web/src/components/settings/useScopedSettings.test.tsx",
     "apps/web/src/components/settings/waitsAndSlotsSettings*",
+    "packages/client-runtime/src/state/assistantHome*",
     "packages/client-runtime/src/state/threadRoles*",
     "packages/client-runtime/src/state/threadRoleList*",
     "packages/contracts/src/accountOrder*",

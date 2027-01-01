@@ -46,6 +46,7 @@ import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as OwnHandoffRead from "./handoff/ownHandoffRead.ts";
+import * as KernelFiles from "./kernelFiles.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileSwitchCheckLayer from "./mcpProfileSwitchCheckLayer.ts";
@@ -85,6 +86,13 @@ import * as MachineDrain from "./machineDrain.ts";
 import * as MachineRoom from "./machineRoom.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
+import * as WorktreesDisk from "./worktreesDisk.ts";
+
+/**
+ * What the host report reads through: its worktrees disk, and the kernel's small files without the
+ * thread pool. The server's other services above it in the chain get the same file system.
+ */
+export const hostReport = Layer.merge(WorktreesDisk.layer, KernelFiles.layer);
 
 /** Use the orchestrator's event sink and command lock for automatic PR unlinking. */
 export const finishedPullRequests = FinishedPullRequests.startup.pipe(

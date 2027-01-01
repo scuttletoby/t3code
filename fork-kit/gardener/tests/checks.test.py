@@ -1493,6 +1493,33 @@ class MachineTools(Check):
         missing = dict(opts, installList='gone')
         self.assertIn('machine-tools.install-list', self.ids(self.run_check('machine-tools', missing)))
 
+    def test_project_install_list_link_to_a_machine_path(self):
+        """#3150: `link:/...` and `link:~/...` name a path on the machine, not one in the list's repository."""
+        kit, tool = '/opt/kit/current/bin/tool', self.HOME + '/.local/bin/tool'
+        self.file('/opt/kit/versions/1/bin/tool')
+        self.link('/opt/kit/current', '/opt/kit/versions/1')
+        self.link(tool, kit)
+        self.link('/usr/local/bin/tool', tool)                                  # a link to a link: its own text counts
+        self.link('/usr/local/bin/elsewhere', '/opt/kit/versions/1/bin/tool')   # the same file, past `current`
+        self.link('/usr/local/bin/gone', '/opt/old/tool')
+        self.file('/usr/local/bin/plain')
+        opts = {'scan': ['/usr/local/bin'], 'installHost': 'example', 'installList': 'installed.tsv'}
+        good = f'example /usr/local/bin/tool link:~/.local/bin/tool\nexample ~/.local/bin/tool link:{kit}\n'
+        bad = (f'example /usr/local/bin/elsewhere link:{kit}\nexample /usr/local/bin/plain link:{kit}\n'
+               f'example /usr/local/bin/absent link:{kit}\nexample /usr/local/bin/gone link:/opt/old/tool\n'
+               f'other /usr/local/bin/other link:{kit}\n')
+        Check.write(self, 'installed.tsv', good + bad)
+        self.assertEqual(self.found(**opts), [('machine-tools.broken-link', '/usr/local/bin/gone'),
+                                              ('machine-tools.drift', '/usr/local/bin/elsewhere'),
+                                              ('machine-tools.drift', '/usr/local/bin/plain'),
+                                              ('machine-tools.missing', '/usr/local/bin/absent')])
+        for row in ('file:/opt/kit/tool', 'link:/opt/../tool', 'link:', 'copy:/opt/kit/tool'):
+            with self.subTest(row=row):
+                Check.write(self, 'installed.tsv', f'example /usr/local/bin/tool {row}\n')
+                found = self.run_check('machine-tools', dict(opts, scan=[]))
+                self.assertEqual([(f['id'], f['text']) for f in found],
+                                 [('machine-tools.install-list', 'invalid install list row 1')])
+
     def test_drift_matches_a_name_only_at_the_top_of_a_sources_folder(self):
         """#1283 code lens: a common name (install) deeper in a sources folder is an unrelated file, not the one a
         scanned entry was copied from: no-source, not drift. The same name at the top of the folder is drift."""

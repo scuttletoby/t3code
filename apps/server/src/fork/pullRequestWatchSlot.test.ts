@@ -28,6 +28,8 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -610,6 +612,172 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
       yield* sweep;
       assert.deepEqual(yield* summaries, ["#33: new comments"]);
       assert.deepEqual((yield* watch)?.remarkIds, ["report", "action"]);
+    }),
+  );
+
+  it.effect("a bot saving the same comment again wakes only with something new beside it", () =>
+    Effect.gen(function* () {
+      const { orchestrator, projectId, threadId, watch } = yield* watchedThread("repeats", 35);
+      // A busy thread folds its notices into one message, so the wakes themselves are counted.
+      let sent: Array<string> = [];
+      const recording = {
+        ...orchestrator,
+        dispatch: (command: Parameters<typeof orchestrator.dispatch>[0]) => {
+          if (command.type === "thread.pull-request-watch.sync" && command.threadId === threadId) {
+            if (command.wake !== undefined) sent.push(command.wake.notification.summary);
+          }
+          return orchestrator.dispatch(command);
+        },
+      };
+      const job = (id: number, name = "test") => ({
+        name,
+        status: "success" as "success" | "pending" | "failure",
+        description: null,
+        url: `https://github.com/acme/widgets/actions/runs/1/job/${id}`,
+      });
+      let detail: PullRequestDetail = {
+        ...pullRequestDetail({ projectId, number: 35, passed: true }),
+        mergeability: "mergeable",
+        reviewDecision: null,
+        checks: [job(1)],
+      };
+      const status = {
+        id: "status",
+        kind: "issue-comment" as const,
+        author: { login: "ci[bot]", isBot: true, name: null, avatarUrl: null },
+        createdAt: (yield* watch)!.remarksThrough,
+        editedAt: null as string | null,
+        body: "Review complete",
+        url: null,
+        path: null,
+        reviewState: null,
+      };
+      let comments = [status];
+      let whileCommentsLoad = () => {};
+      // A cache that could not be cleared answers with the time of its old read.
+      let cachedAt: number | undefined;
+      const makeReactor = PullRequestWatchReactor.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              pollsChecks: () => false,
+              withSharedProjectReads: (effect) => effect,
+              watchFingerprint: () => Effect.succeed(null),
+              invalidate: () => Effect.void,
+              detail: () =>
+                Effect.map(Clock.currentTimeMillis, (now) => ({
+                  ...detail,
+                  observedAt: cachedAt ?? now,
+                })),
+              activity: (reference) =>
+                Effect.gen(function* () {
+                  yield* Effect.yieldNow;
+                  if (reference.number === 35) whileCommentsLoad();
+                  return { ...(yield* noActivity()), comments };
+                }),
+            }),
+            Layer.succeed(Orchestrator.OrchestratorV2, recording),
+          ),
+        ),
+      );
+      let reactor = yield* makeReactor;
+      const wakes = Effect.gen(function* () {
+        sent = [];
+        yield* reactor.sweep;
+        return sent;
+      });
+      const save = (body = status.body) =>
+        Effect.gen(function* () {
+          yield* TestClock.adjust("10 minutes");
+          const editedAt = DateTime.formatIso(yield* DateTime.now);
+          comments = [{ ...status, body, editedAt }, ...comments.slice(1)];
+          return yield* wakes;
+        });
+      const news = ["#35: new comments"];
+
+      assert.deepEqual(yield* save(), news, "the first save");
+      assert.deepEqual(yield* save(), [], "the same text again");
+      assert.equal((yield* watch)?.wakes, 1, "a skipped save spends no comment wake");
+      reactor = yield* makeReactor;
+      assert.deepEqual(yield* save(), [], "the same text after a restart");
+      assert.deepEqual(yield* save("Found a bug"), news, "a changed text");
+      assert.deepEqual(yield* save(), news, "the old text back");
+
+      comments = [
+        ...comments,
+        { ...status, id: "person", author: { ...status.author, login: "ann", isBot: false } },
+      ].map((comment) =>
+        comment.id === "person" ? { ...comment, createdAt: comments[0]!.editedAt! } : comment,
+      );
+      assert.deepEqual(yield* save(), news, "a person's comment beside it");
+      assert.deepEqual(yield* save(), []);
+
+      detail = { ...detail, checks: [job(2)] };
+      assert.deepEqual(yield* save(), news, "a fresh attempt on the same head");
+      detail = { ...detail, reviewDecision: "changes-requested" };
+      assert.deepEqual(yield* save(), news, "a review");
+      detail = { ...detail, headSha: "bbbbbbbbbb" };
+      assert.include((yield* save())[0], "new comments", "a push");
+      assert.deepEqual(yield* save(), []);
+
+      detail = { ...detail, checks: [job(2), { ...job(3, "app"), url: "https://ci.example/app" }] };
+      yield* save();
+      assert.deepEqual(yield* save(), news, "a check whose attempts look alike");
+      detail = { ...detail, checks: [job(2)] };
+      assert.deepEqual(yield* save(), news);
+      assert.deepEqual(yield* save(), []);
+
+      const other = { ...status, id: "other", body: "Preview ready" };
+      const saveOther = Effect.gen(function* () {
+        yield* TestClock.adjust("10 minutes");
+        const editedAt = DateTime.formatIso(yield* DateTime.now);
+        comments = [comments[0]!, { ...other, editedAt }];
+        return yield* wakes;
+      });
+      assert.deepEqual(yield* saveOther, news, "a second bot");
+      assert.deepEqual(yield* save(), [], "two bots taking turns");
+      assert.deepEqual(yield* saveOther, []);
+      const report = { ...status, id: "report", body: "<!-- t3:report-only -->" };
+      comments = [...comments, { ...report, editedAt: comments[1]!.editedAt }];
+      assert.deepEqual(yield* wakes, []);
+      assert.deepEqual(yield* save(), [], "after a report marked as no news");
+      comments = [
+        comments[0]!,
+        {
+          ...status,
+          id: "ask",
+          author: pullRequestDetail({ projectId, number: 35, passed: true }).author!,
+          editedAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { seconds: 1 })),
+        } as typeof status,
+      ];
+      assert.deepEqual(yield* save(), news, "the answer to the agent's own comment");
+      assert.deepEqual(yield* save(), []);
+
+      cachedAt = 0;
+      assert.deepEqual(yield* save(), news, "a detail that could not be read again");
+      cachedAt = undefined;
+      assert.deepEqual(yield* save(), news);
+      assert.deepEqual(yield* save(), []);
+
+      whileCommentsLoad = () => {
+        detail = { ...detail, checks: [{ ...job(4), status: "failure" }] };
+      };
+      assert.deepEqual(yield* save(), news, "a retry that failed while the comments loaded");
+      whileCommentsLoad = () => {};
+      // Nothing else changed since, so only a full read tells of that failure.
+      assert.deepEqual(yield* wakes, ["#35: checks failed"]);
+
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-slot-stop-repeats"),
+        threadId,
+        host: "github.com",
+        repository: "acme/widgets",
+        number: 35,
+        watching: false,
+      });
     }),
   );
 

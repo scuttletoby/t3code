@@ -242,9 +242,13 @@ describe("CommandPalette open intents", () => {
     openCommandPalette({});
     await userEvent.fill(page.getByRole("combobox"), "linked");
     const option = page.getByRole("option", { name: /Show linked items/ });
+    // Fork: the unfiltered rows list this item too; only the typed text puts it first.
+    await expect.element(page.getByRole("option").first()).toMatchTextContent("Show linked items");
     await option.hover();
 
     await expect.element(option).toHaveAttribute("data-highlighted");
+    // Fork: Base UI sets data-highlighted on the first row without any input.
+    await expect.element(option).toHaveAttribute("data-active");
     expect(entities.preloadThreadPullRequestsPanel).toHaveBeenCalled();
   });
 
@@ -255,10 +259,14 @@ describe("CommandPalette open intents", () => {
     openCommandPalette({});
     await userEvent.fill(page.getByRole("combobox"), "linked");
     const option = page.getByRole("option", { name: /Show linked items/ });
+    // Fork: the unfiltered rows list this item too; only the typed text puts it first.
+    await expect.element(page.getByRole("option").first()).toMatchTextContent("Show linked items");
     await expect.element(option).toBeVisible();
     await userEvent.keyboard("{ArrowDown}");
 
     await expect.element(option).toHaveAttribute("data-highlighted");
+    // Fork: Base UI sets data-highlighted on the first row without any input.
+    await expect.element(option).toHaveAttribute("data-active");
     expect(entities.preloadThreadPullRequestsPanel).toHaveBeenCalled();
   });
 });

@@ -1080,18 +1080,39 @@ class Night(unittest.TestCase):
             self.assertTrue(g['lines'] <= 1500 or len(g['units']) == 1, g)
 
     def test_the_installer_starts_the_timer_and_takes_it_away(self):
-        home, calls = os.path.join(self.tmp, 'home'), []
+        home, calls, fail = os.path.join(self.tmp, 'home'), [], None
 
         def run(argv, **_):
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0, '', '')
-        with contextlib.redirect_stdout(io.StringIO()):
-            installer.install(self.host, home, run, '/usr/bin')
-            installer.install(self.host, home, run, '/usr/bin')
+            if fail and fail in argv:
+                raise OSError(5, 'stopped')
+            return subprocess.CompletedProcess(argv, 3 if 'is-active' in argv else 0, '', '')
+
+        def install(path='/usr/bin'):
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                installer.install(self.host, home, run, path)
+            return out.getvalue()
         timer = os.path.join(home, '.config', 'systemd', 'user', 'fork-nightly-audit.timer')
+        for fail in ('daemon-reload', 'enable'):        # a first install that fails leaves nothing
+            with self.assertRaises(installer.Refused):
+                install()
+            self.assertFalse(os.path.exists(home))
+        fail = None
+        install()
+        self.assertIn(['systemctl', '--user', 'enable', '--now', 'fork-nightly-audit.timer'], calls)
         with open(timer) as f:
             self.assertIn('Persistent=true', f.read())
-        self.assertEqual(calls[-1][-1], 'fork-nightly-audit.timer')
+        # An update, also from a timer with another PATH, starts nothing: a timer that was turned off stays off.
+        self.assertIn('the timer is off, as it was', install('/other'))
+        self.assertFalse([c for c in calls if 'enable' in c or 'start' in c], calls)
+        with open(timer.replace('.timer', '.service')) as f:
+            self.assertIn('Environment="PATH=/usr/bin"', f.read())
+        # A first install that was stopped before the start is finished by the next one.
+        open(timer + installer.user_kit.FIRST, 'w').close()
+        install()
+        self.assertIn('enable', calls[-1])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(timer))), ['fork-nightly-audit.service', os.path.basename(timer)])
         # The settings are checked by `status`, which reads no GitHub; a `plan` cost hundreds of calls (#2724).
         self.assertEqual(calls[0][4:6], ['status', '--config'])
         self.assertFalse([c for c in calls if 'plan' in c])

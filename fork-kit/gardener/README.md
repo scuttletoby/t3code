@@ -364,7 +364,8 @@ All report only, and none needs root. Options as in each script's header.
   values); a missing command or config is a warning. Per-user installers (nightly-audit, gh-cache, caretaker) keep
   no record: with `userCopies` (`{"~/.local/share/fork-kit/nightly-audit/bin/nightly-audit":
   "fork-kit/nightly-audit/bin/nightly-audit"}`) each copy is compared with its source on the project's origin/HEAD,
-  and a copy that is not that file is a warning (`install-drift.user-copy`): run that kit's user installer again.
+  and a copy that is not that file is a warning (`install-drift.user-copy`): list the kit in fork-align's `userKits`,
+  or run its user installer again.
 - **machine-tools**: the tools the machine needs and the ones it runs without a source. Each of `tools`
   (`{path, source}`, a path absolute or `~/...`) that is not there is an error (`machine-tools.missing`) that names
   where it comes from. A machine that is set up again or moved is told what it still lacks. Each entry of the
@@ -386,7 +387,10 @@ All report only, and none needs root. Options as in each script's header.
   it reads `installed.tsv` at the project root if present. An empty list adds no sources. Each whitespace-separated
   row names a host, installed path and source (for example `example /usr/local/bin/queue file:tools/job.py`).
   `installHost` defaults to the short hostname. For that host, `file:` and `link:` entries are compared with the
-  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. Generated files
+  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. A `link:` target
+  that starts with `/` or `~/` is a path on the machine, not in the repository (`link:/opt/kit/current/bin/tool`): the
+  installed path must be a link with exactly that target. Another target or a plain file is `drift`, nothing there is
+  `missing`, a target that is gone is `broken-link`; these rows are checked outside the `scan` folders too. Generated files
   and trees declare a source only. Comments, `ignore` and `none:` rows add no sources. An unreadable or malformed
   list or a missing explicitly configured list raises an `install-list` warning.
 
@@ -717,6 +721,14 @@ or the release changed.
   secret of its own. Once per release; the next ticks only look at that pull request. One **closed without
   merging** is reported (`align.bump-closed`), never reopened: close it only with a hold. A failed bump is tried
   again after `retryMinutes`.
+  The same tick then brings each kit in `userKits` to the latest release, as this user: it runs the release's own
+  `fork-kit/<dir>/bin/<dir>-user-install`, from a tree of the exact protected `ci-release` tip in the private
+  `stateDir` (the branch is read with the user's `gh` login, once per release). Those installers refuse root, and root
+  never runs code from that tree. Each one tries the new copy with the kit's settings beside the installed one and
+  switches only when that works, so a failed install keeps the old version running. A failure is reported once: that
+  tick exits 2, and the `align` check has one finding for the kit (`align.user-kit-failed`) until it is fixed. It is
+  not tried again until there is a newer release or the entry's `args` change. An update leaves the kit's own timer on
+  or off, as it was.
 - Both `fork-align kits` (preview) and `fork-align kits --apply` require root. On a host without full sudo, leave
   configured upgrades to the root timer. Agents must not run either command or a kit installer with sudo.
 - `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root) compares the latest tag with
@@ -765,6 +777,10 @@ Config: the machine file's `"fork-align"` section (placeholder names):
     { "dir": "heavy", "bootstrap": "fork-kit/heavy/bootstrap.sh", "selfCheck": ["heavy-install", "self-check"] },
     { "dir": "gh-apps", "bootstrap": "fork-kit/gh-apps/bootstrap.sh", "args": ["--agent-user", "AGENT_USER"],
       "selfCheck": ["gh-apps-admin", "self-check"] }
+  ],
+  "userKits": [
+    { "dir": "checkout-cleanup" },
+    { "dir": "nightly-audit", "args": ["--config", "~/.config/nightly-audit/config.json"] }
   ]
 }
 ```
@@ -780,6 +796,7 @@ Config: the machine file's `"fork-align"` section (placeholder names):
 | `libexec`      | `/usr/local/libexec`            | kit folders (`<dir>/current` -> `versions/<sha>`); every one there is reported |
 | `kits`         | `[]`                            | kits `kits --apply` upgrades (below)                                           |
 | `kitsState`    | `/var/lib/fork-align/kits.json` | the kit upgrade record root writes and every user reads                        |
+| `userKits`     | `[]`                            | kits `tick` installs for the user it runs as (below); empty: none              |
 | `t3Home`       | `~/.t3`                         | the T3 home whose `runtime/service-state.json` names the build in use          |
 | `retryMinutes` | `60`                            | wait after a failed bump                                                       |
 
@@ -789,6 +806,11 @@ and `selfCheck` (a command run after the install, and after a rollback is judged
 self-check). A kit installed by hand is reported behind until it has an entry; set it up with the options it was
 installed with (the installers keep their settings, so `args` holds only what must be given every run).
 
+A `userKits` entry: `dir` (a kit with a `bin/<dir>-user-install`: `checkout-cleanup`, `nightly-audit`, `gh-cache`,
+`caretaker`) and `args` (what its installer is given every time, a path absolute or `~/...`: the same options it was
+installed with by hand). A kit that is listed and not there is installed. Take a kit off the list before you
+uninstall it. A hold works as for the other kits (`"what": "kit:checkout-cleanup"`).
+
 Enable: as the user (with a `gh` login that can push branches and open pull requests in each repository)
 `systemctl --user daemon-reload && systemctl --user enable --now fork-align.timer`, and as root
 `systemctl daemon-reload && systemctl enable --now fork-align-kits.timer`. Add `{"name": "align"}` to a gardener
@@ -796,7 +818,8 @@ project's checks for the daily report.
 
 State: every file is written whole (a temporary file, then a rename), so a stop half-way keeps the last whole
 version; a missing, broken or other-version `cache.json` or kit record is read as empty (everything is read again;
-a bump already open is found again by its branch). One run at a time, per lock (`<stateDir>/lock` for `check` and
+a bump already open is found again by its branch; each user kit is installed once more). A user kit's install that
+was stopped half-way leaves one whole copy, and the next tick does it again. One run at a time, per lock (`<stateDir>/lock` for `check` and
 `tick`, `kits.lock` beside `kitsState` for `kits --apply`): the holder names itself in `<lock>.holder` (pid, command,
 release, and by when its current step ends: each git, gh, installer or self-check call moves that on by its own
 timeout). A second run that would do the same (same command, same release) prints `skipped, run in progress` and

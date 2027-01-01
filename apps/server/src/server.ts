@@ -167,7 +167,6 @@ import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegi
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as ForkLayers from "./fork/forkLayers.ts";
-import * as WorktreesDisk from "./fork/worktreesDisk.ts";
 import { flow } from "effect/Function"; // Fork: see the runtime layer chain
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
@@ -985,7 +984,7 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   // The same layer the event sink uses; memoized, subscriptions and batch ranking share it.
   Layer.provideMerge(ThreadViewers.layer),
   Layer.provideMerge(layerResourceDiagnostics),
-  Layer.provideMerge(WorktreesDisk.layer.pipe(Layer.provide(layerServerSettings))), // Fork: host report
+  Layer.provideMerge(ForkLayers.hostReport.pipe(Layer.provide(layerServerSettings))), // Fork: host report
   Layer.provideMerge(TraceDiagnostics.layer),
   Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
   // Layers memoize by reference, so this is the same policy the settings layer reads.

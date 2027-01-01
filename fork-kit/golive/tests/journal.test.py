@@ -204,6 +204,70 @@ class StateDirNotMakeable(Base):
         self.assertFalse(os.path.exists(state))
 
 
+class PauseJournal(unittest.TestCase):
+    def test_write_faults_and_older_incomplete_steps_recover_in_both_guards(self):
+        import tempfile
+        from types import SimpleNamespace
+        from golive import pause, strays, switch
+
+        for command in ('copy', 'switch'):
+            for fault in ('short', 'zero', 'error', 'done-only', 'legacy'):
+                with self.subTest(command=command, fault=fault), tempfile.TemporaryDirectory() as state:
+                    cfg = SimpleNamespace(state_dir=state, home=state, target_version=fx.TARGET, post_hooks=['post'])
+                    adapter = mock.Mock()
+                    adapter.service.return_value = {'active': True}
+                    ran = []
+                    write = os.write
+                    calls = 0
+
+                    def partial(fd, data):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            return write(fd, data[:10])
+                        if fault == 'zero':
+                            return 0
+                        if fault == 'error':
+                            raise OSError('write failed')
+                        return write(fd, data)
+
+                    with self.assertRaises(KeyboardInterrupt), journal.run(state, command) as run:
+                        run.hold_end = True
+                        if fault == 'legacy':
+                            run._append('step', step='pre-hooks', phase='done')
+                        else:
+                            with run.step('pause-marker', version=1, hooks=True):
+                                pause.mark(state, f't3-golive {command}', 'test', runId=run.id)
+                            if fault == 'done-only':
+                                run._append('step', step='pre-hooks', phase='done', data={'ran': ['pre']})
+                            else:
+                                try:
+                                    with mock.patch.object(os, 'write', partial), run.step('pre-hooks'):
+                                        ran.append('pre')
+                                        self.assertEqual(journal.read(state)[0][-1]['steps'][-1]['step'], 'pre-hooks')
+                                except OSError:
+                                    self.assertIn(fault, ('zero', 'error'))
+                                self.assertEqual(ran, ['pre'] if fault == 'short' else [])
+                        raise KeyboardInterrupt
+
+                    with (
+                        mock.patch.object(strays, 'Watch') as watch,
+                        mock.patch.object(coldcopy, '_run_command', return_value=(True, 'done')) as post,
+                    ):
+                        watch.return_value.take.return_value = []
+                        for _ in range(2):
+                            if command == 'copy':
+                                coldcopy.guard(cfg, adapter, run.id)
+                            else:
+                                switch.guard(cfg, adapter, run.id, False, say=lambda _: None)
+                        expected = fault not in ('zero', 'error')
+                        self.assertEqual(post.called, expected)
+                        if fault != 'legacy':
+                            self.assertEqual(post.call_count, int(expected))
+                        self.assertIsNone(pause.read(state))
+                        adapter.stop.assert_not_called()
+
+
 class Journal(Base):
     def test_a_finished_run_reads_back_with_its_steps_and_facts(self):
         with journal.run(self.state, 'copy') as r:

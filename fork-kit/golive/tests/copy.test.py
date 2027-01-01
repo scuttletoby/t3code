@@ -202,8 +202,8 @@ class Copy(CopyBase):
         # The journal: every step done, the manifest after the read-back, T3 verified, the run ended ok.
         run = self.last_run()
         self.assertEqual([s for s, p in self.steps(run) if p == 'done'],
-                         ['pre-copy', 'guard', 'pre-hooks', 'stop-service', 'cold-copy', 'read-back', 'manifest',
-                          'start-service', 'verify', 'post-hooks'])
+                         ['pre-copy', 'guard', 'pause-marker', 'pre-hooks', 'stop-service', 'cold-copy', 'read-back',
+                          'manifest', 'start-service', 'verify', 'post-hooks'])
         self.assertEqual(run['end']['result'], 'ok')
         self.assert_t3_runs_again(old_pid)
         self.assertEqual(check.run_check(config.load(), self.adapter)[0], 0)
@@ -602,10 +602,11 @@ class Copy(CopyBase):
         # A restore (or a link) that appears during the wait or the pre hooks: refused, T3 never stopped.
         real = coldcopy._hooks
 
-        def hooks(run, name, paths, home):
+        def hooks(run, name, *args):
             if name == 'pre-hooks':
                 self.m.write(f'home/userdata/{coldcopy.RESTORE_MARK}', json.dumps({'oldHome': []}))
-            return real(run, name, paths, home)
+            return real(run, name, *args)
+
         with mock.patch.object(coldcopy, '_hooks', hooks), self.assertRaises(journal.Refused) as e:
             self.copy(owner_says_go=True)
         self.assertIn('a restore stopped half-way', str(e.exception))
@@ -1127,8 +1128,10 @@ os.rename = lambda src, dst: kill() if dst.endswith('manifest.json') else real_r
         self.assertEqual(self.calls(), ['stop'])
 
 
-class Barrier(CopyBase):
+class Barrier(fx.PreStopFailures, CopyBase):
     """#886 S10: the practice stop too waits for every run to pause, not for a quiet point."""
+
+    update = CopyBase.copy
 
     def setUp(self):
         super().setUp()
@@ -1140,9 +1143,35 @@ class Barrier(CopyBase):
         self.addCleanup(patcher.stop)
 
     def test_the_stop_lies_between_raise_and_lift(self):
+        with pause.hooks_lock(self.m.state):
+            pause.mark(self.m.state, 't3-golive copy', 'previous', runId='earlier')
         self.copy()
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertEqual(self.calls().count('post'), 1)
         self.assertEqual([c for c in self.calls() if c in ('raise', 'stop', 'start', 'lift')],
                          ['raise', 'stop', 'start', 'lift'])
+
+    def test_a_dead_guard_and_failed_post_hook_still_release_this_copy(self):
+        self.adapter.guard_alive = False
+        self.codes('post', 4)
+        with self.assertRaisesRegex(RuntimeError, 'guard .*not running.*post hook failed.*exited 4'):
+            self.copy()
+        self.assertIsNone(self.barrier.barrier)
+        self.assertFalse(barrier.needs_lift(self.last_run()))
+        self.assertIsNotNone(journal.unfinished(self.m.state))
+        self.assertNotIn('stop', self.calls())
+
+    def test_a_marker_sync_error_still_lifts_the_copy_barrier(self):
+        self.adapter.guard_alive = False
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=[None, OSError('cannot sync marker')]),
+            self.assertRaisesRegex(RuntimeError, 'guard .*not running.*cannot sync marker'),
+        ):
+            self.copy()
+        self.assertIsNone(self.barrier.barrier)
+        self.assertFalse(barrier.needs_lift(self.last_run()))
+        self.assertIsNotNone(journal.unfinished(self.m.state))
+        self.assertNotIn('stop', self.calls())
 
     def test_a_copy_that_dies_while_it_waits_leaves_no_barrier_and_nothing_to_settle(self):
         self.barrier.busy = lambda: [{'title': 'Long build', 'why': 'tool call running'}]
