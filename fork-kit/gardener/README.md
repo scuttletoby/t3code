@@ -386,7 +386,10 @@ All report only, and none needs root. Options as in each script's header.
   it reads `installed.tsv` at the project root if present. An empty list adds no sources. Each whitespace-separated
   row names a host, installed path and source (for example `example /usr/local/bin/queue file:tools/job.py`).
   `installHost` defaults to the short hostname. For that host, `file:` and `link:` entries are compared with the
-  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. Generated files
+  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. A `link:` target
+  that starts with `/` or `~/` is a path on the machine, not in the repository (`link:/opt/kit/current/bin/tool`): the
+  installed path must be a link with exactly that target. Another target or a plain file is `drift`, nothing there is
+  `missing`, a target that is gone is `broken-link`; these rows are checked outside the `scan` folders too. Generated files
   and trees declare a source only. Comments, `ignore` and `none:` rows add no sources. An unreadable or malformed
   list or a missing explicitly configured list raises an `install-list` warning.
 
