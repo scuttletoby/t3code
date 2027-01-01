@@ -1,0 +1,8 @@
+{
+  "why": "Use the same checked download command in setup and the terminal, then verify the Codex executable.",
+  "added": [
+    "import * as Codex from \"../fork/codexInstall.ts\";",
+    "if (driver === \"codex\") return yield* Codex.verify(executablePath, env, home, spawner, failure);",
+    "Effect.tap(Codex.checkDownload(driver, platform, options.scriptCommand, failure)),"
+  ]
+}
