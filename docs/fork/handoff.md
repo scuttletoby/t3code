@@ -43,11 +43,12 @@ none never hands off.
 
 ## Threads with a role
 
-The assistant thread and each project's orchestrator (`server.threadRoles`, the calm sidebar's
-roles) can have their own mode: `roles` in the handoff settings, for example `handoff` while `mode`
+The assistant thread, each project's orchestrator, and the sub-orchestrators and gardener marked
+under it (`server.threadRoles`, the calm sidebar's roles) can have their own mode: `roles` in the handoff settings, for example `handoff` while `mode`
 stays `off`, so only the long-running role threads hand off. A thread's own entry in `threads`
 still wins, and a project's value replaces the server's whole, its `roles` too. A role pointer to an
-archived or deleted thread changes nothing: that thread is not handed off anyway.
+archived or deleted thread changes nothing: that thread is not handed off anyway. A sub-orchestrator
+or gardener whose orchestrator is no longer its project's orchestrator holds no role: `mode` decides.
 
 The assistant (`threadRoles.assistant`) hands off by default: with no mode of its own and no
 `roles`, its mode is `handoff`, whatever `mode` says. It runs for months, so its backstops are
