@@ -24,7 +24,10 @@ const watch = async (title, child, input, ms = 20000) => {
   if (how === "still running") (child.stdin.end(), await Promise.race([ended, wait(3000)]), child.kill());
   say(title, `${how} first output ${first} ms: ${out.slice(0, 1500)}`);
 };
-const go = async (title, file, args, input, env = {}) => watch(title, await start(true, file, args, { cwd: project, env }), input);
+const go = async (title, file, args, input, env = {}) => {
+  await watch(title + ", as the runtime does it", await start(true, file, args, { cwd: project, env, bridge: false }), input, 8000);
+  if (input) await watch(title + ", with a bridge", await start(true, file, args, { cwd: project, env }), input, 8000);
+};
 const echo = 'process.stdin.on("data",d=>{console.log("got",String(d).trim());process.exit(0)});console.log("ready",process.cwd(),process.stdin.constructor.name)';
 await go("node", process.execPath, ["-e", "console.log(1)"]);
 await go("node with input kept open", process.execPath, ["-e", echo], "hello\n");

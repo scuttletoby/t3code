@@ -13,7 +13,7 @@ const profileCanary = path.join(os.homedir(), "lab-canary");
 if (process.argv[2] === "host") {
   // A stand-in for T3 that is killed while its agent works.
   await open({ write: [project] });
-  const child = await import("./lab.mjs").then((l) => l.start(true, node, ["-e", `setInterval(()=>require("fs").writeFileSync(${JSON.stringify(path.join(project, "beat.txt"))},String(Date.now())),300)`], { cwd: project }));
+  const child = await import("./lab.mjs").then((l) => l.start(true, node, ["-e", `setInterval(()=>require("fs").writeFileSync(${JSON.stringify(path.join(project, "beat.txt"))},String(Date.now())),300)`], { cwd: project, bridge: false }));
   console.log("agent " + child.pid);
   await wait(1e6);
 }
@@ -54,9 +54,12 @@ const attempt = async (title, work) => {
 const uninstall = () => attempt("uninstall", () => JSON.stringify(srt.uninstallWindowsSandbox({ srtWin: resolved })));
 const status = () => say("  user status", srtWin("user", "status").text.replaceAll(/\s+/g, " ").slice(0, 700));
 
+const part = process.argv[2] ?? "life";
+const cleanSetup = () => attempt("setup", async () => void (await install()));
+const before = snapshot();
+if (part === "life") {
 say("help", srtWin("--help").text.slice(0, 2500));
 say("wfp help", srtWin("wfp", "--help").text.slice(0, 900));
-const before = snapshot();
 say("before", before);
 await tryOpen("open without any setup");
 await attempt("setup", async () => void (await install()));
@@ -78,7 +81,10 @@ await wait(4000);
 say("agent alive after the host is killed", Date.now() - beat() < 1500);
 await tryOpen("open after the host was killed");
 
+}
 // Things that go wrong on a real computer.
+if (part === "broken") {
+await cleanSetup();
 ps("Set-LocalUser srt-sandbox -Password (ConvertTo-SecureString 'Lab-Changed-9!x' -AsPlainText -Force)");
 await tryOpen("open after someone changed the account's password");
 await attempt("setup", async () => void (await install()));
@@ -100,8 +106,9 @@ ps("Stop-Service seclogon -Force; Set-Service seclogon -StartupType Disabled");
 await tryOpen("open with the Secondary Logon service switched off");
 ps("Set-Service seclogon -StartupType Manual");
 
+}
 // Setup cut off at different moments.
-await uninstall();
+if (part === "cut") {
 for (const ms of [60, 150, 300, 600, 1200]) {
   const child = cp.spawn(resolved.exe, [...resolved.prependArgs, "install"], { stdio: "ignore" });
   const ended = new Promise((resolve) => child.once("exit", resolve));
@@ -117,7 +124,9 @@ for (const ms of [60, 150, 300, 600, 1200]) {
   await uninstall();
 }
 
+}
 // An older release was installed before.
+if (part === "old") {
 const old = "C:\\lab-old\\node_modules\\@anthropic-ai\\sandbox-runtime";
 if (fs.existsSync(old)) {
   const older = await import("file:///" + path.join(old, "dist", "index.js").replaceAll("\\", "/"));
@@ -127,14 +136,15 @@ if (fs.existsSync(old)) {
   await tryOpen("open after that");
 }
 
+}
 // Permissions cut off half-way on a larger folder.
+if (part === "half") {
 const big = path.join(project, "big");
 for (let d = 0; d < 300; d++) {
   fs.mkdirSync(path.join(big, String(d)), { recursive: true });
   for (let f = 0; f < 100; f++) fs.writeFileSync(path.join(big, String(d), f + ".txt"), "x");
 }
-await uninstall();
-say("project after uninstall equals before", sddl(project) === before.project);
+say("project before any setup equals the start", sddl(project) === before.project);
 await attempt("setup", async () => void (await install()));
 const cut = cp.spawn(node, [path.join(runtime, "lab", "setup.mjs"), "host"], { stdio: "ignore" });
 await wait(2500);
@@ -147,9 +157,9 @@ await open({ write: [project] });
 say("write to the last file", (await output(true, node, ["-e", `require("fs").appendFileSync(${JSON.stringify(last)},"y");console.log("written")`], { cwd: project })).text.slice(-300));
 await close();
 
+}
 await uninstall();
 const after = snapshot();
 for (const key of Object.keys(before)) say("same as before setup: " + key, after[key] === before[key] ? "yes" : `NO  ${before[key]}  ->  ${after[key]}`);
-say("a file the agent changed", sddl(last));
 await uninstall();
 process.exit(0);

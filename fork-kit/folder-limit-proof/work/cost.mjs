@@ -5,7 +5,7 @@ import { close, git, install, lab, open, output, resolved, say, sh, srt, srtWin,
 
 const node = process.execPath;
 const rows = [];
-const folders = { "50 files": [5, 10], "100,000 files": [1000, 100] };
+const folders = process.argv[2] === "large" ? { "100,000 files": [1000, 100] } : { "50 files": [5, 10] };
 for (const [name, [dirs, files]] of Object.entries(folders)) {
   const project = path.join(lab, name.replaceAll(/\W/g, ""));
   for (let d = 0; d < dirs; d++) {
@@ -17,7 +17,8 @@ for (const [name, [dirs, files]] of Object.entries(folders)) {
   folders[name] = project;
 }
 const [setup] = await timed(() => install());
-rows.push(["setup, once per computer", setup, setup]);
+rows.push(["setup, once per computer", setup]);
+say("setup", setup);
 const columns = [];
 for (const project of Object.values(folders)) {
   const r = {};
@@ -51,11 +52,12 @@ for (const project of Object.values(folders)) {
   });
   say("files seen and linked", [count, linked]);
   [r["take the permissions off again"]] = await timed(() => say("forget", srtWin("acl", "forget", project).text.slice(0, 300)));
+  say("measured", r);
   columns.push(r);
 }
-await timed(() => srt.uninstallWindowsSandbox({ srtWin: resolved })).then(([ms]) => rows.push(["uninstall", ms, ms]));
-for (const name of Object.keys(columns[0])) rows.push([name, columns[0][name], columns[1][name]]);
-const lines = [`| ms | ${Object.keys(folders).join(" | ")} |`, "| --- | --- | --- |", ...rows.map((r) => `| ${r.join(" | ")} |`)];
+await timed(() => srt.uninstallWindowsSandbox({ srtWin: resolved })).then(([ms]) => rows.push(["uninstall", ms]));
+for (const name of Object.keys(columns[0])) rows.push([name, columns[0][name]]);
+const lines = [`| ms | ${Object.keys(folders).join(" | ")} |`, "| --- | --- |", ...rows.map((r) => `| ${r.join(" | ")} |`)];
 console.log("\n" + lines.join("\n"));
 fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
 process.exit(0);

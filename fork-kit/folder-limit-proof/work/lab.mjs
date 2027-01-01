@@ -41,7 +41,7 @@ export const asked = new Set();
 export async function open({ write, read = [], deny = [], hosts = [], all = false, extra = {} }) {
   await srt.SandboxManager.initialize(
     {
-      network: { allowedDomains: hosts, deniedDomains: [], ...extra.network },
+      network: { allowedDomains: [...hosts, "127.0.0.1:18556"], deniedDomains: [], ...extra.network },
       filesystem: { allowRead: [runtime, ...read], denyRead: deny, allowWrite: write, denyWrite: [] },
       windows: { backend: "srt-win", srtWin: { path: resolved.exe } },
       ...(extra.credentials ? { credentials: extra.credentials } : {}),
@@ -55,24 +55,14 @@ export async function open({ write, read = [], deny = [], hosts = [], all = fals
 export const close = () => srt.SandboxManager.reset();
 
 /** Starts one program, limited or not, with pipes for its three standard streams. */
-export async function start(limited, file, args, { cwd, env = {}, signal } = {}) {
-  if (!limited)
-    return cp.spawn(file, args, { cwd, env: { ...process.env, ...env }, signal, stdio: "pipe", windowsHide: true });
-  const wrapped = await srt.SandboxManager.wrapWithSandboxArgv("x", undefined, undefined, undefined, cwd);
-  const at = wrapped.argv.indexOf("--");
-  // The program itself instead of a shell line, so no argument passes through cmd's quoting.
-  const argv = [
-    ...wrapped.argv.slice(1, at),
-    ...Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
-    "--",
-    file,
-    ...args,
-  ];
-  return cp.spawn(wrapped.argv[0], argv, { cwd, env: wrapped.env, signal, stdio: "pipe", windowsHide: true });
+export async function start(limited, file, args, options = {}) {
+  const { prepare, wrapSync } = await import("./wrap.mjs");
+  if (limited) await prepare(options.cwd);
+  return wrapSync(limited, file, args, options);
 }
 export async function output(limited, file, args, options = {}) {
   const [ms, r] = await timed(async () => {
-    const child = await start(limited, file, args, options);
+    const child = await start(limited, file, args, { ...options, bridge: false });
     child.stdin.end();
     let text = "";
     child.stdout.on("data", (data) => (text += data));
