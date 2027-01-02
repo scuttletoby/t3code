@@ -1,8 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { FREE_TIME_OF } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -52,20 +50,6 @@ it.layer(NodeServices.layer)("root CLI commands", (it) => {
           path: yield* pathWithT3,
         }),
       ).toBe('sudo env "PATH=$PATH" t3 browser setup');
-    }),
-  );
-
-  it.effect("never names a command for root, or its own launcher, in Free time", () =>
-    Effect.gen(function* () {
-      const command = rootCommand({
-        node: "/usr/bin/node",
-        entry: "/home/free/.t3/runtime/versions/1.0.0/t3",
-        env: { T3CODE_CLI_PATH: "/home/free/bin/t3" },
-        args: ["--base-dir", "/home/free/.t3"],
-      });
-      const freeTime = ConfigProvider.layer(ConfigProvider.fromUnknown({ [FREE_TIME_OF]: "key" }));
-      expect(yield* command.pipe(Effect.provide(freeTime))).toBe("t3 browser setup");
-      expect(yield* command).toContain("sudo ");
     }),
   );
 

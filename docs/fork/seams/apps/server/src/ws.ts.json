@@ -19,18 +19,8 @@
     "\"fork.localModel\": (input) => localModelCommand(config.stateDir, input),",
     "import * as ForkFreeTimeSide from \"./fork/freeTimeSide.ts\"; // Fork",
     "...(yield* ForkFreeTimeSide.inConfig(serverSettings)), // Fork: Work or Free time",
-    "// Fork: Free time was made, or made again, while this device is connected.",
-    "const sideUpdates = ForkFreeTimeSide.configChanges(",
-    "serverSettings,",
-    "loadServerConfig({",
-    "usageLimitsCommand,",
-    "workspaceSnapshotsOnDemand,",
-    "deferOpenDiscovery: false,",
-    "omitKeybindings,",
-    "catalogsPerCwd: yield* currentCatalogsPerCwd,",
-    "Stream.merge(sideUpdates), // Fork",
-    "catalogDigests,",
-    ");",
-    "}),"
+    "const sideOf = ForkFreeTimeSide.configChanges(serverSettings, loadServerConfig); // Fork",
+    "const sideUpdates = sideOf(input, currentCatalogsPerCwd); // Fork",
+    "Stream.merge(sideUpdates), // Fork"
   ]
 }

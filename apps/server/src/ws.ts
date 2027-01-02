@@ -2679,18 +2679,8 @@ export const layerServerConfigWsRpc = (options: {
                 catalogDigests,
                 directEndpoints: directDiscovery.initial,
               });
-              // Fork: Free time was made, or made again, while this device is connected.
-              const sideUpdates = ForkFreeTimeSide.configChanges(
-                serverSettings,
-                loadServerConfig({
-                  usageLimitsCommand,
-                  workspaceSnapshotsOnDemand,
-                  deferOpenDiscovery: false,
-                  omitKeybindings,
-                  catalogsPerCwd: yield* currentCatalogsPerCwd,
-                  catalogDigests,
-                }),
-              );
+              const sideOf = ForkFreeTimeSide.configChanges(serverSettings, loadServerConfig); // Fork
+              const sideUpdates = sideOf(input, currentCatalogsPerCwd); // Fork
               const keybindingsUpdates = keybindingsChanges.pipe(
                 Stream.map((event) => ({
                   version: 1 as const,

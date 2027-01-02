@@ -143,22 +143,45 @@ export const inConfig = (
       );
 };
 
+/** What one device asked of its configuration, as `loadServerConfig` in ws.ts takes it. */
+interface Asked {
+  readonly usageLimitsCommand: boolean;
+  readonly workspaceSnapshotsOnDemand: boolean;
+  readonly deferOpenDiscovery: boolean;
+  readonly omitKeybindings: boolean;
+  readonly catalogsPerCwd: ReadonlySet<string>;
+  readonly catalogDigests: boolean;
+}
+
+interface DeviceInput {
+  readonly usageLimitsCommand?: boolean | undefined;
+  readonly workspaceSnapshotsOnDemand?: boolean | undefined;
+  readonly omitKeybindings?: boolean | undefined;
+  readonly providerCatalogDigests?: boolean | undefined;
+}
+
 /** A device that is connected already learns of a new Free time before that one can appear in its list. */
-export const configChanges = <E, R>(
-  settings: RecordCarrier,
-  load: Effect.Effect<ServerConfig, E, R>,
-): Stream.Stream<ServerConfigStreamEvent, E, R> => {
-  const ref = sideRef(settings);
-  return ref === undefined
-    ? Stream.empty
-    : SubscriptionRef.changes(ref).pipe(
-        Stream.drop(1),
-        Stream.mapEffect(() =>
-          Effect.map(load, (config) => ({
-            version: 1 as const,
-            type: "snapshot" as const,
-            config,
-          })),
-        ),
-      );
-};
+export const configChanges =
+  <E, R>(settings: RecordCarrier, load: (asked: Asked) => Effect.Effect<ServerConfig, E, R>) =>
+  (
+    input: DeviceInput,
+    catalogsPerCwd: Effect.Effect<ReadonlySet<string>>,
+  ): Stream.Stream<ServerConfigStreamEvent, E, R> => {
+    const ref = sideRef(settings);
+    if (ref === undefined) return Stream.empty;
+    const loaded = Effect.flatMap(catalogsPerCwd, (catalogs) =>
+      load({
+        usageLimitsCommand: input.usageLimitsCommand === true,
+        workspaceSnapshotsOnDemand: input.workspaceSnapshotsOnDemand === true,
+        deferOpenDiscovery: false,
+        omitKeybindings: input.omitKeybindings === true,
+        catalogsPerCwd: catalogs,
+        catalogDigests: input.providerCatalogDigests === true,
+      }),
+    );
+    return SubscriptionRef.changes(ref).pipe(
+      Stream.drop(1),
+      Stream.mapEffect(() => loaded),
+      Stream.map((config) => ({ version: 1, type: "snapshot", config })),
+    );
+  };

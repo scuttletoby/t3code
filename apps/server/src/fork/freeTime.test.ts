@@ -15,6 +15,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { hostKeyThumbprint } from "@t3tools/shared/hostRequest";
 import { managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -33,15 +34,18 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
+import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as CliService from "../cli/service.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import {
@@ -544,6 +548,38 @@ describe("the T3 of Free time", () => {
       }
       assert.deepStrictEqual(modes, ["client", "server", "client", "server"]);
     }),
+  );
+
+  it.effect(
+    "sends the person to their own T3 for the browser's setup, with no command for root",
+    () =>
+      Effect.gen(function* () {
+        const output = "chrome: error while loading shared libraries: libnss3.so: cannot open";
+        const host = Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, "linux"),
+            Layer.succeed(HostProcess.UserId, 1000),
+            Layer.succeed(HostProcess.ExecutablePath, "/usr/bin/node"),
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
+              string: () => Effect.succeed(`${output}\n\tlibnss3.so => not found\n`),
+            } as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"]),
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        );
+        const command = resolveRootCliCommand("browser setup", ["--base-dir", "/home/free/.t3"]);
+        assert.strictEqual(yield* command.pipe(host, asFreeTime), "t3 browser setup");
+        assert.match(yield* command.pipe(host, asBefore), /^sudo /);
+        for (const failure of [PreviewBrowserHost.NO_SANDBOX_SIGNATURE, output]) {
+          const diagnosed = PreviewBrowserHost.diagnoseLaunchFailure({
+            executable: "/chrome",
+            output: failure,
+            setupCommand: "sudo t3 browser setup",
+          }).pipe(host);
+          assert.match((yield* diagnosed.pipe(asBefore))!.message, /sudo t3 browser setup/);
+          const said = (yield* diagnosed.pipe(asFreeTime))!.message;
+          assert.match(said, /from your own T3/);
+          assert.notInclude(said, "sudo");
+        }
+      }),
   );
 
   it.effect("says who has to do a step as root, and names no command for it", () =>
