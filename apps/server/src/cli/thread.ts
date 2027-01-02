@@ -1333,6 +1333,16 @@ const threadSendCommand = Command.make("send", {
             { threadId, message, mode: "queue", ...output },
             OrchestratorMcpThreadSendResult,
           );
+          if (sent.runId === undefined) {
+            // Fork: no agent slot is free. It is not lost, so a second send would be a second copy.
+            yield* flags.json
+              ? printJson(sent)
+              : Console.log("Held. T3 sends it by itself when an agent slot is free.");
+            if (!flags.wait) return;
+            return yield* new ThreadUsageError({
+              detail: "There is no turn to wait for yet. Do not send the message again.",
+            });
+          }
           if (flags.wait) {
             return yield* finishRun(tools, {
               threadId,

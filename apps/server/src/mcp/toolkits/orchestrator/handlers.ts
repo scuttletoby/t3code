@@ -233,8 +233,12 @@ const handlers = {
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          yield* AgentSlotRoutes.checkSendSlot(scope.thread?.threadId, input.threadId); // Fork: agent slots
-          return yield* service.sendToThread(scope, input);
+          // Fork: agent slots. Without a free one an outside client's message may be held.
+          const refused = yield* AgentSlotRoutes.sendRefusal(
+            scope.thread?.threadId,
+            input.threadId,
+          );
+          return yield* service.sendToThread(scope, input, refused);
         }),
     ),
     // There the thread's parent is here, so only this side can make a follow-up a task.

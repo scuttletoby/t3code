@@ -26,9 +26,12 @@ export interface PressureState {
   readonly swapFreeMb?: number | null;
   /**
    * When a read at level "ok" first saw an elevated read (`nextPressure` goes up only on a second
-   * one); `null` or absent: none pending.
+   * one); during the wait from "elevated" to "ok": when its one stall sample was first seen.
+   * `null` or absent: none pending.
    */
   readonly elevatedSeenMs?: number | null;
+  /** First calm read after that stall sample; `null` or absent: none yet. */
+  readonly stallOverMs?: number | null;
 }
 
 export interface PressureRule {
@@ -117,6 +120,8 @@ export function rawLevel(
   readonly calm: boolean;
   readonly trendKnown: boolean;
   readonly unread: boolean;
+  /** Not calm because of PSI alone (under the severe line): all else would count as calm. */
+  readonly stallOnly: boolean;
   readonly signals: ReadonlyArray<string>;
 } {
   const { elevated, severe, calm } = rule;
@@ -152,6 +157,7 @@ export function rawLevel(
       calm: false,
       trendKnown: true,
       unread: false,
+      stallOnly: false,
       signals: severeSignals,
     };
   }
@@ -168,8 +174,19 @@ export function rawLevel(
       ...(swap === "unreadable" ? ["swap unread"] : []),
       ...(osLevel === "unreadable" ? ["os level unread"] : []),
     ];
-    return { level: "elevated", calm: false, trendKnown: true, unread: true, signals };
+    return {
+      level: "elevated",
+      calm: false,
+      trendKnown: true,
+      unread: true,
+      stallOnly: false,
+      signals,
+    };
   }
+  const roomy =
+    available100 >= marginMb * calm.availableAtLeastMarginPercent &&
+    !filling &&
+    osLevel !== "elevated";
   const elevatedSignals = [
     ...(osLevel === "elevated" ? ["os level elevated"] : []),
     ...psiSignals(machine, box, "some", elevated.psiSomeAvg10Pct),
@@ -189,16 +206,21 @@ export function rawLevel(
       calm: false,
       trendKnown: true,
       unread: false,
+      stallOnly: roomy,
       signals: elevatedSignals,
     };
   }
-  const quiet =
-    softReads.every(
-      (psi) => psi.someAvg10Pct < calm.psiSomeAvg10Pct && psi.fullAvg10Pct < calm.psiFullAvg10Pct,
-    ) &&
-    available100 >= marginMb * calm.availableAtLeastMarginPercent &&
-    !filling;
-  return { level: "ok", calm: quiet, trendKnown, unread: false, signals: [] };
+  const noStall = softReads.every(
+    (psi) => psi.someAvg10Pct < calm.psiSomeAvg10Pct && psi.fullAvg10Pct < calm.psiFullAvg10Pct,
+  );
+  return {
+    level: "ok",
+    calm: noStall && roomy,
+    trendKnown,
+    unread: false,
+    stallOnly: !noStall && roomy,
+    signals: [],
+  };
 }
 
 /** Report the same PSI values used to decide the level. */
@@ -222,10 +244,10 @@ function psiSignals(
 }
 
 /**
- * The next level. Severe, no previous state, an unread part, no `nowMs` or a clock that went back: at
- * once. From "ok" to "elevated" only on a second elevated read at least `elevatedConfirmSeconds` after
- * the first (`elevatedSeenMs`). Down one step after the clear time of calm reads; no `nowMs` never
- * steps down, and an unknown swap trend never ends the wait.
+ * The next level. Severe, no previous state, an unread part, no `nowMs` or a clock that went back: at once. "ok" to
+ * "elevated" only on a second elevated read `elevatedConfirmSeconds` after the first (`elevatedSeenMs`). Down one step
+ * after the clear time of calm reads (never on an unknown swap trend); one stall sample does not restart "elevated" to
+ * "ok" (`stallOnly`), a second in the same wait does.
  */
 export function nextPressure(
   rule: PressureRule,
@@ -234,6 +256,7 @@ export function nextPressure(
     readonly calm: boolean;
     readonly trendKnown?: boolean;
     readonly unread?: boolean;
+    readonly stallOnly?: boolean;
   },
   previous: PressureState | null | undefined,
   nowMs: number | undefined,
@@ -289,7 +312,24 @@ export function nextPressure(
       ? { level: "elevated", calmSinceMs: null }
       : { ...normal, idleSinceMs };
   }
-  if (raw.level === "elevated" || !raw.calm) return { level: "elevated", calmSinceMs: null };
+  const seen = previous.elevatedSeenMs;
+  if (raw.level === "elevated" || !raw.calm) {
+    const since = previous.calmSinceMs;
+    // PSI avg10 keeps one short stall above the calm lines for about 10 s. In a wait that runs, that
+    // is one sample. Any other reason, a later stall or a clock that went back restarts the wait.
+    return raw.stallOnly === true &&
+      isFiniteNumber(nowMs) &&
+      isFiniteNumber(since) &&
+      since <= nowMs &&
+      (!isFiniteNumber(seen) ||
+        (seen <= nowMs && nowMs < seen + rule.elevatedConfirmSeconds * 1000))
+      ? {
+          level: "elevated",
+          calmSinceMs: since,
+          elevatedSeenMs: isFiniteNumber(seen) ? seen : nowMs,
+        }
+      : { level: "elevated", calmSinceMs: null };
+  }
   if (raw.trendKnown === false) {
     const since =
       isFiniteNumber(previous.calmSinceMs) &&
@@ -300,5 +340,18 @@ export function nextPressure(
           : null;
     return { level: previous.level, calmSinceMs: since };
   }
-  return stepDown("ok", rule.elevatedClearSeconds);
+  const next = stepDown("ok", rule.elevatedClearSeconds);
+  if (!isFiniteNumber(seen) || !isFiniteNumber(nowMs) || next.calmSinceMs === nowMs) return next;
+  // A stall seen in this wait stays noted, and calm must last `elevatedConfirmSeconds` after it too:
+  // one calm read between two stalls of a machine that is asked rarely proves nothing.
+  const over = previous.stallOverMs;
+  const stallOverMs = isFiniteNumber(over) && seen <= over && over <= nowMs ? over : nowMs;
+  return next.level === "ok" && nowMs - stallOverMs >= rule.elevatedConfirmSeconds * 1000
+    ? next
+    : {
+        level: "elevated",
+        calmSinceMs: previous.calmSinceMs,
+        elevatedSeenMs: seen,
+        stallOverMs,
+      };
 }

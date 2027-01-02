@@ -268,6 +268,20 @@ export const admitSend = (
     ...(send.place === undefined ? {} : { place: send.place }),
   });
 
+const EXTERNAL_RETRY_WINDOW = Duration.minutes(6);
+/**
+ * External wake senders have no thread to register a slot wait. Keep one place per
+ * receiver across five-minute retries, with room for the read and send. A one-off
+ * gets the usual short count offer. A memory refusal protects one writer until the
+ * next retry or expiry, even across a temporary run on the receiver.
+ */
+export const externalSendPlace = (threadId: ThreadId): SlotGate.SlotPlace => ({
+  key: `external-send:${threadId}`,
+  staleAfter: EXTERNAL_RETRY_WINDOW,
+  retryHoldFor: EXTERNAL_RETRY_WINDOW,
+  reserveMemory: true,
+});
+
 /**
  * `t3_thread_send` and `t3_thread_send_attachments`, last before the send: {@link admitSend},
  * refused `slots_full` with nothing sent (an agent that asked is told to wait for a slot; a
@@ -292,21 +306,8 @@ export const checkSendSlot = Effect.fn("AgentSlotRoutes.checkSendSlot")(function
   );
   if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return;
   const caller = callerThreadId ?? null;
-  // External wake senders have no thread to register a slot wait. Keep one place per
-  // receiver across five-minute retries, with room for the read and send. A one-off
-  // gets the usual short count offer. A memory refusal protects one writer until the
-  // next retry or expiry, even across a temporary run on the receiver.
-  const retryWindow = Duration.minutes(6);
   const slot = yield* admitSend(gate, {
-    place:
-      caller === null
-        ? {
-            key: `external-send:${threadId}`,
-            staleAfter: retryWindow,
-            retryHoldFor: retryWindow,
-            reserveMemory: true,
-          }
-        : undefined,
+    place: caller === null ? externalSendPlace(threadId) : undefined,
     callerThreadId: caller,
     threadId,
     instanceId: shell.modelSelection.instanceId,
@@ -1134,3 +1135,16 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
     saving: profiles.saving,
   };
 });
+
+/**
+ * {@link checkSendSlot} for `t3_thread_send`: an outside client's `slots_full` is given back, not
+ * raised, so the send can hold the message (`heldMessages.ts`) after its own checks.
+ */
+export const sendRefusal = (callerThreadId: ThreadId | undefined, threadId: ThreadId) =>
+  checkSendSlot(callerThreadId, threadId).pipe(
+    Effect.as(undefined),
+    Effect.catchIf(
+      (failure) => callerThreadId === undefined && failure.code === "slots_full",
+      (failure) => Effect.succeed(failure),
+    ),
+  );

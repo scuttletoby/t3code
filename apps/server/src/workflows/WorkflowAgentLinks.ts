@@ -207,6 +207,9 @@ export const make = Effect.gen(function* () {
         ...outputSchema,
         clientRequestId: requestId,
       });
+      // A linked machine never holds a send (fork/heldMessages.ts).
+      if (sent.runId === undefined)
+        return yield* new WorkflowAgentError({ reason: "The message started no turn yet." });
       return { threadId: sent.threadId, turnId: sent.runId, environment };
     }
     if (input.project === undefined) {

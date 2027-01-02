@@ -9,7 +9,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
+  CommandId,
   EnvironmentId,
+  MessageId,
+  OrchestratorMcpFailure,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -43,6 +46,7 @@ import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import { type SlotWorld, slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
 
 /** `liveThreadShell`'s provider instance. */
@@ -124,16 +128,18 @@ const harness = (options: Options = {}) => {
         }),
     }),
     Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
-      sendToThread: (_scope, input) =>
-        Effect.sync(() => {
+      sendToThread: (_scope, input, refused) =>
+        Effect.suspend(() => {
+          // No holder here: the send gives the gate's refusal back.
+          if (refused !== undefined) return Effect.fail(refused);
           sent.push(input.threadId as ThreadId);
-          return {
+          return Effect.succeed({
             threadId: input.threadId,
             messageId: `message:${input.threadId}`,
             runId: `run:${input.threadId}`,
             status: "running",
             delivery: "started",
-          } as never;
+          } as never);
         }),
     }),
     Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
@@ -397,5 +403,144 @@ describe("checkSendSlot: a receiver the gate cannot judge (#711)", () => {
       );
       expect(world.reads).toBe(0);
     }),
+  );
+});
+
+describe("an outside client's message that finds no free slot is held and sent by the server (#2778)", () => {
+  const OUTSIDE = {
+    environmentId: EnvironmentId.make("environment-here"),
+    requestNamespace: "client:cli",
+    thread: undefined,
+    client: { sessionId: "session-1", label: "CLI", access: "full-access" },
+    issuedAt: 0,
+    capabilities: new Set(["orchestration" as const]),
+  } as McpInvocationContext.McpInvocationScope;
+  const refused = new OrchestratorMcpFailure({ code: "slots_full", message: "full" });
+
+  /** One server over `world`: `boot` starts it on the same state folder; its scope's end stops it. */
+  const servers = Effect.gen(function* () {
+    const world = slotWorld([BUSY]);
+    const sent: Array<string> = [];
+    const layerBase = Layer.mergeAll(
+      ServerSettings.layerTest(ONE_SLOT),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(liveThreadShell(id, { activeRunId: null })),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            // As T3's receipts: a command id is sent once.
+            if (command.type === "message.dispatch" && !sent.includes(command.text)) {
+              sent.push(command.text);
+              world.running = [command.threadId];
+            }
+            return { sequence: sent.length, storedEvents: [] };
+          }),
+      }),
+    ).pipe(
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-held-send-" })),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    const base = yield* Layer.build(layerBase);
+    const boot = Effect.gen(function* () {
+      const gate = yield* SlotGate.SlotGate.pipe(
+        Effect.provide(slotGateOver(world, INSTANCE)),
+        Effect.provide(base),
+      );
+      const services = yield* Layer.build(
+        Layer.fresh(HeldMessages.layerOver).pipe(
+          Layer.provideMerge(Layer.succeed(SlotGate.SlotGate, gate)),
+          Layer.provideMerge(Layer.succeedContext(base)),
+        ),
+      );
+      const hold = (
+        name: string,
+        more: Partial<Parameters<typeof HeldMessages.holdSend>[0]["input"]> = {},
+        about: Partial<Parameters<typeof HeldMessages.holdSend>[0]> = {},
+      ) =>
+        HeldMessages.holdSend({
+          scope: OUTSIDE,
+          input: { threadId: TARGET, message: name, ...more },
+          thread: { worktreePath: null },
+          commandId: CommandId.make(`command:${more.clientRequestId ?? name}`),
+          messageId: MessageId.make(`message:${more.clientRequestId ?? name}`),
+          alreadySent: Effect.succeed(false),
+          refused,
+          ...about,
+        }).pipe(
+          Effect.catch((failure) => Effect.succeed(failure.code)),
+          Effect.provide(services),
+        );
+      const delegate = gate
+        .acquire({ targetInstanceId: INSTANCE, callerThreadId: CALLER })
+        .pipe(Effect.map((slot) => slot.type));
+      return { hold, delegate };
+    });
+    return { world, sent, boot };
+  });
+
+  it.effect("the next free slot is its, before a newer start, and it is sent once", () =>
+    Effect.gen(function* () {
+      const { world, sent, boot } = yield* servers;
+      const { hold, delegate } = yield* boot;
+      expect(yield* hold("deploy ended")).toBe("held");
+      // The sender asks again: the same message, still one.
+      expect(yield* hold("deploy ended")).toBe("held");
+      expect(sent).toEqual([]);
+      world.running = [];
+      expect(yield* delegate).toBe("refuse");
+      yield* TestClock.adjust("6 seconds");
+      expect(sent).toEqual(["deploy ended"]);
+      yield* TestClock.adjust("1 minute");
+      expect(sent).toEqual(["deploy ended"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("a server stopped while it holds one sends it after the restart", () =>
+    Effect.gen(function* () {
+      const { world, sent, boot } = yield* servers;
+      yield* Effect.gen(function* () {
+        const { hold } = yield* boot;
+        expect(yield* hold("first")).toBe("held");
+        expect(yield* hold("second")).toBe("held");
+      }).pipe(Effect.scoped);
+      world.running = [];
+      yield* TestClock.adjust("1 minute");
+      expect(sent).toEqual([]);
+      yield* boot;
+      yield* TestClock.adjust("2 minutes");
+      expect(sent).toEqual(["first", "second"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("what the server cannot send later stays refused, and nothing is kept", () =>
+    Effect.gen(function* () {
+      const { world, sent, boot } = yield* servers;
+      const { hold } = yield* boot;
+      for (const more of [
+        { mode: "steer" },
+        { mode: "restart" },
+        { freshContext: true },
+        { outputSchema: { type: "object" } },
+      ] as const)
+        expect(yield* hold("not held", more)).toBe("slots_full");
+      expect(yield* hold("not held", {}, { thread: { worktreePath: "/work/tree" } })).toBe(
+        "slots_full",
+      );
+      expect(
+        yield* hold(
+          "not held",
+          {},
+          {
+            scope: { ...OUTSIDE, client: { ...OUTSIDE.client!, linked: true } },
+          },
+        ),
+      ).toBe("slots_full");
+      // Sent before: the send answers from its receipt. One id for two texts is the sender's mistake.
+      expect(yield* hold("old", {}, { alreadySent: Effect.succeed(true) })).toBe("sent");
+      expect(yield* hold("one", { clientRequestId: "same" })).toBe("held");
+      expect(yield* hold("two", { clientRequestId: "same" })).toBe("invalid_request");
+      world.running = [];
+      yield* TestClock.adjust("1 minute");
+      expect(sent).toEqual(["one"]);
+    }).pipe(Effect.scoped),
   );
 });

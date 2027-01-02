@@ -11,7 +11,6 @@ import {
   isDelegatedAppThread,
   MessageId,
   NodeId,
-  type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpDelegateTaskInput,
@@ -28,7 +27,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -36,7 +34,6 @@ import { McpSchema } from "effect/ai";
 import { HttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import { ServerConfig } from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -52,6 +49,7 @@ import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as GuardApprovalsRoutes from "./guardApprovals/guardApprovalsRoutes.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import * as MachineRoom from "./machineRoom.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
@@ -73,11 +71,6 @@ const MEMORY_READ_TIMEOUT = Duration.seconds(3);
 const MEMORY_ENVIRONMENTS_MAX = 32;
 /** The longest notify text; a longer one is cut. */
 export const NOTIFY_TEXT_MAX = 1500;
-/** In the server's state folder: notify messages that wait for an agent slot (sent once one frees, kept over a
- * restart). An alert is never dropped because the slots are full. */
-export const HELD_NOTIFIES_FILE = "fork-held-notifies.json";
-/** The most notify messages held at once, for all parents; one more is refused (503), never an accepted one dropped. */
-const HELD_NOTIFIES_MAX = 200;
 
 /** One namespace per parent thread: the same request id gives the same task after a restart. */
 const fillerNamespace = (threadId: string) => `slot_filler:${threadId}`;
@@ -1121,8 +1114,6 @@ const wakeIds = (
   };
 };
 
-type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
-
 /** One message to the parent through the slot gate; null: no slot, not sent. */
 const sendWake = Effect.fn("FillerDelegate.sendWake")(function* (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "dispatch">,
@@ -1238,11 +1229,8 @@ const letGoLeftHeld = (threads: Threads, inUse: InUse, threadId: ThreadId) =>
     (effect) => keepTrying(effect, threadId),
   );
 
-/** Notify messages: sent through the slot gate, or held (`WorkerWakeSlots`) until a slot frees. */
-interface Notifies {
-  readonly send: (command: MessageDispatch) => Effect.Effect<WorkerWakeSlots.SendOutcome>;
-  readonly held: () => ReadonlyArray<MessageDispatch>;
-}
+/** Notify messages: sent through the slot gate, or held until a slot frees (`heldMessages.ts`). */
+type Notifies = HeldMessages.HeldMessages["Service"];
 
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
 const makeWorld = (
@@ -1535,7 +1523,7 @@ export const layerMemoryLinks = Layer.effect(
   })),
 );
 
-/** The routes, given the receipt store and the gate (tests give fakes). */
+/** The routes, given the receipt store, the gate and the held messages (tests give fakes). */
 export const layerRoutes = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -1546,32 +1534,8 @@ export const layerRoutes = Layer.unwrap(
     const links = yield* PeerLinks.PeerLinks;
     const peers = yield* PeerMcpClient.PeerMcpClient;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const config = yield* ServerConfig;
-    const path = yield* Path.Path;
     const inUse: InUse = new Set();
-    const notifies = yield* WorkerWakeSlots.makeWorkerWakeSlots({
-      orchestrator: { dispatch: threads.dispatch },
-      gate,
-      threadOf: (threadId) =>
-        threads
-          .getThreadShell(threadId)
-          .pipe(
-            Effect.map((shell) =>
-              shell === null || shell.deletedAt !== null || shell.archivedAt !== null
-                ? null
-                : { instanceId: ProviderInstanceId.make(shell.providerInstanceId) },
-            ),
-          ),
-      questionOpen: () => Effect.succeed(true),
-      compactionDue: () => Effect.succeed(false),
-      holds: (command) => command.commandId.startsWith("slot-filler:wake:"),
-      kind: "notify message",
-      refusesUnsaved: { max: HELD_NOTIFIES_MAX },
-      store: yield* WorkerWakeSlots.fileStore(
-        path.join(config.stateDir, HELD_NOTIFIES_FILE),
-        "held notify messages",
-      ),
-    });
+    const notifies = yield* HeldMessages.HeldMessages;
     const sql = yield* SqlClient.SqlClient;
     const world = makeWorld(sql, threads, receipts, gate, inUse, notifies);
     const admission = yield* WorkAdmission;
@@ -1594,8 +1558,6 @@ export const layerRoutes = Layer.unwrap(
     // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
     // trial that can still roll back. `serve --hold-work` starts nothing.
     if (!heldFromBoot) {
-      // The held notify messages, every 5 s as the held question wakes.
-      yield* forkParked(notifies.keepRetrying);
       yield* forkParked(
         projections.getRecoveryThreadIds("runtime").pipe(
           Effect.tapError((cause) =>

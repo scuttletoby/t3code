@@ -71,6 +71,7 @@ import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
@@ -641,7 +642,10 @@ const serveWith = (layerServices: ReturnType<typeof layerStore>, mcp: FillerDele
     yield* fs.writeFileString(path.join(staticDir, "index.html"), "<!doctype html><p>app");
     yield* FillerDelegate.installFillerDelegateServer(mcp, undefined);
     const layerApp = Layer.merge(
-      FillerDelegate.layerRoutes.pipe(Layer.provide(layerServices)),
+      FillerDelegate.layerRoutes.pipe(
+        Layer.provide(HeldMessages.layerOver),
+        Layer.provide(layerServices),
+      ),
       ServerHttp.layerStaticAndDevRoute,
     );
     const services = yield* Layer.build(
@@ -1563,7 +1567,7 @@ describe("a message to the parent while every agent slot is taken", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const file = path.join(config.stateDir, HeldMessages.HELD_NOTIFIES_FILE);
         const store: Store = {
           shell: { activeRunId: null },
           dispatched: [],
@@ -1626,7 +1630,7 @@ describe("a message to the parent while every agent slot is taken", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const file = path.join(config.stateDir, HeldMessages.HELD_NOTIFIES_FILE);
         // A folder in its place fails the write or the read on every system, for root too.
         yield* fs.makeDirectory(broken(file), { recursive: true });
         const store = fullStore();
@@ -1674,7 +1678,7 @@ describe("a message to the parent while every agent slot is taken", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const file = path.join(config.stateDir, HeldMessages.HELD_NOTIFIES_FILE);
         const heldText = yield* fs.readFileString(file);
 
         store.slotsFull = false;

@@ -113,7 +113,8 @@
         "calmSinceMs": "number|null",
         "swapFreeMb?": "number|null",
         "idleSinceMs?": "number|null",
-        "elevatedSeenMs?": "number|null"
+        "elevatedSeenMs?": "number|null",
+        "stallOverMs?": "number|null"
       }
     },
     "learned": { "map": { "object": { "mb": "any", "centiCores?": "any" } } },
@@ -145,6 +146,7 @@
             "level?": "@level",
             "calmSinceMs?": "number|null",
             "elevatedSeenMs?": "number|null",
+            "stallOverMs?": "number|null",
             "freeMb?": "number|null",
             "marginMb?": "number|null",
             "owedMb?": "number|null",

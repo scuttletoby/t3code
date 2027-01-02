@@ -859,7 +859,7 @@
     },
     {
       "name": "a box that is not calm keeps elevated",
-      "why": "Machine calm, box PSI some 7% (under the elevated 10%, above the calm 5%): the 60 s wait does not start.",
+      "why": "Machine calm, box PSI some 7% (under the elevated 10%, above the calm 5%): one stall sample in a wait that runs is noted, the level stays.",
       "facts": "host-12gb-idle",
       "patch": {
         "boxPsi": {
@@ -877,7 +877,8 @@
       "nowMs": 70000,
       "expect": {
         "level": "elevated",
-        "calmSinceMs": null
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 70000
       }
     },
     {
@@ -2324,8 +2325,8 @@
       }
     },
     {
-      "name": "not calm restarts the wait",
-      "why": "PSI some 7% is under the limit but above half of it.",
+      "name": "one stall sample is noted in the wait",
+      "why": "PSI some 7% is under the limit but above half of it: the first such read in a wait does not restart it.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -2343,7 +2344,8 @@
       "nowMs": 1090000,
       "expect": {
         "level": "elevated",
-        "calmSinceMs": null
+        "calmSinceMs": 1000000,
+        "elevatedSeenMs": 1090000
       }
     },
     {
@@ -3911,13 +3913,13 @@
     },
     {
       "name": "#800 both ways: some PSI at the calm line keeps elevated",
-      "why": "Elevated, calm since 0, now 1000 s: some avg10 5 is not under pressure.calm.psiSomeAvg10Pct (5), so not calm: elevated, the wait ends.",
+      "why": "Elevated, calm since 0, now 1000 s: some avg10 5 is not under pressure.calm.psiSomeAvg10Pct (5), so not calm: elevated. One stall sample is noted and does not restart the wait (#2778).",
       "facts": "host-12gb-idle",
       "patch": { "psi": { "someAvg10Pct": 5, "fullAvg10Pct": 0 } },
       "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
-      "expect": { "level": "elevated", "calmSinceMs": null }
+      "expect": { "level": "elevated", "calmSinceMs": 0, "elevatedSeenMs": 1000000 }
     },
     {
       "name": "#800 both ways: some PSI just under the calm line steps down",
@@ -3931,13 +3933,77 @@
     },
     {
       "name": "#800 both ways: full PSI at the calm line keeps elevated",
-      "why": "Elevated, calm since 0: full avg10 1 is not under pressure.calm.psiFullAvg10Pct (1): not calm, elevated (and under the elevated line 2).",
+      "why": "Elevated, calm since 0: full avg10 1 is not under pressure.calm.psiFullAvg10Pct (1): not calm, elevated (and under the elevated line 2). One stall sample is noted and does not restart the wait (#2778).",
       "facts": "host-12gb-idle",
       "patch": { "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 } },
       "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
-      "expect": { "level": "elevated", "calmSinceMs": null }
+      "expect": { "level": "elevated", "calmSinceMs": 0, "elevatedSeenMs": 1000000 }
+    },
+    {
+      "name": "#2778: the step to ok waits until calm has lasted after the stall",
+      "why": "The wait of 60 s is over, but the first calm read after the stall was 24.999 s ago (pressure.elevatedConfirmSeconds 25). Still elevated.",
+      "facts": "host-12gb-idle",
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 960000,
+        "stallOverMs": 975001,
+        "swapFreeMb": 4096
+      },
+      "nowMs": 1000000,
+      "expect": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 960000,
+        "stallOverMs": 975001
+      }
+    },
+    {
+      "name": "#2778: one stall in the wait, calm for 25 s after it: ok",
+      "why": "Calm since 0 but for one stall sample, and calm again for 25 s: both waits are over, so it steps down.",
+      "facts": "host-12gb-idle",
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 960000,
+        "stallOverMs": 975000,
+        "swapFreeMb": 4096
+      },
+      "nowMs": 1000000,
+      "expect": { "level": "ok", "calmSinceMs": null, "elevatedSeenMs": null }
+    },
+    {
+      "name": "#2778: a second stall in the same wait restarts it",
+      "why": "A stall 25 s after the first one of this wait is pressure that goes on: the wait starts again.",
+      "facts": "host-12gb-idle",
+      "patch": { "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 } },
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 950000,
+        "elevatedSeenMs": 975000,
+        "swapFreeMb": 4096
+      },
+      "nowMs": 1000000,
+      "expect": { "level": "elevated", "calmSinceMs": null, "elevatedSeenMs": null }
+    },
+    {
+      "name": "#2778: short memory restarts the wait at once",
+      "why": "Total 12000: margin 1200; available 1799 is under 150% of it. That is no stall, so nothing is forgiven.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "totalMb": 12000,
+        "availableMb": 1799,
+        "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 }
+      },
+      "ask": { "kind": "agent-light" },
+      "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
+      "nowMs": 1000000,
+      "expect": { "level": "elevated", "calmSinceMs": null, "elevatedSeenMs": null }
     },
     {
       "name": "#800 both ways: available exactly at the calm share steps down",

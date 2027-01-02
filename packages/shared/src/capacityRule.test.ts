@@ -11,7 +11,7 @@ import {
   type CapacityFacts,
   parseCapacityRule,
 } from "./capacityRule.ts";
-import type { CapacityPsi } from "./capacityPressure.ts";
+import type { CapacityPsi, PressureState } from "./capacityPressure.ts";
 import { type CapacityVectorsFile, runCapacityVector } from "./capacityVectors.ts";
 
 const vectorsFile = vectorsJson as unknown as CapacityVectorsFile;
@@ -247,6 +247,62 @@ describe("capacity rule", () => {
       nowMs: 65_000,
     });
     expect(second).toMatchObject({ admit: true, level: "ok", pressure: { calmSinceMs: null } });
+  });
+
+  /**
+   * The level at each half second of a made-up series, as a server asked twice a second sees it.
+   * `stallMs`: full stall added in that half second; the kernel's avg10 is updated every 2 s.
+   */
+  const levels = (seconds: number, stallMs: (atS: number) => number, every = 1) => {
+    let pressure: PressureState = { level: "elevated", calmSinceMs: null, swapFreeMb: 4096 };
+    let avg10 = 0;
+    let stalled = 0;
+    return Array.from({ length: seconds * 2 }, (_, step) => {
+      const atS = step / 2;
+      stalled += stallMs(atS);
+      if (step % 4 === 3) {
+        avg10 = avg10 * Math.exp(-0.2) + Math.min(100, stalled / 20) * (1 - Math.exp(-0.2));
+        stalled = 0;
+      }
+      if (step % every !== 0) return pressure.level;
+      const pct = Math.round(avg10 * 100) / 100;
+      const decision = capacityDecision(CAPACITY_RULE, {
+        facts: facts({
+          psi: { someAvg10Pct: pct, fullAvg10Pct: pct },
+          // Past the floor, which admits the first agents whatever the level below severe.
+          pieces: [0, 1].map(() => ({ kind: "agent-light", demandMb: 100 })),
+        }),
+        ask: { kind: "agent-light" },
+        previous: pressure,
+        nowMs: atS * 1000,
+      });
+      pressure = decision.pressure;
+      expect(decision.admit).toBe(pressure.level === "ok");
+      return pressure.level;
+    });
+  };
+
+  it("one short stall a minute does not keep the level elevated after the pressure (#2778)", () => {
+    // 2 % until second 30, then 300 ms in one go every 50 s (0.6 %): avg10 reads over 1 % for 10 s
+    // each time, so no 60 s are all calm.
+    const stalls = levels(300, (atS) => (atS < 30 ? 10 : atS % 50 === 20 ? 300 : 0));
+    const okAtS = stalls.indexOf("ok") / 2;
+    expect(okAtS).toBeGreaterThanOrEqual(90);
+    expect(okAtS).toBeLessThanOrEqual(110);
+    expect(stalls.slice(okAtS * 2)).not.toContain("elevated");
+  });
+
+  it("real pressure is still refused, whatever its rhythm and however often it is asked (#2778)", () => {
+    for (const every of [1, 7, 60]) {
+      // A steady 2 %, and a stall every 10, 20 and 30 s.
+      expect(levels(600, () => 10, every)).not.toContain("ok");
+      for (const period of [10, 20, 30])
+        expect(levels(600, (atS) => (atS % period === 0 ? 400 : 0), every)).not.toContain("ok");
+    }
+    // A heavy burst is severe at once, also inside a wait that forgave a stall.
+    const burst = levels(60, (atS) => (atS === 10 ? 300 : atS >= 30 && atS < 36 ? 500 : 0));
+    expect(burst).toContain("severe");
+    expect(burst).not.toContain("ok");
   });
 
   it("a level that is not ok says what set it; ok says nothing", () => {

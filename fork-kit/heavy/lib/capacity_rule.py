@@ -184,13 +184,14 @@ def _without_cap(psi, cap):
 
 
 def raw_level(prule, r, margin, previous_swap_free=None, now_ms=None):
-    """(level, calm, trend known, unread, signal). Swap counts by its trend, not its level: nearly full and filling is
+    """(level, calm, trend known, unread, signal, stall only). Swap counts by its trend, not its level: nearly full and filling is
     elevated, filling is never calm; with no previous swap read the trend is unknown (see next_pressure). unread: the
     level is "elevated" because a part could not be read (it then goes up at once, see next_pressure). The machine's
     PSI counts without the stall of a cgroup at its own limit (capPsi) except for the severe line. The swap trend
     counts only where the machine has no PSI: where the kernel says how long tasks wait for memory, that decides, and
     free swap moves by tens of MB a second with nobody waiting (swap full of idle pages refills after a process
-    exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %)."""
+    exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %). stall only: not calm because of PSI alone (under the severe
+    line), all else would count as calm."""
     el, sev, calm = prule['elevated'], prule['severe'], prule['calm']
     avail100 = r['availableMb'] * 100
     # Only the same sample can vouch for a capped descendant and room in its parent slice.
@@ -200,44 +201,46 @@ def raw_level(prule, r, margin, previous_swap_free=None, now_ms=None):
         box = _without_cap(box, r.get('capPsi'))
     for name, psi in (('machine', r['psi']), ('box', box)):
         if isinstance(psi, dict) and psi['fullAvg10Pct'] >= sev['psiFullAvg10Pct']:
-            return 'severe', False, True, False, f"{name} full {psi['fullAvg10Pct']:g}%"
+            return 'severe', False, True, False, f"{name} full {psi['fullAvg10Pct']:g}%", False
     if avail100 < margin * sev['availableBelowMarginPercent']:
-        return 'severe', False, True, False, f"available {r['availableMb']} MB"
+        return 'severe', False, True, False, f"available {r['availableMb']} MB", False
     if r['osLevel'] == 'severe':
-        return 'severe', False, True, False, 'os severe'
+        return 'severe', False, True, False, 'os severe', False
     swap = r['swap'] if isinstance(r['swap'], dict) and r['psi'] is None else None
     trend_known = swap is None or is_num(previous_swap_free)
     filling = (swap is not None and is_num(previous_swap_free)
                and previous_swap_free - swap['freeMb'] > prule['swapFillingMb'])
     for key in ('psi', 'boxPsi', 'swap', 'osLevel'):
         if r[key] == 'unreadable':
-            return 'elevated', False, True, True, f'{key} unreadable'
+            return 'elevated', False, True, True, f'{key} unreadable', False
+    roomy = avail100 >= margin * calm['availableAtLeastMarginPercent'] and not filling and r['osLevel'] != 'elevated'
     if r['osLevel'] == 'elevated':
-        return 'elevated', False, True, False, 'os elevated'
+        return 'elevated', False, True, False, 'os elevated', False
     soft = [('machine', _without_cap(r['psi'], r.get('capPsi'))), ('box', box)]
     for name, psi in soft:
         if isinstance(psi, dict):
             for line, key in (('some', 'psiSomeAvg10Pct'), ('full', 'psiFullAvg10Pct')):
                 pct = psi[line + 'Avg10Pct']
                 if pct >= el[key]:
-                    return 'elevated', False, True, False, f'{name} {line} {pct:g}%'
+                    return 'elevated', False, True, False, f'{name} {line} {pct:g}%', roomy
     if avail100 < margin * el['availableBelowMarginPercent']:
-        return 'elevated', False, True, False, f"available {r['availableMb']} MB"
+        return 'elevated', False, True, False, f"available {r['availableMb']} MB", False
     if filling and swap['freeMb'] * 100 < swap['totalMb'] * el['swapFreeBelowPercent']:
-        return 'elevated', False, True, False, f"swap filling, {swap['freeMb']} MB free"
-    quiet = (all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
-                 for _, p in soft if isinstance(p, dict))
-             and avail100 >= margin * calm['availableAtLeastMarginPercent']
-             and not filling)
-    return 'ok', quiet, trend_known, False, None
+        return 'elevated', False, True, False, f"swap filling, {swap['freeMb']} MB free", False
+    no_stall = all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
+                   for _, p in soft if isinstance(p, dict))
+    return 'ok', no_stall and roomy, trend_known, False, None, not no_stall and roomy
 
 
 def next_pressure(prule, raw, previous, now_ms, idle=False):
     """capacityPressure.ts nextPressure: severe at once; from "ok" up to "elevated" only on the second elevated read
     in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was; reads closer to it,
     elevated or not, are the same sample), at once when a part
-    could not be read, without a clock, or with a clock that went back; no previous state: the raw level."""
+    could not be read, without a clock, or with a clock that went back; no previous state: the raw level. One stall
+    sample does not restart a running wait from "elevated" to "ok" (raw's stall only, its time in elevatedSeenMs), as
+    one does not end "ok"; a second in the same wait does."""
     level, calm, trend_known, unread = raw[:4]
+    stall_only = raw[5]
     if level == 'severe':
         return {'level': 'severe', 'calmSinceMs': None}
     if previous is None:
@@ -277,14 +280,31 @@ def next_pressure(prule, raw, previous, now_ms, idle=False):
                 return {'level': 'elevated', 'calmSinceMs': None}
             normal['idleSinceMs'] = since
         return normal
+    seen, confirm = previous.get('elevatedSeenMs'), prule['elevatedConfirmSeconds'] * 1000
     if level == 'elevated' or not calm:
+        # PSI avg10 keeps one short stall above the calm lines for about 10 s. In a wait that runs, that is one
+        # sample. Any other reason, a later stall or a clock that went back restarts the wait.
+        since = previous.get('calmSinceMs')
+        if (stall_only and is_num(now_ms) and is_num(since) and since <= now_ms
+                and (not is_num(seen) or seen <= now_ms < seen + confirm)):
+            return {'level': 'elevated', 'calmSinceMs': since, 'elevatedSeenMs': seen if is_num(seen) else now_ms}
         return {'level': 'elevated', 'calmSinceMs': None}
     if not trend_known:       # an unknown swap trend starts or keeps the wait but never ends it
         since = previous.get('calmSinceMs')
         if not (is_num(since) and (not is_num(now_ms) or since <= now_ms)):
             since = now_ms if is_num(now_ms) else None
         return {'level': previous['level'], 'calmSinceMs': since}
-    return step_down('ok', prule['elevatedClearSeconds'])
+    after = step_down('ok', prule['elevatedClearSeconds'])
+    if not is_num(seen) or not is_num(now_ms) or after['calmSinceMs'] == now_ms:
+        return after
+    # A stall seen in this wait stays noted, and calm must last elevatedConfirmSeconds after it too: one calm read
+    # between two stalls of a machine that is asked rarely proves nothing.
+    over = previous.get('stallOverMs')
+    over = over if is_num(over) and seen <= over <= now_ms else now_ms
+    if after['level'] == 'ok' and now_ms - over >= confirm:
+        return after
+    return {'level': 'elevated', 'calmSinceMs': previous.get('calmSinceMs'), 'elevatedSeenMs': seen,
+            'stallOverMs': over}
 
 
 # ---------- capacityRule.ts ----------
@@ -674,5 +694,6 @@ def run_vector(rule, vectors, vector):
     d = decision(rule, facts, vector['ask'], *args)
     return {'admit': d['admit'], 'reason': d['reason'], 'level': d['level'],
             'calmSinceMs': d['pressure']['calmSinceMs'], 'elevatedSeenMs': d['pressure'].get('elevatedSeenMs'),
+            'stallOverMs': d['pressure'].get('stallOverMs'),
             'freeMb': d['freeMb'], 'marginMb': d['marginMb'],
             'owedMb': d['owedMb'], 'reservedMb': d['reservedMb'], 'costMb': d['costMb']}

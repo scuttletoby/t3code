@@ -663,10 +663,12 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   threadId: ThreadId,
   link: Schema.optional(Schema.String),
   messageId: MessageId,
-  runId: RunId,
+  /** Absent only with `delivery: "held"`. */
+  runId: Schema.optional(RunId),
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
-  delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+  /** Fork: `held`: no agent slot is free, so the server keeps the message and sends it itself. */
+  delivery: Schema.Literals(["started", "queued", "steered", "restarted", "held"]),
   /** With `steered`: whether the provider has read the message yet. */
   read: Schema.optional(Schema.Boolean),
 });
