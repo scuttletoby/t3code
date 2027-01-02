@@ -288,6 +288,17 @@ class Clones(Case):
             os.unlink(path)
             shutil.rmtree(os.path.join(clone, 'packages'))
 
+        shared = self.file(self.path('shared', 'item'))
+        os.symlink(os.path.dirname(shared), os.path.join(self.mkdir(clone, 'packages', 'secret-provider'), '.pytest_cache'))
+        for pattern in ('.pytest_cache', 'packages/secret-provider/*'):
+            with self.subTest('a linked cache', pattern=pattern):
+                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                self.idle(clone)
+                item = self.assertDeletes(self.plan(cfg), clone)
+        self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+        self.assertFalse(os.path.exists(clone))
+        self.assertTrue(os.path.isfile(shared))
+
     def test_ignored_cache_contents_are_checked_before_removal(self):
         cases = (
             ('build/', 'pkg/output.pyc', 'pkg/.netrc', False),
@@ -750,12 +761,17 @@ class Clones(Case):
                 self.assertTrue([line for line in lines if f'not there: {absent}, which {user} needs' in line], lines)
             os.unlink(user) if os.path.islink(user) else shutil.rmtree(user)
 
+        # In a second root: always read after the user, whatever order the folder lists its names in.
+        backup = os.path.join(self.mkdir('second'), 'backup')
+        self.git(self.work, 'clone', '-q', '--shared', source, backup)
+        both = self.cfg(clones={'roots': [{'root': self.work}, {'root': os.path.dirname(backup)}]})
+        os.symlink(gone, user)
+        with self.subTest('another user after a dangling link'):
+            self.assertKept(self.plan(both), source, 'objects borrowed', 'backup')
+        os.unlink(user)
         orphan(gone)
-        with self.subTest('another user after it'):
-            backup = os.path.join(self.work, 'backup')
-            self.git(self.work, 'clone', '-q', '--shared', source, backup)
-            self.assertKept(self.plan(cfg), source, 'objects borrowed', 'backup')
-        shutil.rmtree(backup)
+        with self.subTest('another user after an orphan'):
+            self.assertKept(self.plan(both), source, 'objects borrowed', 'backup')
         with self.subTest('the last check'):
             item = self.assertDeletes(self.plan(cfg), source)
             self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
@@ -764,6 +780,8 @@ class Clones(Case):
 
     def test_any_other_error_on_a_needed_path_keeps_every_clone(self):
         source = self.loose()
+        with mock.patch.object(os, 'stat', side_effect=FileNotFoundError), self.assertRaisesRegex(self.c.facts.Unreadable, 'changed while'):
+            self.c.rules._dependency_path(source, set())
         user = os.path.join(self.work, 'a-user')
         shut = self.mkdir('shut')
         self.file(os.path.join(shut, 'file'))
@@ -992,6 +1010,31 @@ class WorkFolders(Case):
         self.assertTrue(any('in use' in line for line in lines), lines)
         self.assertTrue(os.path.isfile(os.path.join(path, 'new')))
 
+    def test_a_configured_root_that_is_not_there_keeps_an_approved_clone(self):
+        """Checkouts in it may borrow from the clone, and nobody can ask them while the drive is away."""
+        source = self.age(self.loose('source', hours=192), 8)
+        second, away = self.path('second'), self.path('away')
+        work = [dict(root=self.work, approved=['source'])]
+        for kind, cfg in (
+            ('workFolders', self.cfg(workFolders=[*work, dict(root=second)])),
+            ('clones', self.cfg(workFolders=work, clones={'roots': [{'root': second}]})),
+            ('worktrees', self.cfg(workFolders=work, worktrees={'repos': [{'root': second, 'github': fx.REPO}]})),
+        ):
+            with self.subTest(kind):
+                self.mkdir('second')
+                item = self.assertDeletes(self.plan(cfg), source)
+                borrower = os.path.join(second, 'borrower')
+                self.git(second, 'clone', '-q', '--shared', source, borrower)
+                self.assertKept(self.plan(cfg), source, 'objects borrowed', 'borrower')
+                os.rename(second, away)
+                self.assertKept(self.plan(cfg), source, 'could not read', second)
+                self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+                self.assertEqual(item.refusal.code, 'could not read')
+                os.rename(away, second)
+                self.assertKept(self.plan(cfg), source, 'objects borrowed', 'borrower')
+                self.assertEqual(self.git(borrower, 'cat-file', '-t', 'HEAD'), 'commit')
+                shutil.rmtree(second)
+
     def test_interrupted_delete_is_journaled_and_never_resumed(self):
         cfg = self.work_cfg('clone')
         path = self.age(self.clone('clone', into=self.work), 8)
@@ -1092,6 +1135,14 @@ MUTATIONS = {
                                                Clones, 'test_an_absent_path_keeps_only_the_clone_that_would_contain_it'),
     'clones: the plan names an absent path': ('rules', 'out.notes += absent_notes(cfg)', 'pass',
                                               Clones, 'test_an_absent_path_keeps_only_the_clone_that_would_contain_it'),
+    'clones: a user after a dangling link': ('rules', "            if path is None:\n                continue", "            if path is None:\n                break",
+                                             Clones, 'test_an_absent_path_keeps_only_the_clone_that_would_contain_it'),
+    'clones: a path that changed while it was read': ('rules', 'if absent and not gone:', 'if False:',
+                                                      Clones, 'test_any_other_error_on_a_needed_path_keeps_every_clone'),
+    'work-folders: a root that is not there': ('rules', '        elif strict:', '        elif False:',
+                                               WorkFolders, 'test_a_configured_root_that_is_not_there_keeps_an_approved_clone'),
+    'clones: names above a linked cache': ('rules', 'above = parts if os.path.islink(full) else folders', 'above = folders',
+                                           Clones, 'test_names_of_folders_above_a_cache_count_only_for_listed_output'),
     'clones: names above listed output': ('rules', 'None) in REGENERABLE', 'None) is not None',
                                           Clones, 'test_names_of_folders_above_a_cache_count_only_for_listed_output'),
     'clones: a GitHub origin': ('rules', "if found is None:\n            return Refusal('no remote'",

@@ -465,12 +465,15 @@ thread table (an empty file, a layout this code does not know) keeps every clone
 roots would both see is refused when the machine file is read. A clone stays when GitHub cannot answer,
 even after `usedHours`.
 
-Before any rule removes a full clone, planning and the final scan check direct entries of all configured
-worktree, clone and work-folder roots, including kept entries and bare repositories. They also check clones
-named separately in `worktrees.repos[].clones`. The cleaner keeps the private and common Git directories and
+Before the `worktrees`, `clones` or work-folders rule removes a full clone, planning and the final scan check direct
+entries of all configured worktree, clone and work-folder roots, including kept entries and bare repositories. The
+`tmp` rule has no such check: a clone in the temp folder can go while another checkout borrows from it. Planning
+and the final scan also check clones named separately in `worktrees.repos[].clones`. The cleaner keeps the private and common Git directories and
 follows chains of `objects/info/alternates`. Paths needed along the way count too, including directories
 before `..` and intermediate links to a checkout. Linked Git metadata and unreadable or ambiguous
-dependencies keep the clone. A missing root is allowed.
+dependencies keep the clone. The `worktrees` and `clones` rules skip a configured root that is not there. The
+work-folders rule does not: it keeps every approved clone (`could not read`) and names that root, since a checkout in
+it may borrow from the clone.
 A needed path that is not there (an orphaned worktree, a lender that was removed) keeps only a clone that would
 contain it, and the plan names both: `not there: <path>, which <checkout> needs`. Everything else that checkout needs
 still counts. Only "does not exist" is treated this way: any other error keeps every clone (`could not read`). What a
@@ -479,6 +482,24 @@ Git's own worktree list is read NUL-delimited (`git worktree list --porcelain -z
 break in a path cannot hide a worktree. An older Git gives no answer, which keeps every checkout and branch that
 needs the list (`could not read`).
 Borrowers outside this inventory can go unseen. Working files go first and `.git` last.
+
+#### Kept on purpose
+
+These checkouts stay although their work is finished:
+
+- One with Git LFS files, or with another filter that changes bytes (such as git-crypt): `working bytes differ from
+  git`. The cleaner compares a filtered file with the bytes git stores, so that an edit `git status` hides is not
+  lost. Git stores a small pointer for an LFS file, so the two always differ, also when nobody edited the file
+  ([#3496](https://github.com/scuttletoby/t3code/issues/3496)).
+- One whose listed build output (`regenerable`) has a credential-looking name in it, or stands below a folder with
+  one: `.venv` with pip's `cacert.pem`, a test certificate in `build/resources/test`, `dist/.env.example`,
+  `dist/design-tokens.json`, `target/.../lib-secret_service`, `token-service/build`. Also one with a leftover socket
+  in a listed folder.
+- A clone another configured checkout needs, or that a link in a root leads to, and a clone that would contain a path
+  an orphaned worktree still names: `objects borrowed`.
+- Every clone, while one entry of a root has a linked or unreadable `.git`, a link loop, or a file where git keeps a
+  folder, or while a configured root is a dangling link or cannot be listed: `could not read`.
+- Every approved work folder that is a clone, while a configured root is not there: `could not read`.
 
 ### `docker`
 

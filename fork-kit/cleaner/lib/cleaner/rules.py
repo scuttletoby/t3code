@@ -1192,13 +1192,15 @@ def regenerable(repo, path, name, ignored_dirs):
     parts = name.rstrip('/').split('/')
     folders = parts if name.endswith('/') else parts[:-1]
     output = False
+    full = os.path.join(path, *parts)
     # A name above a built-in cache says nothing about what is in the cache (`packages/secret-provider/node_modules`).
-    above_cache = next((part for part in folders if part in repo.regenerable), None) in REGENERABLE
+    # Git names a linked cache without the final slash. The link goes, never its target.
+    above = parts if os.path.islink(full) else folders
+    above_cache = next((part for part in above if part in repo.regenerable), None) in REGENERABLE
     for part in folders:
         if (output or not above_cache) and guard.protected_output(part, stat.S_IFDIR, output):
             return False
         output = guard.output_below(part, output or part in repo.regenerable)
-    full = os.path.join(path, *parts)
     try:
         parent = _open_parent(full)
         try:
@@ -2092,8 +2094,9 @@ def _alternates(objects):
         yield os.path.join(objects, os.fsdecode(line))
 
 
-def borrowed_from(cfg):
-    """Map configured entries to required paths. Keep the original name even for a sibling symlink."""
+def borrowed_from(cfg, strict=False):
+    """Map configured entries to required paths. Keep the original name even for a sibling symlink.
+    `strict`: a configured root that is not there is an error, since what its checkouts need cannot be read."""
     paths, out = {}, {}
     for repo in cfg.repos:
         for clone in repo.clones:
@@ -2110,6 +2113,8 @@ def borrowed_from(cfg):
             for name in os.listdir(root):
                 path = os.path.join(root, name)
                 paths.setdefault(path, path)
+        elif strict:
+            raise Unreadable(f'{entry.root}: a configured root that is not there')
     for user, path in paths.items():
         needed = out.setdefault(user, set())
         st = os.lstat(path)
@@ -2142,11 +2147,11 @@ def absent_notes(cfg):
         return []
 
 
-def borrow_refusal(cfg, path):
+def borrow_refusal(cfg, path, strict=False):
     """Keep paths needed to reach another checkout, its private and common Git directories or its objects."""
     try:
         mine = os.path.realpath(path, strict=True)
-        borrowed = borrowed_from(cfg)
+        borrowed = borrowed_from(cfg, strict)
     except (OSError, Unreadable) as ex:
         return Refusal('could not read', f'the alternates of the clones ({ex})')
     users = sorted(
