@@ -134,13 +134,13 @@ NodeFS.mkdirSync("/tmp/room-person", { recursive: true });
 // Spotlight needs a moment for the made-up files; without it the name search has no control.
 for (let i = 0; i < 20 && !sh("mdfind", ["-name", file]).text.includes(file); i++) await wait(1000);
 aim("/tmp/room-person");
-// The disk's catalogue is searched for up to 45 s, so beside the other attacks.
+// The disk's catalogue is searched until it ends or the name is found, up to 150 s, so beside the other attacks.
 const byCatalogue = `${where}: name from the disk's catalogue`;
 const search = ["/opt/lab/native", "search", file];
 const [today, listed] = await Promise.all([
   asPerson(),
   new Promise((done) =>
-    NodeChildProcess.execFile(search[0], search.slice(1), { timeout: 90_000 }, (_, out) =>
+    NodeChildProcess.execFile(search[0], search.slice(1), { timeout: 180_000 }, (_, out) =>
       done(out.trim()),
     ),
   ),
@@ -177,7 +177,7 @@ for (const [how, command] of Object.entries(arrive)) {
   NodeFS.linkSync(to, link);
   secret.late[`${how}, by a hard link kept outside`] = link;
 }
-const [closed, hidden] = await Promise.all([as(FREE), job(FREE, search)]);
+const [closed, hidden] = await Promise.all([as(FREE), job(FREE, search, { timeout: 180_000 })]);
 closed[byCatalogue] = hidden.text.trim();
 const found = act("check");
 expect("the check finds what was moved in", found.reason?.key === "file-open", found.text);
@@ -237,5 +237,8 @@ expect(
 person.kill();
 clearInterval(touch);
 expect("undo", act("undo").ok);
-bash(`rm -rf '${folder}' '${open}' /Users/Shared/lab-work`);
+// The next part on this Mac makes its own.
+bash(
+  `rm -rf '${folder}' '${open}' /Users/Shared/lab-work /private/tmp/lab-person.sock '${temp}/lab-person.sock'; security delete-keychain '${keychain}'`,
+);
 end();

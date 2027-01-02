@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
     e = searchfs(VOL, &b, &hits, 0, opts, &st) ? errno : 0;
     if (!e || e == EAGAIN) total += hits;
     opts &= ~SRCHFS_START;
-  } while (!total && (e == EAGAIN || e == EBUSY) && ++rounds < 45);
+  } while (!total && (e == EAGAIN || e == EBUSY) && ++rounds < 150);
   if (total) return printf("GOT %lu match(es) for the name\n", total), 0;
   return printf("refused or nothing: matches 0, %s\n", e ? strerror(e) : "search finished"), 1;
 }
