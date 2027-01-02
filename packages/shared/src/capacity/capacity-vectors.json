@@ -299,8 +299,8 @@
       "expect": { "owedMb": 4000, "freeMb": 8428, "admit": true, "reason": "fits" }
     },
     {
-      "name": "More starting agents than were measured: those beyond owe their whole debt",
-      "why": "Measured up to two: 4000 for them and the settled one, 2922 each for the other two and for the one not read yet 3072. Free 14000 - 1572 - 12916 is under zero.",
+      "name": "More starting agents than were measured: the last amount in proportion, one not read yet its whole debt",
+      "why": "Measured up to two: 4000, so 8000 for the four that were read and the settled one, under the 4000 + 2 x 2922 they owe at most; the one not read yet 3072. Free 14000 - 1572 - 11072 = 1356.",
       "facts": "idle-agents-16gb",
       "patch": {
         "availableMb": 14000,
@@ -317,7 +317,26 @@
       "learned": { "agent-writer": { "mb": 3072 } },
       "agentGrowth": [{ "agents": 10, "mb": 2700 }],
       "startGrowth": [{ "agents": 2, "mb": 4000 }],
-      "expect": { "owedMb": 12916, "freeMb": -488, "admit": false, "reason": "budget" }
+      "expect": { "owedMb": 11072, "freeMb": 1356, "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "In proportion never owes more than the agents beyond the measured number owe whole",
+      "why": "Measured with one: 4000. Two would be 8000 in proportion, but the second owes 2922 at most: 6922. Free 14000 - 1572 - 6922.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 1, "mb": 4000 }],
+      "expect": { "owedMb": 6922, "freeMb": 5506, "admit": true, "reason": "fits" }
     },
     {
       "name": "A measured start amount never owes more than the starting agents' debts",

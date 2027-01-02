@@ -359,6 +359,19 @@ def cgroup_used(folder):
     return (total if held is None else held) + swap
 
 
+def cgroup_need(folder):
+    """cgroup_used plus how far the cgroup's memory.peak was above its memory.current: the most it can have needed.
+    A kernel without memory.peak (before 5.19), or a file that cannot be read: what it uses now."""
+    used = cgroup_used(folder)
+    if used is None:
+        return None
+    try:
+        return used + max(0, int(_read(os.path.join(folder, 'memory.peak')))
+                          - int(_read(os.path.join(folder, 'memory.current'))))
+    except (OSError, ValueError):
+        return used
+
+
 def pressure(folder):
     """(full avg10, some avg60) of the cgroup's memory.pressure; (0, 0) when it cannot be read."""
     full10 = some60 = 0.0
@@ -469,13 +482,14 @@ class Box:
         folder = self.folder(scope) if scope else None
         return cgroup_used(folder) if folder else None
 
-    def containers_used(self, scope):
+    def containers_used(self, scope, high=False):
         """#2698: what the running containers the job in `scope` labelled hold now (cgroup_used of each noted
-        cgroup), 0 without any or while the slice is not active (nothing to compare the cgroups with)."""
+        cgroup), 0 without any or while the slice is not active (nothing to compare the cgroups with). high: the most
+        each held since it started (cgroup_need)."""
         if not scope or not self.slice_cg:
             return 0
-        own = self.slice_cg + '/' + scope
-        return sum(cgroup_used(self.cg_root + path) or 0 for path in container_cgroups(self.queue_dir, scope, own))
+        own, read = self.slice_cg + '/' + scope, cgroup_need if high else cgroup_used
+        return sum(read(self.cg_root + path) or 0 for path in container_cgroups(self.queue_dir, scope, own))
 
 
 # ---------- every user's waiting jobs (#2732) ----------
@@ -1669,6 +1683,13 @@ class Queue:
         return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step,
                            max_percent=learned_max_percent())
 
+    def hold_reservation(self, kind, mb, containers):
+        """hold_reservation() from this user's peaks.json: (MB, how, the key its start is learned under)."""
+        step = hold_step(mb, containers)
+        runs = ((read_steps(self.box.state_dir, self.out).get(kind) or {}).get(step) or {}).get('runs', [])
+        cap = self.box.facts(self.cfg)['budget'] // MB - self.cfg['vmReserveMb']
+        return (*hold_reservation(mb, runs, cap, learned_min_percent(), learned_max_percent()), step)
+
     # ----- waiting -----
 
     def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None,
@@ -2290,6 +2311,16 @@ def _learned(top):
     return int(math.ceil(top * LEARN_MARGIN / LEARN_ROUND_MB)) * LEARN_ROUND_MB
 
 
+def learned_min_percent():
+    """The capacity rule's learnedBounds.minPercent: the least a learned cost may be of its start value; 100 (nothing
+    is learned below it) when the rule cannot be read."""
+    try:
+        cr = kit_load.load('capacity_rule', 'lib/capacity_rule.py', __file__)
+        return cr.shipped_rule()['learnedBounds']['minPercent']
+    except Exception:
+        return 100
+
+
 def learned_max_percent():
     """The capacity rule's learnedBounds.maxPercent, the bound heavy facts and t3-capacity put on a learned cost
     (#1816), or LEARN_MAX_PERCENT when this kit's rule cannot be read."""
@@ -2473,6 +2504,31 @@ def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_
     return mb, how
 
 
+HOLD_RUNS = GROWTH_MIN_RUNS     # successful starts a hold needs before it books what they used
+
+
+def hold_step(mb, containers):
+    """#3427: the key a hold's starts are learned under: its label and its size, so another network, or the same one
+    asked for with other servers, learns anew. A hash: the label is the caller's text, and a key has STEP_RE's form."""
+    return f'hold:{mb}:{hashlib.sha256(containers.encode("utf-8", "surrogateescape")).hexdigest()[:16]}'
+
+
+def hold_reservation(mb, runs, cap_mb=None, min_percent=100, max_percent=LEARN_MAX_PERCENT):
+    """#3427: (MB a `--hold --containers` books, how it was chosen). The caller's --mb until HOLD_RUNS of its last starts
+    exited 0 (runs: [[MB, 0 or 1], ...]), then the highest of all of them x 1.15, rounded up to 128 MB, as every job.
+    A start that stopped half-way used too little and can still exit 0: the highest counts, five are needed, and it
+    is never below min_percent of --mb. Raised at most to max_percent of --mb and to cap_mb (reservation())."""
+    if sum(ok for _mb, ok in runs) < HOLD_RUNS:
+        return mb, 'held'
+    top = max(used for used, _ok in runs)
+    low, high = -(-mb * min_percent // 100), max(mb, mb * max_percent // 100)
+    if cap_mb is not None:
+        high = max(mb, min(high, cap_mb // LEARN_ROUND_MB * LEARN_ROUND_MB))
+    return (min(high, max(low, _learned(top))),
+            f'learned from the containers of its last {len(runs)} starts (most: {top} MB, x {LEARN_MARGIN}; '
+            f'asked: {mb} MB)')
+
+
 def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False, old_step=None):
     """Add a run's peak to the kind's history, and to its step's when it has one (ok: the command exited 0 by
     itself), under the queue lock and the lock of peaks.json's folder (one file per user, one queue lock per slice):
@@ -2497,7 +2553,8 @@ def _record_peak(queue, d, kind, peak_mb, step, ok, old_step=None):
     kinds, steps, writable = load_peaks(d, queue.out)
     if not writable:
         return
-    kinds[kind] = (kinds.get(kind, []) + [int(peak_mb)])[-LEARN_KEEP:]
+    if not (step or '').startswith('hold:'):     # a hold's containers are no run of the kind itself (#3427)
+        kinds[kind] = (kinds.get(kind, []) + [int(peak_mb)])[-LEARN_KEEP:]
     data = {'v': VERSION, 'kinds': kinds}
     if step:
         mine = steps.setdefault(kind, {})
@@ -2553,6 +2610,30 @@ class Sampler:
         """record() after a stop signal: a short try for the lock, so a "stop now" never waits on the queue. A
         stopped run may have ended before its peak: it never lowers its step."""
         self.record(STOP_LOCK_WAIT, stopped=True)
+
+
+class HoldSampler(Sampler):
+    """#3427: the same for a hold that names its containers: what they needed, never the holder's own few MB. For each
+    the kernel's high-water mark counts too (its use now plus how far memory.peak was above memory.current), so a
+    spike between two looks is seen. Recorded under hold_step; without a container seen, nothing."""
+
+    def __init__(self, queue, ticket, step):
+        super().__init__(queue, ticket)
+        self.step = step
+
+    def sample(self):
+        try:
+            self.peak = max(self.peak, self.queue.box.containers_used(self.ticket.data.get('scope'), high=True))
+        except Exception:
+            pass
+
+    def record(self, wait=None, stopped=False):
+        if self.peak:
+            try:
+                ok = self.status is not None and not stopped and os.waitstatus_to_exitcode(self.status) == 0
+            except ValueError:
+                ok = False
+            record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait, step=self.step, ok=ok)
 
 
 # ---------- the verbs ----------

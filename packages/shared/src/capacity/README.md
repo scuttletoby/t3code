@@ -71,13 +71,16 @@ of `starting` agents, the p99 of how much all agents together (new and older) gr
 least that many were new. With them, in the `agentGrowth` form:
 
 ```
-joined   = the starting agents that were read, at most as many as the last point; the largest debts stay out
+joined   = the starting agents that were read
 amount   = max(amount(n), min(startAmount(joined), amount(n) + debts of joined))
-owed     = sum over jobs, agents with no reading yet and starting agents not joined: debt
+owed     = sum over jobs and agents with no reading yet: debt
          + min(debts of the settled and the joined, amount)
 ```
 
-Above the last point nothing is estimated: each further new agent owes its whole debt. No points: every new agent does.
+Above the last point `startAmount` is its amount in proportion to the count, as `amount(n)` is, but never more than the
+last amount plus the whole debts of the agents beyond it (the largest ones). Until #3427 each of those owed its whole
+debt: with five measured at 3.7 GB and eight new, the other three held 8.3 GB more, while all agents of that host never
+grew by more than 3.7 GB in any 10 minutes with six or more new. No points: every new agent owes its whole debt.
 
 The rule file has no points of either kind: the kit passes them in its mode `real` (`heavy.capacity.mode`,
 fork-kit/heavy/README.md), the server takes them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
