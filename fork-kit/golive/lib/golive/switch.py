@@ -684,7 +684,7 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         # a refusal or error before the stop began removes this run's pre-copy; from then it is kept
         with coldcopy.dropped_if_unused(run, cfg.backup_dir, dest, lambda: p.get('stopping', False)) as made:
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
-                p['held'] = coldcopy.precopy(run, cfg.home, dest, made)
+                p['held'] = coldcopy.precopy(run, cfg.home, dest, made, facts=facts)
                 facts['files'] = sum(h[0] == 'file' for h in p['held'].values())
             server, rehearsal = p['server'], p['rehearsal']
             old = server['version']

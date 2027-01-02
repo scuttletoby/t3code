@@ -18,7 +18,7 @@ A guard (a second detached unit, started before T3 stops) waits for the run to e
 again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
 import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, select, shutil, signal, sqlite3, stat, \
-    subprocess, sys, tempfile, time
+    struct, subprocess, sys, tempfile, time
 
 from golive import barrier, check as check_mod, handoff, journal, keptruntime, live, osadapter, pause, strays
 
@@ -62,6 +62,10 @@ ROLLBACK_FILES = frozenset(n for name in DEFAULT_RESTORE
                            for n in ([name, f'{name}-wal', f'{name}-journal'] if name.endswith('.sqlite') else [name]))
 MB = 1024 * 1024
 _FICLONE = 0x40049409  # Linux ioctl(dst_fd, FICLONE, src_fd): copy-on-write extent sharing (btrfs, XFS, etc.)
+_FICLONERANGE = 0x4020940d  # the same for one range: struct file_clone_range (src fd, src offset, length, dst offset)
+# One clone call on a live file covers this much (#3459). btrfs before Linux 6.10 locks the source for the whole call,
+# and the call handles every piece of it: a piece is 4 KiB or more, so at most 256 pieces here.
+CLONE_RANGE = 1 << 20
 _BTRFS_IOC_FS_INFO = 0x8400941f  # Linux ioctl(fd, BTRFS_IOC_FS_INFO, buf): 1024-byte struct, fsid UUID at [16:32]
 _CLONE_NOFOLLOW = 0x0001  # macOS APFS clonefile(2): do not follow symlinks
 _clock = time.monotonic  # the stop limit's clock; tests change it
@@ -134,6 +138,29 @@ def _try_reflink_fd(src_fd, dst_fd):
         return True
     except OSError:
         return False
+
+
+def _clone_live_fd(src_fd, dst_fd):
+    """Clone a file that is in use into the empty dst_fd, CLONE_RANGE at a time, so its readers and writers get in
+    between two calls. Returns (bytes cloned from the start, longest call in seconds); what is missing (no clone
+    support, or the file shrank under a call) is the caller's to copy. Not one moment of the file: what is written
+    meanwhile may be in it or not, as in a plain copy."""
+    at, longest = 0, 0.0
+    if not sys.platform.startswith('linux'):
+        return at, longest
+    while (left := os.fstat(src_fd).st_size - at) > 0:
+        last = left <= CLONE_RANGE  # 0: to the end of the file as it is then, which need not be a whole block
+        began = time.monotonic()
+        try:
+            fcntl.ioctl(dst_fd, _FICLONERANGE, struct.pack('qQQQ', src_fd, at, 0 if last else CLONE_RANGE, at))
+        except OSError:
+            break
+        finally:
+            longest = max(longest, time.monotonic() - began)
+        if last:
+            return os.fstat(dst_fd).st_size, longest
+        at += CLONE_RANGE
+    return at, longest
 
 
 def _try_clonefile(src, dst):
@@ -484,11 +511,14 @@ def _syncfs(path):
     keptruntime._syncfs(path)
 
 
-def _precopy_file(src, dst):
+def _precopy_file(src, dst, timing=None):
     """The pre-copy of one file, while T3 runs: (bytes, sha256 of what was read, _sig before the read, _sig after),
     or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Uses a
-    copy-on-write reflink where supported, falling back to a plain chunked copy. Not synced here (precopy syncs the
-    folder once)."""
+    copy-on-write reflink where supported (on Linux in ranges, _clone_live_fd), falling back to a plain chunked copy.
+    Not synced here (precopy syncs the folder once). timing: filled with how it was copied, in how many seconds and the
+    longest single clone call."""
+    timing = {} if timing is None else timing
+    began = time.monotonic()
     try:
         fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as e:
@@ -500,30 +530,33 @@ def _precopy_file(src, dst):
         if not stat.S_ISREG(before.st_mode):
             return None
         if _try_clonefile(src, dst):
+            took = time.monotonic() - began
+            timing.update(how='clonefile', seconds=round(took, 3), longestCallSeconds=round(took, 3))
             os.chmod(dst, stat.S_IMODE(before.st_mode))
             after = os.fstat(fd_in)
             with open(dst, 'rb') as f:
                 size, digest = _hash_stream(f)
             return size, digest, _sig(before), _sig(after)
-        h, size = hashlib.sha256(), 0
-        reflinked = False
+        h = hashlib.sha256()
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         try:
-            if _try_reflink_fd(fd_in, fd):
-                os.fchmod(fd, stat.S_IMODE(before.st_mode))
-                reflinked = True
-            else:
-                while chunk := os.read(fd_in, CHUNK):
-                    h.update(chunk)
-                    size += len(chunk)
-                    view = memoryview(chunk)
-                    while view:
-                        view = view[os.write(fd, view):]
-                os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
+            cloned, longest = _clone_live_fd(fd_in, fd)
+            size = cloned
+            os.lseek(fd_in, size, os.SEEK_SET)
+            os.lseek(fd, size, os.SEEK_SET)
+            while chunk := os.read(fd_in, CHUNK):
+                h.update(chunk)
+                size += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
+            os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
         finally:
             os.close(fd)
+        timing.update(how='cloned in ranges' if cloned else 'plain copy', seconds=round(time.monotonic() - began, 3),
+                      longestCallSeconds=round(longest, 3))
         after = os.fstat(fd_in)
-        if reflinked:
+        if cloned:
             with open(dst, 'rb') as f:
                 size, digest = _hash_stream(f)
             return size, digest, _sig(before), _sig(after)
@@ -532,7 +565,7 @@ def _precopy_file(src, dst):
         os.close(fd_in)
 
 
-def precopy(run, home, dest, made, rollout_copy=False):
+def precopy(run, home, dest, made, rollout_copy=False, facts=None):
     """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
     dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
     holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig, blocks)}: settled when
@@ -541,7 +574,8 @@ def precopy(run, home, dest, made, rollout_copy=False):
     blocks the digest of each BLOCK of the copy's file as read back (finish_copy writes only the others). What T3
     removes or replaces while this runs is left out or taken as it was: finish_copy() puts it right after the stop.
     dest is new (never over an old copy): once this made it, it is appended to made (dropped_if_unused's list), so
-    only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop)."""
+    only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop).
+    facts: the step's, for the journal; gets 'copied', how each file was copied and how long that took (#3459)."""
     run.require_step('pre-copy')
     userdata, out = os.path.join(home, 'userdata'), os.path.join(dest, 'userdata')
     began = time.time_ns()
@@ -566,8 +600,11 @@ def precopy(run, home, dest, made, rollout_copy=False):
             os.symlink(e['target'], dst)
             held[rel] = ('link', e['target'])
         else:
-            got = _precopy_file(src, dst)
+            timing = {}
+            got = _precopy_file(src, dst, timing)
             if got is not None:
+                if facts is not None:
+                    facts.setdefault('copied', {})[rel] = {'bytes': got[0], **timing}
                 size, digest, before, after = got
                 settled = (after == before and size == before[2] and before[4] < began - RACY_NS)
                 held[rel] = ('file', digest, before, settled)
@@ -2460,7 +2497,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
 
         def prepare(made):
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
-                held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy)
+                held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy, facts=facts)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
             with run.step('guard', throwaway=True) as facts:
                 unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
