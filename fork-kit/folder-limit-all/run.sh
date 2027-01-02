@@ -21,6 +21,11 @@ case "$PROVIDER" in
   codex) add @openai/codex@0.180.0 ;;
   pi) add --ignore-scripts @earendil-works/pi-coding-agent@1.10.0 ;;
   opencode2) add @opencode/cli@2.7.0 ;;
+  others) export HOME_REAL="$HOME"; add @cursor/sdk@1.5.5; mkdir -p others
+    (curl -fsSL https://cli.kiro.dev/install | bash) >kiro.log 2>&1 || tail -5 kiro.log
+    (curl -fsSL https://dev.meta.ai/install.sh | bash) >muse.log 2>&1 || tail -5 muse.log
+    (curl -fsSL https://antigravity.google/cli/install.sh | bash) >agy.log 2>&1 || tail -5 agy.log
+    for p in kiro-cli muse agy; do f="$(find "$HOME/.local" "$HOME/.muse" /Applications -name "$p" 2>/dev/null | head -1)"; [ -n "$f" ] && cp -L "$f" others/ || echo "no $p"; done ;;
   opencode) add opencode-ai ;;
   fx) os=linux; [ "$(uname -s)" = Darwin ] && os=macos; arch=$(uname -m | sed 's/arm64/aarch64/')
     curl -fsSL "https://releases.fx.sh/v0.0.21/fx-$os-$arch.tar.gz" | tar -xzf -
@@ -28,4 +33,5 @@ case "$PROVIDER" in
 esac
 if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then node="$tools/node/bin/node"; export PATH="$tools/node/bin:$PATH" LAB_TOOLS="$tools"
 else node="$tools/node/node.exe"; export PATH="$tools/node:$PATH" LAB_TOOLS='C:\lab-tools'; fi
+[ "$PROVIDER" != others ] || { "$node" lab/others.mjs; exit; }
 for mode in $MODES; do echo "##[group]$PROVIDER $mode"; "$node" lab/lab.mjs "$PROVIDER" "$mode" || echo "lab failed"; echo "##[endgroup]"; done

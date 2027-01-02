@@ -28,6 +28,8 @@ jobs:
           - { os: windows-2025, provider: fx }
           - { os: windows-11-arm, provider: fx }
         include:
+          - { os: ubuntu-24.04, provider: others, modes: wall }
+          - { os: macos-26, provider: others, modes: wall }
           - { os: ubuntu-24.04, provider: pi, modes: wallshared }
           - { os: macos-26, provider: pi, modes: wallshared }
           - { os: windows-2025, provider: pi, modes: wallshared }
