@@ -1,0 +1,41 @@
+name: Protected btrfs proof
+
+# Research for #3229. This branch is never merged: made-up folders in disposable virtual machines on hosted runners only.
+on:
+  push:
+    branches: [research/protected-btrfs-3229]
+
+permissions: {}
+
+jobs:
+  proof:
+    if: ${{ github.repository_id == '1455037189' }}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fedora-44
+            image: https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2
+          - name: opensuse-tumbleweed
+            image: https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2
+          - name: arch
+            image: https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: The files of this commit, and the program of the Linux part
+        run: |
+          mkdir proof && cd proof
+          for f in vm.py theirs.py number.bundle.mjs; do curl -fsSLO "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/fork-kit/protected-btrfs/$f"; done
+          curl -fsSLO "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/ebef907e0d4d0d38c62019738a8a736c42dd87e8/apps/server/src/fork/protectedLinux/program.raw.py"
+          cp "$(command -v node)" node
+          sudo apt-get -qq update; sudo apt-get -qq -y install --no-install-recommends qemu-system-x86 qemu-utils genisoimage >/dev/null 2>&1
+      - name: Measure
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: sudo /usr/bin/python3 -u proof/vm.py "$IMAGE"
