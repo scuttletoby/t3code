@@ -37,7 +37,7 @@ Settings shows which thread it is, with **Open**.
   has [its own places](#on-the-phone).
 - It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
   those commands for it from every client, agent and tool (and automatic settlement skips it), with
-  a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
+  a text that says to switch the assistant off first. The thread menu's Role entry says so for it, and
   the server refuses a settings save that moves or clears `threadRoles.assistant` (only the keeper's
   own save may). The menus still show Archive, Delete, Settle and Rename for it for now (hiding them
   needs new lines in upstream files, a later pull request); the server refuses each.

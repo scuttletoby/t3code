@@ -1,9 +1,11 @@
 {
-  "why": "The assistant's face at the right end of every thread's top bar on the phone, which opens the assistant (#2614; fork/assistantFace/forkThreadHeader.tsx): one import, one hook call and one props spread after upstream's own. Without a shown assistant the spread is empty and the bar is upstream's.",
+  "why": "The assistant's face at the right end of every thread's top bar on the phone, which opens the assistant (#2614; fork/assistantFace/forkThreadHeader.tsx): one import, one hook call and one props spread after upstream's own. Without a shown assistant the spread is empty and the bar is upstream's. The title's menu also gets the Role entry (#3308; fork/calmSidebar/forkThreadRoleMenu.ts): one import and one push.",
   "added": [
     "import { useForkHeaderFace } from \"../../fork/assistantFace/forkThreadHeader\"; // Fork (assistant)",
     "// Fork (assistant): its face at the end of the bar, and the room it takes from the title.",
     "const forkFace = useForkHeaderFace(props.thread, titleMenu, panes.contentPaneWidth);",
-    "{...forkFace} // Fork (assistant)"
+    "{...forkFace} // Fork (assistant)",
+    "import { useForkRoleTitleItems } from \"../../fork/calmSidebar/forkThreadRoleMenu\"; // Fork (thread roles)",
+    "titleMenu.push(...useForkRoleTitleItems(props.draft ? undefined : props.thread)); // Fork (thread roles)"
   ]
 }

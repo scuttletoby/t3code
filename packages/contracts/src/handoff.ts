@@ -9,6 +9,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { subOrchestratorLead } from "./threadRoles.ts";
 
 /**
  * `off`: no early handoff, only one at a turn end just before the context is full.
@@ -217,8 +218,8 @@ export function resolveHandoffSettings(
 
 /**
  * The role a thread holds in `threadRoles`: the assistant (only while `assistantEnabled` is on),
- * its own project's orchestrator, or a sub-orchestrator or gardener marked under that orchestrator
- * (a mark under any other thread is stale and gives none). The caller checks the thread is there
+ * its own project's orchestrator, a sub-orchestrator marked under any project's orchestrator, or a
+ * gardener marked under its own (a mark under any other thread is stale and gives none). The caller checks the thread is there
  * and not archived (the handoff's read does).
  */
 export function holdsThreadRole(
@@ -232,13 +233,18 @@ export function holdsThreadRole(
   assistantEnabled = true,
 ): HandoffThreadRole {
   if (assistantEnabled && roles.assistant === thread.id) return "assistant";
-  if (!Object.hasOwn(roles.orchestrators, thread.projectId)) return null;
-  const orchestrator = roles.orchestrators[thread.projectId];
+  const orchestrator = Object.hasOwn(roles.orchestrators, thread.projectId)
+    ? roles.orchestrators[thread.projectId]
+    : undefined;
   if (orchestrator === thread.id) return "orchestrator";
-  const markedIn = (marks: { readonly [threadId: string]: string } | undefined) =>
-    marks !== undefined && Object.hasOwn(marks, thread.id) && marks[thread.id] === orchestrator;
-  if (markedIn(roles.subOrchestrators)) return "subOrchestrator";
-  return markedIn(roles.gardeners) ? "gardener" : null;
+  if (subOrchestratorLead(roles, thread.id) !== null) return "subOrchestrator";
+  const gardeners = roles.gardeners;
+  return orchestrator !== undefined &&
+    gardeners !== undefined &&
+    Object.hasOwn(gardeners, thread.id) &&
+    gardeners[thread.id] === orchestrator
+    ? "gardener"
+    : null;
 }
 
 /** The web app's handoff routes (fork/handoff/handoffRoutes.ts on the server). */

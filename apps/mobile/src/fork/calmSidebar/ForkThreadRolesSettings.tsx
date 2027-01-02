@@ -1,7 +1,6 @@
 /**
  * Fork (calm sidebar): each connected server's thread roles below the phone's Calm view switch, a
- * row per role with a menu of the threads that would hold it, plus Remove. A pick is an ordinary
- * settings save; the server refuses agents and a thread that cannot hold the role.
+ * row per role that is set, with Remove. A role is given in a thread's menu (Role).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
@@ -15,7 +14,7 @@ import { useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { rolePickPatch, roleSettingsRows } from "./threadRoleSettings.logic";
+import { roleSettingsRows } from "./threadRoleSettings.logic";
 
 export function ForkThreadRolesSettings() {
   const { environments } = useEnvironments();
@@ -38,9 +37,8 @@ export function ForkThreadRolesSettings() {
         const environmentId = environment.environmentId;
         const rows = roleSettingsRows({
           roles: environment.serverConfig?.settings.threadRoles,
+          assistantKept: environment.serverConfig?.settings.assistant?.enabled === true,
           threads: shells.filter((thread) => thread.environmentId === environmentId),
-          // A scratch project gets no orchestrator (roleSlots lists its pointer as a leftover, by
-          // its title); its threads may still be the assistant.
           projects: projects.filter((project) => project.environmentId === environmentId),
         });
         const canWrite = writable.has(environmentId);
@@ -49,6 +47,11 @@ export function ForkThreadRolesSettings() {
             key={environmentId}
             title={connected.length === 1 ? "Thread roles" : `Thread roles · ${environment.label}`}
           >
+            {rows.length > 0 ? null : (
+              <Text className="px-4 py-3 text-sm text-foreground-muted">
+                No thread holds a role.
+              </Text>
+            )}
             {rows.map((row, index) => {
               const content = (
                 <View
@@ -67,23 +70,23 @@ export function ForkThreadRolesSettings() {
                   )}
                 </View>
               );
-              if (!canWrite) return <View key={row.slot.key}>{content}</View>;
+              const remove = canWrite ? row.remove : null;
+              if (remove === null) return <View key={row.key}>{content}</View>;
               return (
                 <Menu
-                  key={row.slot.key}
+                  key={row.key}
                   title={row.label}
-                  actions={[...row.actions]}
-                  onPressAction={({ nativeEvent }) => {
-                    const patch = rolePickPatch(row.slot, nativeEvent.event);
-                    if (patch !== null) {
-                      void updateSettings({ environmentId, input: { patch } });
-                    }
-                  }}
+                  actions={[
+                    { id: "remove", title: "Remove role", attributes: { destructive: true } },
+                  ]}
+                  onPressAction={() =>
+                    void updateSettings({ environmentId, input: { patch: remove } })
+                  }
                 >
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`${row.label}, ${row.value}`}
-                    accessibilityHint="Opens the threads that can take this role"
+                    accessibilityHint="Opens a menu to remove this role"
                     className="active:opacity-70"
                   >
                     {content}
@@ -96,8 +99,8 @@ export function ForkThreadRolesSettings() {
       })}
       <Text className="px-2 text-sm text-foreground-muted">
         The assistant and one orchestrator per project are the threads the calm view keeps on top.
-        Tap a role to give it to another thread or to remove it. Roles are kept on each machine, for
-        every device.
+        To give a role, press and hold a thread and pick Role. Tap a role here to remove it. Roles
+        are kept on each machine, for every device.
       </Text>
     </View>
   );
