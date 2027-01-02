@@ -358,6 +358,7 @@ import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import { localModelCommand } from "@t3tools/provider-pi/server/driver";
+import * as ForkFreeTimeSide from "./fork/freeTimeSide.ts"; // Fork
 import * as ForkFleetUsage from "./fork/fleetUsage/fleetUsage.ts"; // Fork (fleet usage)
 import { requestUrl } from "./requestUrl.ts";
 import * as ForkMcpProfileFacts from "./fork/mcpProfileFacts.ts"; // Fork (MCP profile facts)
@@ -2429,6 +2430,7 @@ export const layerServerConfigWsRpc = (options: {
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
+          ...(yield* ForkFreeTimeSide.inConfig(serverSettings)), // Fork: Work or Free time
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
           threadLinkMetadata: true,
@@ -2677,6 +2679,18 @@ export const layerServerConfigWsRpc = (options: {
                 catalogDigests,
                 directEndpoints: directDiscovery.initial,
               });
+              // Fork: Free time was made, or made again, while this device is connected.
+              const sideUpdates = ForkFreeTimeSide.configChanges(
+                serverSettings,
+                loadServerConfig({
+                  usageLimitsCommand,
+                  workspaceSnapshotsOnDemand,
+                  deferOpenDiscovery: false,
+                  omitKeybindings,
+                  catalogsPerCwd: yield* currentCatalogsPerCwd,
+                  catalogDigests,
+                }),
+              );
               const keybindingsUpdates = keybindingsChanges.pipe(
                 Stream.map((event) => ({
                   version: 1 as const,
@@ -2801,7 +2815,7 @@ export const layerServerConfigWsRpc = (options: {
               };
               const updates = withLateConfigDiscovery(
                 initialConfig,
-                liveUpdates,
+                Stream.merge(liveUpdates, sideUpdates), // Fork
                 {
                   // The snapshot may hold stale editors or targets from an expired cache; deliver its refresh.
                   resolveAvailableEditors: () => externalLauncher.resolveSettledAvailableEditors(),

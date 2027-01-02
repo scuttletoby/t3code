@@ -1,0 +1,4 @@
+{
+  "why": "#3229: Exports the fork's own file with the statement of Work and Free time.",
+  "added": ["export * from \"./forkProtectedSides.ts\";"]
+}

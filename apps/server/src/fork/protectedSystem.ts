@@ -21,6 +21,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import type { FreeTimePart } from "./freeTimeKeeper.ts";
+
 export type ProtectedWall = "account" | "account and unit";
 
 /** What only the system part can measure, as it was at this check. */
@@ -63,6 +65,8 @@ export interface ProtectedSystem {
   readonly folderNumber: (path: string) => Effect.Effect<ProtectedFolderNumber | undefined>;
   /** One fresh look at the system's own rights. Undefined until this system's part is built. */
   readonly check: ((record: ProtectedProjectsRecord) => Effect.Effect<ProtectedCheck>) | undefined;
+  /** How Work starts, asks and stops Free time. Comes with this system's part. */
+  readonly freeTime?: FreeTimePart | undefined;
 }
 
 /** What a person calls each kind. */

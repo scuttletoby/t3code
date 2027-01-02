@@ -123,11 +123,10 @@ export function useEnvironmentSaved(environmentId: EnvironmentId | null): boolea
 /** The environment's label, or null when this client has no such environment. Connection changes do not re-render. */
 export function useEnvironmentLabel(environmentId: EnvironmentId | null): string | null {
   return useAtomValue(
-    environmentId === null ? NO_ENVIRONMENT_CATALOG_ATOM : environmentCatalog.catalogValueAtom,
-    (catalog) =>
-      environmentId === null || catalog === null
-        ? null
-        : (catalog.entries.get(environmentId)?.target.label ?? null),
+    environmentId === null
+      ? NO_ENVIRONMENT_PRESENTATION_ATOM
+      : environmentPresentations.presentationAtom(environmentId), // Fork: "Free time" in the name
+    (presentation) => presentation?.entry.target.label ?? null,
   );
 }
 

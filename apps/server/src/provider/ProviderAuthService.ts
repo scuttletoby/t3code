@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 
+import * as FreeTimePass from "../fork/freeTimePass.ts"; // Fork
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -276,7 +277,7 @@ export const makeWithRelease = Effect.fn("ProviderAuthService.makeWithRelease")(
             stopSessions(input.instanceId, auth.credentialBinding),
             input.methodId,
             input.returnUrl,
-            input.callbackMode,
+            yield* FreeTimePass.signInMode(input.callbackMode), // Fork: Free time signs in by code
           );
           // Starting again while a sign-in runs rejoins the same flow.
           if (lastAttempts.get(input.instanceId)?.flowId !== state.flowId)

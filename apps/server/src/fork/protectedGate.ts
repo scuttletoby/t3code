@@ -37,6 +37,7 @@ export const startRefusal = Effect.fn("ProtectedGate.startRefusal")(function* (
 ) {
   const record = recordIn(settings);
   if (record.kind === "none") return undefined;
+  if (record.kind === "free-time") return yield* record.desk.refusal;
   if (record.kind === "unreadable") return record.reason;
   if (folder === undefined) return NO_FOLDER;
   const protection = yield* record.protectionAt(folder);
@@ -50,6 +51,7 @@ export const projectStartRefusal = Effect.fn("ProtectedGate.projectStartRefusal"
 ) {
   const record = recordIn(settings);
   if (record.kind === "none") return undefined;
+  if (record.kind === "free-time") return yield* record.desk.refusal;
   if (record.kind === "unreadable") return record.reason;
   const protection = yield* record.protectionOf(projectId);
   return protection.kind === "refused" ? protection.reason : undefined;

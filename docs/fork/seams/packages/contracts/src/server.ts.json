@@ -1,0 +1,8 @@
+{
+  "why": "#3229: The configuration may carry which side of a protected computer this T3 is; the shape is in the fork's own file.",
+  "added": [
+    "import { ProtectedSide } from \"./forkProtectedSides.ts\"; // Fork",
+    "ForwardCompatibleOptional, // Fork",
+    "protectedSide: ForwardCompatibleOptional(ProtectedSide), // Fork: Work or its Free time"
+  ]
+}

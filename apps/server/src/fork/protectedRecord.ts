@@ -12,6 +12,9 @@ import {
 } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 
+import type { FreeTimeControl, FreeTimePart } from "./freeTimeKeeper.ts";
+import type { FreeTimeDesk } from "./freeTimePass.ts";
+
 /** The picked account: a provider instance and, when known at the pick, the login it had then. */
 export interface ProtectedAccount {
   readonly instanceId: ProviderInstanceId;
@@ -53,6 +56,17 @@ export type ProtectedRecord =
       readonly protectionAt: (folder: string) => Effect.Effect<Protection>;
       /** Until this is called every project is `refused`: T3 cannot place one yet. */
       readonly usesProjects: (projects: ProjectFolders) => Effect.Effect<void>;
+      /** Undefined where the system has no Free time that Work could keep. */
+      readonly freeTime?: FreeTimeControl | undefined;
+    }
+  /**
+   * This T3 is Free time itself: any project and any account, while Work's pass is fresh. Its own
+   * machine links and the like are its own business; Work is the side that refuses them.
+   */
+  | {
+      readonly kind: "free-time";
+      readonly desk: FreeTimeDesk;
+      readonly side: FreeTimeControl["side"];
     }
   /**
    * A record is there, but T3 cannot use it, or cannot prove the protection on this kind of
@@ -62,6 +76,8 @@ export type ProtectedRecord =
       readonly kind: "unreadable";
       readonly reason: string;
       readonly because?: ProtectedReason | undefined;
+      /** What an earlier Work may have started there. */
+      readonly freeTime?: Pick<FreeTimePart, "stop"> | undefined;
     };
 
 const NONE: ProtectedRecord = { kind: "none" };

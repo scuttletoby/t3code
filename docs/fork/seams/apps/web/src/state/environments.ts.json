@@ -1,0 +1,9 @@
+{
+  "why": "#3229: The one machine name that was read past the presentation now comes from it, so a question of Free time carries the word there too.",
+  "added": [
+    "environmentId === null",
+    "? NO_ENVIRONMENT_PRESENTATION_ATOM",
+    ": environmentPresentations.presentationAtom(environmentId), // Fork: \"Free time\" in the name",
+    "(presentation) => presentation?.entry.target.label ?? null,"
+  ]
+}

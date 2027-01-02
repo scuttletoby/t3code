@@ -38,6 +38,7 @@ import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts"
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
+import * as FreeTimeSide from "./freeTimeSide.ts";
 import * as FleetUsage from "./fleetUsage/fleetUsage.ts";
 import * as UsagePaceFile from "./fleetUsage/usagePace.ts";
 import * as WeeklyCost from "./fleetUsage/weeklyCost.ts";
@@ -271,6 +272,8 @@ export const layerRoutes = Layer.mergeAll(
   ),
   // POST /api/fork/machine-room: a linked machine's slot filler makes room here (issue 2855); its token only.
   MachineRoom.layer.pipe(Layer.provide(ProjectionStore.layer)),
+  // POST /api/fork/free-time in the T3 of Free time, and Work's keeper of it: only with a protected project.
+  FreeTimeSide.layer,
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
   // GET /api/fork/playtest/state and POST /api/fork/playtest/end: the thread's playtest chip and

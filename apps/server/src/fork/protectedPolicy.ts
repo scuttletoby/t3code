@@ -13,15 +13,20 @@ import {
   type ProtectedProjectEntry,
   ProtectedProjectsRecord,
   type ProtectedReason,
+  type ProtectedSide,
 } from "@t3tools/contracts";
 import { managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { windowsMountFor } from "../workspace/windowsDriveMount.ts";
+import { makeControl } from "./freeTimeKeeper.ts";
+import { freeTimeOf, makeDesk, workKeyOf } from "./freeTimePass.ts";
 import { PROVEN_HOSTS, provenHost, type ProvenHost, unprovenUse } from "./protectedProven.ts";
 import type { ProjectFolders, ProtectedRecord, Protection } from "./protectedRecord.ts";
 import {
@@ -201,8 +206,22 @@ const recorded = Effect.fnUntraced(function* ({
     return found;
   });
 
+  /** For Free time every protected project has to be closed, not only the one that starts. */
+  const test = Effect.map(check(record), (looked) => {
+    if (!looked.closed) return looked.reason;
+    for (const { folder, account } of record.projects) {
+      const use = { check: looked, folder: folder.path, driver: account.driver };
+      const unproven = unprovenUse(entries, use);
+      if (unproven !== undefined) return unproven;
+    }
+    return undefined;
+  });
+
   return {
     kind: "recorded",
+    ...(system.freeTime === undefined
+      ? {}
+      : { freeTime: yield* makeControl(system.freeTime, test) }),
     accounts: [
       ...new Map(record.projects.map(({ account }) => [account.instanceId, account])).values(),
     ],
@@ -210,6 +229,47 @@ const recorded = Effect.fnUntraced(function* ({
     protectionAt,
     usesProjects: (projects) => Ref.set(known, projects),
   };
+});
+
+/**
+ * This T3 says it is Free time. It is believed only in the account the record names, or where the
+ * system keeps the record from it; in the person's own account the word would open the gate.
+ */
+const judgeFreeTime = Effect.fnUntraced(function* (
+  workKey: string,
+  policy: { readonly path: string; readonly document: ManagedPolicyDocument | undefined },
+  system: ProtectedSystem | undefined,
+): Effect.fn.Return<ProtectedRecord, never, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem;
+  const work = workKeyOf(workKey);
+  const key = policy.document?.protectedProjects;
+  if (
+    work === undefined ||
+    key === undefined ||
+    policy.document?.organization !== PROTECTED_RECORD_ORGANIZATION ||
+    system === undefined ||
+    policy.path !== system.recordPath
+  ) {
+    return unreadable({ key: "setup-not-finished" });
+  }
+  const refusal = yield* system.refusal;
+  if (refusal !== undefined) return unreadable(refusal);
+  const account = yield* system.account;
+  if (account === undefined || account.allPowerful) {
+    return unreadable({ key: "too-many-rights", blanks: { group: "administrator" } });
+  }
+  const kept =
+    "recordedElsewhere" in key
+      ? system.recordFile !== undefined &&
+        (yield* fs.readFile(system.recordFile).pipe(Effect.option, Effect.map(Option.isNone)))
+      : key.accounts.freeTime === account.number && key.accounts.person !== account.number;
+  return kept
+    ? {
+        kind: "free-time",
+        desk: makeDesk(work),
+        side: yield* SubscriptionRef.make<ProtectedSide | undefined>(undefined),
+      }
+    : unreadable({ key: "other-account" });
 });
 
 const MOUNTS = "/proc/self/mountinfo";
@@ -261,11 +321,15 @@ export const withProtectedRecord = Effect.fn("ProtectedPolicy.withProtectedRecor
   },
 >(policy: Policy, platform: NodeJS.Platform, proven: ReadonlyArray<ProvenHost> = PROVEN_HOSTS) {
   const key = policy.document?.protectedProjects;
-  if (key === undefined && platform !== "linux") return policy;
+  const work = yield* freeTimeOf;
+  if (key === undefined && platform !== "linux" && Option.isNone(work)) return policy;
   const system = (yield* ProtectedSystemForTests) ?? (yield* hostSystem(platform));
   const windowsPath = system?.kind === "wsl" ? yield* windowsPolicyInWsl() : undefined;
   const windows = windowsPath === undefined ? undefined : yield* windowsRecord(windowsPath);
   if (windows !== undefined) return { ...policy, protectedProjects: windows };
+  if (Option.isSome(work)) {
+    return { ...policy, protectedProjects: yield* judgeFreeTime(work.value, policy, system) };
+  }
   if (key === undefined || policy.document === undefined) return policy;
   const judged = yield* judgeMachine({
     document: policy.document,
@@ -275,7 +339,10 @@ export const withProtectedRecord = Effect.fn("ProtectedPolicy.withProtectedRecor
     platform,
     proven,
   });
-  const protectedProjects = "wrong" in judged ? unreadable(judged.wrong) : yield* recorded(judged);
+  const protectedProjects =
+    "wrong" in judged
+      ? { ...unreadable(judged.wrong), freeTime: system?.freeTime }
+      : yield* recorded(judged);
   if (protectedProjects.kind === "unreadable") {
     yield* Effect.logWarning("Protected projects are recorded, but T3 starts none of them.", {
       reason: protectedProjects.reason,

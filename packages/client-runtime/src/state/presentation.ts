@@ -21,6 +21,7 @@ import {
 } from "../connection/presentation.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { hasRelayRoute } from "../connection/routes.ts";
+import { createNamedEntriesAtom } from "../fork/protectedSides.ts"; // Fork
 
 function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boolean {
   if (left.size !== right.size) {
@@ -116,9 +117,10 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   ) => Atom.Atom<AsyncResult.AsyncResult<SupervisorConnectionState, E>>;
   readonly serverConfigValueAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
 }) {
+  const namedEntriesAtom = createNamedEntriesAtom(input); // Fork: "Free time" in the name
   const presentationAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
-      const entry = get(input.catalogValueAtom).entries.get(environmentId);
+      const entry = get(namedEntriesAtom).get(environmentId); // Fork
       if (entry === undefined) {
         return null;
       }
@@ -323,7 +325,7 @@ export function createEnvironmentSummaryAtoms(input: {
     const next = orderedCatalogEntries(get(input.catalogValueAtom).entries).map(
       ([environmentId, entry]) => ({
         environmentId,
-        label: entry.target.label,
+        label: get(input.presentationAtom(environmentId))?.entry.target.label ?? entry.target.label, // Fork
       }),
     );
     const previous = Option.getOrNull(
