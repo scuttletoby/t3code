@@ -1,7 +1,8 @@
 {
   "tests": [
     "fork-kit/checkout-cleanup/tests/cleanup.test.py",
-    "fork-kit/checkout-cleanup/tests/install.test.py"
+    "fork-kit/checkout-cleanup/tests/install.test.py",
+    "fork-kit/checkout-cleanup/tests/portable.test.py"
   ],
   "inputs": [
     {

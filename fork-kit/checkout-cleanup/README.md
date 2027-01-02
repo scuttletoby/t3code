@@ -48,10 +48,20 @@ Unreadable or changing Git paths also prevent removal. A Git folder, object stor
 stops only the checkouts that hold its path: nobody can lose objects that are already gone. If it appears before the
 check ends, the delete stops.
 
+Others may work in the roots during a run. A file saved beside the checkouts changes nothing. A new folder is searched
+like the others, and a checkout that another job removes stops nothing. When a Git path that was read changes, a run
+searches again, up to three times. A checkout kept only for such a change is no error: the total counts them, and the
+next run looks again. When that kept more than half of the checkouts in two runs in a row, it is a problem for a person
+(exit 1 and the alert): such a machine never frees its disk.
+
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. It stays if its registration has private refs or logs besides the `HEAD` reflog, even if the
 corresponding ref is gone. **A partial clone** (`--filter`) lacks most commits a remote names. Git would fetch each
 missing object it was asked for, so the check lists the repository's own objects once per run and compares with that list.
+It can also lack the committed content of a file that is there. Git asks for it when it compares every file again (after
+the folder was moved to another disk) under `text=auto` or `core.autocrlf`. So the check first compares each file's own
+hash with the index, in a private copy of the index (git 2.41 or later; an older git keeps the checkout, exit 1). A file
+that differs from a commit whose content is not there keeps the checkout as a change does, without exit 1.
 **No answer means keep**: a T3 database, a remote or a folder that cannot be read keeps what it was
 asked about. The one exception is a process: one of another user, or one that ends during the check, shows none of its
 files and counts as using nothing.
@@ -85,7 +95,7 @@ The `checkout-cleanup` section of the [machine file](../common/README.md), or th
 | `regenerable`   | `node_modules`, `dist`, `.venv`, ...       | names of ignored files and folders that may go; setting it replaces the list (`REGENERABLE` in the tool)                                                                                                                                                                                                                                                                                                                                       |
 | `minFreeGB`     | `50`                                       | warn under this much free space                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `diskPaths`     | the home folder's disk; in WSL also `C:`   | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                                                                                                                                                                                                                                                                                                                                  |
-| `stateDir`      | `~/.local/state/fork-kit/checkout-cleanup` | the lock and `cleanup.log`                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `stateDir`      | `~/.local/state/fork-kit/checkout-cleanup` | the lock, `cleanup.log`, the delete journals and `mostly-busy` (the last run kept most checkouts for a change)                                                                                                                                                                                                                                                                                                                                 |
 
 The defaults cover `.ruff_cache`, `.pytest_cache` and `.mypy_cache` even when their own `.gitignore` makes Git
 list each entry separately. If you replace `regenerable`, include both the folder name and its contents
@@ -219,7 +229,9 @@ sparse or compacted.
 - **T3's database is missing, unreadable or of an unknown layout:** every checkout stays, exit 1.
 - **a remote gives no answer** (offline, no login, repository gone): its checkouts stay, exit 1.
 
-Exit 0: done. 1: something could not be read, failed, or is half deleted. 2: refused, nothing deleted.
+Exit 0: done. A checkout kept on purpose is no error: the log names it and the reason. 1: something could not be read
+(the log names the path and the cause), failed, is half deleted, or two runs in a row kept most checkouts because
+something changed during the check. 2: refused, nothing deleted.
 
 ## Limits
 
