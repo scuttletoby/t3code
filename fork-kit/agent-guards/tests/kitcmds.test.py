@@ -810,7 +810,7 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head, main = git('rev-parse', 'HEAD', cwd=self.repo), git('rev-parse', 'origin/main', cwd=self.repo)
         self.assertEqual([c[2:] for c in self.calls() if c[0].endswith('.cjs')], [
-            [mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head],
+            ['--config-ref', main, mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head],
             [mb, head]])
         self.assertEqual([c[0] for c in self.calls() if c[0].endswith('.cjs')],
                          ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs',

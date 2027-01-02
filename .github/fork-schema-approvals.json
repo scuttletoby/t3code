@@ -1,0 +1,18 @@
+{
+  "about": [
+    "Approved edits of a migration's text: one file, its exact old blob, its exact new blob, one line why.",
+    "fork-schema-check.cjs reads this file from the default branch, so an entry counts only once it is merged, in a",
+    "pull request of its own (a gate file: its critical lenses check the entry). It approves that one edit and",
+    "nothing else: another old or new text, the way back, a delete, a rename or a mode change stays refused.",
+    "Only for a new text that makes the same schema: installs that ran the old one never run the new one.",
+    "Keep an entry while upstream still has the old text; remove it once upstream's own text differs."
+  ],
+  "approvals": [
+    {
+      "file": "apps/server/src/persistence/Migrations/172_PullRequestWatchCandidateIndex.ts",
+      "old": "32f10f124f4980b8367cc032ce8b934a7a689af6",
+      "new": "006992c2ba1fd27e62722fca45d80b92d038bf05",
+      "why": "The same index SQL as its own text, so the contracts files its import reached are no longer schema code (#2995)."
+    }
+  ]
+}

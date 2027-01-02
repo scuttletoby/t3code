@@ -290,10 +290,12 @@ jobs:
         if: steps.light.outputs.light != 'true'
         timeout-minutes: 5
         env:
+          # Approved edits of a migration (.github/fork-schema-approvals.json) count from the default branch only.
+          DEFAULT_SHA: ${{ github.sha }}
           # main rewritten since the last pass (the range step): from the upstream commit main sits on, as fork-follow.
           BASE_SHA: ${{ steps.range.outputs.upstream || steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
-        run: node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"
+        run: node .github/scripts/fork-schema-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
 
       # The fork's add-ons live in their own files and layers, so these upstream files stay exactly
       # upstream's (upstream's own changes reach main through fork-follow's rebase, not a PR). Runs

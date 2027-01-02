@@ -922,6 +922,9 @@ jobs:
 
       - name: Check light pull request schema changes
         if: steps.release_paths.outputs.schema == 'true'
+        env:
+          # Approved edits of a migration count from main only. Empty for a stacked pull request: none count.
+          MAIN_SHA: ${{ needs.changes.outputs.tested_main }}
         run: |
           set -euo pipefail
           . .github/scripts/fork-git-retry.sh
@@ -933,7 +936,7 @@ jobs:
             git diff --raw --no-renames --no-abbrev HEAD^1 HEAD | git_raw_blobs
           } > "$RUNNER_TEMP/schema-blobs"
           git_fetch_blobs "$RUNNER_TEMP/schema-blobs"
-          node .github/scripts/fork-schema-check.cjs HEAD^1 HEAD
+          node .github/scripts/fork-schema-check.cjs ${MAIN_SHA:+--config-ref "$MAIN_SHA"} HEAD^1 HEAD
 
       # Pinned release, verified by checksum, downloaded with retries (as fork-secret-scan.yml's gitleaks,
       # fork-release-downloads.test.py). Upstream's own workflows use runner

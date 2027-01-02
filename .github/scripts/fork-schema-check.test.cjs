@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -9,6 +10,7 @@ const {
   compareTrees,
   findSchemaChanges,
   guardFileChanges,
+  parseApprovals,
   parseRawDiff,
   schemaClosure,
   traceSchema,
@@ -682,7 +684,9 @@ function prCodeProblems(workflow) {
     );
   }
   expect(
-    /node \.github\/scripts\/fork-schema-check\.cjs "\$BASE_SHA" "\$HEAD_SHA"/.test(code),
+    /node \.github\/scripts\/fork-schema-check\.cjs --config-ref "\$DEFAULT_SHA" "\$BASE_SHA" "\$HEAD_SHA"/.test(
+      code,
+    ),
     "does not run the check on $BASE_SHA $HEAD_SHA",
   );
   return problems;
@@ -822,8 +826,8 @@ function scratchRepo() {
     return git("rev-parse", "HEAD");
   };
   git("init", "-q", "-b", "main");
-  const check = (base, head) => {
-    const result = spawnSync(process.execPath, [SCRIPT, base, head], {
+  const check = (...args) => {
+    const result = spawnSync(process.execPath, [SCRIPT, ...args], {
       cwd: dir,
       env,
       encoding: "utf8",
@@ -1588,5 +1592,124 @@ test("e2e: in a partial clone, a blob made here is not asked of the remote, whic
   } finally {
     for (const dir of [origin.dir, runner].filter(Boolean))
       fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Approved edits of a migration (.github/fork-schema-approvals.json).
+
+const APPROVALS = ".github/fork-schema-approvals.json";
+const EDITED = `${MIGRATIONS}/081_Search.ts`;
+const SEARCH_KEY = "apps/server/src/orchestration-v2/searchKey.ts";
+const OLD_TEXT =
+  'import { KEY } from "../../orchestration-v2/searchKey.ts";\nexport const ddl = `CREATE INDEX i ON t(${KEY})`;\n';
+const NEW_TEXT = "export const ddl = `CREATE INDEX i ON t(id)`;\n";
+const OLD_TREE = { ...BASE_TREE, [EDITED]: OLD_TEXT, [SEARCH_KEY]: 'export const KEY = "id";\n' };
+const KEY_EDIT = { [SEARCH_KEY]: 'export const KEY = "id, at";\n' };
+const blobOf = (text) =>
+  crypto
+    .createHash("sha1")
+    .update(`blob ${Buffer.byteLength(text)}\0${text}`)
+    .digest("hex");
+const ENTRY = { file: EDITED, old: blobOf(OLD_TEXT), new: blobOf(NEW_TEXT), why: "same index" };
+
+/** Checks `base` -> `head` (files, or a function that edits the repository) with `list` merged on the default branch. */
+function withApprovals(head, { base = OLD_TREE, list = { approvals: [ENTRY] }, configRef } = {}) {
+  const repo = scratchRepo();
+  try {
+    const from = repo.commit(base);
+    if (typeof head === "function") head(repo);
+    const to = repo.commit(typeof head === "function" ? {} : head);
+    const main = repo.commit({ [APPROVALS]: JSON.stringify(list) });
+    return repo.check("--config-ref", { base: from, head: to }[configRef] ?? main, from, to);
+  } finally {
+    fs.rmSync(repo.dir, { recursive: true, force: true });
+  }
+}
+
+test("e2e: an approved edit of a migration passes, and its old import is free", () => {
+  const result = withApprovals({ [EDITED]: NEW_TEXT, ...KEY_EDIT });
+  assert.equal(result.code, 0, result.output);
+  assert.match(
+    result.output,
+    /Approved edit .*081_Search\.ts [0-9a-f]{40} -> [0-9a-f]{40}: same index/,
+  );
+});
+
+test("e2e: an approval in the pull request's own commits does not count", () => {
+  const head = { [EDITED]: NEW_TEXT, [APPROVALS]: JSON.stringify({ approvals: [ENTRY] }) };
+  const result = withApprovals(head, { configRef: "base" });
+  assert.equal(result.code, 1, result.output);
+  assert.match(result.output, /081_Search\.ts: changes the database schema/);
+});
+
+test("e2e: an approval covers no other change of that migration", () => {
+  const { [EDITED]: _gone, ...without } = OLD_TREE;
+  const cases = {
+    "another new text": [{ [EDITED]: `${NEW_TEXT}// more\n` }],
+    "another old text": [{ [EDITED]: NEW_TEXT }, { ...OLD_TREE, [EDITED]: `${OLD_TEXT}// more\n` }],
+    "the way back": [{ [EDITED]: OLD_TEXT }, { ...OLD_TREE, [EDITED]: NEW_TEXT }],
+    "a new file": [{ [EDITED]: NEW_TEXT }, without],
+    "a delete": [{ [EDITED]: null }],
+    "a rename": [{ [EDITED]: null, [`${MIGRATIONS}/082_Search.ts`]: NEW_TEXT }],
+    "a mode change with it": [
+      (repo) => {
+        fs.writeFileSync(path.join(repo.dir, EDITED), NEW_TEXT);
+        fs.chmodSync(path.join(repo.dir, EDITED), 0o755);
+      },
+    ],
+  };
+  for (const [label, [head, base]] of Object.entries(cases)) {
+    const result = withApprovals(head, { base });
+    assert.equal(result.code, 1, `${label}: ${result.output}`);
+    assert.match(result.output, /08[12]_Search\.ts: changes the database schema/, label);
+    assert.doesNotMatch(result.output, /Approved edit/, label);
+  }
+});
+
+test("e2e: a branch that still has the old text keeps its import guarded, with the new text nowhere in the clone", () => {
+  const result = withApprovals(KEY_EDIT);
+  assert.equal(result.code, 1, result.output);
+  assert.match(result.output, /\n- \S*searchKey\.ts: changes the database schema/);
+  const other = withApprovals({ "apps/server/src/feature/Store.ts": "export const x = 2;\n" });
+  assert.equal(other.code, 0, other.output);
+});
+
+test("a malformed approval fails the check, saying which entry", () => {
+  const bad = [
+    { ...ENTRY, old: ENTRY.old.slice(0, 11) },
+    { ...ENTRY, new: `A${ENTRY.new.slice(1)}` },
+    { ...ENTRY, new: ENTRY.old },
+    { ...ENTRY, file: SEARCH_KEY },
+    { ...ENTRY, why: "" },
+    { ...ENTRY, why: "two\nlines" },
+    null,
+  ];
+  for (const entry of bad) {
+    const text = JSON.stringify({ approvals: [ENTRY, entry] });
+    assert.throws(() => parseApprovals(text), /entry 1 needs/, text);
+  }
+  assert.throws(() => parseApprovals("{}"), /no approvals list/);
+  const result = withApprovals({}, { list: { approvals: [{ ...ENTRY, old: "32f10f1" }] } });
+  assert.equal(result.code, 2, result.output);
+  assert.match(
+    result.output,
+    /fork-schema-approvals\.json at [0-9a-f]{40} cannot be read: entry 0 needs/,
+  );
+});
+
+test("the repository's own approvals are well formed, and every caller says which commit's list counts", () => {
+  const root = path.join(__dirname, "..", "..");
+  parseApprovals(fs.readFileSync(path.join(root, APPROVALS), "utf8"));
+  const callers = {
+    ".github/workflows/fork-checks.yml": '--config-ref "$DEFAULT_SHA" ',
+    ".github/workflows/fork-tests.yml": '${MAIN_SHA:+--config-ref "$MAIN_SHA"} ',
+    ".github/workflows/fork-release.yml": "--config-ref HEAD ",
+    ".github/scripts/fork-follow.sh": '--config-ref "$main_head" ',
+  };
+  for (const [file, words] of Object.entries(callers)) {
+    const text = fs.readFileSync(path.join(root, file), "utf8");
+    const calls = [...text.matchAll(/^.*\bnode \S*fork-schema-check\.cjs"? (.*)$/gm)];
+    assert.equal(calls.length, 1, file);
+    assert.ok(calls[0][1].startsWith(words), `${file}: ${calls[0][0]}`);
   }
 });

@@ -7277,8 +7277,9 @@ RANGE_ENV = {"BASE_SHA": "${{ steps.range.outputs.base }}", "HEAD_SHA": "${{ ste
 UPSTREAM_ENV = {**RANGE_ENV, "BASE_SHA": "${{ steps.range.outputs.upstream || steps.range.outputs.base }}"}
 # step name: its run, exactly (kitcmds' fork-precheck reads these one-line node steps too), and its env.
 CHECK_STEPS = {
-    "Refuse schema and migration changes": ('node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"',
-                                            UPSTREAM_ENV),
+    "Refuse schema and migration changes": ('node .github/scripts/fork-schema-check.cjs --config-ref "$DEFAULT_SHA" '
+                                            '"$BASE_SHA" "$HEAD_SHA"',
+                                            {**UPSTREAM_ENV, "DEFAULT_SHA": "${{ github.sha }}"}),
     "Refuse changes to upstream files the fork leaves alone": ('node .github/scripts/fork-upstream-files-check.cjs '
                                                                '--config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" '
                                                                '"$UPSTREAM_FILES"', RANGE_ENV),
