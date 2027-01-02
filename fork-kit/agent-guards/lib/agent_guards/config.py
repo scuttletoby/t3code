@@ -45,6 +45,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "wideSearchRoots": ["/", "/home", "/Users"],
                        "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
                        "sharedImages": ["postgres:16"],
+                       "liveDatabases": [{"file": "~/.app/live.sqlite", "use": "app copy-database NEW_FILE"}],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...],
@@ -212,6 +213,18 @@ def _issue_checked(value):
     return None
 
 
+def _live_databases(value):
+    """ruleGuard.liveDatabases (liveDatabase): [{"file": "the database file", "use": "the command that copies it"}]."""
+    for v in value:
+        if not isinstance(v, dict) or set(v) != {'file', 'use'}:
+            return f'every entry must be {{"file": "the database file", "use": "the command that copies it"}}, not {v!r}'
+        if _paths([v['file']]):
+            return _paths([v['file']])
+        if not isinstance(v['use'], str) or not v['use'].strip() or '`' in v['use'] or '\n' in v['use']:
+            return f'"use" must be the one-line command that copies the database (no backticks), not {v["use"]!r}'
+    return None
+
+
 def _issues_named(value):
     """issuesNamed.repos: [{"repo": "owner/name", "config": "the check's config in the repo", "branch": "main"}]."""
     for v in value:
@@ -244,7 +257,8 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
 # taken and does nothing, so a machine file that lists it stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker', 'anonGithub')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker', 'anonGithub',
+         'liveDatabase')
 SEARCH_ROOTS = ['/', '/home', '/Users']
 # rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
 # over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
@@ -527,6 +541,7 @@ SPEC = {
         'issueCheckedRepos': (list, [], _issue_checked),
         'wideSearchRoots': (list, SEARCH_ROOTS, _search_roots),
         'sharedUnits': (list, SHARED_UNITS, _units),
+        'liveDatabases': (list, [], _live_databases),
         'sharedImages': (list, [], _images),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),
