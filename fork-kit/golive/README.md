@@ -194,11 +194,11 @@ terminal included; `--here` runs it in the calling process and is refused inside
    (`CLONE_RANGE`), never in one call: btrfs before Linux 6.10 locks the file for the whole of a clone call, and for a
    database in millions of pieces T3 waited minutes for it (#3459). What T3 writes between two calls may be in the
    pre-copy or not, as in a plain copy; step 6 writes the changed parts. The journal's `pre-copy` line says per file how
-   it was copied, in how many seconds, and the longest single clone call (`copied`). On macOS `clonefile` still takes
-   the whole file at once; whether that holds up T3 on APFS is not measured. What T3 removes or replaces by another kind
-   while it is walked is left out (only "no such file", "not a folder" and "not a link" are forgiven while T3 runs;
-   any other error still refuses; each folder is listed through a handle checked to be the folder it was, so one
-   T3 swaps for a link is never walked through), and T3's own temp folders (`t3-write-XXXXXX`, upstream's atomic writes) are
+   it was copied, in how many seconds, and the longest single clone call (`copied`). What T3 removes or replaces by
+   another kind while it is walked is left out (only "no such file", "not a folder" and "not a link" are forgiven
+   while T3 runs; any other error still refuses; each folder is listed through a handle checked to be the folder it
+   was, so one T3 swaps for a link is never walked through), and T3's own temp folders (`t3-write-XXXXXX`, upstream's
+   atomic writes) are
    never taken, live or stopped. A refusal or error that ends the run before step 6 began removes this run's own
    pre-copy (step `drop-pre-copy`), after a stop only once T3 runs again, verified (no home-sized delete ever runs
    while T3 may be down); from step 6 on the folder is kept as before. A kill, or a removal that failed or was
