@@ -134,6 +134,34 @@ class Guard(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('could not be read from GitHub', json.loads(r.stdout)['systemMessage'])
 
+    def test_a_new_pull_request_people_can_use_needs_its_machines_before_it_is_opened(self):
+        config = os.path.join(self.clone, '.github', 'issues.json')
+        with open(config) as f:
+            c = json.load(f)
+        with open(config, 'w') as f:
+            json.dump({**c, 'machines': {'kinds': ['Mac', 'Linux']}}, f)
+
+        def commit(path):
+            with open(os.path.join(self.clone, path), 'w') as f:
+                f.write('x')
+            git(self.clone, 'add', '-A')
+            git(self.clone, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', path)
+        commit('before.ts')
+        git(self.clone, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        commit('readme.md')
+        create = "gh pr create --title t --body '%s'"
+        self.assertEqual(self.run_bash(create % GOOD)[0].returncode, 0)   # documentation only
+        commit('app.ts')
+        r, reads = self.run_bash(create % GOOD)
+        self.assertEqual((r.returncode, reads), (2, 1), r.stderr)
+        self.assertIn('no `## Machines` section (needed because this changes app.ts)', r.stderr)
+        said = GOOD + '\n## Machines\n- Mac: refuses: "Not on a Mac."\n- Linux: works: the unit tests passed here\n'
+        self.assertEqual(self.run_bash(create % said)[0].returncode, 0)
+        git(self.clone, 'update-ref', 'refs/remotes/origin/parent', 'HEAD')
+        commit('more.md')   # stacked on a branch that changed the app: only its own files count
+        self.assertEqual(self.run_bash(create % GOOD + ' --base parent')[0].returncode, 0)
+        self.assertEqual(self.run_bash(f"gh pr edit work --body '{GOOD}'")[0].returncode, 0)   # may be an older one: CI
+
     def test_another_repository_or_a_body_left_alone_is_not_checked(self):
         for command in (f"gh pr create -R other/repo --title t --body '{BAD}'", 'gh pr edit 7 --add-label x',
                         'gh pr view 7', f"gh pr create --web --body '{BAD}'"):
