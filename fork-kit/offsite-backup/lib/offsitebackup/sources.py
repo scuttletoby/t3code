@@ -285,8 +285,13 @@ def collect_file(directory, name, identity, path, archive):
                     archive.file_read(identity, before, after, False)
                     return
                 archive.counts.update(validation)
+            second = identity in archive.observed
             matched = archive.add(identity, path, ready)
-        archive.file_read(identity, before, read_stamps(stream), valid and matched)
+        after = read_stamps(stream)
+        if second and valid and before == after and archive.second_copy(identity, path):
+            archive.counts["filesRead"] += 1
+            return
+        archive.file_read(identity, before, after, valid and matched)
 
 
 def collect(root, sub, scope, archive):

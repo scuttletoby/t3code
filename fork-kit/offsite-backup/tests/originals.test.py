@@ -465,6 +465,60 @@ class Archive(unittest.TestCase):
         self.cfg["sources"].pop(0)
         self.assertEqual(self.capture()["missing"], 1)
 
+    def test_a_second_copy_expires_like_any_other_session(self):
+        project = self.claude().parent
+        (project.parent / "second").mkdir()
+
+        def pair(digit, first, second):
+            native = ID.replace("1", digit)
+            files = [folder / f"{native}.jsonl" for folder in (project, project.parent / "second")]
+            for file, rest in zip(files, (first, second)):
+                file.write_bytes(LINE.replace(ID.encode(), native.encode()) + rest)
+            return files
+
+        def scan(**expected):
+            for phase in (self.capture, self.check):
+                result = phase()
+                self.assertEqual({k: result[k] for k in vault.FAILURES if result[k]}, expected)
+            return result
+
+        # Which copy the walk meets first differs by file system. The result may not.
+        for digit, rest in (("2", b""), ("3", b"{}\n")):
+            with self.subTest(rest=rest):
+                first, second = pair(digit, b"", rest)
+                red = {"conflicts": 1} if rest else {}
+                scan(**red)
+                second.unlink()
+                before = scan()["archivedOnly"]
+                pair(digit, b"", rest)
+                scan(**red)
+                first.unlink()
+                second.unlink()
+                self.assertEqual(scan()["archivedOnly"], before + 1)
+
+        # The longer copy goes. The other one is whole, until it really gets shorter.
+        first, second = pair("4", b"{}\n", b"")
+        scan(conflicts=1)
+        first.unlink()
+        scan()
+        second.write_bytes(second.read_bytes()[:-3] + b"\n")
+        self.assertEqual(self.capture()["shortened"], 1)
+
+        # Bytes that only check saw in a second copy are a loss when both copies go.
+        pair("4", b"{}\n", b"")[1].unlink()
+        first, second = pair("5", b"", b"")
+        second.unlink()
+        scan()
+        pair("5", b"", b"{}\n")
+        self.assertTrue(self.check()["pending"])
+        first.unlink()
+        second.unlink()
+        # Without its registered folder no absent session counts as expired.
+        archived = scan(missing=1, unverified=1)["destinationItems"]
+        self.cfg["sources"].pop()
+        self.claude("two")
+        self.assertEqual(self.capture()["missing"], archived)
+
     def test_rollback_replacement_shrink_loss_and_retry(self):
         self.assertTrue(self.capture()["empty"])
         file = self.claude()

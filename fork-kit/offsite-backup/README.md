@@ -520,7 +520,9 @@ scan state and revisions. A transaction commits them together with any new block
 after verification. An interruption rolls the transaction back. A partial scan
 keeps readable originals and reports gaps. Register a trusted recovery directory
 as another root with the same provider, origin, owner and account. A verified
-session or sidecar absent from those roots counts as `archivedOnly`. Archived
+session or sidecar absent from those roots counts as `archivedOnly`. So does a second
+copy with the same session ID: two different copies count as `conflicts` while both
+exist, and each stays archived under its own path. Archived
 sessions also satisfy matching native and history references. Empty inputs,
 unavailable roots, unresolved retries, shorter files and other missing items
 still fail. Returning files are read again.

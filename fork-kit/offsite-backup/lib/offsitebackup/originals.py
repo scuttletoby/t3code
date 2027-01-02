@@ -429,6 +429,9 @@ class Inventory:
             "sidecar",
             "media",
         ) and length < self.longest.get(identity, 0)
+        # The longer first copy went away. This file is the second one, still whole.
+        copy = self.latest.get((*identity, path))
+        shortened = shortened and not (copy and copy["digest"] == item["digest"])
         if shortened:
             self.counts["shortened"] += 1
         if old != item:
@@ -444,6 +447,12 @@ class Inventory:
                 self.counts["pending"] += 1
         return not duplicate and not shortened and self.latest.get(identity) == item
 
+    def second_copy(self, identity, path):
+        # The first copy's own read decides its retries once both copies are archived.
+        name = (*identity, path)
+        name = name if name in self.observed else identity
+        return self.latest.get(name) == self.observed[name]
+
     def row(self, identity, data):
         matched = self.add(identity, "", io.BytesIO(encode(data)))
         if os.name == "nt" and self.write and matched:
@@ -456,8 +465,8 @@ class Inventory:
         archived = {
             k
             for k in absent
-            if len(k) == 6
-            and (
+            # A second copy carries its path as a seventh part. It expires like any other.
+            if (
                 # An imported copy has no provider folder of its own to come back to.
                 "source" in self.latest[k]
                 or (k[:4] in self.provider_scopes and k[4] in ("session", "sidecar"))
@@ -467,7 +476,7 @@ class Inventory:
         }
         # A Codex sidecar is a second rollout file, which agent history lists by its own name.
         covered = self.native | {
-            k[:4] + k[5:]
+            item_name(k)
             for k in archived | self.observed.keys()
             if k[4] == "session" or (k[0] == "codex" and k[4] == "sidecar")
         }
