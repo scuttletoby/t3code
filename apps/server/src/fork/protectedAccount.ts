@@ -2,7 +2,12 @@
  * Fork: only the account picked for a protected project may receive its text. Unsure is refused,
  * with the reason. With no record every check here does nothing.
  */
-import type { ProjectId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import type {
+  ProjectId,
+  ProviderInstanceConfig,
+  ProviderInstanceId,
+  ServerProvider,
+} from "@t3tools/contracts";
 import { providerAccountIdentity } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -11,6 +16,7 @@ import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Schema from "effect/Schema";
 
+import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   type ProtectedAccount,
@@ -56,19 +62,27 @@ export const blockedInstanceReason = (
         : NOT_PICKED;
 
 /**
- * {@link blockedInstanceReason} from the settings service around the registry. Only a registry
- * built without one (upstream's own tests) goes unchecked: server.ts cannot be wired that way, as
+ * The registry's entry for an account that may not start. Only a registry built without the settings
+ * service (upstream's own tests) goes unchecked: server.ts cannot be wired that way, as
  * ProviderInstanceRegistryHydration asks for the service in its type.
  */
-export const blockedInstance = (instanceId: ProviderInstanceId) =>
-  Effect.serviceOption(ServerSettings.ServerSettingsService).pipe(
-    Effect.map(
-      Option.match({
-        onNone: () => undefined,
-        onSome: (settings) => blockedInstanceReason(recordIn(settings), instanceId),
-      }),
-    ),
-  );
+export const blockedInstance = Effect.fn("ProtectedAccount.blockedInstance")(function* (
+  instanceId: ProviderInstanceId,
+  entry: ProviderInstanceConfig,
+) {
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  if (Option.isNone(settings)) return undefined;
+  const reason = blockedInstanceReason(recordIn(settings.value), instanceId);
+  if (reason === undefined) return undefined;
+  const snapshot = yield* buildUnavailableProviderSnapshot({
+    driverKind: entry.driver,
+    instanceId,
+    displayName: entry.displayName,
+    accentColor: entry.accentColor,
+    reason,
+  });
+  return { kind: "unavailable" as const, snapshot };
+});
 
 /**
  * The account a project's text may go to. `null` or no project: a text T3 cannot place (voice

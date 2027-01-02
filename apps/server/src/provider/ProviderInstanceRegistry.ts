@@ -310,13 +310,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     deferSecrets,
     carriedSecrets,
   } = input;
-  // Fork: with a protected project recorded, only an account picked for one starts.
-  const notPicked = yield* blockedInstance(instanceId);
-  if (notPicked !== undefined) {
-    const { driver: driverKind, displayName, accentColor } = entry;
-    const shown = { driverKind, instanceId, displayName, accentColor, reason: notPicked };
-    return { kind: "unavailable", snapshot: yield* buildUnavailableProviderSnapshot(shown) };
-  }
+  const notPicked = yield* blockedInstance(instanceId, entry); // Fork
+  if (notPicked !== undefined) return notPicked;
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
