@@ -243,7 +243,7 @@ const START = new RegExp(
   "g",
 );
 const GATE =
-  /\b(startRefusal|assertProjectStarts|assertNoneProtected)\(?|\bmakeSettingsProgramRunner\(/;
+  /yield\* (startRefusal\(|projectStartRefusal\(|assertNoneProtected;|makeSettingsProgramRunner\()|^ *startRefusal\(/m;
 /** Judged as a whole: a provider runs only through its instance (`STARTS`), and these speak to git hosts. */
 const WHOLE_FOLDERS =
   /^(server\/(provider|orchestration-v2\/Adapters|textGeneration)|provider-[\w-]+|source-control-[\w-]+)\//;

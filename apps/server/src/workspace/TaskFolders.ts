@@ -612,7 +612,7 @@ const make = Effect.gen(function* () {
             ),
           });
         }
-        const blocked = yield* startRefusal(settings, taskFolder.projectRoot); // Fork
+        const blocked = yield* startRefusal(managedPolicy, taskFolder.projectRoot); // Fork
         if (blocked !== undefined)
           return yield* new TaskFolderError({ operation, detail: blocked }); // Fork
         noteStart();

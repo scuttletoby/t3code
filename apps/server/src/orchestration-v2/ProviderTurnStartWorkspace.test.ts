@@ -17,6 +17,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
+import { settingsWithRecord } from "../fork/protectedRecord.testkit.ts"; // Fork
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as LayoutCommandApprovals from "../workspace/LayoutCommandApprovals.ts";
@@ -426,6 +427,25 @@ it.effect("leaves setup alone when only a plain task folder's repository is recr
     yield* restore.restore(thread);
     assert.isTrue(yield* fs.exists(path.join(api, ".git")));
     assert.isUndefined(yield* restore.pendingSetup(thread));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// Fork
+it.effect("recreates no worktree while the record of protected projects cannot be read", () =>
+  Effect.gen(function* () {
+    const { fs, git, workspaceRoot, worktreePath, thread } = yield* fixture;
+    yield* git(workspaceRoot, ["branch", thread.branch]);
+    const recreate = yield* WorktreeRestore.makeRestoreMissingWorktree(() => Effect.void).pipe(
+      Effect.provide(
+        settingsWithRecord(ServerSettings.layerTest(), {
+          kind: "unreadable",
+          reason: "The record is damaged.",
+        }),
+      ),
+    );
+    const refused = yield* Effect.flip(recreate(thread));
+    assert.equal(refused.message, "The record is damaged.");
+    assert.isFalse(yield* fs.exists(worktreePath));
   }).pipe(Effect.provide(layerTest)),
 );
 

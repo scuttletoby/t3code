@@ -1584,6 +1584,23 @@ it.live("runs a project's layout command only once its exact text is approved", 
   ),
 );
 
+// Fork
+it.live("runs no layout command while the record of protected projects cannot be used", () =>
+  withState(
+    (state) =>
+      Effect.gen(function* () {
+        const { project, ran, writeLayout, createFor } = yield* layoutProject;
+        yield* writeLayout("create-1", "remove-1");
+        state.workspaceRoot = project;
+        yield* approveLayoutCommands;
+        const refused = yield* createFor("one").pipe(Effect.flip);
+        assert.include(refused.detail, "protected");
+        assert.isFalse(yield* ran("create-1"));
+      }),
+    { schemaVersion: 1, organization: "Example", protectedProjects: {} as never },
+  ),
+);
+
 it.live("removes and restores a thread folder without layout commands nobody approved", () =>
   withState((state) =>
     Effect.gen(function* () {
