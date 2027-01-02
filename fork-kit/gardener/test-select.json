@@ -41,6 +41,7 @@
         "fork-kit/common/**",
         "fork-kit/gh-apps/**",
         "fork-kit/labels/**",
+        "fork-kit/nightly-audit/user-kit.json",
         "fork-kit/toolfit/**"
       ],
       "why": "fork-align runs the release's fork-kit/adopt folder and kit bootstraps, and a test installs checkout-cleanup from a release with its real user installer; the trace follows the paths those name"
