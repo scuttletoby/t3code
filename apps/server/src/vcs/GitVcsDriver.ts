@@ -61,6 +61,7 @@ import {
 } from "./gitIndexStat.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import * as ForkOwnGit from "./forkOwnGit.ts"; // Fork
 import * as WorktreeIndexRefreshes from "../fork/worktreeIndexRefreshes.ts"; // Fork
 
 export interface ExecuteGitInput {
@@ -3466,6 +3467,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       },
     ),
   };
+
+  ForkOwnGit.guardCheckpoints(capture, checkpoints, execute); // Fork
 
   return {
     execute,

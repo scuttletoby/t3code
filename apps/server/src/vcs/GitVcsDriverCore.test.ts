@@ -55,6 +55,7 @@ import {
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
+import * as ForkOwnGit from "../testUtils/forkOwnGit.ts"; // Fork
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -186,7 +187,9 @@ it.effect("keeps interactive Git slots available during background work and revi
     const starts = yield* Queue.unbounded<string>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
+        ForkOwnGit.dropGuardArgs(command); // Fork
         const args = ChildProcess.isStandardCommand(command) ? command.args : [];
+        if (ForkOwnGit.readsProgramNames(args)) return makeSuccessfulHandle(""); // Fork
         if (args.includes("--show-toplevel")) {
           return makeSuccessfulHandle(`.git\n${process.cwd()}\n${process.cwd()}/.git\n`);
         }
@@ -543,6 +546,8 @@ it.effect.each(["root", "nested", "worktree"] as const)(
         yield* git(repository, ["worktree", "add", "--detach", cwd]);
       }
       yield* git(cwd, ["config", "filter.probe.clean", "echo clean >> .filter-runs; cat"]);
+      const recordingLfs = yield* ForkOwnGit.gitLfsRecorder(yield* makeTmpDir()); // Fork
+      yield* git(cwd, ["config", "filter.probe.clean", recordingLfs]); // Fork
       yield* writeTextFile(cwd, ".gitattributes", "asset.bin filter=probe\n");
       yield* writeTextFile(cwd, ".gitignore", ".filter-runs\n");
       yield* writeTextFile(cwd, "asset.bin", "original\n");
@@ -1928,6 +1933,7 @@ describe("pullCurrentBranch", () => {
       const spawner = ChildProcessSpawner.make((command) => {
         if (ChildProcess.isStandardCommand(command) && command.args.includes("status")) {
           statusArgs.push(command.args.map(String));
+          ForkOwnGit.dropOwnGitArgs(statusArgs.at(-1)!); // Fork
         }
         return delegate.spawn(command);
       });
@@ -2005,6 +2011,7 @@ describe("pullCurrentBranch", () => {
         const spawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
             const handle = yield* delegate.spawn(command);
+            ForkOwnGit.dropGuardArgs(command); // Fork
             if (!ChildProcess.isStandardCommand(command) || command.args[0] !== subcommand) {
               return handle;
             }
@@ -2048,6 +2055,7 @@ describe("pullCurrentBranch", () => {
         const spawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
             const handle = yield* delegate.spawn(command);
+            ForkOwnGit.dropGuardArgs(command); // Fork
             if (!ChildProcess.isStandardCommand(command) || command.args[0] !== "read-tree") {
               return handle;
             }
@@ -2475,6 +2483,7 @@ it.effect.each([
       Effect.gen(function* () {
         if (!ChildProcess.isStandardCommand(command))
           return yield* Effect.die("expected Git command");
+        ForkOwnGit.dropGuardArgs(command); // Fork
         if (command.args[0] !== "fetch") return makeNonRepositoryHandle();
         assert.deepEqual(command.args, ["fetch", "--quiet", "--", "origin"]);
         assert.equal(command.options.env?.LANGUAGE, "C");
@@ -2527,6 +2536,7 @@ it.effect("retries a fetch that lost a ref update to another Git process", () =>
       Effect.gen(function* () {
         if (!ChildProcess.isStandardCommand(command))
           return yield* Effect.die("expected Git command");
+        ForkOwnGit.dropGuardArgs(command); // Fork
         if (command.args[0] !== "fetch") return makeNonRepositoryHandle();
         const attempt = yield* Ref.updateAndGet(attempts, (count) => count + 1);
         envs.push(gitConfigKeys(command.options.env));
@@ -2862,6 +2872,7 @@ it.effect.each(["healthy"] as const)("bounds a %s remote fetch at five minutes",
       ),
     );
     const driver = yield* makeGitVcsDriverCore().pipe(
+      ForkOwnGit.withPlainSpawns, // Fork
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const fetching = yield* driver
@@ -3079,6 +3090,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               ChildProcess.isStandardCommand(command) &&
               !command.args.includes("-h") &&
               (command.args.includes("worktree") ||
+                ForkOwnGit.gitSubcommand(command) === "branch" || // Fork
                 command.args[0] === "branch" ||
                 command.args[0] === "checkout")
             ) {
@@ -5060,6 +5072,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             "filter.custom.clean",
             `"${nodeBin}" "${cleanScriptPath.replaceAll("\\", "/")}"`,
           ]);
+          // Fork: only a known filter runs in a diff.
+          const scripts = [filterScriptsDir, cleanScriptPath, processScriptPath] as const; // Fork
+          const lfs = ForkOwnGit.gitLfsStandIn(...scripts); // Fork
+          yield* git(cwd, ["config", "filter.custom.clean", yield* lfs]); // Fork
           const docWithCleanV1 = yield* readFp(cwd, "doc.txt");
           const childWithCleanConfig = yield* readFp(cwd, "nested/child.txt");
           assert.isUndefined(docWithCleanV1);
@@ -5085,6 +5101,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             "filter.custom.process",
             `"${nodeBin}" "${processScriptPath.replaceAll("\\", "/")}"`,
           ]);
+          yield* git(cwd, ["config", "filter.custom.process", "git-lfs filter-process"]); // Fork
           assert.isUndefined(yield* readFp(cwd, "doc.txt"));
           assert.isDefined(yield* readFp(cwd, "nested/child.txt"));
           assert.include(yield* readDocPatch(cwd), "+proc-v1");
@@ -5659,6 +5676,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             if (!ChildProcess.isStandardCommand(command)) {
               return Effect.die("expected a standard Git command");
             }
+            if (command.args.includes("--others")) ForkOwnGit.dropGuardArgs(command); // Fork
             if (command.args[0] !== "ls-files" || command.args[1] !== "--others") {
               return delegate.spawn(command);
             }
@@ -6946,6 +6964,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             return delegate.spawn(command);
           });
           const driver = yield* makeGitVcsDriverCore().pipe(
+            ForkOwnGit.withPlainSpawns, // Fork
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           );
           yield* git(cwd, ["branch", "-M", "main"]);
@@ -8814,6 +8833,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const countingSpawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
             const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+            ForkOwnGit.dropOwnGitArgs(args); // Fork
             const writesConfig =
               (args.includes("worktree") && args.includes("add") && args.includes("-b")) ||
               (args[0] === "branch" &&

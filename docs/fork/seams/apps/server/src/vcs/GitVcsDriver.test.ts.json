@@ -1,0 +1,13 @@
+{
+  "why": "T3 starts only filters it knows in a checkpoint or a status (#3229), so the tests that need one running put a stand-in filter program on PATH (testUtils/forkOwnGit.ts).",
+  "added": [
+    "import { gitLfsStandIn } from \"../testUtils/forkOwnGit.ts\"; // Fork",
+    "yield* git([\"config\", \"filter.barrier.clean\", yield* gitLfsStandIn(sandbox, filter)]); // Fork",
+    "yield* git([\"config\", \"filter.lfs-standin.clean\", yield* gitLfsStandIn(sandbox, filter)]); // Fork",
+    "yield* git([\"config\", \"filter.lfs-standin.clean\", yield* gitLfsStandIn(sandbox, filter)]); // Fork",
+    "// Fork: only a known filter runs in a checkpoint.",
+    "const reject = path.join(cwd, \".git\", \"reject.cjs\");",
+    "yield* fileSystem.writeFileString(reject, \"process.exit(1);\");",
+    "yield* git([\"config\", \"filter.reject.clean\", yield* gitLfsStandIn(cwd + \"-bin\", reject)]);"
+  ]
+}

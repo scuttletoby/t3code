@@ -1,9 +1,16 @@
 {
-  "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) swaps its refreshed copy in through index.lock. Upstream's FiberMap (#44779) stops it before a removal; a checkpoint restore (GitVcsDriver.ts) runs in another service and must stop it too, so the driver also records each refresh fiber in fork/worktreeIndexRefreshes.ts, which restoreCheckpoint stops and waits for. The fork's tracking and FiberMap.run are one uninterruptible step (FiberMap.run still starts the refresh interruptible), so a cancelled launch cannot leave a refresh no checkpoint restore stops. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream's restore stops the refresh itself.",
+  "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) swaps its refreshed copy in through index.lock. Upstream's FiberMap (#44779) stops it before a removal; a checkpoint restore (GitVcsDriver.ts) runs in another service and must stop it too, so the driver also records each refresh fiber in fork/worktreeIndexRefreshes.ts, which restoreCheckpoint stops and waits for. The fork's tracking and FiberMap.run are one uninterruptible step (FiberMap.run still starts the refresh interruptible), so a cancelled launch cannot leave a refresh no checkpoint restore stops. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream's restore stops the refresh itself. The Git driver starts Git without VcsProcess, so its one start passes vcs/forkOwnGit.ts as well (#3229), and takes the folder for no hooks from there. Tested in apps/server/src/vcs/forkOwnGit.test.ts.",
   "added": [
     "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
     "const forkIndexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: checkpoint restores stop it",
     "Effect.tap((fiber) => forkIndexRefreshes.track(worktreePath, fiber)), // Fork: restores stop it",
-    "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
+    "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split",
+    "import * as ForkOwnGit from \"./forkOwnGit.ts\"; // Fork",
+    "...ForkOwnGit.argumentCount(input), // Fork",
+    "// Fork: Git that T3 starts on its own starts no program that the settings name.",
+    "const hooksPolicy = yield* GitVcsDriver.RepositoryHooks; // Fork",
+    "input = yield* ForkOwnGit.guardDriver(input, executeRaw, gitConfigEnv, hooksPolicy); // Fork",
+    "// Fork: Git for Windows can find hooks below /dev/null.",
+    "if (limits?.hooksPath === \"/dev/null\") limits.hooksPath = yield* ForkOwnGit.noHooksPath; // Fork"
   ]
 }

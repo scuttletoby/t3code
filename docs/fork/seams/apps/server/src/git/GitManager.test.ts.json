@@ -1,0 +1,7 @@
+{
+  "why": "The guard of vcs/forkOwnGit.ts puts settings in front of Git's arguments (#3229); these tests compare the commands without them.",
+  "added": [
+    "import { dropOwnGitArgs } from \"../testUtils/forkOwnGit.ts\"; // Fork",
+    "dropOwnGitArgs(args); // Fork"
+  ]
+}

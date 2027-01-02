@@ -500,6 +500,8 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
           }),
         );
       },
+      // Fork: nobody asked for this pull, so the repository's hooks do not start.
+      Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }), // Fork
     ),
     runStackedAction: Effect.fn("GitWorkflowService.runStackedAction")(function (input, options) {
       return ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
