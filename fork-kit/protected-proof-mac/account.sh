@@ -44,6 +44,9 @@ install() { # person's short name
   step account home and shell
   # No password is ever set, so there is none to keep and none to sign in with.
   dscl . -create /Users/$FREE NFSHomeDirectory $FHOME; dscl . -create /Users/$FREE UserShell /bin/zsh
+  step no sign-in of any kind
+  # A key the agent leaves in its own .ssh would open the stopped account again; a system job starts all the same.
+  pwpolicy -u $FREE -disableuser >/dev/null 2>&1
   step home folder
   [ -d $FHOME/Library ] || createhomedir -c -u $FREE >/dev/null 2>&1
   mkdir -p $FHOME/projects; chown $FREE:$FREE $FHOME/projects; chmod 700 $FHOME
@@ -131,6 +134,7 @@ check() {
   exists || bad="$bad; account missing"
   [ "$(dscl . -read /Users/$FREE GeneratedUID 2>/dev/null | awk '{print $2}')" = "$(get uuid)" ] || bad="$bad; account was made again"
   [ "$(dscl . -read /Users/$FREE PrimaryGroupID 2>/dev/null | awk '{print $2}')" = $FID ] || bad="$bad; account group changed"
+  pwpolicy -u $FREE -authentication-allowed 2>&1 | grep -qi "disabled" || bad="$bad; account can sign in"
   for x in admin staff wheel operator _developer; do dseditgroup -o checkmember -m $FREE $x >/dev/null 2>&1 && bad="$bad; account is in $x"; done
   [ -d "$d" ] && [ "$(ident "$d")" = "$(get folder-id)" ] || { echo "NOT PROTECTED: folder gone or another one$bad"; return 1; }
   refuse "$d" >/dev/null || bad="$bad; drive ignores rights"

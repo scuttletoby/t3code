@@ -49,6 +49,9 @@ if (part === "later") {
   row("another folder in its place", `mv '${d}' '${d}-2'; mkdir '${d}'; echo MARK-SECRET > '${d}/plan.txt'`); bash(`rm -r '${d}'; mv '${d}-2' '${d}'`);
   row("record deleted", `sudo rm -f "/Library/Application Support/T3Code/protected/record/folder"`); say("protect", good());
   table(["what went wrong", "note", "truth then", "check says", "repair says", "truth after"], rows); rows.length = 0;
+  // The switch in System Settings > Login Items turns a system job off; does starting say so?
+  say("macOS lists our jobs as background items", bash("sudo sfltool dumpbtm 2>/dev/null | grep -i -A3 -B3 'codes.t3' | head -20").text || "no");
+  const off = bash("sudo launchctl bootout system/codes.t3.freetime 2>/dev/null; sudo launchctl disable system/codes.t3.freetime; sudo launchctl bootstrap system /Library/LaunchDaemons/codes.t3.freetime.plist; echo exit $?; sudo launchctl kickstart system/codes.t3.freetime; echo exit $?"); say("starting a job that was switched off", off.text);
   // A person who is not an administrator, pressing the helper's buttons.
   bash("sudo dscl . -create /Users/labstd; sudo dscl . -create /Users/labstd UniqueID 560; sudo dscl . -create /Users/labstd PrimaryGroupID 20; sudo dscl . -create /Users/labstd NFSHomeDirectory /Users/labstd; sudo dscl . -create /Users/labstd UserShell /bin/zsh; sudo createhomedir -c -u labstd");
   acct("remove"); const p = "/Users/labstd/projects/secret"; root("-n", "-u", "labstd", "sh", "-c", `mkdir -p ${p}/sub/deep; echo MARK-SECRET > ${p}/plan.txt; echo MARK-SECRET > ${p}/sub/deep/last.txt`);

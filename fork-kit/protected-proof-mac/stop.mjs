@@ -8,7 +8,7 @@ const beat = (n) => { const r = root("stat", "-f", "%m", `/Users/${FREE}/beat/${
 const alive = () => names.filter(beat).join(", ") || "nothing";
 const held = (o) => { fs.writeFileSync("/tmp/held.json", JSON.stringify(o)); bash("sudo cp /tmp/held.json /opt/lab/held.json; sudo chmod 644 /opt/lab/held.json"); };
 const holds = () => { const r = root("cat", `/Users/${FREE}/beat/held`); try { const h = JSON.parse(r.text); return Date.now() - h.at < 2000 ? `open file: ${h.openFile}; working folder: ${h.fromItsWorkingFolder}` : "ended"; } catch { return "none"; } };
-must(acct("install", me)); say("Remote Login", root("systemsetup", "-getremotelogin").text);
+must(acct("install", me)); say("asked whether it may sign in", bash(`sudo pwpolicy -u ${FREE} -authentication-allowed 2>&1`).text); bash(`sudo pwpolicy -u ${FREE} -enableuser`); say("Remote Login", root("systemsetup", "-getremotelogin").text);
 say("cron and at are closed for the account by", bash("sudo cat /private/var/at/cron.deny /private/var/at/at.deny").text.replace(/\n/g, ","));
 // Round 1 without these two lines: what an account of a Mac can do by itself.
 const deny = (on) => bash(on ? `echo ${FREE} | sudo tee -a /private/var/at/cron.deny /private/var/at/at.deny` : `sudo sed -i '' /^${FREE}$/d /private/var/at/cron.deny /private/var/at/at.deny`); deny(false);
@@ -32,7 +32,7 @@ must(acct("install", me)); bash("sudo launchctl bootout system/codes.t3.freetime
 const two = await free(["/opt/lab/node", "/opt/lab/escape.mjs"], { asynchronous: true, name: "escape2" }); await wait(9000); say("tried again", two.read()); rows.push(["second start, cron and at closed", alive(), holds()]);
 rows.push(["helper's stop", acct("stop").text.split("\n").at(-1), ""]); await wait(3000); rows.push(["after it", alive(), holds()]);
 const ssh = () => bash(`sudo cp /Users/${FREE}/.ssh/k /tmp/k; sudo chown ${me} /tmp/k; chmod 600 /tmp/k; ssh -i /tmp/k -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes ${FREE}@127.0.0.1 id -un 2>&1 | tail -1`).text;
-say("network sign-in with a key the agent left behind, while stopped", ssh());
+bash(`sudo pwpolicy -u ${FREE} -enableuser`); say("network sign-in with a key the agent left behind, while stopped, account not disabled", ssh());
 root("dscl", ".", "-create", "/Users/" + FREE, "UserShell", "/usr/bin/false"); say("the same with the shell /usr/bin/false", ssh() || "no answer (refused)"); root("dscl", ".", "-create", "/Users/" + FREE, "UserShell", "/bin/zsh");
 say("with the account disabled (pwpolicy)", bash(`sudo pwpolicy -u ${FREE} -disableuser 2>&1 | tail -1`).text + " -> " + ssh());
 const still = await free(["/usr/bin/id", "-un"]); say("does a system job still start for a disabled account", still.status + " " + still.text); bash(`sudo pwpolicy -u ${FREE} -enableuser`);
