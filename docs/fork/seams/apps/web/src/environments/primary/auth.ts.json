@@ -1,0 +1,4 @@
+{
+  "why": "#3229: The status of the fork's EnvironmentDeviceRefusedError.",
+  "added": ["case \"EnvironmentDeviceRefusedError\": // Fork"]
+}

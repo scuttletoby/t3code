@@ -1,0 +1,10 @@
+{
+  "why": "#3229: No outside agent signs in to a computer with a protected project, also one that registered before (fork/protectedOutside.ts).",
+  "added": [
+    "import { outsideRefusal, refuseAgentRegistration } from \"../fork/protectedOutside.ts\"; // Fork",
+    "const agentsOff = outsideRefusal(serverSettings, \"outside agents\"); // Fork",
+    "yield* refuseAgentRegistration(serverSettings); // Fork",
+    "// Fork: also an app that registered before the project was protected.",
+    "if (agentsOff !== undefined) return yield* new McpOAuthPageError({ description: agentsOff });"
+  ]
+}

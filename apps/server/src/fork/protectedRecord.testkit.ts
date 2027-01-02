@@ -1,9 +1,16 @@
 /** Fork: a protected project's record for tests. Nothing but tests writes one yet. */
-import { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  type ManagedPolicyDocument,
+  PROTECTED_RECORD_ORGANIZATION,
+  ProjectId,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { withOutsideClosed } from "./protectedOutside.ts";
 import type { ProtectedAccount, ProtectedRecord, Protection } from "./protectedRecord.ts";
 
 /**
@@ -60,3 +67,26 @@ export const settingsOverride = (recordUnreadable = false) =>
   recordUnreadable
     ? settingsWithRecord(ownSettings, { kind: "unreadable", reason: "The record is damaged." })
     : ownSettings;
+
+/** The policy of a computer with a protected project, as `ManagedPolicy.layer` hands it on. */
+export const protectedPolicy = (document: Partial<ManagedPolicyDocument> = {}) =>
+  ManagedPolicy.fromDocument("/test/policy.json", {
+    schemaVersion: 1,
+    organization: PROTECTED_RECORD_ORGANIZATION,
+    protectedProjects: { version: 1, recordedElsewhere: true },
+    ...document,
+  }).pipe(Effect.map(withOutsideClosed));
+
+export const layerProtectedPolicy = Layer.effect(ManagedPolicy.ManagedPolicy, protectedPolicy());
+
+/** The settings service as that policy makes it: its summary and its record. */
+export const layerProtectedSettings = Layer.unwrap(
+  protectedPolicy().pipe(
+    Effect.map((policy) =>
+      settingsWithRecord(
+        ServerSettings.layerTest({}, policy.summary),
+        recordOfPicks({ protected: "codex" }),
+      ),
+    ),
+  ),
+);

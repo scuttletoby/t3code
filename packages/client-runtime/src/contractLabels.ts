@@ -10,6 +10,7 @@ import {
   type ManagedPolicySummary,
   type ProjectCloneSnapshot,
   type ProjectCloneStage,
+  PROTECTED_RECORD_ORGANIZATION,
   type ProviderRuntimeModeLimit,
   RUN_STOPPED_BY_PROVIDER_REASON,
   RUN_STOPPED_BY_USER_REASON,
@@ -190,6 +191,9 @@ export function managedCapabilityDenial(
   capability: ManagedCapability,
   resolve: M = mSource,
 ): string | undefined {
+  // Fork: with a protected project the sentence is its own, in English until its screens exist.
+  const isProtected = summary?.organization === PROTECTED_RECORD_ORGANIZATION; // Fork
+  if (isProtected) return contractsManagedCapabilityDenial(summary, capability); // Fork
   return summary !== undefined &&
     contractsManagedCapabilityDenial(summary, capability) !== undefined
     ? managedCapabilityDeniedMessage(summary.organization, capability, resolve)

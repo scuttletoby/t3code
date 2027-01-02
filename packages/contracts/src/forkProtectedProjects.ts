@@ -66,6 +66,13 @@ export const PROTECTED_CHECK_VERSION = 1;
  */
 export const PROTECTED_RECORD_ORGANIZATION = "T3 Code protected projects";
 
+/** Where a company's policy would say "X's policy does not allow …": here the person did it. */
+export const protectedWayClosed = (way: string) =>
+  `This computer has a protected project, so T3 does not allow ${way} here.`;
+
+export const protectedSettingLocked = (setting = "this setting") =>
+  `This computer has a protected project, so ${setting} cannot be changed.`;
+
 export const ProtectedProjectsRecord = Schema.Struct({
   /** Another version does not decode, so this build does not start with it. */
   version: Schema.Literal(1),

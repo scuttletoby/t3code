@@ -1,0 +1,8 @@
+{
+  "why": "#3229: A refusal because of a protected project has its own sentence, not \"X's policy\".",
+  "added": [
+    "import { PROTECTED_RECORD_ORGANIZATION, protectedWayClosed } from \"@t3tools/contracts\"; // Fork",
+    "// Fork: a protected project has a sentence of its own.",
+    "if (this.organization === PROTECTED_RECORD_ORGANIZATION) return protectedWayClosed(this.action);"
+  ]
+}

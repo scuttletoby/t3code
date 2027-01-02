@@ -34,6 +34,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import { movesRefusedHere } from "../../fork/protectedOutside.ts"; // Fork
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
@@ -47,6 +48,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../../serverActivation.ts";
+import * as ServerSettings from "../../serverSettings.ts"; // Fork
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
@@ -230,6 +232,7 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
+  const refuseMoves = movesRefusedHere(yield* ServerSettings.ServerSettingsService); // Fork
   const git = yield* HandoffGit.HandoffGit;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const httpClient = yield* HttpClient.HttpClient;
@@ -1219,6 +1222,7 @@ const make = Effect.gen(function* () {
 
   const propose: ThreadHandoff["Service"]["propose"] = Effect.fn("ThreadHandoff.propose")(
     function* (scope, input) {
+      yield* refuseMoves; // Fork
       if (scope.thread === undefined) {
         return yield* new ThreadHandoffError({
           reason: "refused",
@@ -1294,6 +1298,7 @@ const make = Effect.gen(function* () {
 
   const start: ThreadHandoff["Service"]["start"] = Effect.fn("ThreadHandoff.start")(
     function* (input) {
+      yield* refuseMoves; // Fork
       const records = yield* threads
         .getThreadRecords(input.threadId, ["runs"])
         .pipe(Effect.mapError(notFound));

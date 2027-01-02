@@ -1706,6 +1706,7 @@ it.live.each([
           }),
         ),
         Layer.provide(services),
+        Layer.provide(ServerSettings.layerTest()), // Fork: the route asks it who may connect.
       ),
     );
     const server = Context.get(context, HttpServer.HttpServer);

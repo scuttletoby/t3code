@@ -61,6 +61,7 @@ const makeLayerRoutes = (
     ),
     HttpApiBuilder.layer(AuthTestApi).pipe(
       Layer.provide(AuthHttp.layer),
+      Layer.provide(ManagedPolicy.layerTest()), // Fork: the sign-in routes ask it.
       Layer.provide(
         McpOAuthHttp.layerWithLinkState(() => Effect.succeed(linkState)).pipe(
           Layer.provide(McpOAuth.layer),

@@ -12,6 +12,7 @@ import {
   SpeechSynthesisTimingsRequest,
 } from "./readAloud.ts";
 import { BrowserLinkTarget } from "./settings.ts";
+import { EnvironmentDeviceRefusedError } from "./forkDeviceAgents.ts"; // Fork
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -339,6 +340,7 @@ export const EnvironmentHttpCommonError = Schema.Union([
   EnvironmentResourceNotFoundError,
   EnvironmentInternalError,
   EnvironmentConnectApprovalPendingError,
+  EnvironmentDeviceRefusedError, // Fork
 ]);
 export type EnvironmentHttpCommonError = typeof EnvironmentHttpCommonError.Type;
 
@@ -422,10 +424,12 @@ export class EnvironmentCloudEndpointUnavailableError extends Schema.TaggedError
   }
 }
 const EnvironmentSessionCreationErrors = [
+  EnvironmentDeviceRefusedError, // Fork
   EnvironmentAuthInvalidError,
   EnvironmentInternalError,
 ] as const;
 const EnvironmentTokenExchangeErrors = [
+  EnvironmentDeviceRefusedError, // Fork
   EnvironmentRequestInvalidError,
   EnvironmentAuthInvalidError,
   EnvironmentConnectApprovalPendingError,

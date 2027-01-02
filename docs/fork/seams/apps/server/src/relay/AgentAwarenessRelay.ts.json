@@ -1,0 +1,8 @@
+{
+  "why": "#3229: With a protected project the relay gets no project title, thread title or model name: they are taken out where the threads are read (fork/protectedPush.ts).",
+  "added": [
+    "import { withoutNames } from \"../fork/protectedPush.ts\"; // Fork",
+    "const nameless = yield* withoutNames({ threads, projects }); // Fork",
+    "if (nameless !== undefined) return yield* makeWithSource(nameless); // Fork"
+  ]
+}

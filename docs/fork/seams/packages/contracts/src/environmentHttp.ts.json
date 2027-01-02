@@ -1,0 +1,9 @@
+{
+  "why": "#3229: The sign-in routes can answer EnvironmentDeviceRefusedError (forkDeviceAgents.ts).",
+  "added": [
+    "import { EnvironmentDeviceRefusedError } from \"./forkDeviceAgents.ts\"; // Fork",
+    "EnvironmentDeviceRefusedError, // Fork",
+    "EnvironmentDeviceRefusedError, // Fork",
+    "EnvironmentDeviceRefusedError, // Fork"
+  ]
+}

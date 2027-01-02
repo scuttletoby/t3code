@@ -1,0 +1,15 @@
+{
+  "why": "#3229: A project is not offered for a copy from or to a computer with a protected project.",
+  "added": [
+    "import { PROTECTED_RECORD_ORGANIZATION } from \"@t3tools/contracts\"; // Fork",
+    "// Fork: nothing is copied from or to a computer with a protected project.",
+    "const isProtected = (environmentId: string) =>",
+    "environments.some(",
+    "(env) =>",
+    "env.environmentId === environmentId &&",
+    "env.serverConfig?.managedPolicy?.organization === PROTECTED_RECORD_ORGANIZATION,",
+    ");",
+    "if (isProtected(project.environmentId)) return [];",
+    "!isProtected(environment.environmentId) && // Fork"
+  ]
+}

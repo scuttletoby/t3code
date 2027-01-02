@@ -8,6 +8,7 @@ import {
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
 } from "@t3tools/contracts";
+import { CLIENT_AGENTS_QUERY_PARAM } from "@t3tools/contracts"; // Fork
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import * as Effect from "effect/Effect";
@@ -40,6 +41,7 @@ const clientMetadataTokenExchangeFields = (
     ...(displayOs && displayOs !== "unknown" && displayOs !== "other"
       ? { client_os: displayOs }
       : {}),
+    ...(clientMetadata?.agents ? { client_agents: clientMetadata.agents } : {}), // Fork
   };
 };
 
@@ -72,6 +74,9 @@ export const appendClientConnectionParams = (
   if (clientMetadata?.surface) {
     url.searchParams.set("clientSurface", clientMetadata.surface);
   }
+  // Fork: a computer with a protected project asks a desktop app this at each connection.
+  const agents = clientMetadata?.agents; // Fork
+  if (agents) url.searchParams.set(CLIENT_AGENTS_QUERY_PARAM, agents); // Fork
   if (clientMetadata?.appVersion) {
     url.searchParams.set("clientAppVersion", clientMetadata.appVersion);
   }

@@ -1,0 +1,4 @@
+{
+  "why": "#3229: Exports forkDeviceAgents.ts.",
+  "added": ["export * from \"./forkDeviceAgents.ts\"; // Fork"]
+}

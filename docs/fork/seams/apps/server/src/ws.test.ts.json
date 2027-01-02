@@ -1,0 +1,6 @@
+{
+  "why": "#3229: The app's socket asks the settings whether a project is protected, so the test gives it them.",
+  "added": [
+    "Layer.provide(ServerSettings.layerTest()), // Fork: the route asks it who may connect."
+  ]
+}

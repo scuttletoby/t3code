@@ -3,6 +3,7 @@ import * as Struct from "effect/Struct";
 
 import { CliArgsString, isNonBlank, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProtectedProjectsKey } from "./forkProtectedProjects.ts"; // Fork
+import { PROTECTED_RECORD_ORGANIZATION, protectedWayClosed } from "./forkProtectedProjects.ts"; // Fork
 import { ProviderDriverKind, ProviderInstanceEnvironmentVariableName } from "./providerInstance.ts";
 import { isRuntimeModeAbove, RuntimeMode } from "./providerPolicy.ts";
 
@@ -177,6 +178,8 @@ export function isManagedSettingPath(
 
 /** The one shape users see when policy refuses something: "Example Corp's policy does not allow webhook tasks." */
 export function managedPolicyDeniedMessage(organization: string, capability: string): string {
+  // Fork: no company did this; the person protected a project here.
+  if (organization === PROTECTED_RECORD_ORGANIZATION) return protectedWayClosed(capability);
   return `${organization}'s policy does not allow ${capability}.`;
 }
 

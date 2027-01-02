@@ -1,0 +1,5 @@
+- Change: While a protected project is recorded on a computer, T3 Connect lets in only devices approved after the protection (known ones are asked again once, "Remove" also ends the codes a device made), push texts name no project, thread or model, and guest links, outside agents over MCP, machine links, webhooks, agent feedback, moving a thread and copying a project are refused with a plain reason, also for links made before. A desktop app that connects must say that no agents run in its account; an older app says nothing and is refused.
+- Why: Each of these carries a protected project's text, or the right to read it, off the computer or to agents on another one.
+- Setting: none
+- Default: nothing changes while no protected project is recorded, and nothing records one yet
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)

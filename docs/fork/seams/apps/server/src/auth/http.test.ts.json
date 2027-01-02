@@ -1,0 +1,4 @@
+{
+  "why": "#3229: The sign-in routes ask the managed policy whether a project is protected, so the test gives them one.",
+  "added": ["Layer.provide(ManagedPolicy.layerTest()), // Fork: the sign-in routes ask it."]
+}
