@@ -8769,8 +8769,11 @@ MUTATIONS = {
         "            kids = [c\n",
         'MakeRoom.test_stops_the_newest_jobs_until_enough_is_free_and_give_back_lets_them_go_on'),
     'a job is noted before it is stopped': (
-        "            f.save_room(host, room)         # before the stop: a job nobody remembers would never go on\n", "",
+        "        f.save_room(host, room)             # before the stop: a job nobody remembers would never go on\n", "",
         'MakeRoom.test_killed_between_the_note_and_the_stop_the_job_is_neither_lost_nor_told_to_go_on'),
+    'a held machine is not forgotten over "no such route"': (
+        "(on or (on is None and not older)):\n", "not older:\n",
+        'MakeRoom.test_a_held_machine_is_not_forgotten_over_a_no_such_route'),
     'no idle alarm for a PC in use': (
         "            if self.pc_refuses(name, {'kind': 'other'}):\n", "            if False:\n",
         'IdleAlarm.test_never_for_a_pc_in_use'),
@@ -10486,8 +10489,12 @@ class MakeRoom(Base):
         self.assertEqual(self.w.api.held, {'env-wsl': sf.ROOM_BY})
         self.w.api.rooms_down = set()
         self.run_filler()
-        self.assertEqual((self.w.api.held, self.saved('state/room.json')), ({}, {}))
-        self.assertIn('new', self.asked('continue'))
+        self.assertEqual((self.w.api.held, self.asked('continue')), ({}, ['new', 'old']))
+        # No stop of this one was answered, so it is watched until it ends; it was never stopped.
+        self.assertEqual([r['title'] for r in self.saved('state/room.json')['pc']['stopped']], ['job mid'])
+        next(c for c in self.w.api.live if c['taskId'] == self.tid('mid')).update(live=False, status='completed')
+        self.run_filler()
+        self.assertEqual((self.asked('continue'), self.saved('state/room.json')), (['new', 'old'], {}))
 
     def test_the_owners_own_drain_stays_and_a_broken_file_starts_nothing(self):
         self.w.api.held, self.free = {'env-win': 'owner'}, 9000
@@ -10605,6 +10612,55 @@ class MakeRoom(Base):
         self.assertIn('room.json is unreadable', out)
         os.remove(os.path.join(self.tmp, 'state/room.json'))        # the way back it names
         self.assertEqual((self.back()[0], self.w.api.held), (0, {}))
+
+    def lose_stops(self, *names, works=True):
+        """The answer of the next stop of each job is lost; T3 did it, or (works=False) is still at it."""
+        real, left = self.w.api.room, [self.tid(n) for n in names]
+
+        def room(body):
+            if body['action'] != 'stop' or body['taskId'] not in left:
+                return real(body)
+            left.remove(body['taskId'])
+            if works:
+                real(body)
+            else:
+                self.w.api.room_asks.append(body)
+            raise sf.ApiError('POST /api/fork/delegate/room: timed out')
+        self.w.api.room = room
+
+    def test_a_stop_whose_answer_is_lost_stops_no_second_job_and_its_parent_is_told(self):
+        self.w.api.on_stop = lambda child: setattr(self, 'free', self.free + 9000)
+        self.lose_stops('new')
+        code, out = self.make()
+        self.assertEqual((code, set(self.asked('stop'))), (0, {'new'}))
+        self.assertIn('stopped, to go on after give-back: job new\n', out)
+        self.assertIn('job new', self.w.api.notified[0][2])
+
+        self.w.api.room_asks.clear()
+        self.free = 2000                            # a job that ended by itself meanwhile was not stopped
+        self.w.api.on_stop = lambda child: (child.update(status='completed'), setattr(self, 'free', 20000))
+        self.lose_stops('mid')
+        self.assertEqual((self.make()[0], set(self.asked('stop')), len(self.w.api.notified)), (0, {'mid'}, 1))
+        self.assertEqual([r['title'] for r in self.saved('state/room.json')['pc']['stopped']], ['job new'])
+
+    def test_a_job_no_stop_can_reach_is_not_kept_as_stopped(self):
+        real = self.w.api.room
+        self.w.api.room = lambda body: ({'state': 'refused', 'code': 'link_refused', 'why': 'no'}
+                                        if body['action'] == 'stop' else real(body))
+        self.assertIn('left running on wsl: job new: no', self.make()[1])
+        self.assertEqual(self.saved('state/room.json')['pc']['stopped'], [])
+
+    def test_a_job_still_stopping_at_give_back_goes_on_once_it_has_ended(self):
+        self.w.api.live = [self.job('new', 3)]
+        self.lose_stops('new', 'new', works=False)
+        self.assertEqual(self.make()[0], 1)
+        code, out = self.back()
+        self.assertEqual((code, self.asked('continue')), (1, []))
+        self.assertIn('"job new" waits to go on: T3 still ends it', out)
+        self.w.api.live[0].update(live=False, status='interrupted')
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual((self.asked('continue'), self.saved('state/room.json')), (['new'], {}))
 
     def old_room(self, *jobs, **room):
         """A room.json as the kit before `holds` wrote it: give-back was asked, and these jobs wait to go on."""

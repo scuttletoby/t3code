@@ -8952,6 +8952,13 @@ class Filler:
                     r['told'] = True
                 self.save_room(host, room)
 
+    def ended_by_itself(self, parent, task_id):
+        try:
+            kids = self.w.api.children(parent).get('children') or []
+        except ApiError:
+            return False
+        return any(c.get('taskId') == task_id and c.get('status') == 'completed' for c in kids)
+
     def continue_job(self, host, rec):
         """None when the stopped job goes on (or has nothing left to do), else why it waits. T3 records the message as
         a new task of the parent, so the started record moves to that task."""
@@ -8966,7 +8973,8 @@ class Filler:
         kid = next((c for c in kids if c.get('taskId') == old), None)
         if kid is not None:
             if kid.get('live', kid.get('status') not in SETTLED):
-                return 'T3 still ends it' if rec.get('done') else None      # None: make-room died before its stop
+                # None: an older make-room died before its stop. A stop whose answer was lost can still come.
+                return 'T3 still ends it' if rec.get('done') or rec.get('asked') else None
             if kid.get('status') == 'completed':
                 return None                                                 # it ended by itself before the stop
             ans = self.room_ask({'action': 'continue', 'parentThreadId': parent, 'taskId': old,
@@ -9256,15 +9264,25 @@ def free_host_memory(f, host, room, has_guests, out):
             rec = {'taskId': c['taskId'], 'parentThreadId': parent, 'title': str(c.get('title') or c['taskId']),
                    'machine': f.machine_of_env(c.get('environmentId'))}
             room['stopped'].append(rec)
-            f.save_room(host, room)         # before the stop: a job nobody remembers would never go on
-        ans = f.room_ask({'action': 'stop', 'parentThreadId': parent, 'taskId': c['taskId']})
+        rec['asked'] = True
+        f.save_room(host, room)             # before the stop: a job nobody remembers would never go on
+        stop = {'action': 'stop', 'parentThreadId': parent, 'taskId': c['taskId']}
+        ans = f.room_ask(stop)
+        unclear = ans.get('code') in ROOM_UNCLEAR
+        if unclear:
+            # It may have stopped all the same: see what is free before another job stops, and ask once more.
+            free = wait(ROOM_SETTLE_S)
+            ans = f.room_ask(stop)
+            if ans.get('state') == 'not_running' and not f.ended_by_itself(parent, c['taskId']):
+                ans = {'state': 'stopped'}
         if ans.get('state') == 'stopped':
             rec['done'] = True
             f.save_room(host, room)
             f.log(f'make-room {host}: stopped "{rec["title"]}" on {rec["machine"]}')
             free = wait(ROOM_SETTLE_S)
             continue
-        if new and ans.get('state') in ('kept', 'not_running'):
+        never = ans.get('code') and ans['code'] not in ROOM_UNCLEAR and not unclear     # no stop got there
+        if new and (never or ans.get('state') in ('kept', 'not_running')):
             room['stopped'].remove(rec)
             f.save_room(host, room)
         if ans.get('state') != 'not_running':
