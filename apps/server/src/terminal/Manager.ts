@@ -88,7 +88,7 @@ import {
   resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "../provider/Drivers/CodexHomeLayout.ts";
-import { makeTerminalStop, notIdleSample, type TerminalStop } from "../fork/terminalStop.ts";
+import { makeTerminalStop, type TerminalStop, unknownRootSample } from "../fork/terminalStop.ts";
 import { withCodexShadowHome } from "../fork/codexInstanceHome.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
@@ -298,7 +298,6 @@ export class TerminalManager extends Context.Service<
 >()("t3/terminal/Manager/TerminalManager") {}
 
 interface TerminalSubprocessInspectResult {
-  readonly hasChild?: boolean;
   readonly unknownRoot?: boolean;
   readonly hasRunningSubprocess: boolean;
   readonly childCommand: string | null;
@@ -1075,8 +1074,7 @@ function deriveSubprocessInspectResult(
           (foregroundProcessGroup !== undefined && foregroundProcessGroup !== terminalPid),
       );
   if (childPid === undefined) {
-    const notIdle = notIdleSample(shellName, snapshot.childrenByParent.get(terminalPid));
-    if (notIdle) return notIdle;
+    if (shellName === null) return unknownRootSample;
     return { hasRunningSubprocess: false, childCommand: null, processIds: [] };
   }
   const processIds = new Set<number>([terminalPid]);
@@ -3952,7 +3950,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }
 
       const next = inspectResult.value;
-      if (snapshotSucceeded && process) updates.observe(process, next);
+      if (process) updates.observe(process, next);
       yield* registerTerminalProcesses({
         threadId: session.threadId,
         terminalId: session.terminalId,

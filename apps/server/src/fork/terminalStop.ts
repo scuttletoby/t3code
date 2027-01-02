@@ -1,7 +1,8 @@
 /**
  * Fork: whether an update may stop T3's terminals (issue 886). A terminal is idle only when two good
- * process scans at least a second apart show no child of its shell and nothing was typed or printed
- * in between. What the shell does itself without a child or output (a plain `read`) does not count.
+ * process scans at least a second apart show no command of its shell and nothing was typed or printed
+ * in between. What a command is, the terminal manager decides for the UI too: an async prompt helper
+ * is none. What a shell does itself without a child or output (a plain `read`) does not count.
  */
 import { TerminalProcessChangedError, type TerminalWriteInput } from "@t3tools/contracts";
 import type { PtyProcess } from "@t3tools/shared/PtyAdapter";
@@ -21,32 +22,23 @@ interface Shell {
   readonly shell: string;
   /** Goes up with each input and output: two equal readings had nothing in between. */
   activity: number;
-  /** When its running child was first seen. */
-  childSince: number | undefined;
+  /** When its running command was first seen. */
+  commandSince: number | undefined;
 }
 
 interface Sample {
   readonly hasRunningSubprocess: boolean;
-  /** Any child at all: the UI's `hasRunningSubprocess` leaves out a shell's own helpers. */
-  readonly hasChild?: boolean;
   /** The shell itself is missing from the table, which is not the same as idle. */
   readonly unknownRoot?: boolean;
 }
 
 /** What the UI shows as no command, but the stop check must not take for an idle shell. */
-export const notIdleSample = (
-  shellName: string | null,
-  children: ReadonlyArray<number> | undefined,
-) =>
-  shellName === null || children?.length
-    ? {
-        hasRunningSubprocess: false,
-        childCommand: null,
-        processIds: [],
-        hasChild: Boolean(children?.length),
-        unknownRoot: shellName === null,
-      }
-    : undefined;
+export const unknownRootSample = {
+  hasRunningSubprocess: false,
+  childCommand: null,
+  processIds: [],
+  unknownRoot: true,
+};
 
 /** A terminal the stop check names. `unknown`: two scans could not tell, so it is neither. */
 export interface TerminalAtStop {
@@ -57,7 +49,8 @@ export interface TerminalAtStop {
   readonly unknown: boolean;
 }
 
-export const CLOSE_OR_UPDATE_BY_HAND = "close it, or update by hand";
+/** Only used a moment ago: by itself that ends without anybody doing something. */
+export const onlyInUse = (terminal: TerminalAtStop) => !terminal.unknown && terminal.since === null;
 
 interface Closed {
   readonly gate: WorkAdmissionGate;
@@ -65,6 +58,12 @@ interface Closed {
 }
 
 const BETWEEN_SCANS = "1 second";
+/** One scan: the resource monitor's own 5 seconds, then one `ps` (or PowerShell) in its place. Two
+ * scans still fit in the 20 seconds `/ended` has for an answer. */
+const SCAN_WITHIN = "9 seconds";
+/** Between two looks at a terminal that is only in use: doubles up to the limit. */
+const IN_USE_PAUSE_MS = 5_000;
+const IN_USE_PAUSE_LIMIT_MS = 30_000;
 
 export type TerminalStop = ReturnType<ReturnType<typeof makeTerminalStop>["stop"]>;
 
@@ -123,7 +122,7 @@ export function makeTerminalStop(clock: Clock.Clock) {
       label: getTerminalLabel(session.terminalId),
       shell,
       activity: 0,
-      childSince: undefined,
+      commandSince: undefined,
     });
   };
   const end = (process: PtyProcess) => {
@@ -136,9 +135,9 @@ export function makeTerminalStop(clock: Clock.Clock) {
   const observe = (process: PtyProcess, sample: Sample) => {
     const shell = shells.get(process);
     if (!shell || sample.unknownRoot) return;
-    const child = sample.hasRunningSubprocess || sample.hasChild === true;
-    if (child === (shell.childSince !== undefined)) return;
-    shell.childSince = child ? clock.currentTimeMillisUnsafe() : undefined;
+    const command = sample.hasRunningSubprocess;
+    if (command === (shell.commandSince !== undefined)) return;
+    shell.commandSince = command ? clock.currentTimeMillisUnsafe() : undefined;
     wake();
   };
 
@@ -163,7 +162,6 @@ export function makeTerminalStop(clock: Clock.Clock) {
         (pid: number, shell: string) => Effect.Effect<Sample, E>,
         E
       >;
-      readonly snapshotSucceeded: boolean;
     }>,
     pastes: Pick<WeakMap<PtyProcess, unknown>, "has">,
   ) => {
@@ -176,8 +174,9 @@ export function makeTerminalStop(clock: Clock.Clock) {
       const good = new Set<PtyProcess>();
       if (!inScope(threads).length) return good;
       yield* Effect.gen(function* () {
-        const { inspector, snapshotSucceeded } = yield* acquire;
-        if (!snapshotSucceeded || Result.isFailure(inspector)) return;
+        // A `ps` table read because the resource monitor failed is as good as the monitor's own.
+        const { inspector } = yield* acquire;
+        if (Result.isFailure(inspector)) return;
         for (const [process, shell] of inScope(threads)) {
           if (!Number.isInteger(process.pid)) continue;
           const sample = yield* inspector.success(process.pid, shell.shell);
@@ -185,7 +184,7 @@ export function makeTerminalStop(clock: Clock.Clock) {
           observe(process, sample);
           good.add(process);
         }
-      }).pipe(Effect.timeout("5 seconds"), Effect.ignore);
+      }).pipe(Effect.timeout(SCAN_WITHIN), Effect.ignore);
       return good;
     });
     // Only what a good scan saw: an older sample is no answer once the inspection fails.
@@ -193,15 +192,15 @@ export function makeTerminalStop(clock: Clock.Clock) {
       threads: ReadonlySet<string> | undefined,
       good: ReadonlySet<PtyProcess>,
     ): TerminalAtStop[] =>
-      inScope(threads).flatMap(([process, { threadId, label, childSince }]) =>
-        childSince === undefined || !good.has(process)
+      inScope(threads).flatMap(([process, { threadId, label, commandSince }]) =>
+        commandSince === undefined || !good.has(process)
           ? []
           : [
               {
                 threadId,
                 label,
                 why: "terminal command running",
-                since: childSince,
+                since: commandSince,
                 unknown: false,
               },
             ],
@@ -222,8 +221,8 @@ export function makeTerminalStop(clock: Clock.Clock) {
       const second = yield* scan(threads);
       const named = commands(threads, second);
       for (const [process, shell] of inScope(threads)) {
-        const { threadId, label, activity, childSince } = shell;
-        if (childSince !== undefined && second.has(process)) continue;
+        const { threadId, label, activity, commandSince } = shell;
+        if (commandSince !== undefined && second.has(process)) continue;
         const unknown = before.has(process) && !first.has(process) && !second.has(process);
         const quiet =
           first.has(process) &&
@@ -234,9 +233,7 @@ export function makeTerminalStop(clock: Clock.Clock) {
         named.push({
           threadId,
           label,
-          why: unknown
-            ? `T3 cannot tell whether it is idle: ${CLOSE_OR_UPDATE_BY_HAND}`
-            : "terminal in use a moment ago",
+          why: unknown ? "T3 cannot tell whether it is idle" : "terminal in use a moment ago",
           since: null,
           unknown,
         });
@@ -272,15 +269,17 @@ export function makeTerminalStop(clock: Clock.Clock) {
           yield* drained.await;
           return [];
         }
+        let pauseMs = IN_USE_PAUSE_MS;
         while (true) {
           const next = changed;
           const { named } = yield* check({ threads });
           const unknown = named.filter((terminal) => terminal.unknown);
           if (unknown.length || !named.length) return unknown;
-          // A used terminal goes quiet by itself. A running command ends with a change; the time
-          // limit finds an inspection that began to fail meanwhile.
-          if (named.some((terminal) => terminal.since !== null))
-            yield* next.await.pipe(Effect.timeoutOption("30 seconds"));
+          // A running command ends with a change; the time limit finds an inspection that began to
+          // fail meanwhile. A used terminal goes quiet without one, so it is asked about again.
+          const inUse = named.every(onlyInUse);
+          yield* next.await.pipe(Effect.timeoutOption(inUse ? pauseMs : IN_USE_PAUSE_LIMIT_MS));
+          pauseMs = inUse ? Math.min(pauseMs * 2, IN_USE_PAUSE_LIMIT_MS) : IN_USE_PAUSE_MS;
         }
       }),
     };

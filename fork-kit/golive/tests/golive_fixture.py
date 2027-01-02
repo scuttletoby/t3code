@@ -445,6 +445,7 @@ class FakeBarrier:
         self.raised = []  # each raise's body
         self.ended = None  # (body) -> whether that work ended; None: a build older than the question
         self.cannot_tell = None  # why it can never read paused; ended() may answer such a text too
+        self.only_in_use = False  # what is busy is a terminal used a moment ago
         self.token = b'\xfb\xff token'
         machine.write('home/userdata/secrets/update-barrier-token.bin', self.token)
         machine.barrier = self
@@ -460,7 +461,8 @@ class FakeBarrier:
             busy = self.busy() if self.barrier else []
             return 200, {'raised': self.barrier is not None, 'barrier': self.barrier, 'startingWork': 0,
                          'paused': self.barrier is not None and not busy and not self.cannot_tell,
-                         'notPaused': busy, 'cannotTell': self.barrier and self.cannot_tell}
+                         'notPaused': busy, 'cannotTell': self.barrier and self.cannot_tell,
+                         'onlyInUse': bool(busy) and self.only_in_use}
         if path == '/ended' and self.ended is None:
             return 404, None
         self._log(path[1:])

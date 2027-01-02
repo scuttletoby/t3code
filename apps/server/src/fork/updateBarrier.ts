@@ -39,7 +39,7 @@ import {
   type WorkAdmissionGate,
 } from "../workAdmission.ts";
 import { isLocalProbeRequest, readInterfaceAddresses } from "./activityProbe.ts";
-import { CLOSE_OR_UPDATE_BY_HAND, type TerminalAtStop, type TerminalStop } from "./terminalStop.ts";
+import { onlyInUse, type TerminalAtStop, type TerminalStop } from "./terminalStop.ts";
 import {
   drainBackgroundCalls,
   heldAtUpdateBarrier,
@@ -67,6 +67,8 @@ export const UPDATE_STOP_WINDOW_MS = 2 * MINUTE_MS;
 const UPDATE_FINISH_WINDOW_MS = 10 * MINUTE_MS;
 /** A raiser asks every second; what it last heard is not shown once it stopped asking. */
 const HEARD_FOR_MS = 30_000;
+/** The way out every terminal that holds a stop is named with. */
+const CLOSE_OR_UPDATE_BY_HAND = "close it, or update by hand";
 
 export interface NotPausedThread {
   readonly threadId: string;
@@ -87,6 +89,9 @@ export interface UpdateBarrierStatus {
   /** Nothing else is in the way, but T3 cannot tell whether a terminal is idle: names it and what to
    * do. Waiting does not help, so whoever raised the barrier lifts it and does not raise it again. */
   readonly cannotTell: string | null;
+  /** Only terminals in use a moment ago are in the way. A redraw counts as use, so the last look
+   * before the stop asks once more. */
+  readonly onlyInUse: boolean;
 }
 
 type BarrierProjection = Pick<
@@ -255,6 +260,7 @@ function barrierStatus(input: {
   readonly startingWork: number;
   readonly notPaused: ReadonlyArray<NotPausedThread>;
   readonly cannotTell: string | null;
+  readonly onlyInUse: boolean;
 }): UpdateBarrierStatus {
   const raised = input.barrier !== undefined;
   return {
@@ -264,6 +270,7 @@ function barrierStatus(input: {
     startingWork: input.startingWork,
     notPaused: input.notPaused,
     cannotTell: input.cannotTell,
+    onlyInUse: raised && input.startingWork === 0 && input.onlyInUse,
   };
 }
 
@@ -497,17 +504,26 @@ export const makeUpdateBarrier = (deps: {
     const untilMs = (yield* nowMs) + UPDATE_STOP_WINDOW_MS;
     yield* Ref.set(stopping, { raisedAt: barrier.raisedAt, untilMs });
   });
+  /** `in thread "..."`, or nothing when its title cannot be read. */
+  const inThread = ({ threadId }: TerminalAtStop) =>
+    projections.getRuntimeRecoveryProjection(ThreadId.make(threadId)).pipe(
+      Effect.map(({ thread }) => `in thread "${thread.title}"`),
+      Effect.orElseSucceed(() => ""),
+    );
+  /** Why a terminal holds the stop, with its thread and the way out. The caller names the terminal. */
+  const terminalWhy = (terminal: TerminalAtStop) =>
+    Effect.map(
+      inThread(terminal),
+      (thread) => `${thread && `${thread}; `}${CLOSE_OR_UPDATE_BY_HAND}: ${terminal.why}`,
+    );
   /** Names the terminals T3 cannot judge, with their threads, and what to do; null without any. */
   const cannotTell = Effect.fn("fork.updateBarrier.cannotTell")(function* (
     terminals: ReadonlyArray<TerminalAtStop>,
   ) {
     const unknown = terminals.filter((terminal) => terminal.unknown);
     if (!unknown.length) return null;
-    const named = yield* Effect.forEach(unknown.slice(0, 3), ({ threadId, label }) =>
-      projections.getRuntimeRecoveryProjection(ThreadId.make(threadId)).pipe(
-        Effect.map(({ thread }) => `"${label}" in thread "${thread.title}"`),
-        Effect.orElseSucceed(() => `"${label}"`),
-      ),
+    const named = yield* Effect.forEach(unknown.slice(0, 3), (terminal) =>
+      Effect.map(inThread(terminal), (thread) => `"${terminal.label}" ${thread}`.trimEnd()),
     );
     const more = unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
     return `T3 cannot tell whether the terminal ${named.join(", ")}${more} is idle: ${CLOSE_OR_UPDATE_BY_HAND}`;
@@ -536,15 +552,21 @@ export const makeUpdateBarrier = (deps: {
         ? terminals.check({ close: { gate, raisedAt: barrier.raisedAt } })
         : terminals.running
       : Effect.undefined;
+    const inUse =
+      terminal !== undefined &&
+      terminal.named.length > 0 &&
+      notPaused.length === 0 &&
+      terminal.named.every(onlyInUse);
     if (terminal) {
       const named = new Set(notPaused.map((thread) => thread.threadId));
-      for (const { threadId, label, since, why } of terminal.named) {
+      for (const found of terminal.named) {
+        const { threadId, label, since } = found;
         if (named.has(threadId)) continue;
         named.add(threadId);
         notPaused.push({
           threadId,
           title: label,
-          why,
+          why: yield* terminalWhy(found),
           since: since === null ? null : iso(DateTime.makeUnsafe(since)),
         });
       }
@@ -557,6 +579,7 @@ export const makeUpdateBarrier = (deps: {
         (terminal?.writing || !same || current?.raisedAt !== barrier?.raisedAt ? 1 : 0),
       notPaused,
       cannotTell: yield* cannotTell(terminal?.named ?? []),
+      onlyInUse: inUse,
     });
   });
   const status = readStatus.pipe(
@@ -705,7 +728,9 @@ export const makeUpdateBarrier = (deps: {
       ? Effect.gen(function* () {
           const { named, writing } = yield* terminals.check();
           const unknown = yield* cannotTell(named);
-          return unknown ?? named[0]?.why ?? (writing ? "terminal input is being written" : null);
+          if (unknown !== null) return unknown;
+          if (named[0]) return `"${named[0].label}" (${yield* terminalWhy(named[0])})`;
+          return writing ? "terminal input is being written" : null;
         })
       : Effect.succeed(null),
     lift: turns.withPermit(lift),

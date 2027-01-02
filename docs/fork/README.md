@@ -269,8 +269,8 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
   `409` `{state: "refused", reason}` when some work does not go through the gate, the last update's
   held work has not all started, or under `--hold-work`.
 - `GET /api/fork/update-barrier` answers `{raised, barrier, paused, startingWork, notPaused: [{threadId,
-  title, why, since}], cannotTell}`. `paused` is true only while raised, with nothing still starting
-  through the gate, every terminal idle (below) and every thread at a safe point: no tool call or background work of its own session running,
+  title, why, since}], cannotTell, onlyInUse}`. `paused` is true only while raised, with nothing
+  still starting through the gate, every terminal idle (below) and every thread at a safe point: no tool call or background work of its own session running,
   no approval or question open, no turn starting. A delegated child (it is judged on its own thread),
   a thread wait and a held tool call (below) are safe points, and so is a turn between model outputs
   on a provider whose next call is held. A turn on any other provider is paused only once it has
@@ -289,21 +289,33 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
 
 **Terminals.** An update ends every terminal, so each must be idle. T3 looks at processes, not at what
 was typed, so every shell counts the same way. A terminal is idle when two process scans at least a
-second apart both show no child of its shell, and nothing was typed or printed in between. Terminal
-input closes before the last scan: what is typed after that waits for the lift, and goes only to the
-terminal it was typed in. A status that is not `paused`, a status that is cut off and the lift all open
-input again. What this does not see:
+second apart both show no command of its shell, and nothing was typed or printed in between. What a
+command is, one rule decides for this check and for the app: any child of the shell, except an async
+prompt helper. That is a child with the shell's own name, without a child of its own, while the shell
+has the foreground; on Windows there is none. A failed resource monitor does not matter as long as `ps`
+(PowerShell on Windows) gives a full table. Terminal input closes before the last scan: what is typed
+after that waits for the lift, and goes only to the terminal it was typed in. A status that is not
+`paused`, a status that is cut off and the lift all open input again. What this does not see:
 
 - A half-typed line is lost at the update.
 - Work the shell does itself, with no child process and no output, does not hold an update: a plain
-  `read`, or a loop of shell built-ins only.
-- A shell that keeps a helper process, or prints all the time (a clock in the prompt), holds every
-  update until that terminal is closed.
+  `read`, or a loop of shell built-ins only. The same goes for a silent background subshell that runs
+  only shell built-ins: it looks like a prompt helper. One that runs a real command holds, unless both
+  scans fall between two of its commands.
+- Work that left the shell is not seen and stops with the service: `setsid`, `(command &)`, a detached
+  `tmux` or `screen` job.
+- A shell that prints all the time (a clock in the prompt) holds every update until that terminal is
+  closed.
+
+Every terminal in the way is named with its thread, the reason (a command running, in use a moment ago,
+or T3 cannot tell) and what to do: close it, or update by hand. `onlyInUse` is true when nothing but
+terminals used a moment ago is in the way. An idle shell that redraws after a resize counts as used, so
+golive's last look before the stop asks once more then, and refuses if the answer is still not `paused`.
 
 `cannotTell` is set when nothing else is in the way but two scans in a row failed or did not show the
-shell. That is neither idle nor ended. The text names the terminal and what to do: close it, or update
-by hand. Waiting does not help, so golive's run ends with that text, lifts the barrier at once and does
-not raise it again. The built-in updater does not raise it while it gets that answer.
+shell. That is neither idle nor ended. Waiting does not help, so golive's run ends with that text,
+lifts the barrier at once and does not raise it again. The built-in updater does not raise it while it
+gets that answer.
 
 **A restart behind the barrier.** A server that starts while the marker holds the barrier boots behind
 it: restart continuations, held work and new work all wait at the gate until the lift, then start

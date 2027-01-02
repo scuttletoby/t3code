@@ -324,27 +324,41 @@ describe("update barrier service", () => {
     const outputs = new Set<(data: string) => void>();
     const exits = new Set<() => void>();
     let pid = 100;
-    /** What each process scan finds under the shell, and whether the scan works at all. */
-    let scan: () => { readonly child?: string; readonly failed?: boolean } = () => ({});
+    /** What each process scan finds under the shell, and which of its two sources work. */
+    let scan: () => {
+      readonly child?: string;
+      readonly grandchild?: string;
+      /** The child, not the shell, owns the terminal's foreground. */
+      readonly foreground?: boolean;
+      readonly shellMissing?: boolean;
+      /** The resource monitor gives no table: at once, or after its own time limit with a slow ps. */
+      readonly monitor?: "fails" | "hangs";
+      readonly psFails?: boolean;
+    } = () => ({});
+    const table = ({ child, grandchild, shellMissing }: ReturnType<typeof scan>) => [
+      ...Array.from({ length: shellMissing ? 0 : pid - 100 }, (_, index) => ({
+        pid: 101 + index,
+        ppid: 1,
+        name: shell,
+      })),
+      ...(child === undefined ? [] : [{ pid: 201, ppid: 101, name: child }]),
+      ...(grandchild === undefined ? [] : [{ pid: 301, ppid: 201, name: grandchild }]),
+    ];
     let inspecting: Effect.Effect<void> = Effect.void;
     const manager = yield* makeWithOptions({
       logsDir: cwd,
       env: {},
-      foregroundProcessGroup: () => Effect.succeed(101),
+      foregroundProcessGroup: () => Effect.sync(() => (scan().foreground ? 201 : 101)),
       shellResolver: () => `/bin/${shell}`,
       canonicalInput: () => Effect.succeed(false),
       subprocessPollIntervalMs,
       processTable: Effect.suspend(() => {
-        const { child, failed } = scan();
-        if (failed) return Effect.fail({ command: "resource-monitor" } as never);
-        return Effect.succeed([
-          ...Array.from({ length: pid - 100 }, (_, index) => ({
-            pid: 101 + index,
-            ppid: 1,
-            name: shell,
-          })),
-          ...(child === undefined ? [] : [{ pid: 201, ppid: 101, name: child }]),
-        ]);
+        const found = scan();
+        return found.monitor === undefined
+          ? Effect.succeed(table(found))
+          : Effect.sleep(found.monitor === "hangs" ? "5 seconds" : 0).pipe(
+              Effect.andThen(Effect.fail({ command: "resource-monitor" } as never)),
+            );
       }).pipe(Effect.tap(() => inspecting)),
       ptyAdapter: {
         spawn: () =>
@@ -369,7 +383,22 @@ describe("update barrier service", () => {
     }).pipe(
       Effect.provideService(SpawnExecutableResolution, (command) => command),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(ProcessRunner, { run: () => Effect.fail({} as never) }),
+      Effect.provideService(ProcessRunner, {
+        run: () =>
+          Effect.suspend(() => {
+            const found = scan();
+            if (found.psFails) return Effect.fail({} as never);
+            const stdout = table(found)
+              .map(({ pid, ppid, name }) => `${pid} ${ppid} ${name}`)
+              .join("\n");
+            return Effect.succeed({
+              code: 0,
+              timedOut: false,
+              stdoutTruncated: false,
+              stdout,
+            } as never).pipe(Effect.delay(found.monitor === "hangs" ? "1 second" : 0));
+          }),
+      }),
     );
     const barrier = makeUpdateBarrier({
       gate,
@@ -408,6 +437,8 @@ describe("update barrier service", () => {
   const terminalFixture = (shell = "bash", pollMs = 7 * 24 * 3_600_000) =>
     makeTerminalFixture(shell, pollMs);
   const update = { by: "golive", targetVersion: "2" };
+  const terminalWhy = (why: string) =>
+    `in thread "Build thread"; close it, or update by hand: ${why}`;
   /** Runs `work` while `seconds` pass: the stop check waits one between its two scans. */
   const passing = Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect<A, E, R>, seconds = 2) {
     const fiber = yield* Effect.forkChild(work, { startImmediately: true });
@@ -416,7 +447,7 @@ describe("update barrier service", () => {
   });
 
   it.effect.each(["bash", "zsh", "fish", "sh", "pwsh"])(
-    "%s: a child of the shell holds the stop, and an idle shell never does",
+    "%s: a command of the shell holds the stop; an idle shell or its prompt helper never does",
     (shell) =>
       Effect.gen(function* () {
         const t = yield* terminalFixture(shell);
@@ -428,11 +459,25 @@ describe("update barrier service", () => {
         yield* t.barrier.raise(update);
         t.child("build");
         expect((yield* passing(t.barrier.status)).notPaused).toMatchObject([
-          { threadId: "thread-a", title: "Terminal 1", why: "terminal command running" },
+          {
+            threadId: "thread-a",
+            title: "Terminal 1",
+            why: terminalWhy("terminal command running"),
+          },
         ]);
-        // A subshell carries the shell's own name.
-        t.child(shell);
+        // What the built-in updater says.
+        expect(yield* passing(t.barrier.terminalReason)).toBe(
+          `"Terminal 1" (${terminalWhy("terminal command running")})`,
+        );
+        // A child with the shell's own name is a prompt helper only without a child of its own and
+        // while the shell has the foreground.
+        t.scans(() => ({ child: shell, grandchild: "build" }));
         expect((yield* passing(t.barrier.status)).paused).toBe(false);
+        t.scans(() => ({ child: shell, foreground: true }));
+        expect((yield* passing(t.barrier.status)).paused).toBe(false);
+        t.child(shell);
+        expect(yield* passing(t.barrier.terminalReason)).toBeNull();
+        expect((yield* passing(t.barrier.status)).paused).toBe(true);
         t.child();
         expect((yield* passing(t.barrier.status)).paused).toBe(true);
         yield* t.barrier.lift;
@@ -468,9 +513,10 @@ describe("update barrier service", () => {
       let looks = 0;
       t.scans(() => (looks++ % 2 === 0 ? {} : { child: "sleep" }));
       for (let i = 0; i < 3; i++)
-        expect((yield* passing(t.barrier.status)).notPaused[0]?.why).toBe(
-          "terminal command running",
-        );
+        expect(yield* passing(t.barrier.status)).toMatchObject({
+          notPaused: [{ why: terminalWhy("terminal command running") }],
+          onlyInUse: false,
+        });
       // Both scans fall between two commands, but the loop printed meanwhile.
       t.child();
       const between = (action: Effect.Effect<void>) =>
@@ -481,14 +527,29 @@ describe("update barrier service", () => {
         );
       expect(yield* between(Effect.sync(() => t.print("tick\r\n")))).toMatchObject({
         paused: false,
-        notPaused: [{ why: "terminal in use a moment ago" }],
+        notPaused: [{ why: terminalWhy("terminal in use a moment ago") }],
         cannotTell: null,
+        onlyInUse: true,
       });
       // An Enter whose command the last scan does not see yet.
       expect((yield* between(Effect.orDie(t.type("build\r")))).paused).toBe(false);
       // A command started between the two scans.
       expect((yield* between(Effect.sync(() => t.child("build")))).paused).toBe(false);
       t.child();
+      expect((yield* passing(t.barrier.status)).paused).toBe(true);
+      yield* t.barrier.lift;
+    }),
+  );
+
+  it.effect("an open paste holds the stop until it ends", () =>
+    Effect.gen(function* () {
+      const t = yield* terminalFixture();
+      const paste = (bracketedPaste: "start" | "end", data: string) =>
+        t.manager.write({ ...t.target, data, bracketedPaste }, "viewer");
+      yield* paste("start", "\x1b[200~one");
+      yield* t.barrier.raise(update);
+      expect((yield* passing(t.barrier.status)).notPaused).toHaveLength(1);
+      yield* paste("end", "\x1b[201~");
       expect((yield* passing(t.barrier.status)).paused).toBe(true);
       yield* t.barrier.lift;
     }),
@@ -609,6 +670,54 @@ describe("update barrier service", () => {
     }),
   );
 
+  it.effect(
+    "a terminal that only prints is asked about less and less, and its end is seen at once",
+    () =>
+      Effect.gen(function* () {
+        const t = yield* terminalFixture();
+        let scans = 0;
+        t.scans(() => {
+          scans++;
+          return {};
+        });
+        const printing = yield* Effect.sync(() => t.print("tick\r\n")).pipe(
+          Effect.andThen(Effect.sleep("500 millis")),
+          Effect.forever,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const busy = { threadIds: ["thread-a"], before: yield* DateTime.now };
+        const retry = yield* Effect.forkChild(t.barrier.whenEnded(busy), {
+          startImmediately: true,
+        });
+        yield* TestClock.adjust("50 seconds");
+        // Two scans a look, 0, 6, 17 and 38 seconds after the start.
+        expect(scans).toBe(8);
+        yield* TestClock.adjust("2 seconds");
+        expect(retry.pollUnsafe()).toBeUndefined();
+        t.exit();
+        yield* TestClock.adjust("2 seconds");
+        expect(retry.pollUnsafe()).toBeDefined();
+        yield* Fiber.interrupt(printing);
+      }),
+  );
+
+  it.effect.each(["fails", "hangs"] as const)(
+    "a resource monitor that %s leaves the answer to ps",
+    (monitor) =>
+      Effect.gen(function* () {
+        const t = yield* terminalFixture();
+        yield* t.barrier.raise(update);
+        t.scans(() => ({ monitor }));
+        expect((yield* passing(t.barrier.status, 15)).paused).toBe(true);
+        t.scans(() => ({ monitor, child: "build" }));
+        expect(yield* passing(t.barrier.status, 15)).toMatchObject({
+          notPaused: [{ why: terminalWhy("terminal command running") }],
+          cannotTell: null,
+        });
+        yield* t.barrier.lift;
+      }),
+  );
+
   it.effect("an inspection that fails is its own answer: no stop, no ended, no second pause", () =>
     Effect.gen(function* () {
       const t = yield* terminalFixture();
@@ -616,15 +725,19 @@ describe("update barrier service", () => {
         'T3 cannot tell whether the terminal "Terminal 1" in thread "Build thread" is idle: close it, or update by hand';
       // Once is no answer yet.
       let looks = 0;
-      t.scans(() => ({ failed: looks++ === 0 }));
+      t.scans(() => (looks++ === 0 ? { shellMissing: true } : {}));
       yield* t.barrier.raise(update);
       expect(yield* passing(t.barrier.status)).toMatchObject({ paused: false, cannotTell: null });
       yield* t.barrier.lift;
-      t.scans(() => ({ failed: true }));
-      expect(yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 600_000 }))).toEqual({
-        paused: false,
-        reason: text,
-      });
+      // A good table without the shell says as little as no table at all.
+      const broken = { monitor: "fails", psFails: true } as const;
+      for (const found of [{ shellMissing: true }, broken]) {
+        t.scans(() => found);
+        expect(yield* passing(pauseRuns(t.barrier, { ...update, waitMs: 600_000 }))).toEqual({
+          paused: false,
+          reason: text,
+        });
+      }
       expect(yield* t.gate.isHeld).toBe(false);
       yield* t.type("still open\r");
       expect(t.writes).toEqual(["still open\r"]);
@@ -636,7 +749,7 @@ describe("update barrier service", () => {
       t.child("build");
       const retry = yield* Effect.forkChild(t.barrier.whenEnded(busy));
       yield* TestClock.adjust("5 seconds");
-      t.scans(() => ({ failed: true }));
+      t.scans(() => broken);
       yield* TestClock.adjust("1 minute");
       expect(yield* Fiber.join(retry)).toBe(text);
       // Closing it is the way out.

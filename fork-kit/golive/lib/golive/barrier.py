@@ -203,14 +203,19 @@ def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
 
 
 def still_paused(run, cfg, server):
-    """The last look before the stop: None while this run's barrier is up and every run is paused."""
-    try:
-        got = status(cfg.home, server)
-    except (Missing, Unanswered) as e:
-        return f'the update barrier cannot be read any more: {str(e) or "no such route"}'
-    if _raised_by(got) != _by(run.id, run.command):
-        return 'the update barrier is not up any more'
-    return None if got['paused'] else f'not paused any more: {busy(got)}'
+    """The last look before the stop: None while this run's barrier is up and every run is paused. One more look when
+    only terminals in use a moment ago are in the way: an idle shell that redraws (a resize) counts as use."""
+    for again in (True, False):
+        try:
+            got = status(cfg.home, server)
+        except (Missing, Unanswered) as e:
+            return f'the update barrier cannot be read any more: {str(e) or "no such route"}'
+        if _raised_by(got) != _by(run.id, run.command):
+            return 'the update barrier is not up any more'
+        if got['paused']:
+            return None
+        if not again or got.get('onlyInUse') is not True:
+            return f'not paused any more: {busy(got)}'
 
 
 def changed(run, cfg, server, with_barrier, quiet_now):

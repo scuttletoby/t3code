@@ -220,7 +220,8 @@ terminal included; `--here` runs it in the calling process and is refused inside
    wait: that cuts them off, and T3 continues them after the restart. When T3 says it cannot tell whether a terminal
    is idle (`cannotTell`), the run lifts the barrier at once and refuses with T3's text, which names the terminal; an
    automatic run ends there and does not raise the barrier again. Then the **pre hooks** (`preHooks`, in order),
-   one more look that every run is still paused (an older T3: one more quiet sample), the live server read again, and
+   one more look that every run is still paused (an older T3: one more quiet sample; one look more when T3 says that
+   only terminals used a moment ago are in the way, `onlyInUse`), the live server read again, and
    the guard unit checked still active. Any failure runs the post hooks and refuses: T3 was never stopped. If a post
    hook fails there, the run ends "failed" and needs `settle` (jobs may still be paused).
    **The lift** (step `barrier-lift`) comes once a T3 is verified again: the new build, the same one after a copy, or
