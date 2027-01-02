@@ -64,7 +64,10 @@ export const MachineRoomAnswer = Schema.Struct({
   /** Every thread there with a live run. */
   running: Schema.optional(Schema.Array(RunningThread)),
   why: Schema.optional(Schema.String),
-  /** `refused` by the asking side: `older` (no such route there), `unlinked` or `unreachable`. */
+  /**
+   * `refused` by the asking side: `older` (no such route there), `unlinked`, `link_refused` (it does not let the link
+   * in), `unreadable` or `unreachable`. An older T3 answers a failed sign-in as `older` too.
+   */
   code: Schema.optional(Schema.String),
 });
 export type MachineRoomAnswer = typeof MachineRoomAnswer.Type;
@@ -210,7 +213,7 @@ const decodeAsk = Schema.decodeUnknownOption(Schema.fromJsonString(MachineRoomAs
 const decodeAnswer = Schema.decodeUnknownOption(MachineRoomAnswer);
 const notFound = () => HttpServerResponse.text("Not Found", { status: 404 });
 
-/** A link that may start agents here may hold and stop them; a browser or another token gets a 404. */
+/** A link that may start agents here may hold and stop them; a browser or another kind of token gets a 404. */
 const handlePeer = Effect.fn("fork.machineRoom.handlePeer")(function* (
   auth: Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateMcpClient">,
   linksOff: boolean,
@@ -219,7 +222,9 @@ const handlePeer = Effect.fn("fork.machineRoom.handlePeer")(function* (
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (request.headers.origin !== undefined) return notFound();
   const client = yield* auth.authenticateMcpClient(request).pipe(Effect.option);
-  if (Option.isNone(client) || !client.value.peerLink) return notFound();
+  // Not a 404: the asker would take that for a T3 without this route, which holds nothing.
+  if (Option.isNone(client)) return HttpServerResponse.text("Unauthorized", { status: 401 });
+  if (!client.value.peerLink) return notFound();
   if (linksOff || client.value.access !== "full-access") {
     return HttpServerResponse.jsonUnsafe(
       refused("the link to that machine does not have full access"),
@@ -271,7 +276,10 @@ const folded = (answer: MachineRoomAnswer): MachineRoomAnswer => ({
       }),
 });
 
-const refusedBy = (code: "older" | "unlinked" | "unreachable", why: string): MachineRoomAnswer => ({
+const refusedBy = (
+  code: "older" | "unlinked" | "link_refused" | "unreadable" | "unreachable",
+  why: string,
+): MachineRoomAnswer => ({
   state: "refused",
   code,
   why,
@@ -295,9 +303,13 @@ export const askLinked = (
         ),
       );
       if (response.status >= 500) return refusedBy("unreachable", "it could not answer");
+      if (response.status === 404 || response.status === 405)
+        return refusedBy("older", "its T3 has no machine-room route: update T3 there");
+      if (response.status === 401 || response.status === 403)
+        return refusedBy("link_refused", "it does not let this link in: link the machines again");
       const answer = Option.flatMap(yield* response.json.pipe(Effect.option), decodeAnswer);
       return response.status !== 200 || Option.isNone(answer)
-        ? refusedBy("older", "its T3 has no machine-room route: update T3 there")
+        ? refusedBy("unreadable", `its answer could not be read (HTTP ${response.status})`)
         : folded(answer.value);
     },
     (effect, _environmentId, ask) =>
