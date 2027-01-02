@@ -115,7 +115,7 @@ if "boot" in parts:
         time.sleep(2)
     s = vin(state)[1]
     print("## its own service after the start: %d s; %s" % (time.time() - began, vin("u=$(id -u lab-person); ls -lZ /var/lib/systemd/linger; loginctl show-user lab-person -p Linger -p State; systemctl status user@$u --no-pager -n 12; journalctl -b -u systemd-logind --no-pager -n 8 -o cat; ausearch -m avc -ts boot 2>/dev/null | tail -5")[1][-2500:]))
-     rightly("restart, nobody signed in: the person's own user service with linger starts it over the socket", "\nactive" in s, [s, vin("journalctl _UID=$(id -u lab-person) -n 4 --no-pager -o cat")[1]])
+    rightly("restart, nobody signed in: the person's own user service with linger starts it over the socket", "\nactive" in s, [s, vin("journalctl _UID=$(id -u lab-person) -n 4 --no-pager -o cat")[1]])
     user = vin("printf '[Service]\\nUser=t3free\\nExecStart=/bin/true\\n' > /home/lab-person/.config/systemd/user/other.service; setpriv --reuid lab-person --regid lab-person --init-groups env XDG_RUNTIME_DIR=/run/user/$(id -u lab-person) sh -c 'systemctl --user daemon-reload; systemctl --user start other; systemctl --user show other -p ExecMainStatus -p Result'")[1]
     rightly("a user service of the person cannot run as the second account", "ExecMainStatus=216" in user, user)
     for step in ("undo-record", "undo-rights", "undo-account"):

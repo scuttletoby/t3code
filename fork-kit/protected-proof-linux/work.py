@@ -44,4 +44,25 @@ elif agents:
     if code in (0, 124):
         bad.append("old T3 starts with the record")
     lab.guard("undo"); code, text = sh(must.format(PERSON, rel, 18992)); say("the same without the record (124 = it served until the time was up)", code)
+if "browser" in sys.argv:
+    say("setup", setup())
+    for f in ("free-work.sh",):
+        put(FREE + "/" + f, open(lab.HERE + "/" + f).read(), who="t3free")
+    look = """export PATH=$HOME/tools/node/bin:$PATH; cd $HOME/work
+    [ -d $HOME/.cache/ms-playwright ] || npx -y playwright@1.56.1 install chromium-headless-shell > $HOME/pw.log 2>&1
+    b=$(find $HOME/.cache/ms-playwright -type f -name 'headless_shell' -o -type f -name 'chrome-headless-shell' | head -1)
+    echo '<title>x</title><p>free-page</p>' > p.html
+    timeout 40 $b --disable-gpu --dump-dom file://$HOME/work/p.html > $HOME/look.out 2> $HOME/look.err"""
+    if not os.path.exists(FREE + "/tools/node"):
+        put(FREE + "/only-node.sh", "export LAB_AGENTS=; bash $HOME/free-work.sh", who="t3free"); in_unit("bash $HOME/only-node.sh", 300)
+    def browser(title):
+        r = in_unit(look, 200); out, err = (open(FREE + "/" + f).read() if os.path.exists(FREE + "/" + f) else "missing" for f in ("look.out", "look.err"))
+        say("browser with its own sandbox, " + title, ["works" if "free-page" in out else "does not work", err[-260:]]); return "free-page" in out
+    first = browser("as set up")
+    if not first and os.path.isdir("/etc/apparmor.d"):
+        put("/etc/apparmor.d/t3code-free-lab", "abi <abi/4.0>,\ninclude <tunables/global>\nprofile t3code-free-lab /var/lib/t3code-free/** flags=(unconfined) {\n  userns,\n}\n", who="root")
+        say("profile", sh("apparmor_parser -r /etc/apparmor.d/t3code-free-lab"))
+        if not browser("with one AppArmor profile made by setup"):
+            bad.append("browser")
+    say("check after it", lab.guard("check"))
 say("does not work", bad); sys.exit(1 if [b for b in bad if "namespaces" not in b and "compiler" not in b and "venv" not in b] else 0)
