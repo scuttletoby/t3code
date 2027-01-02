@@ -373,6 +373,38 @@ def new_prune_mark(config, started, now):
     return False
 
 
+def deleted_threads(db):
+    try:
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL"
+            )
+        }
+    except sqlite3.Error:
+        # Without T3's mark every absent row stays a loss.
+        return set()
+
+
+def purged_rows(scope, deleted, archive):
+    # T3 removes the messages, message events and runs of a deleted thread for good. It keeps
+    # the thread row with its mark, and the provider bindings, so an absent binding is a loss.
+    threads = {
+        "prompt": lambda row: row["threadId"],
+        "event": lambda row: row[1]["threadId"],
+        "run": lambda row: row[0],
+    }
+    return {
+        name
+        for name, item in archive.latest.items()
+        if deleted
+        and name[:4] == scope
+        and name[4] in threads
+        and name not in archive.observed
+        and threads[name[4]](archive.read_row(item)) in deleted
+    }
+
+
 def prune_candidates(db, scope, archive, fingerprint):
     # ProjectionMaintenance publishes the inclusive boundary before deleting
     # pages. Only consider absent user events, never the mark for the next pass.
@@ -472,6 +504,7 @@ def prompts(db, scope, accounts, archive):
         archive.row((*scope, "event", eid), [seq, msg])
         events[msg["id"]] = (seq, fingerprint(msg))
         counts["promptEvents"] += 1
+    deleted = deleted_threads(db)
     candidates = prune_candidates(db, scope, archive, fingerprint)
     for mid, thread, raw in db.execute(
         "SELECT message_id,thread_id,payload_json FROM orchestration_v2_projection_messages WHERE role='user'"
@@ -539,12 +572,14 @@ def prompts(db, scope, accounts, archive):
         )
         if mid:
             counts["runReferences"] += 1
-            if projected.get(mid) != thread:
+            # A purge removes the messages of a deleted thread before its runs.
+            if projected.get(mid) != thread and (mid in projected or thread not in deleted):
                 counts["runGaps"] += 1
         if tid and bindings.get(tid) != thread:
             counts["runGaps"] += 1
 
     counts["runGaps"] += len(message_runs - runs)
+    archive.purged |= purged_rows(scope, deleted, archive)
 
 
 def real_folder(path):

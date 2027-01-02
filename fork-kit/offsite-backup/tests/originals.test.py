@@ -1312,6 +1312,53 @@ class Archive(unittest.TestCase):
                 self.assertEqual((result["missing"], result["prunedEvents"]), (1, 0))
                 self.assertTrue(result["promptGaps"])
 
+    def test_a_deleted_thread_is_not_a_loss_but_rows_without_the_mark_are(self):
+        db = self.t3()
+        db.executescript("""
+            CREATE TABLE orchestration_v2_projection_threads(thread_id,deleted_at);
+            INSERT INTO orchestration_v2_projection_threads VALUES('t',NULL),('kept',NULL);
+            INSERT INTO orchestration_events SELECT 9,'9',2,replace(replace(payload_json,'"m"','"k"'),
+                '"t"','"kept"'),event_type,'thread','kept' FROM orchestration_events WHERE sequence=8;
+            INSERT INTO orchestration_v2_projection_messages SELECT 'k',payload_json,'user','kept'
+                FROM orchestration_events WHERE sequence=9;
+        """)
+        before = self.capture()
+        self.assertFalse(vault.incomplete(before))
+
+        def scan(missing, deleted, phases=(self.capture, self.check)):
+            for phase in phases:
+                result = phase()
+                self.assertEqual((result["missing"], result["deletedThreadRows"]), (missing, deleted))
+                self.assertEqual([k for k in vault.FAILURES if result[k]], ["missing"] * bool(missing))
+
+        # T3 marks the thread, then removes its messages, its runs and its events, in that order.
+        db.executescript("""
+            UPDATE orchestration_v2_projection_threads SET deleted_at='2027-01-01' WHERE thread_id='t';
+            DELETE FROM orchestration_v2_projection_messages WHERE thread_id='t';
+        """)
+        scan(0, 1)
+        db.executescript("""
+            DELETE FROM orchestration_v2_projection_runs;
+            DELETE FROM orchestration_events WHERE stream_id='t';
+        """)
+        scan(0, 4)
+        self.assertEqual(self.check()["verifiedRevisions"], before["revisions"])
+
+        # Any other loss stays one: a row of a live thread, a binding, a thread without its mark.
+        row = db.execute("SELECT * FROM orchestration_events WHERE sequence=9").fetchone()
+        db.execute("DELETE FROM orchestration_events WHERE sequence=9")
+        db.commit()
+        self.assertEqual(self.check()["missing"], 1)
+        db.execute("INSERT INTO orchestration_events VALUES(?,?,?,?,?,?,?)", row)
+        db.commit()
+        scan(0, 4)
+        db.executescript("UPDATE orchestration_v2_projection_threads SET deleted_at=NULL")
+        scan(4, 0)
+        db.executescript("DROP TABLE orchestration_v2_projection_threads")
+        scan(4, 0)
+        db.executescript("DELETE FROM orchestration_v2_projection_provider_threads")
+        scan(5, 0)
+
     def test_ordered_events_bindings_and_independent_expectations(self):
         db = self.t3()
         history = sqlite3.connect(self.source("history") / "history.sqlite")

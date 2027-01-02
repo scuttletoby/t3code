@@ -69,6 +69,7 @@ class Inventory:
         self.latest = {}
         self.observed = {}
         self.pruned = set()
+        self.purged = set()
         self.longest = {}
         self.native = set()
         self.bound = set()
@@ -451,6 +452,7 @@ class Inventory:
     def reconcile(self):
         absent = self.latest.keys() - self.observed.keys() - self.busy
         pruned = absent & self.pruned
+        purged = (absent & self.purged) - pruned
         archived = {
             k
             for k in absent
@@ -473,8 +475,9 @@ class Inventory:
             archivedOnly=len(archived),
             sourceItems=sum(k[0] != "registry" for k in self.observed),
             destinationItems=sum(k[0] != "registry" for k in self.latest),
-            missing=len(absent - pruned - archived),
+            missing=len(absent - pruned - purged - archived),
             prunedEvents=len(pruned),
+            deletedThreadRows=len(purged),
             nativeSessions=len(self.native),
             unbound=len(self.native - self.bound),
             missingNative=len(self.bound - covered),

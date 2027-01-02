@@ -226,7 +226,10 @@ Keep the configuration private, outside the checkout. For example, with invented
   `event-log-pruned-through` boundary, with a newer row in the same thread stream,
   no retained prompt reference, and a matching projected user message. The latest
   update across archived and surviving events must match the projected prompt.
-  Without that evidence the event stays `missing`. A projection with no proven
+  Without that evidence the event stays `missing`. Deleting a thread in T3 removes its
+  messages, events and runs for good. Archived rows of a thread whose T3 row has
+  `deleted_at` set count as `deletedThreadRows`, which does not fail, and their bytes
+  stay. Rows that are gone without that mark are `missing`. A projection with no proven
   event still has an ordering gap. Attachment references travel with prompts. Back up
   external T3 attachments with the app data. Use a consistent read-only source
   snapshot when available to avoid long readers on the live WAL.
