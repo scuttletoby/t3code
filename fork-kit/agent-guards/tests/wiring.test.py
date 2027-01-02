@@ -65,6 +65,7 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', wiring.LOAD_GATE_MATCHER, [60]),   # rule-guard (loadGate, #2387)
                                  ('PreToolUse', 'Bash|Monitor', [60]),   # issues-named-guard (#2484)
                                  ('PreToolUse', wiring.PR_BODY_MATCHER, [60]),
+                                 ('PreToolUse', issuedup.TOOL_MATCHER, [60]),   # issues-named-guard (#3435)
                                  ('PreToolUse', wiring.REVIEW_START_MATCHER, [60]),   # review-guard (owner 12-19)
                                  ('PreToolUse', wiring.USAGE_GUARD_MATCHER, [600]),   # usage-guard (Agent|Task + MCP)
                                  ('PreToolUse', leak.POST_TOOLS_MATCHER, [600]),
@@ -73,7 +74,8 @@ class Entries(unittest.TestCase):
                                  ('PostToolUseFailure', '', [60]),
                                  ('PostToolUseFailure', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
                                  ('PermissionDenied', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
-                                 ('PostToolBatch', '', [60]), ('Stop', '', [60]), ('SessionEnd', '', [60]),
+                                 ('PostToolBatch', '', [60]), ('Stop', '', [60]), ('Stop', '', [60]),
+                                 ('SessionEnd', '', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard

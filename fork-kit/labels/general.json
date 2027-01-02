@@ -47,6 +47,11 @@
       "description": "Waits on the owner's answer"
     },
     {
+      "name": "question:visual",
+      "color": "d4c5f9",
+      "description": "Owner question about how something looks: its pictures are in the issue"
+    },
+    {
       "name": "status:blocked",
       "color": "000000",
       "description": "Waits on another issue or an outside fix"
