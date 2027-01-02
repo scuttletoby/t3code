@@ -7,6 +7,7 @@
  */
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 import type {
   ProtectedFolderNumber,
@@ -165,16 +166,19 @@ const linux = (kind: "linux" | "wsl"): ProtectedSystem => ({
     if (stat === undefined || mounts === undefined) return undefined;
     const device = deviceName(stat.dev);
     const mount = mounts.split("\n").find((line) => line.split(" ")[2] === device);
-    const [type, source] = mount?.split(" - ")[1]?.split(" ") ?? [];
-    if (type === undefined || source === undefined || !LINUX_ONE_NUMBER.has(type)) return undefined;
+    const type = mount?.split(" - ")[1]?.split(" ")[0];
+    if (type === undefined || !LINUX_ONE_NUMBER.has(type)) return undefined;
     const volume = yield* attempt(() => {
-      const drive = NodeFS.realpathSync(source);
+      // The mount's own source can be a name that is no file, like /dev/root.
+      const drive = NodePath.basename(NodeFS.realpathSync(`/sys/dev/block/${device}`));
       const folder = "/dev/disk/by-uuid";
       return NodeFS.readdirSync(folder).find(
-        (id) => NodeFS.realpathSync(`${folder}/${id}`) === drive,
+        (id) => NodePath.basename(NodeFS.realpathSync(`${folder}/${id}`)) === drive,
       );
     });
-    return volume === undefined ? undefined : { volume, file: stat.ino.toString() };
+    if (volume === undefined || stat.birthtimeNs <= 0n) return undefined;
+    // A new folder can get the number of a deleted one, but not its moment of birth.
+    return { volume, file: `${stat.ino}-${stat.birthtimeNs}` };
   }),
   check: undefined,
 });
