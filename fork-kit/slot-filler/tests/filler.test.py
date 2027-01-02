@@ -10594,6 +10594,18 @@ class MakeRoom(Base):
         self.assertEqual((self.w.api.held, self.saved('state/room.json')), ({'env-gone': sf.ROOM_BY}, {}))
         self.assertIn('give-back: gone is not in the config any more', '\n'.join(self.log_lines()))
 
+    def test_make_room_says_that_its_file_is_broken_and_holds_nothing(self):
+        self.w.api.live, self.free = [], 9000
+        self.assertEqual(self.make()[0], 0)
+        self.w.api.room_asks.clear()
+        self.write('state/room.json', '{corrupt')
+        code, out = self.make()
+        self.assertEqual((code, self.w.api.room_asks), (1, []))
+        self.assertIn('nothing was held or stopped', out)
+        self.assertIn('room.json is unreadable', out)
+        os.remove(os.path.join(self.tmp, 'state/room.json'))        # the way back it names
+        self.assertEqual((self.back()[0], self.w.api.held), (0, {}))
+
     def old_room(self, *jobs, **room):
         """A room.json as the kit before `holds` wrote it: give-back was asked, and these jobs wait to go on."""
         stopped = [{'taskId': self.tid(n), 'parentThreadId': 'thread-orch', 'machine': 'wsl', 'title': f'job {n}',

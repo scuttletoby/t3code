@@ -9185,7 +9185,13 @@ def make_room(cfg, host, floor_mb=None, world=None, out=None):
     with filler_lock(cfg, lambda: print('a run of the filler is under way: nothing is held until it ends', file=out,
                                         flush=True)):
         f = Filler(cfg, world)
-        old = f.rooms().get(host) or {}
+        try:
+            old = f.rooms().get(host) or {}
+        except ApiError as e:
+            print(f'{host}: NOT kept free, nothing was held or stopped: {e}. Then run this again. If an earlier '
+                  f'make-room holds the machines, `slot-filler give-back {host}` opens them once the file is mended or '
+                  'gone', file=out)
+            return 1
         room = {'held': True, 'floorMb': floor, 'holds': old.get('holds') or [], 'stopped': old.get('stopped') or [],
                 'at': old['at'] if old.get('held') else iso(world.now())}
         holds = f.holds_of(room, mates)
