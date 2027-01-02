@@ -2498,6 +2498,56 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(hq.read_peaks(self.host.state)[0], {'viewer': [1711]})
         self.assertEqual(self.q.reservation('viewer', 3072, step='viewer')[0], 3072)
 
+    def test_a_hold_books_what_its_containers_used_in_earlier_starts(self):
+        """#3427: 8588 MB booked each time for a start whose servers never used more than 5790. After five good starts
+        the most any of them needed decides, x 1.15: a spike between two looks counts, so does a start that failed, one
+        that stopped half-way takes nothing away and five of those stop at half of --mb. Another size, label or a
+        history of other runs of the kind (an older kit's too) changes nothing."""
+        hq, label = self.hq(), 'net=a'
+        self.q = self.queue()
+        folder = self.host.cg_root + '/docker/a'
+
+        def start(used, code=0, stopped=False, peak=None, mb=8588, label=label):
+            t = self.q.enter('server.wake', mb, 'heavy-wake.scope', 'sh', 0, hold=True, containers=label)
+            s = hq.HoldSampler(self.q, t, self.q.hold_reservation('server.wake', mb, label)[2])
+            self.host.set_scope(t.scope, 3)
+            if used:
+                self.host._cg(folder, used, cache_mb=100)
+                with open(folder + '/memory.peak', 'w') as f:
+                    f.write(str(((peak or used) + 100) * MB))
+                hq.note_containers(self.host.box, t.scope, ['/docker/a'], hold=True)
+            s.sample()
+            s.status = code << 8
+            s.record_soon() if stopped else s.record()
+            hq.forget_containers(self.host.box, t.scope)
+            hq.release(self.q, t)
+
+        def books(mb=8588, label=label):
+            return self.q.hold_reservation('server.wake', mb, label)[0]
+        for _ in range(20):
+            hq.record_peak(self.q, 'server.wake', 48, ok=True)      # the holder's own memory, from before --hold
+        for used in (5664, 5500, 5100, 5000):
+            start(used)
+            self.assertEqual(books(), 8588, 'not learned yet')
+        start(0)                                                    # no container seen: no start to learn from
+        start(900, stopped=True)
+        self.assertEqual(books(), 8588)
+        start(5200, peak=5790)
+        self.assertEqual(books(), 6784)
+        start(700)                                                  # it stopped half-way, and its holder exited 0
+        self.assertEqual(books(), 6784)
+        self.assertEqual([books(mb=9000), books(label='net=b')], [9000, 8588])
+        start(8000, code=1)
+        self.assertEqual(books(), 8588, 'more than asked, but this budget has no room for it: the size asked for')
+        self.assertEqual(hq.hold_reservation(8588, [[8000, 1]] * 5, 12000, 50)[0], 9216, 'more than asked')
+        self.assertEqual(hq.read_peaks(self.host.state)[0], {'server.wake': [48] * 20}, 'its jobs learn nothing from it')
+        for _ in range(5):
+            start(700, label='net=c')
+        self.assertEqual(books(label='net=c'), 4294)
+        with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
+            f.write('{"v": 1, "kinds"')
+        self.assertEqual(books(), 8588, 'a broken history')
+
     def test_a_restartable_docker_run_counts_its_container_while_it_runs_and_in_what_it_teaches(self):
         """The same `docker run --rm` with and without --restartable, and restartable without a notes folder: a real
         run of heavy's run_scope with a fake systemd-run and docker. Its 2000 MB container is the job's use (what it

@@ -1857,7 +1857,11 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             queue.row = {'id': call, **({'attempt': attempt} if attempt else {})}
             # the job's step (its own learned peak; a new step gets the kind's value): --step, else the script it runs
             if hold:    # the holder's own memory says nothing about the work in another scope
-                step, mb, how = None, job['mb'], 'held'
+                step, mb, how, hold_key = None, job['mb'], 'held', None
+                if job.get('containers'):   # what its containers used in earlier starts does (#3427)
+                    mb, how, hold_key = queue.hold_reservation(job['kind'], mb, job['containers'])
+                    if how != 'held':
+                        say(f'--hold reserves {mb} MB: {how}')
             else:
                 step = hq.check_step(job['step']) if job.get('step') is not None else hq.hist.script_step(argv)
                 mb, how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
@@ -1896,6 +1900,8 @@ def run_once(argv, cfg, job, attempt=0, call=None):
         if not hold:
             sampler = hq.Sampler(queue, ticket)
             sampler.old_step = None if job.get('step') is not None else hq.old_step_key(argv)
+        elif hold_key is not None:
+            sampler = hq.HoldSampler(queue, ticket, hold_key)
         # The command inherits the ticket's flock: a heavy killed with -9 keeps the job's reservation until the
         # processes it started are gone (a normal end deletes the ticket, so a process that lives on holds nothing).
         os.set_inheritable(ticket.fd, True)

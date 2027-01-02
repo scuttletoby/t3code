@@ -630,7 +630,7 @@ function agentGrowthMb(points: ReadonlyArray<AgentGrowthPoint>, agents: number):
 /**
  * What live pieces may still grow (README.md "The rule"; "One amount for all agents" with
  * `agentGrowth`, where an agent not read yet still owes its whole debt: starts never share a room; a `starting` one
- * does in both forms, unless `startGrowth` has measured that many: then it joins the one amount).
+ * does in both forms, unless there is `startGrowth`: then it joins the one amount).
  */
 function owedOf(
   rule: CapacityRule,
@@ -662,18 +662,18 @@ function owedOf(
     let amountMb = agentGrowthMb(rule.agentGrowth, agents);
     const measured = rule.startGrowth;
     if (measured !== undefined && measured.length > 0) {
-      // Only as many as were measured join; the largest debts beyond them stay whole.
-      const joined = debtsOf(true)
-        .sort((a, b) => a - b)
-        .slice(0, measured[measured.length - 1]!.agents);
-      if (joined.length > 0) {
-        const joinedMb = sumOf(joined);
-        pooledMb += joinedMb;
-        // Never more than these agents owe beside the amount of the others.
-        amountMb = Math.max(
-          amountMb,
-          Math.min(agentGrowthMb(measured, joined.length), amountMb + joinedMb),
+      const starting = debtsOf(true).sort((a, b) => a - b);
+      if (starting.length > 0) {
+        const seen = Math.min(starting.length, measured[measured.length - 1]!.agents);
+        const startingMb = sumOf(starting);
+        pooledMb += startingMb;
+        // Above the last point its amount in proportion, but never more than the further ones owe whole,
+        // nor than all of these owe beside the amount of the others.
+        const grownMb = Math.min(
+          agentGrowthMb(measured, starting.length),
+          agentGrowthMb(measured, seen) + sumOf(starting.slice(seen)),
         );
+        amountMb = Math.max(amountMb, Math.min(grownMb, amountMb + startingMb));
       }
     }
     return { owedMb: sumOf(debts) - pooledMb + Math.min(pooledMb, amountMb), debts };

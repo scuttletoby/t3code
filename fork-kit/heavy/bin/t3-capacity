@@ -42,6 +42,8 @@ left out of the answer, and what it still holds is free to the ask at level ok (
   then     reservations: <name>:<MB>MB(using <MB>,holding <MB>,until <end>) or <name>:own(until <end>) (a
            reservation of the caller's folder; holding is what is left after its use and the debts of agents and
            jobs working in it, ", owed <MB>"; a machine-file hold has no until)
+           held back: margin <MB>MB, agents <MB>MB (<n> new), jobs <MB>MB (<kind>:<MB> ...), reservations <MB>MB
+           (what stands between the machine's available memory and free),
            note: <text> (an expired reservation is a note), fits: <kind>=<n> ..., and last "NOT OK: <why>" or "OK".
 Exit 0 OK, 1 NOT OK (busy, or heavy facts did not answer within 5 s: never OK), 2 a wrong call. A NOT OK holds 20 s
 for the same question (kind and MB): an OK read within that time is "NOT OK: held: ..." (#861; heavy facts'
@@ -123,6 +125,11 @@ def main(argv):
                 f'{r["name"]}:own{until(r, "(until ", ")")}' if r['own'] else
                 f'{r["name"]}:{r["mb"]}MB(using {r["useMb"]},holding {held(r)}{owed(r)}{until(r, ",until ", "")})'
                 for r in d['reservations']))
+        p = m.get('owedParts')
+        if p:       # #3427: available = margin + agents + jobs + reservations + free
+            lines.append(f'held back: margin {m["marginMb"]}MB, agents {p["agentsMb"]}MB ({p["newAgents"]} new), jobs '
+                         f'{p["jobsMb"]}MB' + (' (' + ' '.join(f'{j["kind"]}:{j["mb"]}' for j in p['jobs']) + ')'
+                                               if p['jobs'] else '') + f', reservations {m["holdMb"]}MB')
         lines += [f'note: {n}' for n in d['notes']]
         lines.append('fits: ' + ' '.join(f'{k}={n}' for k, n in d['fits'].items()))
         lines.append('OK' if verdict == 'free' else f'NOT OK: {why}')
