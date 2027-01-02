@@ -42,8 +42,9 @@ class Contract:
         return self.version(sha, f'lib/{self.m.PACKAGE}/{self.m.MODULES[-1]}.py')
 
     # Repo/CI-only files at the kit root that never belong in /usr/local/libexec/<kit>:
-    # bootstrap.sh runs from the release URL; test-select.json is CI test-selection metadata.
-    NOT_INSTALLED = frozenset({'bootstrap.sh', 'test-select.json'})
+    # bootstrap.sh runs from the release URL; test-select.json is CI test-selection metadata; a user's own installer
+    # (bin/<kit>-user-install) and what fork-align reads about it (user-kit.json) run from the release's tree.
+    NOT_INSTALLED = frozenset({'bootstrap.sh', 'test-select.json', 'user-kit.json'})
 
     def test_every_module_of_the_kit_is_installed(self):
         lib = os.path.join(self.KIT_DIR, 'lib', self.m.PACKAGE)
@@ -53,7 +54,7 @@ class Contract:
             dirnames[:] = [d for d in dirnames if d not in ('tests', '__pycache__')]
             found += [os.path.relpath(os.path.join(dirpath, n), self.KIT_DIR) for n in filenames]
         installed = set(self.m.source_files())
-        missing = sorted(set(found) - installed - self.NOT_INSTALLED)
+        missing = sorted(n for n in set(found) - installed - self.NOT_INSTALLED if not n.endswith('-user-install'))
         self.assertEqual(missing, [], 'a file of the kit the installer does not copy')
         self.assertEqual(sorted(installed & self.NOT_INSTALLED), [], 'repo/CI-only file must not be installed')
         self.assertIn('common/kit_install.py', installed)

@@ -95,6 +95,8 @@ def install(config, home, platform=sys.platform, run=subprocess.run):
     print(f'installed in {dest}{"; the old daily job is removed" if removed else ""}. No timer: the machine\'s event '
           f'sources run `{command} --thread ID | --path FOLDER | --branch NAME`; see '
           f'first what a run would delete: `{look}`')
+    if user_kit.follows(home, platform):
+        print(user_kit.follows(home, platform))
 
 
 def uninstall(home, platform=sys.platform, run=subprocess.run):

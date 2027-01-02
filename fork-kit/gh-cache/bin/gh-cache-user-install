@@ -106,6 +106,8 @@ def install(home, given=None, platform=sys.platform, search_path=None, run=subpr
                                      f'PATH={p["bin"]}:${{PATH}}\n').encode(), 0o644)
     print(f'installed: {os.path.join(p["bin"], "gh")} -> {p["copy"]} (real gh {conf["real_gh"]})')
     print(f'rollback: rm {os.path.join(p["bin"], "gh")} {p["drop_in"]}')
+    if user_kit.follows(home, platform):
+        print(user_kit.follows(home, platform))
 
 
 def uninstall(home):
@@ -126,6 +128,8 @@ def main(argv):
     parser.add_argument('--uninstall', action='store_true')
     args = parser.parse_args(argv)
     try:
+        if os.name == 'nt':
+            raise Refused('gh-cache does not run on Windows. Nothing was installed.')
         if os.geteuid() == 0:
             raise Refused('run it as the user whose gh calls it caches, not as root')
         home = os.path.expanduser('~')

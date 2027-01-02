@@ -53,10 +53,13 @@ EOF
 
 ## Kits one user installs
 
-`bin/<kit>-user-install` of checkout-cleanup, nightly-audit, gh-cache, caretaker, log-archive and slot-filler share
+`bin/<kit>-user-install` of checkout-cleanup, nightly-audit, gh-cache, caretaker, log-archive, slot-filler and gardener share
 [user_kit.py](user_kit.py): the new copy is made and tried beside the installed one, the whole folder is switched in one
 step, an error puts every file back, and only a first install starts a systemd timer. log-archive keeps a folder per
-version and switches the job instead, so a job never names a file that is not there.
+version and switches the job instead, so a job never names a file that is not there. gardener (fork-align on a Mac) and
+heavy (on a Mac, by its own installer) keep a folder per version and switch the link `current`; of those folders only the
+one in use and the one before it stay. fork-align's `userKits` runs all of them for each release on Linux and macOS
+([which machines](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release)).
 
 ## The alert channel
 
