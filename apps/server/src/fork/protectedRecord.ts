@@ -39,12 +39,12 @@ const NONE: ProtectedRecord = { kind: "none" };
 
 /**
  * The record the loaded policy holds. The policy loader and the settings service always carry the
- * key; a stand-in without it (a test's settings) has no record.
+ * key as their own; a test's stand-in without it has no record, though it may claim every key.
  */
 export const protectedRecordOf = (policy: {
   readonly protectedProjects?: ProtectedRecord | undefined;
   readonly document?: unknown;
 }): ProtectedRecord =>
-  "protectedProjects" in policy && policy.protectedProjects !== undefined
+  Object.hasOwn(policy, "protectedProjects") && policy.protectedProjects !== undefined
     ? policy.protectedProjects
     : NONE;
