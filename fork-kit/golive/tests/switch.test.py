@@ -1094,8 +1094,11 @@ class Refusals(SwitchBase):
         with self.assertRaises(journal.Refused) as cm:
             switch._disk(cfg, free // 2, free // 2, 2 * coldcopy.MB, reflink=False)  # each fits alone, not all three
         self.assertIn('nothing was changed', str(cm.exception))
-        # With reflink and no migrations, copy shares blocks so only overhead + runtimes + floor counts.
-        switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
+        # With reflink and no migrations the copy shares its blocks: what counts is its overhead, the floor and the way
+        # back, with the final pass that may write the whole copy again.
+        switch._disk(cfg, free // 4, 0, 0, has_migrations=False, reflink=True)
+        with self.assertRaisesRegex(journal.Refused, 'final pass'):
+            switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
 
     def test_migrations_reserve_what_their_rehearsal_wrote_or_the_full_database(self):
         # Catch-up 6872 with its real sizes: 16 migrations that write 0.12 GB on a 20.3 GB copy, 23.6 GB by now, on a
