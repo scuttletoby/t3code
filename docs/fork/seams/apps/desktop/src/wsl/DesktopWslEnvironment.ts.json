@@ -1,0 +1,18 @@
+{
+  "why": "#3271 Stream shared files on a WSL cache miss, require sender and receiver success and verify the cached executable before running it. Remove when upstream shares Windows client files with offline WSL.",
+  "added": [
+    "import * as ForkWsl from \"./forkWsl.ts\";",
+    "readonly split?: ForkWsl.ForkWslPin;",
+    "copyArgs?: ReadonlyArray<string>,",
+    "if (copyArgs) args = copyArgs;",
+    "...ForkWsl.cachedEntryDigest,",
+    "...ForkWsl.verifyBeforeRun,",
+    "const source = ForkWsl.forkSource(archive, archiveBytes);",
+    "archiveBytes = source.stream;",
+    "archive.split &&",
+    "ForkWsl.forkCopyArgs(buildDistroArgs(distro), linuxArchivePath, archive.split),",
+    "if (!source.verified()) return { ok: false, reason: \"Incomplete WSL transfer\" } as const;",
+    "const split = installWslRuntimeFromHostCopy(distro, archive, t3Home, Stream.empty);",
+    "if (archive.split) return provideSpawner(split);"
+  ]
+}

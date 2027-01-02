@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // oxlint-disable effecttsgo/node-builtin-import -- Node's typed junction API avoids Windows symlink privileges while keeping the probe isolated.
 
+import { type ForkWslPin, packForkWsl, checkWsl } from "./lib/fork-wsl.ts";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
@@ -3501,6 +3502,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
   readonly targetArch: typeof BuildArch.Type;
   readonly appVersion: string;
   readonly expectWslRuntime?: boolean;
+  readonly forkWsl?: ForkWslPin | undefined;
   readonly fileLimit?: number;
   readonly verbose?: boolean;
 }) {
@@ -3627,6 +3629,9 @@ export const validateWindowsPackagedPayload = Effect.fn(
         packagedAppDir,
         cause,
       });
+    const verify = checkWsl(path.dirname(wslArchiveHashPath), input);
+    const resourcesDir = yield* verify.pipe(Effect.mapError(invalidWslRuntime));
+    const wslArchivePath = path.resolve(resourcesDir, WSL_RUNTIME_ARCHIVE_NAME);
     const recordedHash = yield* fs
       .readFileString(wslArchiveHashPath)
       .pipe(Effect.mapError(invalidWslRuntime));
@@ -4302,6 +4307,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
+  const forkWsl = yield* packForkWsl(stageAppDir, windowsServerAsarPath, appVersion, options);
   // electron-builder treats empty signing variables as enabled; scrub them before spawning.
   const buildEnv: NodeJS.ProcessEnv = {
     ...process.env,
@@ -4392,6 +4398,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   if (options.platform === "win") {
     yield* validateWindowsPackagedPayload({
+      forkWsl,
       stageDistDir,
       appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
       targetArch: options.arch,

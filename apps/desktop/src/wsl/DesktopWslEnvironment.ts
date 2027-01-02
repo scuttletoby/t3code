@@ -2,6 +2,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as ForkWsl from "./forkWsl.ts";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -40,6 +41,7 @@ export interface EnsureWslNodePtyOptions {
 }
 
 export interface WslRuntimeArchive {
+  readonly split?: ForkWsl.ForkWslPin;
   readonly windowsPath: string;
   readonly runtimeId: string;
   readonly sha256: string;
@@ -187,8 +189,10 @@ const runWslProcess = (
   args: ReadonlyArray<string>,
   stdin: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
   timeout: Duration.Duration,
+  copyArgs?: ReadonlyArray<string>,
 ): Effect.Effect<ShellResult, never, ChildProcessSpawner.ChildProcessSpawner> => {
   const spawner = ChildProcessSpawner.ChildProcessSpawner;
+  if (copyArgs) args = copyArgs;
   const command = ChildProcess.make("wsl.exe", args, {
     stdin,
     stdout: "pipe",
@@ -300,9 +304,11 @@ export const buildWslRuntimeInstallScript = (
     "}",
     // Hash the entry to detect a swapped or partially written executable, even if it still runs.
     "runtime_server_entry_digest() {",
+    ...ForkWsl.cachedEntryDigest,
     `  sha256sum "$1/t3" 2>/dev/null | cut -d ' ' -f 1`,
     "}",
     "runtime_is_ready() {",
+    ...ForkWsl.verifyBeforeRun,
     '  [ -f "$ready_marker" ] &&',
     '    runtime_entry_runs "$runtime_root" 2>/dev/null &&',
     `    recorded_entry_digest=$(tr -d '[:space:]' < "$ready_marker" 2>/dev/null) &&`,
@@ -875,6 +881,8 @@ const installWslRuntimeFromHostCopy = Effect.fn("desktop.wsl.installRuntimeFromH
     const copyAndInstall = Effect.gen(function* () {
       const readError = yield* Ref.make(Option.none<PlatformError.PlatformError>());
       // dd reads fd 0 itself; reopening /dev/stdin fails when WSL relays stdin as a socket.
+      const source = ForkWsl.forkSource(archive, archiveBytes);
+      archiveBytes = source.stream;
       const copy = yield* runWslProcess(
         [...buildDistroArgs(distro), "--exec", "dd", `of=${linuxArchivePath}`, "bs=65536"],
         archiveBytes.pipe(
@@ -884,6 +892,8 @@ const installWslRuntimeFromHostCopy = Effect.fn("desktop.wsl.installRuntimeFromH
           ),
         ),
         RUNTIME_INSTALL_TIMEOUT,
+        archive.split &&
+          ForkWsl.forkCopyArgs(buildDistroArgs(distro), linuxArchivePath, archive.split),
       );
       const failedRead = yield* Ref.get(readError);
       if (Option.isSome(failedRead)) {
@@ -899,6 +909,7 @@ const installWslRuntimeFromHostCopy = Effect.fn("desktop.wsl.installRuntimeFromH
           reason: `Could not copy the WSL runtime archive into the distro (exit ${copy.exitCode})${trimmedTail ? `: ${trimmedTail}` : ""}`,
         } as const;
       }
+      if (!source.verified()) return { ok: false, reason: "Incomplete WSL transfer" } as const;
       return toPrepareWslRuntimeResult(
         yield* runWslRuntimeInstall(distro, archive, t3Home, linuxArchivePath),
       );
@@ -1430,6 +1441,8 @@ export const layer = Layer.effect(
       getUserHome,
       getDistroIp,
       prepareRuntime: Effect.fn("desktop.wsl.prepareRuntime")(function (distro, archive, t3Home) {
+        const split = installWslRuntimeFromHostCopy(distro, archive, t3Home, Stream.empty);
+        if (archive.split) return provideSpawner(split);
         return provideSpawner(
           prepareWslRuntimeImpl(distro, archive, t3Home, windowsToWslPath).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
