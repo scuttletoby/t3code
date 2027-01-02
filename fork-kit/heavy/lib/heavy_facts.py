@@ -2502,6 +2502,8 @@ def read_machine(rule, where, carry, now):
             notes += waiter_notes(t, installed)
             continue
         running += 1
+        if where.get('holdNote') and where['holdNote'](t):      # #2467: its work is counted twice
+            notes.append(where['holdNote'](t))
         scope = t.get('scope')
         demand = None
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
@@ -3822,6 +3824,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'reserveDir': reserve_dir()}
         if hasattr(hq, 'container_cgroups'):    # #2698: what each job's labelled containers hold counts as its use
             where['containers'] = lambda scope, own: hq.container_cgroups(where['queueDir'], scope, own)
+        if hasattr(hq, 'hold_note'):
+            where['holdNote'] = hq.hold_note
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
