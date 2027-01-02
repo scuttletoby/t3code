@@ -833,6 +833,35 @@ class Archive(unittest.TestCase):
         (memory / "unknown.jsonl").write_bytes(LINE)
         self.assertEqual(self.check()["skipped"], 1)
 
+    def test_codex_history_file_names_match_archived_sessions(self):
+        root = self.source("codex")
+        folder = root / "sessions/2026/01/01"
+        folder.mkdir(parents=True)
+        (root / "archived_sessions").mkdir()
+        stem = f"rollout-2026-01-01T00-00-00-{ID}"
+        second = f"{stem}_{ID.replace('1', '2')}"
+        lost = stem.replace("1111", "3333")
+        history = sqlite3.connect(self.source("history") / "history.sqlite")
+        self.addCleanup(history.close)
+        history.execute("CREATE TABLE sessions(machine,source,account,session_id,is_subagent)")
+
+        def record(name):
+            history.execute("INSERT INTO sessions VALUES('local','codex','one',?,0)", (name,))
+            history.commit()
+
+        for name in (stem, second):
+            (folder / f"{name}.jsonl").write_text(json.dumps({"payload": {"id": ID}}) + "\n")
+            record(name)
+        # A repeated run, and originals that only the archive still has, stay covered.
+        for scan in (self.capture, self.check, self.capture):
+            self.assertFalse(vault.incomplete(scan()))
+        (folder / f"{second}.jsonl").unlink()
+        self.assertFalse(vault.incomplete(self.check()))
+        # Neither file name may vouch for a session that was never archived.
+        record(lost)
+        record(f"{stem}_{ID.replace('1', '4')}")
+        self.assertEqual(self.check()["missingHistory"], 2)
+
     def test_explicit_gap_acceptance_is_atomic_and_never_covers_a_new_gap(self):
         db = self.t3()
         db.executescript("DELETE FROM orchestration_events")

@@ -301,6 +301,13 @@ Check both phase results for failures, including any nonzero `promptGaps`,
 even if an older counter was higher. Only `accept-gaps` can acknowledge a
 specific historical prompt. Leave the last success intact on failure.
 
+Phase exit 1 means the scan finished with coverage gaps. A runner that still
+records success over reviewed old gaps must compare every failing counter,
+including `missingHistory`, `missingNative`, `unresolved` and `skipped`, and log
+that it did so. Agent history names a Codex session by its rollout file. The kit
+matches that name to the archived UUID, so a rise in `missingHistory` means a
+session without an original.
+
 ### Native Windows capture
 
 Keep the released kit in a stable private directory. Use the same private JSON
