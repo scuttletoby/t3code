@@ -55,6 +55,7 @@ import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+import * as HeldMessages from "../../../fork/heldMessages.ts"; // Fork: agent slots
 import * as BackgroundWait from "../../../fork/backgroundWait.ts"; // Fork: background wait (F7)
 
 const dependencies = [
@@ -299,6 +300,7 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   failureMode: "return",
   dependencies: sendDependencies,
 })
+  .setSuccess(HeldMessages.SendAnswer) // Fork: agent slots
   .annotate(Tool.Title, "Send to a T3 thread")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);

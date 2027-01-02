@@ -45,6 +45,7 @@ import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import * as OwnHandoffRead from "./handoff/ownHandoffRead.ts";
 import * as KernelFiles from "./kernelFiles.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
@@ -139,6 +140,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   // The one slot gate; its count is also written beside server-runtime.json for the agent-slots
   // hook (agentSlotsCountFile.ts, fork issue 849).
   AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
+  // Messages that found no free slot, sent by the server once one is: /mcp and the filler's routes.
+  HeldMessages.layer,
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
   CheckoutCleanup.layer,
@@ -237,6 +240,7 @@ export const layerRoutes = Layer.mergeAll(
     Effect.gen(function* () {
       yield* UsagePacer.UsagePacer;
       yield* SlotGate.SlotGate;
+      yield* HeldMessages.HeldMessages;
     }).pipe(Effect.withSpan("ForkLayers.mcpGatesPresent")),
   ),
   // Runs when nothing is busy and no updateCommand is set; shares ServerSelfUpdate in server.ts.
