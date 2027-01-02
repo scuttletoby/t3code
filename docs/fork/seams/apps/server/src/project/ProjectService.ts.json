@@ -1,0 +1,15 @@
+{
+  "why": "A Pi folder limit belongs to the real folder: a project that gets a folder (added, moved or tracked) takes the limit of the project that was last deleted there, in the step that runs just before the project is saved, and no project gets a folder while the saved limits cannot be read (fork/piLimitKept.ts). (#3229)",
+  "added": [
+    "import * as PiLimitKept from \"../fork/piLimitKept.ts\";",
+    "const piLimit = PiLimitKept.make(",
+    "projects,",
+    "serverSettings,",
+    "ProjectOperationError,",
+    "ProjectInvalidError,",
+    "); // Fork",
+    "...piLimit.beforeCommit(command, project, beforeCommit), // Fork",
+    "yield* piLimit.check(input.projectId); // Fork",
+    "yield* piLimit.checkUpdate(input, previousRoot); // Fork"
+  ]
+}

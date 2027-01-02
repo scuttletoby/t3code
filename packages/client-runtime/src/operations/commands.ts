@@ -1,5 +1,6 @@
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
+import { projectRequest } from "../forkProjectRequest.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import {
   type ThreadLinkedPullRequest,
@@ -544,6 +545,7 @@ const mutateProject = Effect.fn("EnvironmentCommands.mutateProject")(function* (
         readonly snapshotSequence?: number;
       },
 ) {
+  const request = projectRequest; // Fork: a refusal in the person's language
   return yield* request(WS_METHODS.projectsMutate, mutation);
 });
 

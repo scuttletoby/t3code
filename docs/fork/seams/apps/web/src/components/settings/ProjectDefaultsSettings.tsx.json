@@ -1,0 +1,8 @@
+{
+  "why": "Show the Pi folder limit beside the permission mode for each settings scope. (#3229)",
+  "added": [
+    "import { PiFolderLimitRow } from \"./forkPiFolderLimit\";",
+    "<PiFolderLimitRow />",
+    "<PiFolderLimitRow />"
+  ]
+}

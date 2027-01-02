@@ -10,6 +10,13 @@ const FORK_PAGE = "/settings/fork" as const;
 
 export const FORK_SETTINGS_SEARCH_ITEMS = [
   {
+    id: "pi-folder-limit",
+    title: "Pi folder limit",
+    to: "/settings/threads",
+    scope: "project-defaults",
+    searchTerms: ["files permissions folder access outside project local model"],
+  },
+  {
     id: "fork-status",
     title: "What the fork has on",
     to: FORK_PAGE,

@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Modelo local\",",
     "\"2ff1149c36eb04b0\": \"Executar neste computador\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"Você não tem permissão para mudar os rótulos desta issue.\",",
     "\"890b403d88d95060\": \"“Feito” não foi salvo.\",",
     "\"3d9a5f0a58c2fd27\": \"Abrir a thread dele\",",
-    "\"d2ebeef61d64f220\": \"Marcado como feito\","
+    "\"d2ebeef61d64f220\": \"Marcado como feito\",",
+    "\"502fb54cdb033b06\": \"Em qualquer lugar\",",
+    "\"1db94f7eb7583b57\": \"Usa o modo de permissão da conversa sem verificar pastas.\",",
+    "\"fb86219b19ce20c2\": \"Perguntar fora do projeto\",",
+    "\"88dd3eb619639fd7\": \"As ferramentas de arquivo do Pi perguntam antes de usar arquivos fora do projeto e dos repositórios adicionados, e antes de alterar arquivos do projeto que algo executa depois, como .git e .pi. Todo comando pergunta, e um comando aprovado pode alcançar tudo. As extensões do projeto, as ferramentas do T3 e os subagentes ficam desativados.\",",
+    "\"4f971446b9e6f153\": \"Somente o projeto\",",
+    "\"14ca9a7611ad3694\": \"Indisponível neste computador. O Pi precisa de uma sandbox verificada do sistema operacional para cada processo que inicia.\",",
+    "\"6fb444fd8490c4a2\": \"Somente para o Pi. Outros provedores têm controles de arquivo próprios. Esta verificação ajuda a evitar erros. Scripts de build e arquivos de projeto semelhantes ainda podem ser executados depois. Se a sua pasta pessoal for o projeto, tudo nela conta como dentro. Modelos on-line recebem os arquivos que leem. Para trabalho confidencial, consulte as regras da sua organização.\",",
+    "\"0d1e5e946c661a03\": \"Limite de pastas do Pi\",",
+    "\"605d721db582aba2\": \"O T3 não consegue ler os limites de pastas do Pi salvos: repare ou restaure o arquivo de configurações, ou escolha um limite em Configurações → Threads → Limite de pastas do Pi, e tente novamente.\","
   ]
 }

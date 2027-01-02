@@ -179,6 +179,7 @@ function summarizeAdapterEvents(
 }
 
 export interface OpenHarnessOptions {
+  readonly folderPolicy?: ProviderAdapter.ProviderAdapterOpenSessionInput["folderPolicy"];
   readonly threadId?: ThreadId;
   readonly providerSessionId?: ProviderSessionId;
   readonly model?: string;
@@ -403,6 +404,7 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
     providerSessionId,
     modelSelection: defaultModelSelection,
     runtimePolicy: defaultRuntimePolicy,
+    folderPolicy: options.folderPolicy ?? (() => Effect.succeed({ limit: "anywhere", roots: [] })),
     initialTurnAllowsPromptSuggestions: options.initialTurnAllowsPromptSuggestions === true,
     ...(options.promptSuggestions === undefined
       ? {}

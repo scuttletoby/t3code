@@ -12,6 +12,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { Type } from "typebox";
+import { folderGuard } from "./forkFolderExtension.ts";
 import { piMcpConfig } from "./mcpExtensionSource.ts";
 
 const ANTHROPIC_FAST_MODE_MODELS = new Set<string>(piMcpConfig.ANTHROPIC_FAST_MODE_MODELS);
@@ -352,6 +353,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     );
   });
 
+  const piFolders = folderGuard(
+    pi,
+    { env, runtimeMode, resolveEditPath, toolInputSummary },
+    (name) => (name === "tool_search" ? hasBuiltinToolSearch() : isBuiltinTool(name)),
+  ); // Fork
+
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
   pi.on("input", async (event, ctx) => {
@@ -591,6 +598,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
           tool.name === "tool_search" && BUILTIN_TOOL_SEARCH_PATHS.has(tool.sourceInfo?.path ?? ""),
       );
   const isBuiltinTool = (name: string) =>
+    piFolders.isGuardedTool(name) ||
     (pi.getAllTools?.() ?? []).some(
       (tool) =>
         tool.name === name &&
@@ -622,6 +630,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
   pi.on("tool_call", async (event, ctx) => {
     const mode = runtimeMode();
+    const folderAnswer = await piFolders.check(event, ctx); // Fork
+    if (folderAnswer !== undefined) return folderAnswer.block ? folderAnswer : undefined;
     if (mode === "full-access") return;
     const { toolName, input } = event;
     if (toolName === "tool_search" && hasBuiltinToolSearch()) return;

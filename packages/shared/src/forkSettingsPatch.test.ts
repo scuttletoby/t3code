@@ -732,6 +732,30 @@ describe("a project's null for playtest, handoff and reviewRules resolves to the
     expectServers(serverSave(saved, fresh), key);
   });
 
+  it("keeps a Pi folder limit through older clients' saves until an explicit reset", () => {
+    expect(decodeServerSettings({}).piFolderLimit).toBe("anywhere");
+    const inherited = serverSave(decodeServerSettings({}), decodePatch({ piFolderLimit: "ask" }));
+    const limited = serverSave(
+      inherited,
+      decodePatch({
+        projectSettingsOverrides: { [project]: { piFolderLimit: "only" } },
+      }),
+    );
+    const older = decodePatch({
+      projectSettingsOverrides: { [project]: { defaultAutoPull: true } },
+    });
+    const saved = decodeServerSettings(
+      encodeServerSettings(serverSave(serverSave(limited, older), older)),
+    );
+    expect(resolveProjectSettings(saved, project).settings.piFolderLimit).toBe("only");
+    const oldReset = serverSave(saved, { projectSettingsOverrides: { [project]: null } });
+    expect(resolveProjectSettings(oldReset, project).settings.piFolderLimit).toBe("only");
+    const reset = clearProjectSettingsOverridesWithForkKeys(oldReset, project, ["piFolderLimit"]);
+    const cleared = serverSave(saved, { projectSettingsOverrides: { [project]: reset } });
+    expect(resolveProjectSettings(cleared, project).settings.piFolderLimit).toBe("ask");
+    expect(() => decodeServerSettings({ piFolderLimit: "invalid" })).toThrow();
+  });
+
   it("empty or missing settings resolve every key to the server's default", () => {
     for (const file of [
       {},

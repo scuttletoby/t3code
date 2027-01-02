@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"本地模型\",",
     "\"2ff1149c36eb04b0\": \"在此计算机上运行\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"你没有权限更改此 issue 的标签。\",",
     "\"890b403d88d95060\": \"“完成”未保存。\",",
     "\"3d9a5f0a58c2fd27\": \"打开其会话\",",
-    "\"d2ebeef61d64f220\": \"已标记为完成\","
+    "\"d2ebeef61d64f220\": \"已标记为完成\",",
+    "\"502fb54cdb033b06\": \"任何位置\",",
+    "\"1db94f7eb7583b57\": \"使用会话的权限模式，不检查文件夹。\",",
+    "\"fb86219b19ce20c2\": \"项目外先询问\",",
+    "\"88dd3eb619639fd7\": \"Pi 的文件工具在使用项目及其已添加仓库之外的文件之前会询问，在更改之后会被运行的项目文件（例如 .git 和 .pi）之前也会询问。每条命令都会询问，已批准的命令可以访问所有内容。项目扩展、T3 工具和子代理会关闭。\",",
+    "\"4f971446b9e6f153\": \"仅限项目\",",
+    "\"14ca9a7611ad3694\": \"在此电脑上不可用。Pi 启动的每个进程都需要经过验证的操作系统沙盒。\",",
+    "\"6fb444fd8490c4a2\": \"仅适用于 Pi。其他提供商有各自的文件控制。此检查有助于避免失误。构建脚本和类似的项目文件之后仍可能运行。如果把主文件夹作为项目，其中的所有内容都算作项目内。在线模型会收到它们读取的文件。处理机密工作时，请查看您所在组织的规定。\",",
+    "\"0d1e5e946c661a03\": \"Pi 文件夹限制\",",
+    "\"605d721db582aba2\": \"T3 无法读取已保存的 Pi 文件夹限制：请修复或恢复其设置文件，或在“设置 → 会话 → Pi 文件夹限制”中选择一项限制，然后重试。\","
   ]
 }

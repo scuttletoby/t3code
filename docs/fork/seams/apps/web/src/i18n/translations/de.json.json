@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Lokales Modell\",",
     "\"2ff1149c36eb04b0\": \"Auf diesem Computer ausführen\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"Du darfst die Labels dieses Issues nicht ändern.\",",
     "\"890b403d88d95060\": \"„Erledigt“ wurde nicht gespeichert.\",",
     "\"3d9a5f0a58c2fd27\": \"Thread öffnen\",",
-    "\"d2ebeef61d64f220\": \"Als erledigt markiert\","
+    "\"d2ebeef61d64f220\": \"Als erledigt markiert\",",
+    "\"502fb54cdb033b06\": \"Überall\",",
+    "\"1db94f7eb7583b57\": \"Nutzt den Berechtigungsmodus des Threads ohne Ordnerprüfung.\",",
+    "\"fb86219b19ce20c2\": \"Außerhalb des Projekts fragen\",",
+    "\"88dd3eb619639fd7\": \"Die Dateiwerkzeuge von Pi fragen, bevor sie Dateien außerhalb des Projekts und seiner hinzugefügten Repositorys nutzen und bevor sie Projektdateien ändern, die später etwas ausführt, zum Beispiel .git und .pi. Jeder Befehl fragt, und ein genehmigter Befehl kann alles erreichen. Projekterweiterungen, T3-Werkzeuge und Subagenten sind aus.\",",
+    "\"4f971446b9e6f153\": \"Nur das Projekt\",",
+    "\"14ca9a7611ad3694\": \"Auf diesem Computer nicht verfügbar. Pi braucht für jeden Prozess, den es startet, eine geprüfte Sandbox des Betriebssystems.\",",
+    "\"6fb444fd8490c4a2\": \"Nur für Pi. Andere Anbieter haben eigene Dateikontrollen. Diese Prüfung hilft, Fehler zu vermeiden. Build-Skripte und ähnliche Projektdateien können trotzdem später laufen. Ist dein Home-Ordner das Projekt, zählt alles darin als innerhalb. Online-Modelle erhalten die Dateien, die sie lesen. Prüfe für vertrauliche Arbeit die Regeln deiner Organisation.\",",
+    "\"0d1e5e946c661a03\": \"Pi-Ordnergrenze\",",
+    "\"605d721db582aba2\": \"T3 kann die gespeicherten Pi-Ordnergrenzen nicht lesen: Repariere die Einstellungsdatei oder stelle sie wieder her, oder wähle unter Einstellungen → Threads → Pi-Ordnergrenze eine Grenze. Versuche es dann erneut.\","
   ]
 }

@@ -49,6 +49,7 @@ export const layer = (
       const credentials = new Map<string, Uint8Array>();
       const host = ProviderHost.ProviderHost.of({
         compatibility: options.compatibility ?? noCompatibilityPolicy,
+        piFolderPolicyAt: () => Effect.succeed({ limit: "anywhere", roots: [] }), // Fork
         paths: {
           cwd: options.cwd ?? process.cwd(),
           baseDir,

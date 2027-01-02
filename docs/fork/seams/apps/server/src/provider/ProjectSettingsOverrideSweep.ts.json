@@ -1,0 +1,11 @@
+{
+  "why": "A deleted project's Pi folder limit stays in the settings, as its worktree cleanup does, for a project that gets its folder again (fork/piLimitKept.ts). While the saved limits cannot be read, the sweep waits: its save would put a new file in the place of a missing one. (#3229)",
+  "added": [
+    "import { keptPiLimit } from \"../fork/piLimitKept.ts\";",
+    "const kept = keptPiLimit(entry); // Fork",
+    "if (kept !== undefined) return kept; // Fork",
+    "// Fork: a limit that cannot be read is the person's to answer. This would save a new file over it.",
+    "const permissions = yield* serverSettings.permissionSettings ?? Effect.undefined;",
+    "if (permissions && \"stopped\" in permissions) return;"
+  ]
+}

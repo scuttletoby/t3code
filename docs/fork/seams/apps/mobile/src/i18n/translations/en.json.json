@@ -1,4 +1,16 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
-  "added": ["\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\","]
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. The Pi folder limit's texts, added where the generator puts them; no upstream line changes. (#3229)",
+  "added": [
+    "\"fef9e6c7e62340b5\": \"A supervised task may pause until you answer a question.\",",
+    "\"e5d2f276297cfb91\": \"Pi folder limit · Mixed\",",
+    "\"0d1e5e946c661a03\": \"Pi folder limit\",",
+    "\"502fb54cdb033b06\": \"Anywhere\",",
+    "\"1db94f7eb7583b57\": \"Use the thread’s permission mode without a folder check.\",",
+    "\"fb86219b19ce20c2\": \"Ask outside the project\",",
+    "\"88dd3eb619639fd7\": \"Pi’s file tools ask before they use files outside the project and its added repositories, and before they change project files that something runs later, such as .git and .pi. Every command asks, and an approved command can reach everything. Project extensions, T3 tools and subagents are off.\",",
+    "\"4f971446b9e6f153\": \"Only the project\",",
+    "\"14ca9a7611ad3694\": \"Unavailable on this computer. Pi needs a verified operating system sandbox for every process it starts.\",",
+    "\"6fb444fd8490c4a2\": \"Pi only. Other providers have different file controls. This check helps prevent mistakes. Build scripts and similar project files can still run later. With your home folder as the project, everything in it counts as inside. Online models receive the files they read. For confidential work, check your organization’s rules.\",",
+    "\"605d721db582aba2\": \"T3 cannot read the saved Pi folder limits: repair or restore its settings file, or choose a limit in Settings → Threads → Pi folder limit, then try again.\","
+  ]
 }

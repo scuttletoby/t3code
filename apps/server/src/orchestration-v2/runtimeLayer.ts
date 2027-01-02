@@ -155,6 +155,7 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerEventSink,
+      Layer.merge(layerWorkspaceFoldersProvided, ProjectStore.layer),
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
       ProviderInstallationGate.layer,

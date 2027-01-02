@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Lokal modell\",",
     "\"2ff1149c36eb04b0\": \"Kör på den här datorn\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"Du har inte behörighet att ändra etiketter på det här ärendet.\",",
     "\"890b403d88d95060\": \"”Klart” sparades inte.\",",
     "\"3d9a5f0a58c2fd27\": \"Öppna dess tråd\",",
-    "\"d2ebeef61d64f220\": \"Markerat som klart\","
+    "\"d2ebeef61d64f220\": \"Markerat som klart\",",
+    "\"502fb54cdb033b06\": \"Överallt\",",
+    "\"1db94f7eb7583b57\": \"Använder trådens behörighetsläge utan mappkontroll.\",",
+    "\"fb86219b19ce20c2\": \"Fråga utanför projektet\",",
+    "\"88dd3eb619639fd7\": \"Pis filverktyg frågar innan de använder filer utanför projektet och dess tillagda kodförråd, och innan de ändrar projektfiler som något kör senare, till exempel .git och .pi. Varje kommando frågar, och ett godkänt kommando kan nå allt. Projekttillägg, T3-verktyg och underagenter är avstängda.\",",
+    "\"4f971446b9e6f153\": \"Bara projektet\",",
+    "\"14ca9a7611ad3694\": \"Inte tillgängligt på den här datorn. Pi behöver en verifierad sandlåda i operativsystemet för varje process den startar.\",",
+    "\"6fb444fd8490c4a2\": \"Gäller bara Pi. Andra leverantörer har egna filkontroller. Kontrollen hjälper till att undvika misstag. Byggskript och liknande projektfiler kan fortfarande köras senare. Om din hemmapp är projektet räknas allt i den som innanför. Onlinemodeller får de filer de läser. Kontrollera din organisations regler för konfidentiellt arbete.\",",
+    "\"0d1e5e946c661a03\": \"Mappgräns för Pi\",",
+    "\"605d721db582aba2\": \"T3 kan inte läsa de sparade mappgränserna för Pi: reparera eller återställ inställningsfilen, eller välj en gräns i Inställningar → Trådar → Mappgräns för Pi, och försök sedan igen.\","
   ]
 }

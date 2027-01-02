@@ -1,3 +1,4 @@
+import { PiFolderThread, piFolderChecks } from "./forkFolderPolicy.ts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -93,6 +94,7 @@ import {
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import {
+  piMcpConfig,
   PI_FILE_CHANGE_TOOLS,
   PI_T3_COMPACTION_EXTENSION_SOURCE,
   PI_T3_SUGGESTION_GUARD_EXTENSION_SOURCE,
@@ -507,11 +509,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         (yield* sessionHeaderNamesCwd(input.initialNativeThreadId))
           ? input.initialNativeThreadId
           : undefined;
+      const folders = yield* piFolderChecks(input, protocolError, options, resolvedLaunchArgs, cwd);
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
+            ...folders.liveLaunch(),
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
             environment: {
               ...options.environment,
@@ -904,6 +908,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       };
 
       const replaceConnection = Effect.fnUntraced(function* () {
+        yield* folders.renewLaunch;
         yield* Scope.close(started.scope, Exit.void);
         yield* sessionEventPermit.withPermits(1)(cancelPendingPrompts(yield* DateTime.now));
         started = yield* startConnection().pipe(
@@ -2011,6 +2016,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           return;
         }
         if (nativeRequestId === undefined) return;
+        if (folders.isRequest(event)) return yield* folders.reply(connection, event, threadState);
         // The extension's follow-up input has an empty placeholder; its multi-select input does not.
         const inputTitle =
           method === "input" && event["placeholder"] === ""
@@ -3267,8 +3273,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         boundary: PiForkBoundary,
         providerThreadCreatedAt: DateTime.Utc,
       ) {
+        const limitedFork = yield* folders.require(yield* PiFolderThread);
         const forkLaunch = buildPiRpcLaunch({
           launchArgs: resolvedLaunchArgs.args,
+          ...limitedFork,
           environment: options.environment,
           mcpSession: undefined,
           extensionPath: undefined,
@@ -3392,8 +3400,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         readonly liveLike?: boolean;
         readonly environment?: NodeJS.ProcessEnv;
       }) {
+        const limitedCopy = yield* folders.require(threadState?.providerThread.appThreadId);
         const launch = buildPiRpcLaunch({
           launchArgs: resolvedLaunchArgs.args,
+          ...limitedCopy,
           shortLived: true,
           ...(copyInput.liveLike === true
             ? {
@@ -3439,6 +3449,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               event["type"] === "extension_ui_request" &&
               ["select", "confirm", "input", "editor"].includes(String(event["method"]))
             ) {
+              if (folders.isRequest(event)) return folders.reply(copy, event, threadState);
               // A dialog would wait for a user who never sees it.
               return copy.send({ type: "extension_ui_response", id: event["id"], cancelled: true });
             }
@@ -3858,6 +3869,24 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         return yield* forkSessionIntoCwd(sessionFile, { type: "nothing" }, providerThreadCreatedAt);
       });
 
+      // Fork: the one gate before any use of the live Pi for a thread.
+      const piWork = { sessionEventPermit, piAsyncRuns, openTools, asyncCompletionWakeHolds };
+      const underFolderLimit = folders.gate({
+        ...piWork,
+        releaseAsyncCompletionWakeHolds,
+        replaceConnection,
+        isEnding: () => closed || stopRequested,
+        events: () => connection.events,
+        sessionPath: () => threadState?.providerThread.nativeThreadRef?.nativeId,
+        request: (record) => request(record, PI_SESSION_TIMEOUT_MS),
+        holdPump: (gate) => void (registrationLifecycle = gate),
+        freePump: (gate) => void (registrationLifecycle === gate && (registrationLifecycle = null)),
+        forgetWork: () => void (pendingWake = null),
+        forgetThread: () => void (threadState = null),
+        forgetSelection: () =>
+          void (appliedModel = appliedThinking = appliedSessionName = compactionPoint = null),
+      }); // Fork
+
       const registerThread = Effect.fnUntraced(
         function* (threadInput: ProviderAdapter.ProviderAdapterEnsureThreadInput, publish = true) {
           if (rollbackBarrier !== null)
@@ -3865,6 +3894,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           if (threadState !== null && threadState.activeTurn !== null) {
             return yield* protocolError("Cannot register a Pi thread while a turn is active");
           }
+          // Before the pending wake counts: a restart under the limit ends that work.
+          if (pendingWake?.state.providerThread.appThreadId === threadInput.threadId)
+            yield* underFolderLimit(threadInput.threadId);
           if (pendingWake !== null) {
             const state = threadState;
             if (
@@ -3880,6 +3912,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               "Cannot switch Pi threads while native work is awaiting a turn",
             );
           }
+          yield* underFolderLimit(threadInput.threadId, false);
           const existing = threadInput.existingProviderThread;
           const resumeId = existing?.nativeThreadRef?.nativeId;
           const needsNewSession = resumeId == null && registrationAttempted;
@@ -4312,6 +4345,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             if (!isLiveSessionOf(state, turnInput.providerThread.nativeThreadRef?.nativeId)) {
               return yield* protocolError("Pi turn requested for a different native session");
             }
+            yield* underFolderLimit(turnInput.threadId);
             // Fork adoption uses the orchestrator-allocated row; preserve that identity in later updates.
             const continuation =
               turnInput.message.createdBy === "agent" &&
@@ -4658,6 +4692,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             if (pending.expirationFiber !== null) yield* Fiber.interrupt(pending.expirationFiber);
             if (pending.method === "confirm" && requestInput.decision === "acceptForSession") {
               sessionApprovals.add(pending.approvalKey);
+              if (pending.turnItem.title?.startsWith(piMcpConfig.ONE_TIME_APPROVAL))
+                sessionApprovals.delete(pending.approvalKey);
             }
             const resolvedAt = yield* DateTime.now;
             pending.runtimeRequest = {
@@ -4799,6 +4835,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             if (pendingWake !== null) {
               return yield* protocolError("Cannot roll back while native Pi work awaits a turn");
             }
+            yield* underFolderLimit(state.providerThread.appThreadId ?? input.threadId);
             const target =
               rollbackInput.target.type === "provider_turn"
                 ? rollbackInput.target.providerTurn
@@ -5211,6 +5248,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                   );
                 },
               }),
+              // The copy belongs to the new thread, so that thread's limit counts.
+              Effect.provideService(PiFolderThread, forkInput.targetThreadId),
             );
             const now = yield* DateTime.now;
             return yield* registerThread(

@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Локальная модель\",",
     "\"2ff1149c36eb04b0\": \"Запускать на этом компьютере\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"У вас нет прав менять метки этой задачи.\",",
     "\"890b403d88d95060\": \"«Готово» не сохранено.\",",
     "\"3d9a5f0a58c2fd27\": \"Открыть его тред\",",
-    "\"d2ebeef61d64f220\": \"Отмечено как готовое\","
+    "\"d2ebeef61d64f220\": \"Отмечено как готовое\",",
+    "\"502fb54cdb033b06\": \"Везде\",",
+    "\"1db94f7eb7583b57\": \"Использует режим разрешений ветки без проверки папок.\",",
+    "\"fb86219b19ce20c2\": \"Спрашивать вне проекта\",",
+    "\"88dd3eb619639fd7\": \"Файловые инструменты Pi спрашивают, прежде чем использовать файлы вне проекта и добавленных к нему репозиториев и прежде чем менять файлы проекта, которые что-то запускает позже, например .git и .pi. Каждая команда требует разрешения, и разрешённая команда может получить доступ ко всему. Расширения проекта, инструменты T3 и субагенты отключены.\",",
+    "\"4f971446b9e6f153\": \"Только проект\",",
+    "\"14ca9a7611ad3694\": \"Недоступно на этом компьютере. Pi нужна проверенная песочница операционной системы для каждого запускаемого процесса.\",",
+    "\"6fb444fd8490c4a2\": \"Только для Pi. У других провайдеров свой контроль файлов. Эта проверка помогает избежать ошибок. Скрипты сборки и похожие файлы проекта всё ещё могут быть запущены позже. Если проект — ваша домашняя папка, всё в ней считается внутренним. Онлайн-модели получают файлы, которые читают. Для конфиденциальной работы проверьте правила вашей организации.\",",
+    "\"0d1e5e946c661a03\": \"Ограничение папок для Pi\",",
+    "\"605d721db582aba2\": \"T3 не может прочитать сохранённые ограничения папок для Pi: исправьте или восстановите файл настроек либо выберите ограничение в разделе «Настройки» → «Треды» → «Ограничение папок для Pi», затем повторите попытку.\","
   ]
 }

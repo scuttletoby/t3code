@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"ローカルモデル\",",
     "\"2ff1149c36eb04b0\": \"このコンピューターで実行\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"この課題のラベルを変更する権限がありません。\",",
     "\"890b403d88d95060\": \"完了が保存されませんでした。\",",
     "\"3d9a5f0a58c2fd27\": \"そのスレッドを開く\",",
-    "\"d2ebeef61d64f220\": \"完了にしました\","
+    "\"d2ebeef61d64f220\": \"完了にしました\",",
+    "\"502fb54cdb033b06\": \"どこでも\",",
+    "\"1db94f7eb7583b57\": \"フォルダーを確認せず、スレッドの権限モードを使います。\",",
+    "\"fb86219b19ce20c2\": \"プロジェクト外は確認する\",",
+    "\"88dd3eb619639fd7\": \"Pi のファイルツールは、プロジェクトと追加したリポジトリの外にあるファイルを使う前と、.git や .pi など後で何かが実行するプロジェクトファイルを変更する前に確認します。コマンドは毎回確認します。承認したコマンドはすべてにアクセスできます。プロジェクトの拡張機能、T3 ツール、サブエージェントはオフになります。\",",
+    "\"4f971446b9e6f153\": \"プロジェクトのみ\",",
+    "\"14ca9a7611ad3694\": \"このコンピューターでは使えません。Pi が起動するすべてのプロセスに、検証済みの OS サンドボックスが必要です。\",",
+    "\"6fb444fd8490c4a2\": \"Pi のみに適用されます。他のプロバイダーには別のファイル制御があります。この確認はミスを防ぐのに役立ちます。ビルドスクリプトなどのプロジェクトファイルは、後で実行されることがあります。ホームフォルダーをプロジェクトにすると、その中のすべてが内側として扱われます。オンラインモデルは読み取ったファイルを受け取ります。機密の作業では、組織の規則を確認してください。\",",
+    "\"0d1e5e946c661a03\": \"Pi のフォルダー制限\",",
+    "\"605d721db582aba2\": \"保存された Pi のフォルダー制限を T3 が読み取れません。設定ファイルを修復または復元するか、「設定」→「スレッド」→「Pi のフォルダー制限」で制限を選んでから、もう一度お試しください。\","
   ]
 }

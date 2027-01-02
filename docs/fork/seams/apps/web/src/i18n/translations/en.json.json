@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Local model\",",
     "\"2ff1149c36eb04b0\": \"Run on this computer\",",
@@ -175,6 +175,15 @@
     "\"b168d2ff1cdedc15\": \"You don’t have permission to change labels on this issue.\",",
     "\"890b403d88d95060\": \"Done was not saved.\",",
     "\"3d9a5f0a58c2fd27\": \"Open its thread\",",
-    "\"d2ebeef61d64f220\": \"Marked done\","
+    "\"d2ebeef61d64f220\": \"Marked done\",",
+    "\"502fb54cdb033b06\": \"Anywhere\",",
+    "\"1db94f7eb7583b57\": \"Use the thread’s permission mode without a folder check.\",",
+    "\"fb86219b19ce20c2\": \"Ask outside the project\",",
+    "\"88dd3eb619639fd7\": \"Pi’s file tools ask before they use files outside the project and its added repositories, and before they change project files that something runs later, such as .git and .pi. Every command asks, and an approved command can reach everything. Project extensions, T3 tools and subagents are off.\",",
+    "\"4f971446b9e6f153\": \"Only the project\",",
+    "\"14ca9a7611ad3694\": \"Unavailable on this computer. Pi needs a verified operating system sandbox for every process it starts.\",",
+    "\"6fb444fd8490c4a2\": \"Pi only. Other providers have different file controls. This check helps prevent mistakes. Build scripts and similar project files can still run later. With your home folder as the project, everything in it counts as inside. Online models receive the files they read. For confidential work, check your organization’s rules.\",",
+    "\"0d1e5e946c661a03\": \"Pi folder limit\",",
+    "\"605d721db582aba2\": \"T3 cannot read the saved Pi folder limits: repair or restore its settings file, or choose a limit in Settings → Threads → Pi folder limit, then try again.\","
   ]
 }
