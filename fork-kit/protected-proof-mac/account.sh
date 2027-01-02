@@ -54,13 +54,16 @@ install() { # person's short name
   chmod -N $FHOME $FHOME/projects
   chmod +a "user:$1 allow list,search,readattr,readextattr,readsecurity" $FHOME
   chmod +a "user:$1 allow list,search,add_file,add_subdirectory,delete_child,read,write,append,execute,delete,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit" $FHOME/projects
+  step keychain
+  # The job has a session of its own (Chrome needs it on macOS 15). Without a keychain, saving a sign-in would wait for a window.
+  sudo -n -H -u $FREE /bin/bash -c 'cd; K=$HOME/Library/Keychains/login.keychain-db; mkdir -p "${K%/*}"; [ -f "$K" ] || security create-keychain -p "" "$K"; security unlock-keychain -p "" "$K"; security set-keychain-settings "$K"; security default-keychain -d user -s "$K"; security list-keychains -d user -s "$K"' >/dev/null 2>&1
   step no timed jobs
   for f in cron at; do [ -e /private/var/at/$f.deny ] || { put made-$f yes; touch /private/var/at/$f.deny; }; grep -qx $FREE /private/var/at/$f.deny || echo $FREE >> /private/var/at/$f.deny; done
   step programs
   cp "$0" "$PROG/.account.new"; chmod 755 "$PROG/.account.new"; mv -f "$PROG/.account.new" "$PROG/account.sh"
   [ -f "$PROG/free.sh" ] || { printf '#!/bin/bash\nexec /bin/sleep 100000\n' > "$PROG/.free.new"; chmod 755 "$PROG/.free.new"; mv -f "$PROG/.free.new" "$PROG/free.sh"; }
   step free-time job
-  plist $JOB free.sh "" "<key>UserName</key><string>$FREE</string><key>GroupName</key><string>$FREE</string><key>InitGroups</key><true/><key>WorkingDirectory</key><string>$FHOME</string><key>EnvironmentVariables</key><dict><key>HOME</key><string>$FHOME</string></dict><key>StandardOutPath</key><string>$FHOME/free.log</string><key>StandardErrorPath</key><string>$FHOME/free.log</string><key>ProcessType</key><string>Interactive</string>"
+  plist $JOB free.sh "" "<key>SessionCreate</key><true/><key>UserName</key><string>$FREE</string><key>GroupName</key><string>$FREE</string><key>InitGroups</key><true/><key>WorkingDirectory</key><string>$FHOME</string><key>EnvironmentVariables</key><dict><key>HOME</key><string>$FHOME</string></dict><key>StandardOutPath</key><string>$FHOME/free.log</string><key>StandardErrorPath</key><string>$FHOME/free.log</string><key>ProcessType</key><string>Interactive</string>"
   step control jobs
   local v id; id=$(id -u "$1")
   for v in start stop check repair; do

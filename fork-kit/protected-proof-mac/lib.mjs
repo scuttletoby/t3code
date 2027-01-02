@@ -15,8 +15,11 @@ export const cut = (n, ...args) => root("env", "CUT=" + n, "/opt/lab/account.sh"
 export const must = (r) => { if (r.status !== 0) throw new Error(`failed ${r.status}: ${r.text}`); return r; };
 export const FREE = "t3free";
 let serial = 0;
+/** The built job: a security session of its own. */
+export const session = "<key>SessionCreate</key><true/>";
 /** Runs a program as the free-time account the way the product would: as a system job with that user, without any sign-in. */
-export async function free(args, { timeout = 90000, env = {}, name = "run" + ++serial, asynchronous = false, extra = "" } = {}) {
+export async function free(args, { timeout = 90000, env = {}, name = "run" + ++serial, asynchronous = false, extra = session } = {}) {
+  if (extra === session) args = ["/opt/lab/enter.sh", ...args];
   const label = "codes.t3.lab." + name, file = `/Library/LaunchDaemons/${label}.plist`, log = `/opt/lab/out/${name}.log`;
   const x = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;");
   const full = { HOME: "/Users/" + FREE, PATH: "/opt/lab/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", ...env };

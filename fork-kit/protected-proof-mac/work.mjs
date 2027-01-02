@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
-import { acct, bash, FREE, free, must, root, say, sh, wait } from "./lib.mjs";
+import { acct, bash, FREE, free, must, root, say, session, sh, wait } from "./lib.mjs";
 const part = process.argv[2], me = os.userInfo().username, d = os.homedir() + "/projects/secret", node = "/opt/lab/node";
 fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(d + "/plan.txt", "MARK-SECRET\n");
 must(acct("install", me)); say("protect", acct("protect", d).text); bash("sudo launchctl bootout system/codes.t3.freetime");
@@ -14,7 +14,7 @@ if (part === "tools") {
   say("the person reads and edits a free-time project", bash(`cat '/Users/${FREE}/projects/tools/hw/README' | head -1; echo edit >> '/Users/${FREE}/projects/tools/hw/README' && echo edited; ls /Users/${FREE}/projects/tools | wc -l; git -C /Users/${FREE}/projects/tools/hw log --oneline -1 2>&1 | head -2`).text);
 }
 if (part === "browser") {
-  await job("browser"); const r = await free([node, "/opt/lab/work-free.mjs", "browser"], { timeout: 200000, extra: "<key>SessionCreate</key><true/>" }); console.log("== with a security session of its own\n" + r.text);
+  await job("browser");
   const mine = bash(`"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=/tmp/mychrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>/dev/null`, { timeout: 40000 }); say("control: as the person", /<\/b><\/body>/.test(mine.text));
 }
 if (part === "agents") {
@@ -40,8 +40,9 @@ if (part === "signin") {
   const hosts = (on) => bash(on ? `printf '${names.map((n) => "127.0.0.1 " + n).join("\\n")}\n' | sudo tee -a /etc/hosts` : `sudo sed -i '' '/^127.0.0.1 .*\\(claude\\|anthropic\\)/d' /etc/hosts`);
   hosts(true); await wait(1000);
   say("control: the made-up service is trusted under the real name", bash(`for s in curl /opt/lab/node; do case $s in curl) curl -sS --cacert /opt/lab/tls/ca.pem -X POST -d '{}' https://platform.claude.com/v1/oauth/token;; *) NODE_EXTRA_CA_CERTS=/opt/lab/tls/ca.pem $s -e 'fetch("https://platform.claude.com/v1/oauth/token",{method:"POST",body:"{}"}).then(r=>r.text()).then(t=>console.log(t.slice(0,90)),e=>console.log("FAILED",e.cause?.message))';; esac; echo; done 2>&1`).text);
-  for (const [name, extra] of [["as an ordinary system job", ""], ["with a security session of its own (SessionCreate)", "<key>SessionCreate</key><true/>"]]) {
+  for (const [name, extra] of [["as an ordinary system job", ""], ["as built: a session of its own, keychain made by the setup", session]]) {
     say("== " + name, ""); root("rm", "-rf", `/Users/${FREE}/Library/Keychains`, `/Users/${FREE}/.claude`, `/Users/${FREE}/Library/Preferences/com.apple.security.plist`);
+    if (extra) { must(acct("install", me)); acct("protect", d); bash("sudo launchctl bootout system/codes.t3.freetime"); }
     for (const p of ["signin", "again"]) { const r = await free([node, "/opt/lab/work-free.mjs", p], { timeout: 200000, extra }); console.log(r.text, "\nended", r.status, r.ms + " ms"); }
   }
   hosts(false); tls.kill();

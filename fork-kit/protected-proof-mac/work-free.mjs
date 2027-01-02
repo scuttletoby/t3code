@@ -30,7 +30,7 @@ if (part === "tools") {
   go("curl", "curl -sS -o /dev/null -w '%{http_code}' https://registry.npmjs.org/is-odd", { test: /200/ });
   go("a local web server and a request to it", `node -e 'const h=require("http");h.createServer((_,r)=>r.end("page ok")).listen(0,"127.0.0.1",function(){h.get({port:this.address().port},r=>r.on("data",d=>{console.log(String(d));process.exit()}))})'`, { test: /page ok/ });
   go("docker or other socket of the person", "ls /var/run/docker.sock", { test: /./ });
-  go("open a page in headless Chrome", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=${home}/chrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1 | tail -3`, { test: /<\/b><\/body>/, timeout: 40000 });
+  go("open a page in headless Chrome", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --disable-breakpad --user-data-dir=${home}/chrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1 | tail -3`, { test: /<\/b><\/body>/, timeout: 40000 });
   go("the same without the keychain", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --use-mock-keychain --password-store=basic --user-data-dir=${home}/chrome2 --dump-dom 'data:text/html,<b>chrome ok</b>' 2>/dev/null`, { test: /<\/b><\/body>/, timeout: 40000 });
   go("the same without the graphics card", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --disable-gpu --use-mock-keychain --user-data-dir=${home}/chrome3 --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1`, { test: /<\/b><\/body>/, timeout: 40000 });
   go("iOS simulator list", "xcrun simctl list devices | head -3", { timeout: 60000 });
