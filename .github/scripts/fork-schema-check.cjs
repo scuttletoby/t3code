@@ -59,6 +59,13 @@ const WORKSPACE_FILE = "pnpm-workspace.yaml";
 const IMPORT_SPECIFIER = /\b(?:from|import|require)\s*\(?\s*["']([^"'\n]+)["']/dg;
 // An import whose target is computed (`import(name)`, a template, `import.meta.glob`): not followed.
 const COMPUTED_IMPORT = /\b(?:import|require)\s*\(\s*(?!["'\s])|\bimport\.meta\.glob\b/g;
+// What loads a file the walk beneath a fixed string cannot name: a computed import (also one whose
+// string goes on: `import("./a" + b)`), or a loader made or passed on as a value.
+const UNREADABLE_LOAD = new RegExp(
+  String.raw`${COMPUTED_IMPORT.source}|\b(?:import|require)\s*\(\s*(["'])\s*\1(?!\s*[),])|` +
+    String.raw`\bcreateRequire\s*\(|\bimport\.meta\.resolve\b|(?<![\w$.])require\b(?!\s*[("':])`,
+  "g",
+);
 // `import { A, type B as C } from "x"` and `export { A } from "x"`: the names a static clause takes.
 // Group 1 is a `type` keyword that makes the whole statement type-only (`type ,` is a name). The
 // clause never runs into another statement's `import`/`export` (code without semicolons).
@@ -66,6 +73,8 @@ const IMPORT_CLAUSE =
   /\b(?:import|export)\s+(type\s+(?![\s,]))?((?:(?!\b(?:import|export)\b)[\w$*{}\s,])*?)\s*from\s*["']([^"'\n]+)["']/dg;
 const REEXPORT =
   /\bexport\s+(?:type\s+)?(\*(?:\s+as\s+([\w$]+))?|\{[^}]*\})\s*from\s*["']([^"'\n]+)["']/dg;
+// `name` or `@scope/name`, and the subpath after it.
+const PACKAGE_IMPORT = /^((?:@[^/@]+\/)?[^/@.#][^/]*)(?:\/(.+))?$/;
 const DEPENDENCY_FIELDS = [
   "dependencies",
   "devDependencies",
@@ -76,11 +85,13 @@ const DEPENDENCY_FIELDS = [
 const isTest = (file) => TEST_SOURCE.test(file);
 const isShippedSource = (file) => SHIPPED_SOURCE.test(file) && !isTest(file);
 
-// The light lane can skip unrelated changes. Include migrations even with a non-source
-// extension, package resolution inputs, and the check itself (release runs the merged copy).
+// The light lane can skip unrelated changes. Include every script file (the walk beneath a fixed
+// string can reach any), migrations even with a non-source extension, package resolution inputs,
+// and the check itself (release runs the merged copy).
 function isSchemaInput(file) {
   return (
     isShippedSource(file) ||
+    SCRIPT_SOURCE.test(file) ||
     SCHEMA_ROOTS.some((pattern) => pattern.test(file)) ||
     MANIFEST.test(file) ||
     file === WORKSPACE_FILE ||
@@ -109,6 +120,7 @@ function traceSchema(tree) {
     ...workspace,
     outside: new Set(),
     imported: new Set(),
+    find: (file) => [resolveFile(tree, file)].filter(Boolean),
     map: (file, key) => mappings.set(file, (mappings.get(file) ?? new Set()).add(key)),
     unresolved: (from, specifier, why) =>
       unresolved.set(`${from}\0${specifier}`, `${from}: imports "${specifier}", but ${why}.`),
@@ -183,6 +195,7 @@ function traceSchema(tree) {
   return {
     closure,
     literals,
+    beneath: traceBeneath(tree, workspace, literals, walked),
     unresolved: [...unresolved.values()].map((reason) => reason.replace(/\.$/, `: ${why}.`)),
     outside: ctx.outside,
     imported: ctx.imported,
@@ -192,9 +205,169 @@ function traceSchema(tree) {
 }
 
 /**
+ * What loads beneath the modules the schema takes only a fixed string from. An edit there cannot
+ * change that string, so these files stay free, but none may bring a schema statement: they are
+ * walked to be scanned (see compareTrees). So this walk follows more than the closure's does: whole
+ * barrels, every file a path could mean, packages linked from a folder, and imports that only the raw
+ * text shows (in case lex misread the file). `files`: what it reached, with the patches of imported
+ * packages. `unread`: what it could not follow, each with a key that stays the same while the import
+ * does. `local` and `remote`: the package imports that resolve in this repository, and outside it.
+ */
+function traceBeneath(tree, workspace, literals, walked) {
+  const files = new Set();
+  const unread = new Map();
+  const local = new Set();
+  const remote = new Set();
+  const quiet = {
+    tree,
+    ...workspace,
+    map() {},
+    unresolved() {},
+    outside: new Set(),
+    imported: new Set(),
+  };
+  quiet.find = (file) => possibleFiles(tree, file);
+  const queue = [...new Set(Array.from(literals.values(), (entry) => entry.target))];
+  const seen = new Set(queue);
+  const specsOf = new Map();
+  while (queue.length > 0) {
+    const file = queue.pop();
+    // The closure follows a walked file's imports itself, and guards what they reach.
+    if (walked.has(file) || !SCRIPT_SOURCE.test(file)) continue;
+    const text = tree.read(file);
+    const source = lexed(text);
+    const cannot = (key, what, why) => {
+      let nth = 1;
+      while (unread.has(`${file}\0${key}\0${nth}`)) nth += 1;
+      unread.set(`${file}\0${key}\0${nth}`, `${file}: ${what}, but ${why}`);
+    };
+    if (source.open)
+      cannot("open", "the schema loads it", "a comment, string or template in it does not end");
+    for (const match of source.code.matchAll(UNREADABLE_LOAD)) {
+      const end = text.indexOf("\n", match.index);
+      const line = text.slice(match.index, end < 0 ? text.length : end).trim();
+      cannot(
+        line,
+        `loads \`${line.slice(0, 80)}\``,
+        "which file that is cannot be read from the code",
+      );
+    }
+    const { typeOnly } = importedNames(source);
+    const imports = new Map();
+    for (const code of [source.code, text]) {
+      for (const match of code.matchAll(IMPORT_SPECIFIER)) {
+        const [offset] = match.indices[1];
+        // Only an import the code shows must resolve: the raw text also holds comments.
+        if (!typeOnly.has(offset) && !imports.has(offset))
+          imports.set(offset, { specifier: source.group(match, 1), sure: code !== text });
+      }
+    }
+    for (const { specifier, sure } of imports.values()) {
+      const problems = [];
+      const ctx = { ...quiet, unresolved: (_from, _specifier, why) => problems.push(why) };
+      const reached = resolveImport(ctx, file, specifier).files;
+      const [, name, subpath] = specifier.match(PACKAGE_IMPORT) ?? [];
+      if (name) {
+        const chain = manifestsAbove(tree, file);
+        const key = `${chain.join("\0")}\0\0${name}`;
+        if (!specsOf.has(key)) specsOf.set(key, dependencySpecs(tree, new Set([name]), chain));
+        const { specs, patches } = specsOf.get(key);
+        for (const patch of patches) files.add(patch);
+        const linked = linkedFiles(quiet, specs, subpath);
+        reached.push(...linked.files);
+        problems.push(...linked.problems);
+        if (reached.length > 0) local.add(`${file}\0${name}`);
+        if (linked.remote || (reached.length === 0 && problems.length === 0))
+          remote.add(`${file}\0${name}`);
+      }
+      if (sure)
+        for (const why of problems) cannot(`${specifier}\0${why}`, `imports "${specifier}"`, why);
+      for (const target of reached) {
+        if (tree.links?.has(target)) {
+          cannot(`link ${target}`, `imports "${specifier}"`, `${target} is a symbolic link`);
+          continue;
+        }
+        if (seen.has(target)) continue;
+        seen.add(target);
+        files.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  return { files, unread, local, remote };
+}
+
+/** The package.json files of a file's folder and every folder above it, nearest first. */
+function manifestsAbove(tree, file) {
+  const found = [];
+  for (let dir = path.posix.dirname(file); ; dir = path.posix.dirname(dir)) {
+    const manifest = path.posix.join(dir, "package.json");
+    if (tree.has(manifest)) found.push(manifest);
+    if (dir === ".") return found;
+  }
+}
+
+/** Every file a path in an import could mean, whichever tool resolves it. */
+function possibleFiles(tree, file) {
+  const typed = file.replace(/\.([mc]?)js(x?)$/, ".$1ts$2");
+  const names = [file, typed, file.replace(/\.js$/, ".tsx")];
+  for (const ending of ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]) {
+    names.push(`${file}.${ending}`, `${file}/index.${ending}`);
+  }
+  if (tree.has(`${file}/package.json`)) {
+    for (const target of packageTargets(readManifest(tree, `${file}/package.json`))) {
+      names.push(...(target === "./index" ? [] : [path.posix.join(file, target)]));
+    }
+  }
+  return [...new Set(names)].filter((name) => tree.has(name));
+}
+
+function readManifest(tree, file) {
+  try {
+    return JSON.parse(tree.read(file)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The files that dependency specs pointing into this repository give an import: a folder
+ * (`link:../x`, `file:`, `portal:`, `workspace:../x`) or a workspace package under another name
+ * (`workspace:other@*`). `remote`: a spec points outside it.
+ */
+function linkedFiles(ctx, specs, subpath) {
+  const result = { files: [], problems: [], remote: false };
+  for (const { file, where, value } of specs.values()) {
+    const folder =
+      value.match(/^(?:link|file|portal):(.*)$/) ?? value.match(/^workspace:(\.\.?\/.*)$/);
+    const alias = value.match(/^(?:workspace|npm):((?:@[^/@]+\/)?[^/@]+)@/)?.[1];
+    const dirs = folder
+      ? [path.posix.join(path.posix.dirname(file), folder[1])]
+      : (ctx.packages.get(alias) ?? []).map((pkg) => pkg.dir);
+    const found = dirs.flatMap((dir) =>
+      packageTargets(readManifest(ctx.tree, path.posix.join(dir, "package.json")), subpath).flatMap(
+        (target) => ctx.find(path.posix.join(dir, target)),
+      ),
+    );
+    result.files.push(...found);
+    if (found.length > 0) continue;
+    if (folder || dirs.length > 0) {
+      result.problems.push(`${file} gives it as "${value}", where no file matches it`);
+    } else if (
+      !/^workspace:/.test(value) &&
+      !/^(peerDependencies|patchedDependencies)/.test(where)
+    ) {
+      result.remote = true;
+    }
+  }
+  return result;
+}
+
+/**
  * The text with comments and the contents of strings, templates and regular expressions blanked
  * (`code`), at the same offsets as the text. `open` says the text ends inside a block comment or a
- * template. `group(match, n)` reads a match's group `n` (found in `code`, `d` flag) from the text,
+ * template; `unclear`, that a string or a slash in it can be read in two ways, so `code` may be
+ * wrong. `group(match, n)` reads a match's group `n` (found in `code`, `d` flag) from the text,
  * where strings are intact.
  */
 function lex(text) {
@@ -207,7 +380,11 @@ function lex(text) {
   const templates = []; // the brace depth at each open `${`
   let depth = 0;
   let prev = ""; // the last code token: a punctuation character or a word
+  let before = ""; // the token before it
+  const token = (next) => ([before, prev] = [prev, next]);
+  const heads = []; // the word before each open `(`
   let open = false;
+  let unclear = false;
   let i = 0;
   // From just after a backtick, or the `}` that closes an interpolation, to the next `${` or `.
   const template = () => {
@@ -217,14 +394,14 @@ function lex(text) {
       else if (text[i] === "`") {
         blank(code, start, i);
         i += 1;
-        prev = ")";
+        token(")");
         return;
       } else if (text[i] === "$" && text[i + 1] === "{") {
         blank(code, start, i);
         i += 2;
         templates.push(depth);
         depth += 1;
-        prev = "{";
+        token("{");
         return;
       } else i += 1;
     }
@@ -248,16 +425,20 @@ function lex(text) {
       // A string or a regular expression literal: both end at the line's end at the latest.
       let j = i + 1;
       let inClass = false;
+      if (c === "/" && unclearSlash(before, prev)) unclear = true;
       while (j < text.length && text[j] !== "\n") {
-        if (text[j] === "\\") j += 1;
-        else if (c === "/" && text[j] === "[") inClass = true;
+        if (text[j] === "\\") {
+          j += 1;
+          if (/[\r\n]/.test(text[j] ?? "\n")) unclear = true;
+        } else if (c === "/" && text[j] === "[") inClass = true;
         else if (c === "/" && text[j] === "]") inClass = false;
         else if (text[j] === c && !inClass) break;
         j += 1;
       }
+      if (text[j] !== c) unclear = true;
       blank(code, i + 1, j);
       i = j + 1;
-      prev = ")";
+      token(")");
     } else if (c === "`") {
       i += 1;
       template();
@@ -268,12 +449,16 @@ function lex(text) {
       template();
     } else if (/[\w$]/.test(c)) {
       const word = text.slice(i).match(/^[\w$]+/)[0];
-      prev = word;
+      token(word);
       i += word.length;
     } else {
       if (c === "{") depth += 1;
       if (c === "}") depth -= 1;
-      if (!/\s/.test(c)) prev = c;
+      if (c === "/" && unclearSlash(before, prev)) unclear = true;
+      if (c === "(") heads.push(prev);
+      // After `if (x)` a `/` starts a regular expression, after `f(x)` it divides.
+      if (c === ")" && STATEMENT_HEADS.has(heads.pop())) token("head)");
+      else if (!/\s/.test(c)) token(c);
       i += 1;
     }
   }
@@ -281,6 +466,7 @@ function lex(text) {
   return {
     code: code.join(""),
     open,
+    unclear,
     group: (match, n) => match.indices[n] && text.slice(...match.indices[n]),
   };
 }
@@ -302,6 +488,18 @@ const REGEX_AFTER = new Set([
   "else",
   "do",
 ]);
+// The words whose `(...)` a statement follows, so a `/` after it starts a regular expression.
+const STATEMENT_HEADS = new Set(["if", "while", "for", "await", "with"]);
+/**
+ * Whether a `/` after these two tokens could be a division as well as a regular expression (or a
+ * JSX end tag): telling them apart needs a parser, so the callers that must be sure refuse the file.
+ */
+const unclearSlash = (before, prev) =>
+  ["head)", "}", "<"].includes(prev) ||
+  (prev === ">" && before !== "=") ||
+  (prev === "!" && !REGEX_AFTER.has(before)) ||
+  ((prev === "+" || prev === "-") && before === prev) ||
+  (before === "." && REGEX_AFTER.has(prev));
 const lexCache = new Map();
 function lexed(text) {
   if (!lexCache.has(text)) lexCache.set(text, lex(text));
@@ -400,17 +598,19 @@ function workspacePackages(tree) {
   return { packages, broken, members };
 }
 
-// Look only at code. lex leaves the delimiters and every interpolation visible. Requiring
-// a statement boundary after the literal rules out calls, joins and continued expressions.
-// Keep the original spelling (including escapes) so no evaluation or decoding is needed.
-function fixedDeclarations(text) {
+/**
+ * The fixed strings `text` exports, by name, in their original spelling (so nothing is evaluated).
+ * This decides which files leave the guarded set, so a file the lexer may misread has none. Only
+ * code counts: lex leaves the delimiters and every interpolation visible, and the statement must
+ * end after the literal, which rules out calls, joins and continued expressions.
+ */
+function literalExports(text) {
   const source = lexed(text);
-  const declarations = [];
-  // Escaped identifiers and line endings the lexer does not treat as newlines are ambiguous.
-  if (source.open || source.code.includes("\\") || /[\u2028\u2029]|\r(?!\n)/.test(text))
-    return declarations;
-  const fixed =
-    /\bexport\s+const\s+([\w$]+)\s*=\s*((["'\x60])\s*\3|true\b|false\b|null\b|\d+)(?:\s+as\s+const)?\s*(?:;|$)/dg;
+  const found = new Map();
+  // Escaped identifiers and line endings the lexer does not treat as newlines are unclear too.
+  if (source.open || source.unclear || source.code.includes("\\")) return found;
+  if (/[\u2028\u2029]|\r(?!\n)/.test(text)) return found;
+  const fixed = /\bexport\s+const\s+([\w$]+)\s*=\s*((["'\x60])\s*\3)(?:\s+as\s+const)?\s*(?:;|$)/dg;
   for (const match of source.code.matchAll(fixed)) {
     const name = match[1];
     // Fail closed on nested declarations and even a possible second binding (including
@@ -419,26 +619,9 @@ function fixedDeclarations(text) {
     if ((prefix.match(/{/g)?.length ?? 0) !== (prefix.match(/}/g)?.length ?? 0)) continue;
     const word = name.replace(/\$/g, "\\$");
     if (source.code.match(new RegExp(`(?<![\\w$])${word}(?![\\w$])`, "g"))?.length !== 1) continue;
-    declarations.push({ name, value: match[3] && source.group(match, 2), range: match.indices[0] });
+    found.set(name, source.group(match, 2));
   }
-  return declarations;
-}
-
-function literalExports(text) {
-  return new Map(fixedDeclarations(text).map(({ name, value }) => [name, value]));
-}
-
-// Even a named import evaluates its module. Ignore only inert, unreferenced constant
-// declarations when comparing edits there. Keep imports, calls and other code verbatim,
-// including SQL assembled at runtime that the independent schema-statement scan misses.
-function moduleBody(text) {
-  let body = "";
-  let start = 0;
-  for (const { range } of fixedDeclarations(text)) {
-    body += text.slice(start, range[0]);
-    start = range[1];
-  }
-  return (body + text.slice(start)).trim();
+  return found;
 }
 
 /**
@@ -475,18 +658,8 @@ function importedNames(source) {
     }
     const set = names.get(specifier) ?? new Set();
     names.set(specifier, set);
-    if (
-      match[0].startsWith("import") &&
-      !outside &&
-      !defaultNamedType &&
-      valueParts.length &&
-      valueParts.every(
-        (tokens) =>
-          tokens[0] !== "default" &&
-          (tokens.length === 1 || (tokens.length === 3 && tokens[1] === "as")),
-      )
-    )
-      namedImports.add(match.indices[3][0]);
+    // A default or namespace import adds `default` or `*` to the names, which no fixed string has.
+    if (match[0].startsWith("import")) namedImports.add(match.indices[3][0]);
     if (defaultNamedType) set.add("default");
     else if (/\*/.test(outside)) set.add("*");
     else if (outside) set.add("default");
@@ -503,11 +676,10 @@ function importedNames(source) {
  * imports matter) and the barrels re-exporting them (`barrels`, guarded only).
  */
 function resolveImport(ctx, from, specifier, names) {
-  const { tree } = ctx;
   const none = { files: [], barrels: [] };
   if (/^\.\.?(\/|$)/.test(specifier)) {
-    const target = resolveFile(tree, path.posix.join(path.posix.dirname(from), specifier));
-    if (target) return { files: [target], barrels: [] };
+    const files = ctx.find(path.posix.join(path.posix.dirname(from), specifier));
+    if (files.length > 0) return { files, barrels: [] };
     ctx.unresolved(from, specifier, "no file in the repository matches it");
     return none;
   }
@@ -517,7 +689,7 @@ function resolveImport(ctx, from, specifier, names) {
     return none;
   }
   // `#name` (package.json "imports") is not traced, so it is reported like any unresolved import.
-  const parts = specifier.match(/^((?:@[^/@]+\/)?[^/@.#][^/]*)(?:\/(.+))?$/);
+  const parts = specifier.match(PACKAGE_IMPORT);
   if (!parts) {
     ctx.unresolved(from, specifier, "it is neither a relative import nor a package name");
     return none;
@@ -541,8 +713,9 @@ function resolveImport(ctx, from, specifier, names) {
   for (const pkg of candidates) {
     ctx.map(pkg.file, subpath ? `./${subpath}` : ".");
     for (const target of packageTargets(pkg.manifest, subpath)) {
-      const file = resolveFile(tree, path.posix.join(pkg.dir, target));
-      if (file && !entries.includes(file)) entries.push(file);
+      for (const file of ctx.find(path.posix.join(pkg.dir, target))) {
+        if (!entries.includes(file)) entries.push(file);
+      }
     }
   }
   if (entries.length === 0) {
@@ -879,9 +1052,10 @@ function guardFileChanges(changes, { staleCommits = 0 } = {}) {
  * One reason per refused file. `changes`: one entry per path changed since the merge-base, with its
  * `before`/`after` texts (undefined when absent), `sameAsBase` (equals the base's copy) and
  * `fromOldMain` (a commit already on main left it). `staleCommits`: commits the base holds rebased.
+ * `beneath`: files to search for statements wherever they are (see traceBeneath).
  * A guard file's own edit is not refused (guardFileChanges lists it).
  */
-function findSchemaChanges(changes, { closure, staleCommits = 0 }) {
+function findSchemaChanges(changes, { closure, beneath = new Set(), staleCommits = 0 }) {
   const reasons = [];
   if (staleCommits > 0) {
     reasons.push(
@@ -904,7 +1078,7 @@ function findSchemaChanges(changes, { closure, staleCommits = 0 }) {
       reasons.push(`${file}: changes the database schema, its migrations or code they import`);
       continue;
     }
-    if (!isShippedSource(file)) continue;
+    if (!isShippedSource(file) && !beneath.has(file)) continue;
     const statement = [change.after, change.before].map(schemaStatement).find(Boolean);
     if (statement) {
       reasons.push(
@@ -1029,11 +1203,15 @@ function prefetchBlobs(entries) {
 /** The files of a commit (any import may name any file); texts are read only when the walk asks. */
 function readTree(rev) {
   const blobs = new Map();
+  const links = new Set();
   for (const record of git(["ls-tree", "-r", "-z", "--full-tree", rev]).split("\0")) {
-    const match = record.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/s);
-    if (match) blobs.set(match[2], match[1]);
+    const match = record.match(/^(\d+) blob ([0-9a-f]+)\t(.+)$/s);
+    if (!match) continue;
+    blobs.set(match[3], match[2]);
+    if (match[1] === "120000") links.add(match[3]);
   }
   return {
+    links,
     files: [...blobs.keys()],
     has: (file) => blobs.has(file),
     read: (file) => (blobs.has(file) ? readBlob(blobs.get(file)) : ""),
@@ -1102,9 +1280,39 @@ function compareTrees(before, after) {
     literals.push(label + " = " + show(old));
     if (closure.has(target) || checkedModules.has(target)) continue;
     checkedModules.add(target);
-    const [a, b] = trees.map((tree) => tree.read(target));
-    if (a !== b && moduleBody(a) !== moduleBody(b)) {
+    // Even a named import runs the whole module, so the whole file must stay as it is.
+    if (before.read(target) !== after.read(target)) {
       reasons.push(label + ": changes code that may run when the schema loads this module");
+    }
+  }
+  const [under, now] = traces.map((trace) => trace.beneath);
+  for (const [key, reason] of now.unread) {
+    if (!under.unread.has(key))
+      reasons.push(`${reason}, so it cannot be searched for schema statements.`);
+  }
+  for (const key of under.local) {
+    if (under.remote.has(key) || !now.remote.has(key)) continue;
+    const [file, name] = key.split("\0");
+    reasons.push(
+      `${file}: imports "${name}", which was code of this repository and now comes from outside ` +
+        "it, so it cannot be searched for schema statements.",
+    );
+  }
+  // An unchanged file can still start or stop loading with the schema. findSchemaChanges judges
+  // the files the branch edits.
+  const beneath = new Set([...under.files, ...now.files].filter((file) => !/\.json$/.test(file)));
+  for (const file of beneath) {
+    const [was, is] = traces.map(
+      (trace) => trace.closure.has(file) || trace.beneath.files.has(file),
+    );
+    if (was === is || !before.has(file) || !after.has(file)) continue;
+    const text = after.read(file);
+    const statement = before.read(file) === text && schemaStatement(text);
+    if (statement) {
+      reasons.push(
+        `${file}: holds a schema statement (${statement.replace(/[^\w${}]+/g, " ")}) and ` +
+          `${is ? "now loads" : "no longer loads"} with the schema`,
+      );
     }
   }
   // An import the merge-base already could not follow is not the branch's doing: listed, not
@@ -1157,6 +1365,7 @@ function compareTrees(before, after) {
   for (const patch of [...specsBefore.patches, ...specsAfter.patches]) closure.add(patch);
   return {
     closure,
+    beneath,
     reasons,
     literals,
     known,
@@ -1175,8 +1384,11 @@ function main(argv) {
     git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", mergeBase, head]),
   );
   prefetchBlobs(entries);
-  // Only shipped source is searched for statements, so only its texts are read.
-  const text = (entry, sha) => (sha && isShippedSource(entry.path) ? readBlob(sha) : undefined);
+  const judged = compareTrees(readTree(mergeBase), readTree(head));
+  const { closure, beneath, outside } = judged;
+  // Only the files searched for statements are read.
+  const searched = (file) => isShippedSource(file) || beneath.has(file);
+  const text = (entry, sha) => (sha && searched(entry.path) ? readBlob(sha) : undefined);
   const stale = staleCommits(mergeBase, base, head);
   // A guarded file's copy that one of those commits left: main's older copy, not a branch edit.
   const fromOldMain = (entry) => stale.some((sha) => blobAt(sha, entry.path) === entry.newBlob);
@@ -1187,10 +1399,8 @@ function main(argv) {
     sameAsBase: isGuardFile(entry.path) ? blobAt(base, entry.path) === entry.newBlob : undefined,
     fromOldMain: isGuardFile(entry.path) && stale.length > 0 ? fromOldMain(entry) : undefined,
   }));
-  const judged = compareTrees(readTree(mergeBase), readTree(head));
-  const { closure, outside } = judged;
   const reasons = [...judged.reasons];
-  reasons.push(...findSchemaChanges(changes, { closure, staleCommits: stale.length }));
+  reasons.push(...findSchemaChanges(changes, { closure, beneath, staleCommits: stale.length }));
   const guardFiles = guardFileChanges(changes, { staleCommits: stale.length });
   console.log(
     `Schema code: ${closure.size} guarded files. Imports from outside this repository (their ` +

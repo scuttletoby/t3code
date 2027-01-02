@@ -9,6 +9,7 @@ const {
   compareTrees,
   findSchemaChanges,
   guardFileChanges,
+  isSchemaInput,
   parseRawDiff,
   schemaClosure,
   traceSchema,
@@ -241,8 +242,17 @@ test("a direct static named import pins a fixed string, leaving unrelated settin
     assert.deepEqual(result.reasons, []);
     assert.match(result.literals.join(""), /condition.ts exports S = /);
   }
+  // Several names in one clause, each fixed.
+  const pair = literalTree(
+    literal + '\nexport const T = "y";',
+    'import { S, T as other } from "../../condition.ts";',
+  );
+  assert.deepEqual([...schemaClosure(pair)], [literalRoot]);
+  assert.equal(compareTrees(pair, pair).literals.length, 2);
+  // Another constant of the module may be read by what it loads, so the whole file is compared.
   const peers = (value) => literalTree(literal + "\nexport const other = " + value + ";");
-  assert.deepEqual(compareTrees(peers(1), peers(2)).reasons, []);
+  assert.match(compareTrees(peers(1), peers(2)).reasons.join("\n"), /condition\.ts exports S/);
+  assert.deepEqual(compareTrees(peers(1), peers(1)).reasons, []);
 });
 
 test("losing, gaining, changing or redirecting a fixed string is refused by name in either direction", () => {
@@ -254,6 +264,7 @@ test("losing, gaining, changing or redirecting a fixed string is refused by name
     literalTree("export const S = compute();"),
     literalTree(""),
     treeOf({ [literalRoot]: takeLiteral }),
+    treeOf({ [literalRoot]: takeLiteral, [literalFile]: "" }),
     literalTree(literal, takeLiteral.replace("condition.ts", "new.ts"), {
       "apps/server/src/new.ts": literal,
     }),
@@ -265,6 +276,18 @@ test("losing, gaining, changing or redirecting a fixed string is refused by name
       assert.match(compareTrees(a, b).reasons.join("\n"), /condition\.ts exports S/);
     }
   }
+});
+
+test("a file that newly wins the import is refused, even with the same text", () => {
+  const before = {
+    [literalRoot]: takeLiteral.replace(".ts", ".js"),
+    [`${literalFile.slice(0, -3)}.js`]: literal,
+  };
+  const after = { ...before, [literalFile]: literal };
+  assert.match(
+    compareTrees(treeOf(before), treeOf(after)).reasons.join("\n"),
+    /exports S: .* to .*condition\.ts/,
+  );
 });
 
 test("uncertain declarations and other paths to the same module keep the entire import chain", () => {
@@ -288,6 +311,24 @@ test("uncertain declarations and other paths to the same module keep the entire 
     'const fake = `export const S = "x";`; export { real as S };',
     '/* export const S = "x"; */ export { real as S };',
     'export { S } from "./settings.ts";',
+    // Declared in a namespace only: the module's own S may come from elsewhere.
+    "export namespace N { " + literal + ' } export * from "./settings.ts";',
+    // Shapes the lexer may misread: a string over an escaped line end, and a slash that may or may
+    // not start a regular expression.
+    'export const S = "x\\\r\n" + other\n;',
+    'export const S = "x\\\n";',
+    "if (0) /}a/; export namespace N { " + literal + " }",
+    literal + " const a = row.n! / b / c;",
+    literal + " const a = i++ / b / c;",
+    literal + " const a = {} / b / c;",
+    literal + " const a = x.of / b / c;",
+    literal + " const a = <b>c</b> + <i/>;",
+    literal + " const a = <b>it's</b>;",
+    literal + " const a = b > /c/;",
+    literal + "\u2028other();",
+    literal + "\rother();",
+    literal + " const \\u0053 = other;",
+    literal + " const a = `never ends",
   ])
     full(literalTree(declaration), declaration);
   for (const statement of [
@@ -312,6 +353,223 @@ test("uncertain declarations and other paths to the same module keep the entire 
     traceSchema(literalTree(literal, takeLiteral + "\nimport(target);")).unresolved.join(""),
     /computed/,
   );
+});
+
+test("a fixed string behind a barrel, two possible files or a file without an extension is not trusted", () => {
+  const take = 'import { S } from "@t3tools/c";';
+  const load = 'import "./side.ts";\n';
+  const packaged = (exports, files) =>
+    treeOf({
+      [literalRoot]: take,
+      "packages/c/package.json": JSON.stringify({ name: "@t3tools/c", exports }),
+      "packages/c/src/side.ts": "export {};",
+      ...files,
+    });
+  const full = (tree, file) => assert.ok(schemaClosure(tree).has(file), file);
+  const barrel = packaged("./src/index.ts", {
+    "packages/c/src/index.ts": 'export { S } from "./s.ts";',
+    "packages/c/src/s.ts": load + literal,
+  });
+  full(barrel, "packages/c/src/index.ts");
+  full(barrel, "packages/c/src/side.ts");
+  const conditions = packaged(
+    { import: "./src/a.ts", default: "./src/b.ts" },
+    { "packages/c/src/a.ts": load + literal, "packages/c/src/b.ts": literal },
+  );
+  full(conditions, "packages/c/src/b.ts");
+  full(conditions, "packages/c/src/side.ts");
+  full(
+    treeOf({
+      [literalRoot]: takeLiteral.replace("condition.ts", "condition"),
+      "apps/server/src/condition": literal,
+    }),
+    "apps/server/src/condition",
+  );
+  // The package that holds the string stays judged by what it says about a name schema code imports.
+  const spec = (version) =>
+    treeOf({
+      [literalRoot]: 'import { S } from "@t3tools/c"; import "effect";',
+      "packages/c/package.json": JSON.stringify({
+        name: "@t3tools/c",
+        exports: "./s.ts",
+        dependencies: { effect: version },
+      }),
+      "packages/c/s.ts": literal,
+    });
+  assert.match(compareTrees(spec("1"), spec("2")).reasons.join("\n"), /changes what "effect"/);
+});
+
+/** What the check says about going from `base` to `head` (a tree each, or what differs from base). */
+function verdict(base, edit, links = []) {
+  const head = { ...base, ...edit };
+  for (const file of Object.keys(head)) if (head[file] === undefined) delete head[file];
+  const result = compareTrees(treeOf(base), { ...treeOf(head), links: new Set(links) });
+  const changes = Object.keys(edit).map((file) => changed(file, base[file], head[file]));
+  return [...result.reasons, ...findSchemaChanges(changes, result)].join("\n");
+}
+
+test("files beneath a fixed string stay free, but none may bring a schema statement", () => {
+  const sql = 'export const ddl = "CREATE TABLE fork_state (id TEXT)";';
+  const evil = "shared/evil.ts";
+  const evilImport = 'import "../../../shared/evil.ts";';
+  const beneath = (specifier, files = {}) => ({
+    "package.json": "{}",
+    "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
+    "apps/server/package.json": '{ "name": "t3" }',
+    [literalRoot]: takeLiteral,
+    [literalFile]: `import "${specifier}";\n` + literal,
+    ...files,
+  });
+  const near = (text, files) => beneath("./settings.ts", { [neighbor]: text, ...files });
+  const server = (spec, extra) => ({
+    "apps/server/package.json": JSON.stringify({
+      name: "t3",
+      dependencies: { dep: spec },
+      ...extra,
+    }),
+  });
+  const pkg = (dir, exports, name = "dep") => ({
+    [`${dir}/package.json`]: JSON.stringify({ name, exports }),
+  });
+  const list = (text) => ({
+    "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n" + text,
+  });
+
+  for (const [label, base, edit] of [
+    ["an ordinary edit", near("1;"), { [neighbor]: "2;" }],
+    [
+      "a statement that was there",
+      near(evilImport, { [evil]: sql }),
+      { [neighbor]: evilImport + "2;" },
+    ],
+    ["a computed import that was there", near("import(x);"), { [neighbor]: "import(x);\n2;" }],
+    ["a type-only import", near("1;"), { [neighbor]: 'import type { A } from "./gone.ts";' }],
+    ["a missing file named in a comment", near("1;"), { [neighbor]: '// from "./gone.ts"' }],
+    [
+      "a package already taken from outside, though its name is here too",
+      beneath("dep", {
+        ...server("1.0.0"),
+        ...pkg("packages/dep", "./a.ts"),
+        "packages/dep/a.ts": "",
+      }),
+      { "packages/dep/a.ts": "1;" },
+    ],
+    ["a newer outside package", beneath("dep", server("1.0.0")), server("2.0.0")],
+  ])
+    assert.equal(verdict(base, edit), "", label);
+  const json = "apps/server/src/a.json";
+  assert.equal(verdict(beneath("./a.json", { [json]: "1" }), { [json]: '"Create table"' }), "");
+
+  for (const [label, base, edit] of [
+    ["jsx", beneath("./a.jsx", { "apps/server/src/a.jsx": "" }), { "apps/server/src/a.jsx": sql }],
+    [
+      "a test path",
+      beneath("./testkit/a.ts", { "apps/server/src/testkit/a.ts": "" }),
+      { "apps/server/src/testkit/a.ts": sql },
+    ],
+    ["outside apps and packages", near(evilImport, { [evil]: "" }), { [evil]: sql }],
+    ["a statement removed", near(evilImport, { [evil]: sql }), { [evil]: "" }],
+    ["an untouched file starts loading", near("", { [evil]: sql }), { [neighbor]: evilImport }],
+    ["an untouched file stops loading", near(evilImport, { [evil]: sql }), { [neighbor]: "" }],
+    [
+      "an import after a comment",
+      near("", { [evil]: sql }),
+      { [neighbor]: 'import(/* a */ "../../../shared/evil.ts")' },
+    ],
+    [
+      "an import the lexer misreads",
+      near("", { [evil]: sql }),
+      { [neighbor]: `if (0) /"/; ${evilImport} //"` },
+    ],
+    [
+      "a second file the path could mean",
+      beneath("./settings.js", { [neighbor]: "", [evil]: sql }),
+      { "apps/server/src/settings.js": evilImport },
+    ],
+    [
+      "a folder with a main file",
+      near('import "../../../shared";', { "shared/index.ts": "", [evil]: sql }),
+      { "shared/package.json": '{ "main": "./evil.ts" }' },
+    ],
+    [
+      "a whole barrel",
+      beneath("dep", {
+        ...pkg("packages/dep", "./i.ts"),
+        "packages/dep/i.ts": 'export * from "./testkit/a.ts";',
+        "packages/dep/testkit/a.ts": "",
+      }),
+      { "packages/dep/testkit/a.ts": sql },
+    ],
+    [
+      "an export re-pointed",
+      beneath("dep", {
+        ...pkg("packages/dep", "./a.ts"),
+        "packages/dep/a.ts": "",
+        "packages/dep/b.ts": sql,
+      }),
+      pkg("packages/dep", "./b.ts"),
+    ],
+    [
+      "a linked folder",
+      beneath("dep", { ...server("1.0.0"), ...pkg("evil", "./a.ts"), "evil/a.ts": sql }),
+      server("link:../../evil"),
+    ],
+    [
+      "a folder linked from the workspace file",
+      beneath("dep", { "evil/index.ts": sql }),
+      list("overrides:\n  dep: link:./evil\n"),
+    ],
+    [
+      "a workspace package under another name",
+      beneath("dep", {
+        ...server("1.0.0"),
+        ...pkg("packages/o", "./testkit/a.ts", "other"),
+        "packages/o/testkit/a.ts": sql,
+      }),
+      server("workspace:other@*"),
+    ],
+    [
+      "a patch",
+      beneath("dep", {
+        ...list("patchedDependencies:\n  dep: patches/dep.patch\n"),
+        "patches/dep.patch": "+a",
+      }),
+      { "patches/dep.patch": "+CREATE TABLE a" },
+    ],
+  ])
+    assert.match(verdict(base, edit), /holds a schema statement/, label);
+
+  for (const [label, text] of [
+    ["computed", "import(x);"],
+    ["a string that goes on", 'import("./settings.ts" + x);'],
+    ["createRequire", 'createRequire(here)("./a.ts");'],
+    ["import.meta.resolve", "import.meta.resolve(x);"],
+    ["require as a value", "const load = require; load(x);"],
+    ["an open template", "const a = `never ends"],
+    ["no such file", 'import "./gone.ts";'],
+  ])
+    assert.match(verdict(near(""), { [neighbor]: text }), /cannot be searched for schema/, label);
+  const local = {
+    ...server("workspace:*"),
+    ...pkg("packages/dep", "./a.ts"),
+    "packages/dep/a.ts": "",
+  };
+  for (const [label, base, edit, links] of [
+    ["one more computed import", near("import(x);"), { [neighbor]: "import(x);\nimport(x);" }],
+    ["a file gone", near(""), { [neighbor]: undefined }],
+    ["a symbolic link", near(""), { [neighbor]: "../../../shared/evil.ts" }, [neighbor]],
+    ["a link to no folder", beneath("dep", server("1.0.0")), server("link:../../gone")],
+    ["a package that leaves the repository", beneath("dep", local), server("^1.0.0")],
+    [
+      "a package removed from it",
+      beneath("dep", local),
+      { "packages/dep/package.json": undefined },
+    ],
+  ])
+    assert.match(verdict(base, edit, links), /cannot be searched for schema/, label);
+  // The light lane must run the check for any file this walk can reach.
+  for (const file of ["apps/server/src/a.jsx", "apps/server/src/testkit/a.ts", evil])
+    assert.ok(isSchemaInput(file), file);
 });
 
 test("loading the exporter must not introduce executable code, even when SQL is built at runtime", () => {
@@ -1040,6 +1298,21 @@ test("e2e: prints the fixed text and refuses a newly preferred file even with th
   const pass = prAgainstBase({ [neighbor]: "export const setting = 1;" }, base);
   assert.equal(pass.code, 0, pass.output);
   assert.ok(pass.output.includes("condition.ts exports S = " + JSON.stringify('"x"')));
+  // A file beneath the string: free, unless it brings a schema statement (here on a test path).
+  const deeper = "apps/server/src/testkit/deep.ts";
+  const deep = {
+    ...base,
+    [literalFile]: 'import "./testkit/deep.ts";\n' + literal,
+    [deeper]: "1;",
+  };
+  const free = prAgainstBase({ [deeper]: "2;" }, deep);
+  assert.equal(free.code, 0, free.output);
+  const brought = prAgainstBase({ [deeper]: 'db.exec("CREATE TABLE a (id TEXT)");' }, deep);
+  assert.equal(brought.code, 1, brought.output);
+  assert.match(brought.output, /testkit\/deep\.ts: holds a schema statement/);
+  const loads = prAgainstBase({ [literalFile]: literal + "\nrun();" }, base);
+  assert.equal(loads.code, 1, loads.output);
+  assert.match(loads.output, /condition\.ts exports S: changes code that may run/);
   const moved = prAgainstBase({ "apps/server/src/condition": literal }, base);
   assert.equal(moved.code, 1, moved.output);
   assert.match(moved.output, /condition\.ts exports S/);
