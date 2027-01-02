@@ -60,29 +60,10 @@ def _check_override(ev, tool, raw_inp, reason, cache, routes_open):
     return cache['result']
 
 
-def _works(inp):
-    """What each start of a call is to do: its text without the guard's own marker lines, white space folded. The
-    route, model and title do not count. Empty when a start has no text, so it never matches."""
-    starts = inp.get("threads") if isinstance(inp, dict) else None
-    out = set()
-    for start in starts if isinstance(starts, list) and starts else [inp]:
-        texts = [start.get(k) for k in ("prompt", "task", "message")] if isinstance(start, dict) else []
-        text = next((t for t in texts if isinstance(t, str) and t.strip()), "")
-        text = " ".join(OWNER_ASKED_LINE.sub("", usage_reserve.MARKER.sub("", text)).split())
-        if not text:
-            return set()
-        out.add(text)
-    return out
-
-
 def _withdraw_requests(inp):
-    """Take back this thread's open requests whose every start is one of this call's (#3070). Runs after the decision
-    and never changes it: on a fault the card stays until it expires."""
-    try:
-        works = _works(inp)
-        guard_override.withdraw_requests('usage-guard', lambda asked: set() < _works(asked) <= works)
-    except Exception:  # noqa: BLE001 - only the card is at stake here
-        pass
+    """Take back this thread's open requests for the same work (#3070); the guard's own marker lines do not count."""
+    guard_override.withdraw_same_work(
+        'usage-guard', inp, lambda text: OWNER_ASKED_LINE.sub("", usage_reserve.MARKER.sub("", text)))
 
 
 def main():

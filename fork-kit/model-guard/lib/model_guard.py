@@ -1206,12 +1206,13 @@ def _left_to_t3(tool, kind, cfg, policy, lock):
         return False
 
 
-def decide(payload, load, record=None, lock=None, override=None):
+def decide(payload, load, record=None, lock=None, override=None, passed=None):
     """The hook's answer (a dict to print) or None (no output: the call goes on as without the hook).
     `load()` returns (machine section, policy) or raises PolicyError. Never returns 'allow': a passing call still
     goes through the session's own permission rules. `record(line)` gets every refusal and every advise note.
     `lock(cfg, policy)` is server_lock: None leaves a tool the T3 server checks to the server (_left_to_t3).
-    `override(tool, tool_input, why, payload)` checks T3's server-memory one-time owner override (issue #2382)."""
+    `override(tool, tool_input, why, payload)` checks T3's server-memory one-time owner override (issue #2382).
+    `passed(tool_input)` hears of a call within the policy: the card of a refused one for the same work goes (#3364)."""
     tool = payload.get('tool_name') if isinstance(payload, dict) else None
     kind = tool_kind(tool)
     if kind is None:
@@ -1238,6 +1239,8 @@ def decide(payload, load, record=None, lock=None, override=None):
                 f'ultracode, which a pick that leaves the option out can run (inherited from the parent thread, or '
                 f'the model\'s default)')
     if not problems:
+        if passed is not None:
+            passed(raw_input)
         if fill:
             _record(record, payload, f'{policy["mode"]}: {fill}')
         context = '. '.join(t for t in (fill, notes and f'model-guard: {notes}') if t)
@@ -1292,7 +1295,9 @@ def run_hook(stdin, stdout, machine_path=None, owner_uid=0, record=syslog_record
                   KIT, tool, inp, why, ev, machine_path=machine_path, owner_uid=owner_uid))
         out = decide(payload, lambda: load_policy(machine_path, owner_uid), record,
                      lambda cfg, policy: server_lock(policy, t3_policy, owner_uid, cfg.get('t3ServerStates')),
-                     override=ov)
+                     override=ov,
+                     passed=None if guard_override is None else
+                     lambda inp: guard_override.withdraw_same_work(KIT, inp))
     if out:
         stdout.write(json.dumps(out) + '\n')
     return 0

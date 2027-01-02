@@ -49,6 +49,9 @@ MAX_STORED = 64_000             # longest canonical payload stored in a request 
 HTTP_TIMEOUT = 3.0
 APPROVAL_ID = re.compile(r'^[a-z0-9]{16}\Z')
 GUARD_NAME = re.compile(r'^[A-Za-z0-9._-]{1,64}\Z')
+# A finished helper's card leaves unless its last message names the request (issue #3364).
+STILL_WANTED = (' If you finish still needing it, name request {rid} in your last message; if you no longer need it, take '
+                'the card back: t3_pending_request respond with `requestId` and `withdraw`.')
 # Defense in depth: guards protecting secrets, destructive deletes or public-repo leaks never use this helper.
 DISALLOWED_GUARDS = frozenset({'leak-guard', 'rule-guard', 'actions-disable-guard'})
 
@@ -349,7 +352,31 @@ def _file_request(folder, guard, thread_id, title, tool_name, canonical, sha, cw
     os.replace(tmp, os.path.join(req_dir, f'{rid}.json'))
     return (f' Waiting for owner confirmation: request {rid} is shown above the composer in T3 ("Allow this once?"). '
             'Do not retry, wait or poll; if the owner clicks Allow once, T3 wakes this thread and retrying the exact '
-            'same call passes once.'), rid
+            'same call passes once.' + STILL_WANTED.format(rid=rid)), rid
+
+
+def works(inp, clean=lambda text: text):
+    """What each start of a call is to do: its text, `clean`ed of a guard's own marker lines, white space folded. The
+    route, model and title do not count. Empty when a start has no text, so it never matches."""
+    starts = inp.get('threads') if isinstance(inp, dict) else None
+    out = set()
+    for start in starts if isinstance(starts, list) and starts else [inp]:
+        texts = [start.get(k) for k in ('prompt', 'task', 'message')] if isinstance(start, dict) else []
+        text = ' '.join(clean(next((t for t in texts if isinstance(t, str) and t.strip()), '')).split())
+        if not text:
+            return set()
+        out.add(text)
+    return out
+
+
+def withdraw_same_work(guard, inp, clean=lambda text: text, env=None):
+    """Take back this thread's open requests of `guard` whose every start is one of this call's. Runs after the
+    decision and never changes it: on a fault the card stays until it expires."""
+    try:
+        now = works(inp, clean)
+        withdraw_requests(guard, lambda asked: set() < works(asked, clean) <= now, env)
+    except Exception:  # noqa: BLE001 - only the card is at stake here
+        pass
 
 
 def withdraw_requests(guard, same_work, env=None):
