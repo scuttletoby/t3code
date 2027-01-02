@@ -390,6 +390,14 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
       assert.notStrictEqual(second[3], first[3]);
       assert.include(yield* fs.readFileString(heartbeat), "1970-01-01T00:01:00.000Z");
 
+      // The log archive's alarm reaches the owner from the server, without a collector.
+      const queue = `${(yield* ServerConfig).logsDir}/.archive-v1`;
+      yield* fs.makeDirectory(queue, { recursive: true });
+      yield* fs.writeFileString(`${queue}/trace.uncollected`, "");
+      yield* supervisor.tick();
+      assert.include(yield* fs.readFileString(alerts), "log_archive:trace:uncollected:");
+      yield* fs.remove(queue, { recursive: true });
+
       yield* fs.remove(alerts);
       yield* fs.writeFileString(ledger, "");
       yield* supervisor.tick();

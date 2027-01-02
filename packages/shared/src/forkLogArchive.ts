@@ -20,11 +20,17 @@ const busy = (cause: unknown) =>
   [5, 6].includes(cause.errcode & 0xff); // SQLITE_BUSY, SQLITE_LOCKED
 
 const minute = 60_000;
+/** How long a log waits for its receipt before its name may move on. The pin keeps the bytes. */
+const RECEIPT_WAIT = 10 * minute;
+/** Minutes the oldest receipt may wait for a collector (they run every few minutes) before the alarm. */
+const COLLECTOR_WAIT = 30;
 const day = (ms: number) => DateTime.formatIsoDateUtc(DateTime.makeUnsafe(ms));
 const safeDirectory = (info: NodeFS.Stats) =>
   info.isDirectory() && info.uid === process.getuid?.() && !(info.mode & 0o077);
 
 const outagePath = (root: string, kind: Kind) => NodePath.join(root, kind + ".outage");
+/** There while sealed logs wait and no collector takes them: apps/server/src/fork/supervise/logArchiveAlarms.ts. */
+const uncollectedPath = (root: string, kind: Kind) => NodePath.join(root, kind + ".uncollected");
 
 function markOutage(root: string, kind: Kind) {
   try {
@@ -77,7 +83,10 @@ async function open(file: string, kind: Kind, clock: Clock.Clock) {
 export class LogArchive {
   private readonly active = new Map<string, Pin>();
   private readonly clock: Clock.Clock;
-  private readonly restart = new Set<string>();
+  // Files still to seal. A pin whose log name is gone also carries its stream.
+  private readonly restart = new Map<string, string | undefined>();
+  private readonly refused = new Map<string, number>();
+  private oldest: { seq: number; minutes: number } | undefined;
   private readonly pending = new Map<string, number>();
   private warned = false;
   private marked = false;
@@ -87,7 +96,7 @@ export class LogArchive {
   readonly adopt = Effect.suspend(() =>
     Effect.forEach(
       [...this.restart],
-      (file) =>
+      ([file, stream]) =>
         Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve))).pipe(
           Effect.andThen(() => {
             try {
@@ -96,7 +105,9 @@ export class LogArchive {
                 !this.active.has(file) &&
                 NodeFS.lstatSync(file, { throwIfNoEntry: false })
               ) {
-                this.seal(this.pin(file), "restart");
+                const pin = this.pin(file, stream);
+                this.seal(pin, stream ? "evict" : "restart");
+                if (stream) NodeFS.rmSync(this.latePath(pin), { force: true });
               }
               this.restart.delete(file);
             } catch (cause) {
@@ -124,6 +135,8 @@ export class LogArchive {
       if (state === "open") {
         yield* this.adopt;
         this.tick();
+        const alarm = this.checkCollector();
+        if (alarm) yield* Effect.logWarning(alarm);
       }
     }
   }).pipe(Effect.interruptible, Effect.withTracerEnabled(false));
@@ -200,7 +213,21 @@ export class LogArchive {
           : !base.startsWith(prefix) || !base.endsWith(".log")
       )
         continue;
-      this.restart.add(NodePath.join(dir, entry.name));
+      this.restart.set(NodePath.join(dir, entry.name), undefined);
+    }
+    // A log can lose its last name without a final receipt, in an outage or after RECEIPT_WAIT.
+    for (const row of db
+      .prepare(`SELECT id,stream,pos,reason FROM pins WHERE EXISTS
+        (SELECT 1 FROM receipts WHERE stream=pins.stream AND kind=?)`)
+      .all(kind)) {
+      const target = NodePath.join(root, row.id + ".pin");
+      const stat = NodeFS.lstatSync(target, { throwIfNoEntry: false });
+      if (stat?.nlink === 1 && (row.reason !== "evict" || stat.size !== Number(row.pos)))
+        this.restart.set(target, String(row.stream));
+    }
+    for (const name of NodeFS.readdirSync(root)) {
+      const late = /^([\d-]+)\.(\w+)\.([0-9a-f]{64})\.late$/u.exec(name);
+      if (late?.[2] === kind) this.restart.set(NodePath.join(root, late[1] + ".pin"), late[3]);
     }
     const marker = outagePath(root, kind);
     const outage = NodeFS.lstatSync(marker, { throwIfNoEntry: false });
@@ -268,7 +295,7 @@ export class LogArchive {
 
   // The writer pins the inode once, before appending. The collector never follows
   // a rotating name. A receipt covers a frozen prefix range, even after idle resume.
-  private pin(file: string): Pin {
+  private pin(file: string, known?: string): Pin {
     const stat = NodeFS.lstatSync(file, { bigint: true });
     if (!stat.isFile() || stat.uid !== BigInt(process.getuid!())) throw new Error("Invalid log");
     const id = [stat.dev, stat.ino, stat.birthtimeNs].join("-");
@@ -285,11 +312,15 @@ export class LogArchive {
     const pinned = NodeFS.lstatSync(target, { bigint: true });
     if (!pinned.isFile() || pinned.dev !== stat.dev || pinned.ino !== stat.ino)
       throw new Error("Log identity changed");
-    const stream = NodeCrypto.createHash("sha256")
-      .update(
-        this.kind + "/" + NodePath.basename(file).replace(/\.(?:\d+|rotating(?:\.oldest)?)$/u, ""),
-      )
-      .digest("hex");
+    const stream =
+      known ??
+      NodeCrypto.createHash("sha256")
+        .update(
+          this.kind +
+            "/" +
+            NodePath.basename(file).replace(/\.(?:\d+|rotating(?:\.oldest)?)$/u, ""),
+        )
+        .digest("hex");
     return { id, stream, at: this.clock.currentTimeMillisUnsafe(), writing: false };
   }
 
@@ -312,7 +343,7 @@ export class LogArchive {
       // The append still goes to the ring. Retry the whole unsealed tail.
       const pin = this.active.get(file);
       if (pin) pin.writing = true;
-      else this.restart.add(file);
+      else this.restart.set(file, undefined);
       return file;
     }
   }
@@ -320,7 +351,6 @@ export class LogArchive {
   private start(file: string) {
     let pin = this.active.get(file);
     if (!pin) {
-      this.capacity(0);
       if (!NodeFS.existsSync(file)) NodeFS.closeSync(NodeFS.openSync(file, "wx", 0o600));
       pin = this.pin(file);
       this.active.set(file, pin);
@@ -358,7 +388,6 @@ export class LogArchive {
       (previous?.reason === reason || (reason !== "evict" && reason !== "rotate"))
     )
       return;
-    this.capacity(stat.size - lo);
     const fd = NodeFS.openSync(target, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW);
     try {
       NodeFS.fsyncSync(fd);
@@ -393,19 +422,54 @@ export class LogArchive {
     }
   }
 
-  private capacity(bytes: number) {
-    const disk = NodeFS.statfsSync(this.root);
-    const pending = this.db
-      .prepare("SELECT count(*) AS n,coalesce(sum(hi-lo),0) AS bytes FROM receipts WHERE ack=0")
-      .get()!;
-    if (
-      disk.bavail * disk.bsize < 8 * 2 ** 30 ||
-      Number(pending.n) >= 4096 ||
-      Number(pending.bytes) + bytes > 2 ** 31
-    ) {
-      this.gap("pressure");
-      throw new Error("Log archive backpressure");
+  // Refusing a receipt for a full queue frees nothing: the log already holds the bytes. It only
+  // stops rotation, and a log over the limit could never be sealed again. So a late or
+  // missing collector raises an alarm and never holds a log back.
+  checkCollector() {
+    const path = uncollectedPath(this.root, this.kind);
+    try {
+      const seq = this.db
+        .prepare("SELECT min(seq) AS seq FROM receipts WHERE ack=0 AND kind=?")
+        .get(this.kind)?.seq;
+      if (seq == null || (this.oldest && this.oldest.seq !== Number(seq))) {
+        NodeFS.rmSync(path, { force: true });
+        this.oldest = undefined;
+      }
+      if (seq == null) return;
+      this.oldest ??= { seq: Number(seq), minutes: 0 };
+      // Counted in checks, so a sleeping machine does not use up the wait.
+      if (++this.oldest.minutes < COLLECTOR_WAIT || NodeFS.existsSync(path)) return;
+      NodeFS.writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+      return `No collector takes the sealed ${this.kind} logs. They stay on this disk until one runs. See fork-kit/log-archive/README.md.`;
+    } catch {
+      // A busy database or a full disk. The next minute tries again.
     }
+  }
+
+  /** Names the stream of a pin whose log name went before any receipt could hold it. */
+  private latePath(pin: Pin) {
+    return NodePath.join(this.root, `${pin.id}.${this.kind}.${pin.stream}.late`);
+  }
+
+  // Receipts cannot be written. The name may move on after a bounded wait, because the pin keeps
+  // the bytes and the seal is tried again, also after a restart. Only a log that cannot be pinned
+  // is lost to the archive.
+  private release(file: string, gone: boolean) {
+    const now = this.clock.currentTimeMillisUnsafe();
+    const since = this.refused.get(file) ?? now;
+    this.refused.set(file, since);
+    if (now - since < RECEIPT_WAIT) return false;
+    this.marked ||= markOutage(this.root, this.kind);
+    try {
+      const pin = this.pin(file);
+      if (gone) NodeFS.writeFileSync(this.latePath(pin), "", { mode: 0o600 });
+      this.restart.set(NodePath.join(this.root, pin.id + ".pin"), pin.stream);
+    } catch {
+      if (gone) this.gap("unpinned");
+    }
+    this.active.delete(file);
+    this.restart.delete(file);
+    return true;
   }
 
   appendSync(file: string, text: string) {
@@ -432,9 +496,10 @@ export class LogArchive {
       this.seal(pin, "rotate");
       this.active.delete(file);
       this.restart.delete(file);
+      this.refused.delete(file);
       return true;
     } catch {
-      return false;
+      return this.release(file, false);
     }
   }
 
@@ -449,9 +514,10 @@ export class LogArchive {
       this.seal(this.pin(file), "evict");
       this.restart.delete(file);
       this.active.delete(file);
+      this.refused.delete(file);
       return true;
     } catch {
-      return false;
+      return this.release(file, true);
     }
   }
 
