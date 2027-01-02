@@ -26,12 +26,12 @@ import { useState } from "react";
 import { cn } from "../../../../lib/utils";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "../../../ui/sidebar";
 import { handleSettingsSectionKeyDown } from "../../settingsSectionNavigation";
-import type { SettingsPath } from "../../settingsSearch";
+import type { SettingsPath, SettingsSearchItem } from "../../settingsSearch";
 import {
   useHasMcpGatewayEnvironment,
   useHasSecretProvidersEnvironment,
 } from "../../useAvailableSettingsSearchItems";
-import { subjectFor, subjectIds, subjects, type Subject } from "./places";
+import { resultSubject, subjectFor, subjectIds, subjects, type Subject } from "./places";
 
 const icons = {
   start: HomeIcon,
@@ -256,10 +256,28 @@ export function retainSubjectHash(path: string, hash: string) {
   return subjectFor(path, hash) !== subjectFor(path, "") ? { hash } : {};
 }
 
-export function useRestoreTarget() {
-  const restoring = useLocation({ select: (location) => location.hash === "restore-defaults" });
-  return (button: HTMLButtonElement | null) => {
-    if (restoring && button) button.focus();
+/** A search result's subject name and icon as the menu shows them; null where the menu lists pages. */
+export function useResultSubject() {
+  const english = useLocale() === "en";
+  return (item: SettingsSearchItem) => {
+    const subject = english ? resultSubject(item) : null;
+    return subject && { name: subjects[subject][1], Icon: icons[subject] };
+  };
+}
+
+/** What replaces the old page's icon and name on a row in the settings search. */
+export function useResultRow() {
+  const subjectOf = useResultSubject();
+  return (item: SettingsSearchItem) => {
+    const subject = subjectOf(item);
+    return (
+      subject && {
+        icon: <subject.Icon className="size-4 shrink-0 text-(--sidebar-icon-color)" />,
+        description: (
+          <span className="truncate text-2xs text-sidebar-muted-foreground/75">{subject.name}</span>
+        ),
+      }
+    );
   };
 }
 

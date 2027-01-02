@@ -5,6 +5,7 @@ import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { readLocalStorageValue, removeLocalStorageItem } from "../../hooks/useLocalStorage";
 import * as Schema from "effect/Schema";
 import { filterCommandPaletteGroups, type CommandPaletteActionItem } from "../CommandPalette.logic";
+import { resultSubject, subjectFor, subjects } from "./fork/subjects/places";
 import { FORK_SETTINGS_SEARCH_WORDS, searchSettingsWithForkWords } from "./forkSettingsSearchWords";
 import {
   filterAvailableSettingsSearchItems,
@@ -70,6 +71,20 @@ describe("forkSettingsSearchWords", () => {
         .some((i) => i.to === "/settings/labs"),
     ).toBe(true);
     expect(top3Ids("integrations")).toContain("browser-link-target");
+  });
+
+  it("names each result by a subject the menu has, the one its address opens", () => {
+    const items = filterAvailableSettingsSearchItems(FULL_AVAILABILITY);
+    for (const item of items) expect(Object.keys(subjects), item.id).toContain(resultSubject(item));
+    const nameOf = (query: string) => subjects[resultSubject(searchSettings(query, items)[0]!)!][1];
+    expect(nameOf("mute")).toBe("Notifications");
+    expect(nameOf("bigger text")).toBe("Look & language");
+    expect(nameOf("pace agents")).toBe("Usage & limits");
+    expect(nameOf("read only")).toBe("How agents work");
+    // state: a saved link to an old page still lands on the subject that holds its row now.
+    expect(subjectFor("/settings/fork", "#usage-pacing-gate")).toBe("limits");
+    expect(subjectFor("/settings/general/", "thread-notifications")).toBe("alerts");
+    expect(subjectFor("/settings/labs", "a-row-from-a-newer-build")).toBe("help");
   });
 
   it("finds the three restored Fork controls by search", () => {

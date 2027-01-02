@@ -1,0 +1,8 @@
+{
+  "why": "#3239: A setting in the command palette names the subject the settings menu shows for it, not the old page.",
+  "added": [
+    "import { useResultSubject } from \"./settings/fork/subjects/navigation\"; // Fork",
+    "const subjectOf = useResultSubject(); // Fork",
+    "...(subjectOf(item) && { description: subjectOf(item)!.name }), // Fork"
+  ]
+}
