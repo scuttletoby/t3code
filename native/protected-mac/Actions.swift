@@ -34,11 +34,12 @@ private func above(_ state: State) -> [(path: String, rights: UInt32)] {
 // MARK: what may be set up at all
 
 private func refuseMachine() throws {
-  if !isAppleChip() { throw Reason.kindNotBuilt(kind: "a Mac with an Intel chip") }
+  if !isAppleChip() { throw Reason.processorRefused(computer: "a Mac with an Intel chip") }
   let version = systemVersion()
   let major = Int(version.split(separator: ".").first ?? "") ?? 0
   // The versions the attacks ran on (.github/workflows/fork-protected-mac.yml).
   if major > 26 { throw Reason.versionNotProven(system: "macOS \(version)", tested: "26") }
+  if (1..<15).contains(major) { throw Reason.systemTooOld(system: "macOS 15") }
   if major != 15, major != 26 { throw Reason.systemNotProven(system: "macOS \(version)") }
 }
 

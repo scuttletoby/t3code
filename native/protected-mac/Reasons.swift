@@ -5,7 +5,8 @@ import Foundation
 enum Reason: Error {
   case systemNotProven(system: String)
   case versionNotProven(system: String, tested: String)
-  case kindNotBuilt(kind: String)
+  case processorRefused(computer: String)
+  case systemTooOld(system: String)
   case driveCannotHold(drive: String, format: String)
   case folderNotLocal(place: String)
   case tooManyRights(group: String)
@@ -37,8 +38,10 @@ enum Reason: Error {
         "version-not-proven", ["system": system, "tested": tested],
         "This computer now runs \(system). T3 has only been tested up to \(tested)."
       )
-    case .kindNotBuilt(let kind):
-      return ("kind-not-built", ["kind": kind], "T3 cannot protect projects on \(kind) yet.")
+    case .processorRefused(let computer):
+      return ("processor-refused", ["computer": computer], "T3 cannot run Free time on \(computer).")
+    case .systemTooOld(let system):
+      return ("system-too-old", ["system": system], "T3 can protect projects only from \(system) on.")
     case .driveCannotHold(let drive, let format):
       return (
         "drive-cannot-hold", ["drive": drive, "format": format, "formats": "APFS"],

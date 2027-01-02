@@ -37,13 +37,13 @@ const refused = (what, folder, key, env) => {
 const good = `${home}/projects/secret`;
 put(`${good}/plan.txt`);
 if (sh("uname", ["-m"]).text !== "arm64") {
-  refused("a Mac with an Intel chip", good, "kind-not-built");
+  refused("a Mac with an Intel chip", good, "processor-refused");
   table(["place", "what T3 says"], rows);
   end();
 }
 for (const [version, key] of [
-  ["14.7.1", "system-not-proven"],
-  ["13.0", "system-not-proven"],
+  ["14.7.1", "system-too-old"],
+  ["13.0", "system-too-old"],
   ["27.0", "version-not-proven"],
   ["", "system-not-proven"],
 ])
