@@ -27,6 +27,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UnreadableThreads from "../fork/unreadableThreads.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
@@ -1330,6 +1331,7 @@ export const make = Effect.gen(function* () {
         }
       });
       yield* (grouped ? eventSink.withProviderBatch(reconcileGroup) : reconcileGroup).pipe(
+        UnreadableThreads.skipUnreadable(grouped ? undefined : threadIds[offset]),
         Effect.mapError((cause) =>
           isProviderRuntimeRecoveryError(cause)
             ? cause
