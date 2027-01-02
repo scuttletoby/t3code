@@ -1,1 +1,1 @@
-[{"os":"windows-2025","run":"undo"},{"os":"windows-2022","run":"undo"},{"os":"windows-11-arm","run":"undo"},{"os":"windows-2025","run":"cost 30000"},{"os":"windows-11-arm","run":"cost 30000"},{"os":"windows-11-arm","run":"life faults"}]
+[{"os":"windows-2025","run":"work node quiet"},{"os":"windows-2025","run":"work agents quiet"},{"os":"windows-2025","run":"work t3 quiet"},{"os":"windows-2025","run":"work dotnet quiet"},{"os":"windows-2025","run":"work rust quiet"},{"os":"windows-11-arm","run":"work node quiet"}]
