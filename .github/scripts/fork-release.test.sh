@@ -834,6 +834,10 @@ tidy_list() { # lines "ID TAG PUBLISHED [COMMIT]" on stdin
     prerelease: false, target_commitish: (.[3] // "c\(.[0])")}]' > "$root/api/releases.json"
   jq -r '.[0].tag_name' "$root/api/releases.json" > "$root/api/latest"
 }
+# The oldest one is the floor here, so the rules above it show; the floor has its own tests below.
+export FORK_RELEASE_TIDY_CONFIG="$root/tidy.json"
+tidy_floor() { jq -n --arg floor "$1" '{floor: $floor}' > "$FORK_RELEASE_TIDY_CONFIG"; }
+tidy_floor "$ob.fork.0"
 tidy_day() {
   local i
   for ((i = 13; i >= 1; i--)); do
@@ -846,13 +850,14 @@ tidy_day() {
   echo "13 $nb.fork.13 2026-12-20T09:00:00Z"
   echo "6 $ob.fork.2 2026-12-19T10:00:00Z"
   echo "5 $ob.fork.1 2026-12-19T09:00:00Z"
+  echo "1 $ob.fork.0 2026-12-18T09:00:00Z"
 }
 left() { jq -r 'map(.id) | sort | join(" ")' "$root/api/releases.json"; }
 # Today: 107 (replaced at 09:30Z) is the oldest one replaced less than 3 hours ago, 106 was replaced at 09:00Z.
 # Then the last build of each of the 7 newest days (to 12-20), and 6, older but the last on its upstream version.
-keep="6 14 15 16 17 18 20 107 108 109 110 111 112 113"
+keep="1 6 14 15 16 17 18 20 107 108 109 110 111 112 113"
 tidy_day | tidy_list
-if run "$root/work" tidy list && [[ ! -e "$root/api/writes" ]] && grep -q "14 stay, 9 can go (mode: list" "$root/out" \
+if run "$root/work" tidy list && [[ ! -e "$root/api/writes" ]] && grep -q "15 stay (0 of them only for the floor, $ob.fork.0), 9 can go (mode: list" "$root/out" \
   && grep -q "^remove 106 $nb.fork.26 .* -$" "$root/out" && grep -q "^keep 107 .* replaced less than 3 hours ago$" "$root/out" \
   && grep -q "^keep 6 .* the last on its upstream version$" "$root/out"; then
   pass "tidy: list names the old builds and removes nothing"
@@ -876,7 +881,7 @@ else fail "tidy: a stopped run is finished by the next one"; fi
 tidy_day | tidy_list
 jq 'map(if .id == 5 then .draft = true elif .id == 13 then .prerelease = true elif .id == 19 then .tag_name = "tools-v1" else . end)' \
   "$root/api/releases.json" > "$root/api/r.tmp" && mv "$root/api/r.tmp" "$root/api/releases.json"
-if run "$root/work" tidy delete && [[ "$(left)" == "5 6 13 14 15 16 17 18 19 20 107 108 109 110 111 112 113" ]]; then
+if run "$root/work" tidy delete && [[ "$(left)" == "1 5 6 13 14 15 16 17 18 19 20 107 108 109 110 111 112 113" ]]; then
   pass "tidy: leaves drafts, pre-releases and other tags alone"
 else fail "tidy: leaves drafts, pre-releases and other tags alone"; fi
 
@@ -898,7 +903,39 @@ expect_refused "tidy: a failed release listing removes nothing" "Could not list 
 [[ ! -e "$root/api/writes" ]] || fail "tidy: nothing written after a failure"
 echo '[]' > "$root/api/releases.json"; rm "$root/api/fail_list"
 if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]]; then pass "tidy: an empty list is no error"; else fail "tidy: an empty list is no error"; fi
-unset FORK_RELEASE_NOW
+
+# The floor: 104. 105 and 106 may go; 101-103, 19, 13 and 5 are what only the floor keeps.
+floored="1 5 6 13 14 15 16 17 18 19 20 101 102 103 104 107 108 109 110 111 112 113"
+tidy_floor "$nb.fork.24"
+tidy_day | tidy_list
+if run "$root/work" tidy delete && [[ "$(left)" == "$floored" ]] && grep -q "^keep 104 .* the floor$" "$root/out" \
+  && grep -q "^keep 103 .* older than the floor$" "$root/out" && grep -q "^remove 105 " "$root/out" \
+  && grep -q "22 stay (7 of them only for the floor" "$root/out"; then
+  pass "tidy: the floor and everything older stay"
+else fail "tidy: the floor and everything older stay"; fi
+tidy_day | tidy_list
+printf '%s\n1\n' "DELETE repos/me/t3code/releases/*" > "$root/api/stop_at"
+if ! run "$root/work" tidy delete && [[ "$(left)" == "${floored/104 /104 106 }" ]] \
+  && run "$root/work" tidy delete && [[ "$(left)" == "$floored" ]] && run "$root/work" tidy delete && [[ "$(left)" == "$floored" ]]; then
+  pass "tidy: after a stop half-way the next runs end at the same floor"
+else fail "tidy: after a stop half-way the next runs end at the same floor"; fi
+
+tidy_day | tidy_list
+tidy_floor ""
+if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]] && grep -q "::notice::.*no floor: nothing was removed" "$root/out" \
+  && grep -q "^keep 106 .* no floor is set$" "$root/out" && grep -q ", 0 can go" "$root/out"; then
+  pass "tidy: without a floor nothing goes"
+else fail "tidy: without a floor nothing goes"; fi
+tidy_floor "$nb.fork.99"
+expect_refused "tidy: a floor that is not in the list removes nothing" "is not in the list of releases; nothing was removed" "$root/work" tidy delete
+tidy_floor main
+expect_refused "tidy: a floor that is no release tag removes nothing" "is not a fork release tag; nothing was removed" "$root/work" tidy delete
+echo '{"flor": ' > "$FORK_RELEASE_TIDY_CONFIG"
+expect_refused "tidy: a config that cannot be read removes nothing" "could not read the floor" "$root/work" tidy delete
+rm "$FORK_RELEASE_TIDY_CONFIG"
+expect_refused "tidy: a missing config removes nothing" "could not read the floor" "$root/work" tidy delete
+[[ ! -e "$root/api/writes" ]] || fail "tidy: nothing written without a usable floor"
+unset FORK_RELEASE_NOW FORK_RELEASE_TIDY_CONFIG
 
 # --- remove-drafts -----------------------------------------------------------------------------
 new_upstream

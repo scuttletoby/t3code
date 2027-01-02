@@ -13,7 +13,8 @@
 #                           VERSION, or an upstream base that is no longer released (a nightly
 #                           withdrawn during the build), then publishes draft ID as the latest release.
 #   tidy MODE               After a publish: old builds leave the releases list (#3240; tidy_plan says which). MODE
-#                           list (or empty) only names them, delete removes them. Tags always stay.
+#                           list (or empty) only names them, delete removes them. Tags always stay. Nothing
+#                           goes before .github/scripts/fork-release-tidy.json names a floor, and nothing older than it.
 #   check-bundle DIR        The server bundle DIR (apps/server/dist) outside DIR/client must name
 #                           REPOSITORY as its release repository.
 #   check-archives DIR      The `t3` program of every CLI archive in DIR must name REPOSITORY.
@@ -542,7 +543,7 @@ cmd_publish() {
   } >> "$OUTPUT"
 }
 
-# tidy_plan LATEST: reads the published fork releases (JSON objects) and prints one line each, newest first:
+# tidy_plan LATEST FLOOR: reads the published fork releases (JSON objects) and prints one line each, newest first:
 # "remove|keep ID TAG PUBLISHED REASON". A release stays while it is one of these:
 # - the latest, or one of the 3 newest: a step back from a bad build, and the pair fork-windows-install.yml tests;
 # - replaced less than 3 hours ago: a server that found it waits up to 2 h 10 min for a quiet moment and then
@@ -550,13 +551,15 @@ cmd_publish() {
 # - the last build of one of the 7 newest days (UTC) with a release: a way back to before a bad day;
 # - the last build on its upstream version: refuse_older compares with it;
 # - built from the latest one's commit: fork-follow-report.sh wants a release for each tag there.
-# What can still ask for a removed one: a desktop app that has not updated since. It installs its own version on
-# a computer it reaches over SSH (archiveVersion in DesktopSshEnvironment.ts), which fails until the app updates.
+# - FLOOR or older: an app from before it can only install its own version on a computer it reaches over SSH
+#   (archiveVersion in DesktopSshEnvironment.ts). From FLOOR on, an app takes a newer build when its own is gone.
+#   These come last, so "older than the floor" names exactly what only the floor keeps. Without FLOOR all stay.
 tidy_plan() {
-  jq -rs --arg latest "$1" --argjson now "${FORK_RELEASE_NOW:-$(date +%s)}" '
+  jq -rs --arg latest "$1" --arg floor "$2" --argjson now "${FORK_RELEASE_NOW:-$(date +%s)}" '
     sort_by(.published_at) | reverse
     | (map(.published_at[0:10]) | unique | reverse | .[0:7]) as $days
     | (map(select(.tag_name == $latest))[0].target_commitish) as $commit
+    | (map(select(.tag_name == $floor))[0].published_at) as $from
     | . as $all | range(length) as $i | $all[$i]
     | .published_at[0:10] as $day | (.tag_name | sub("[-.]fork[.][0-9]+$"; "")) as $base
     | (if .tag_name == $latest then "the latest"
@@ -566,6 +569,9 @@ tidy_plan() {
        elif all($all[0:$i][]; .tag_name | startswith($base + ".fork.") or startswith($base + "-fork.") | not)
          then "the last on its upstream version"
        elif .target_commitish == $commit then "the commit of the latest"
+       elif $floor == "" then "no floor is set"
+       elif .tag_name == $floor then "the floor"
+       elif .published_at <= $from then "older than the floor"
        else null end) as $why
     | "\(if $why then "keep" else "remove" end) \(.id) \(.tag_name) \(.published_at) \($why // "-")"'
 }
@@ -573,12 +579,20 @@ tidy_plan() {
 # Runs in the publish job, so under its lock: no other publish or macOS swap is at work. Each delete stands
 # alone, oldest first, so a stopped run leaves a shorter list and the next release goes on from there.
 cmd_tidy() {
-  local mode="${1:-list}" max=30 latest plan verb id tag at why kept=0 old=() done=0
+  local mode="${1:-list}" max=30 latest plan verb id tag at why kept=0 held=0 old=() done=0 floor
+  local config="${FORK_RELEASE_TIDY_CONFIG:-$(dirname "${BASH_SOURCE[0]}")/fork-release-tidy.json}"
   [[ "$mode" == list || "$mode" == delete ]] || die "tidy: '$mode' is not list or delete; nothing was removed."
+  floor="$(jq -er '.floor | strings' "$config")" || die "tidy: could not read the floor in ${config##*/}; nothing was removed."
+  [[ -z "$floor" || "$floor" =~ $fork_re ]] || die "tidy: the floor '$floor' is not a fork release tag; nothing was removed."
   plan="$(releases ".[] | select((.draft or .prerelease) | not) | select(.tag_name | test(\"${fork_re//\\/\\\\}\"))
     | {id, tag_name, published_at, target_commitish}")"
+  if [[ -z "$floor" ]]; then
+    echo "::notice::tidy: ${config##*/} names no floor: nothing was removed."
+  elif [[ -n "$plan" ]] && ! jq -es --arg floor "$floor" 'any(.tag_name == $floor)' <<< "$plan" > /dev/null; then
+    die "tidy: the floor $floor is not in the list of releases; nothing was removed."
+  fi
   latest="$(latest_tag)"
-  plan="$(tidy_plan "$latest" <<< "$plan")" || die "tidy: could not read the list of releases; nothing was removed."
+  plan="$(tidy_plan "$latest" "$floor" <<< "$plan")" || die "tidy: could not read the list of releases; nothing was removed."
   # Someone who made an older build the latest is going back: the way there stays whole.
   read -r _ _ tag _ <<< "$plan"
   if [[ "$tag" != "$latest" ]]; then
@@ -587,11 +601,12 @@ cmd_tidy() {
   fi
   while read -r verb id tag at why; do
     if [[ "$verb" == remove ]]; then old=("$id $tag $at" "${old[@]}"); else kept=$((kept + 1)); fi
+    if [[ "$why" == "older than the floor" || "$why" == "no floor is set" ]]; then held=$((held + 1)); fi
   done <<< "$plan"
   {
     echo "### Old builds in the releases list"
     echo
-    echo "$kept stay, ${#old[@]} can go (mode: $mode, at most $max a run, oldest first; tags stay)."
+    echo "$kept stay ($held of them only for the floor, ${floor:-not set}), ${#old[@]} can go (mode: $mode, at most $max a run, oldest first; tags stay)."
     echo
     echo '```'
     echo "$plan"

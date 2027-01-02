@@ -1378,6 +1378,7 @@ jobs:
 
       # A release for each merge filled the releases list with near-identical builds (#3240). Lists the
       # ones nothing asks for any more; the repository variable FORK_RELEASE_TIDY=delete removes them.
+      # Nothing goes before .github/scripts/fork-release-tidy.json names a floor, and nothing older than it.
       # The release is out already, so a failure here is a warning: the next release tries again.
       - name: Tidy the releases list
         if: steps.publish.outputs.published == 'true'

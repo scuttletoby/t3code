@@ -1,0 +1,9 @@
+{
+  "_doc": [
+    "Fork only: which releases the last step of fork-release.yml may take out of the releases list (fork-release.sh tidy).",
+    "floor: the tag of the first release whose app can set up a computer over SSH when its own release is gone",
+    "  (#3480). It and every older release stay. Empty: nothing is removed.",
+    "Older releases go once, by hand, when no machine runs one of them any more."
+  ],
+  "floor": ""
+}
