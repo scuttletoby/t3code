@@ -1,0 +1,35 @@
+name: Protected proof mac
+
+# Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, without any sign-in.
+on:
+  push:
+    branches: [research/protected-proof-mac-3229]
+
+permissions: {}
+
+concurrency:
+  group: protected-proof-mac-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: ${{ matrix.part }} ${{ matrix.os }}
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        os: [macos-26, macos-15]
+        part: [explore]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: fork-kit/protected-proof-mac
+          persist-credentials: false
+      - name: Free-time agents as a second standard Mac account
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: bash fork-kit/protected-proof-mac/run.sh $PART
