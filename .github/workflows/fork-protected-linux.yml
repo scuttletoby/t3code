@@ -1,0 +1,118 @@
+name: Fork protected projects Linux
+
+# Fork only. The Linux part of protected projects (apps/server/src/fork/protectedLinux/program.raw.py) for real, on
+# disposable GitHub-hosted machines (free for a public repository): it makes an account, units and firewall rules,
+# changes rights and takes it all back. Each job stands alone (fork-kit/protected-linux/README.md says what each part does).
+# - A pull request that changes one of these files: every attack, every cut-off and every broken state on three Ubuntus.
+# - By hand (workflow_dispatch, or a push to a branch proof/protected-linux-*, which also works before the file is on
+#   main): the list fork-kit/protected-linux/parts.json instead. Other systems in virtual machines with real restarts and
+#   power cuts, other firewalls, the computers that must be refused, and each rule taken out once.
+# Not a required check.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fork-protected-linux.yml
+      - apps/server/src/fork/protectedLinux/**
+      - fork-kit/protected-linux/**
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Run only the parts whose name has this text (empty for all)
+        default: ""
+  push:
+    branches: ["proof/protected-linux-*"]
+
+permissions: {}
+
+concurrency:
+  group: fork-protected-linux-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  outside_pr:
+    name: Outside pull request
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1
+
+  part:
+    name: ${{ matrix.run }} (${{ matrix.os }})
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+        run: [doors, life, race -- watch -- wall -- refuse]
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: |
+            fork-kit/protected-linux
+            apps/server/src/fork/protectedLinux
+
+      - name: Run it
+        env:
+          RUN: ${{ matrix.run }}
+        run: |
+          read -r -a words <<<"$RUN"
+          bash fork-kit/protected-linux/run.sh host "${words[@]}"
+
+  list:
+    name: Parts started by hand
+    if: ${{ github.repository_id == '1455037189' && !github.event.pull_request }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      parts: ${{ steps.read.outputs.parts }}
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/protected-linux
+
+      - name: Read the list
+        id: read
+        env:
+          ONLY: ${{ inputs.only }}
+        run: echo "parts=$(jq -c --arg only "$ONLY" 'map(select(.name | contains($only)))' fork-kit/protected-linux/parts.json)" >> "$GITHUB_OUTPUT"
+
+  by_hand:
+    needs: list
+    name: ${{ matrix.part.name }}
+    runs-on: ${{ matrix.part.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        part: ${{ fromJSON(needs.list.outputs.parts) }}
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            fork-kit/protected-linux
+            apps/server/src/fork/protectedLinux
+
+      - name: Run it
+        if: runner.os == 'Linux'
+        env:
+          RUN: ${{ matrix.part.run }}
+        run: |
+          read -r -a words <<<"$RUN"
+          bash fork-kit/protected-linux/run.sh "${words[@]}"
+
+      - name: Run it in WSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./fork-kit/protected-linux/wsl.ps1
