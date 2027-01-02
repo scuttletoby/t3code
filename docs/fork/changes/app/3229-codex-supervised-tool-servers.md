@@ -1,0 +1,5 @@
+- Change: In Supervised, Codex asks before every tool of every tool server (MCP): those in the person's or the project's Codex config, those set up in T3, plugins' servers and ChatGPT's apps. T3 names each one as it loads the thread and compares them with the thread's live servers before each turn; a change loads the thread again. When a server cannot be made to ask, or Codex is older than 0.150, the turn does not start and says why. T3's own tools and the other permission modes stay as they are.
+- Why: Codex runs a tool without a question when its server says it only reads, and the server decides that itself.
+- Setting: none
+- Default: always
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)
