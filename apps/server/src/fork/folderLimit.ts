@@ -21,7 +21,7 @@ import * as Redacted from "effect/Redacted";
 
 import * as ServerConfig from "../config.ts";
 import type { ServerSettingsService } from "../serverSettings.ts";
-import { ClaudeMcpProfileError } from "./claudeMcpProfile.ts";
+import { ClaudeMcpProfileError } from "./claudeMcpProfileError.ts";
 import { isUnder, realRoot } from "./folderLimitPaths.ts";
 
 export type ProviderFolderLimit = NonNullable<ProviderAdapterRuntimePolicy["folderLimit"]>;
