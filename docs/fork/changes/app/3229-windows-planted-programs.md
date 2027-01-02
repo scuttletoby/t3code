@@ -2,4 +2,4 @@
 - Why: cmd.exe and Windows look for a bare name such as `node` or `rg` in the current folder before PATH, so a `node.cmd` an agent wrote into a project ran at the next start, without a question. Terminals and editors stay as they were, since there `build` must still run the project's own `build.bat`; an agent writes `.\build`.
 - Setting: none; a provider instance whose agent needs the old search can unset the variable in its environment.
 - Default: always on Windows; macOS and Linux are unchanged.
-- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)
+- PR: [#3415](https://github.com/scuttletoby/t3code/pull/3415)
