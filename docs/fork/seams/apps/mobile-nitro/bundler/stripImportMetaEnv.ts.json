@@ -1,0 +1,7 @@
+{
+  "why": "#3375: the fork's interface texts live in its own files (translations/fork/<area>/), not in upstream's language files: the bundler writes out the list of files, as it has no import.meta.glob.",
+  "added": [
+    "import forkTexts from \"./forkTexts.ts\";",
+    "transform: forkTexts().transform, // Fork: the fork's own texts, found by file name."
+  ]
+}

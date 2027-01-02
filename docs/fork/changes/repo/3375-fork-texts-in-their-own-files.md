@@ -1,0 +1,5 @@
+- Change: The fork's interface texts for web and both mobile clients are in their own files, one folder per feature (`apps/{web,mobile}/src/i18n/translations/fork/<area>/<language>.json`), and upstream's language files are upstream's again. `vp run i18n:generate` writes there and `vp run i18n:check` reads both.
+- Why: Two pull requests that add texts no longer conflict in the seam list, and an import of upstream's language files meets no fork line.
+- Setting: none
+- Default: always
+- PR: [#3423](https://github.com/scuttletoby/t3code/pull/3423)

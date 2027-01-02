@@ -1,0 +1,8 @@
+{
+  "why": "#3375: the fork's interface texts live in its own files (translations/fork/<area>/), not in upstream's language files: a language's catalog gets the fork's texts added as it loads.",
+  "added": [
+    "import { addForkTexts, loadForkTexts } from \"./forkTexts\";",
+    "const forkTexts = loadForkTexts(locale);",
+    "addForkTexts(module.default, await forkTexts);"
+  ]
+}
