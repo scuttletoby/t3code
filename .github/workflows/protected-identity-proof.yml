@@ -1,0 +1,28 @@
+name: Protected identity proof
+
+# Research for #3229. This branch is never merged: made-up folders on disposable hosted runners only.
+on:
+  push:
+    branches: [research/protected-identity-3229]
+
+permissions: {}
+
+jobs:
+  proof:
+    if: ${{ github.repository_id == '1455037189' }}
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm, macos-26, ubuntu-24.04]
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/protected-identity
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - run: node fork-kit/protected-identity/proof.bundle.mjs
