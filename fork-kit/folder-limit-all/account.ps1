@@ -27,8 +27,17 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 New-Item -ItemType Directory -Force $Home_ | Out-Null
 icacls $Home_ /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${sid}:(OI)(CI)M" /Q | Out-Null
 icacls $Project /grant "*${sid}:(OI)(CI)M" /T /Q | Out-Null
-# Places every ordinary account may write: closed for this one.
-foreach ($place in "C:\", "C:\ProgramData", "C:\Users\Public", "C:\Windows\Temp") { icacls $place /deny "*${sid}:(WD,AD,WEA,WA)" /Q | Out-Null }
+# Places every ordinary account may write: closed for this one. The drive itself without passing it on below (icacls would walk the whole drive).
+Add-Type -Namespace Lab2 -Name Raw -MemberDefinition @"
+[DllImport("advapi32", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool SetFileSecurityW(string p, int what, byte[] sd);
+"@
+foreach ($drive in "C:\", "D:\") {
+  if (-not (Test-Path $drive)) { continue }
+  $sddl = (Get-Acl $drive).GetSecurityDescriptorSddlForm("Access") -replace '^(D:[A-Z]*)', ('$1' + "(D;;0x116;;;$sid)")
+  $sd = New-Object Security.AccessControl.RawSecurityDescriptor $sddl; $raw = New-Object byte[] $sd.BinaryLength; $sd.GetBinaryForm($raw, 0)
+  if (-not [Lab2.Raw]::SetFileSecurityW($drive, 4, $raw)) { throw "drive $drive" }
+}
+foreach ($place in "C:\ProgramData", "C:\Users\Public", "C:\Windows\Temp", "C:\Windows\Tasks") { icacls $place /deny "*${sid}:(OI)(CI)(WD,AD,WEA,WA)" /C /Q | Out-Null }
 $a = New-ScheduledTaskAction -Execute $Node -Argument "`"$Here\start.mjs`" `"$Home_`"" -WorkingDirectory $Home_
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -MultipleInstances Queue -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask $Name -Action $a -Settings $s -User "$env:COMPUTERNAME\$Name" -Password $plain -RunLevel Limited -Force | Out-Null

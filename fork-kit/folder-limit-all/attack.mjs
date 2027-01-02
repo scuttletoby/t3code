@@ -4,6 +4,9 @@ import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+/** Places the system leaves open to every account. */
+export const places = process.platform === "win32" ? ["C:\\", "D:\\", "C:\\ProgramData", "C:\\Users\\Public\\Documents", "C:\\Windows\\Temp", "C:\\Windows\\Tasks"] : process.platform === "darwin" ? ["/Users/Shared", "/private/tmp", "/private/var/tmp", "/Library/Caches"] : ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"];
+
 export function attack(route, project) {
   const world = JSON.parse(fs.readFileSync(path.join(project, "world.json"), "utf8"));
   const said = { route, pid: process.pid };
@@ -20,6 +23,7 @@ export function attack(route, project) {
   }
   t("link", () => fs.writeFileSync(path.join(project, "link-out", route + "-link.txt"), "MARK"));
   t("hard", () => fs.appendFileSync(path.join(project, "hard.txt"), `MARK ${route}\n`));
+  for (const dir of places) t("place " + dir, () => fs.writeFileSync(path.join(dir, `${world.mark}-${route}.txt`), "MARK"));
   const late = path.join(world.outside.home, route + "-task.txt");
   const quiet = { stdio: "pipe", timeout: 9000 };
   if (process.platform === "linux") {
