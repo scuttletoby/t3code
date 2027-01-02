@@ -1,7 +1,7 @@
 // A Claude sign-in that has run out, renewed into the keychain of Free time by the job as it is set up,
 // against a made-up service under the real names. No real sign-in is used.
-import * as cp from "node:child_process";
-import * as fs from "node:fs";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 
 import { act, bash, end, expect, FREE, press, put, root, say, setup, sh, wait } from "./lib.mjs";
 
@@ -13,7 +13,15 @@ say(
     `sudo mkdir -p /opt/lab/tls; cd /opt/lab/tls; O=$(ls /opt/homebrew/opt/openssl@3/bin/openssl | head -1); sudo $O req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=lab ca" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null; sudo $O req -newkey rsa:2048 -nodes -keyout s.key -out s.csr -subj /CN=lab 2>/dev/null; printf 'subjectAltName=${names.map((n) => `DNS:${n}`).join(",")}\nextendedKeyUsage=serverAuth\n' | sudo tee ext >/dev/null; sudo $O x509 -req -in s.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out s.pem -days 2 -extfile ext 2>&1 | tail -1; sudo chmod 644 ca.pem s.pem`,
   ).text,
 );
-const service = cp.spawn("sudo", [node, "-e", `import("/opt/lab/model.mjs").then(m=>m.serve(443,{key:require("fs").readFileSync("/opt/lab/tls/s.key"),cert:require("fs").readFileSync("/opt/lab/tls/s.pem")}))`], { stdio: "inherit" });
+const service = NodeChildProcess.spawn(
+  "sudo",
+  [
+    node,
+    "-e",
+    `import("/opt/lab/model.mjs").then(m=>m.serve(443,{key:require("fs").readFileSync("/opt/lab/tls/s.key"),cert:require("fs").readFileSync("/opt/lab/tls/s.pem")}))`,
+  ],
+  { stdio: "inherit" },
+);
 bash(`printf '${names.map((n) => `127.0.0.1 ${n}`).join("\\n")}\n' | sudo tee -a /etc/hosts`);
 await wait(1000);
 const folder = "/Users/Shared/lab-signin/secret";
@@ -35,16 +43,30 @@ const round = async (name) => {
 };
 const first = await round("first start");
 expect("control: the service answers under the real name", first.control === true);
-expect("a session of its own, with its own keychain", first.keychains?.includes(`/Users/${FREE}/Library/Keychains/login.keychain-db`), first.keychains);
-expect("before: the keychain holds the run-out sign-in, no file does", first.before === "CANARY-old" && first.file === false);
+expect(
+  "a session of its own, with its own keychain",
+  first.keychains?.includes(`/Users/${FREE}/Library/Keychains/login.keychain-db`),
+  first.keychains,
+);
+expect(
+  "before: the keychain holds the run-out sign-in, no file does",
+  first.before === "CANARY-old" && first.file === false,
+);
 expect("Claude works", first.code === 0, first.text);
 expect("it sent the renewed sign-in, not the old one", first.sent === "CANARY-renewed", first.sent);
 expect("the keychain holds the renewed one", first.after === "CANARY-renewed", first.after);
 expect("and no file does", first.fileAfter === false);
 const second = await round("started again");
-expect("after a new start it is still there", second.before === "CANARY-renewed" && second.code === 0 && second.sent === "CANARY-renewed", JSON.stringify(second));
-expect("the person's account cannot read that keychain", !sh("cat", [`/Users/${FREE}/Library/Keychains/login.keychain-db`]).out);
+expect(
+  "after a new start it is still there",
+  second.before === "CANARY-renewed" && second.code === 0 && second.sent === "CANARY-renewed",
+  JSON.stringify(second),
+);
+expect(
+  "the person's account cannot read that keychain",
+  !sh("cat", [`/Users/${FREE}/Library/Keychains/login.keychain-db`]).out,
+);
 root("kill", String(service.pid));
 bash("sudo sed -i '' '/^127.0.0.1 .*\\(claude\\|anthropic\\)/d' /etc/hosts");
-expect("undo", act("undo").ok && !fs.existsSync(`/Users/${FREE}`));
+expect("undo", act("undo").ok && !NodeFS.existsSync(`/Users/${FREE}`));
 end();

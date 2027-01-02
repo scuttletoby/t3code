@@ -56,6 +56,9 @@ private func refusePlace(_ path: String, _ opened: Opened, person: passwd, home:
 
 /// The real path in the disk's own spelling, without a link in it.
 private func open(asked path: String) throws -> (path: String, opened: Opened) {
+  // Looked up in the list of drives first: a network drive may hang, or keep even root out.
+  let drive = mounts().filter { path.hasPrefix($0.mount + "/") }.max { $0.mount.count < $1.mount.count }
+  if let drive { try refuseNetwork(drive) }
   var real = [CChar](repeating: 0, count: Int(MAXPATHLEN))
   guard path.hasPrefix("/"), realpath(path, &real) != nil, let first = Opened(String(cString: real)) else {
     throw errno == EPERM ? Reason.cannotLook(file: path) : Reason.folderMissing(folder: path)

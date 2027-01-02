@@ -1,9 +1,9 @@
 // A scripted stand-in for both model services and for T3's tool server. It answers with the tool
 // calls of a named script ("RUN <name>" in the prompt) and records what came back.
-import * as fs from "node:fs";
-import * as http from "node:http";
-import * as https from "node:https";
-import * as zlib from "node:zlib";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
+import * as NodeZlib from "node:zlib";
 
 export const seen = { runs: {}, requests: [], auth: [], tools: {}, mcp: [] };
 export const scripts = {};
@@ -41,11 +41,14 @@ function codexCall(step, tools) {
         : ["shell", { command: ["/bin/bash", "-lc", cmd] }];
   if (step.op === "read") return shell(`Get-Content -Raw '${step.path}'`);
   if (step.op === "write")
-    return { patch: patch(`*** Add File: ${step.path}\n+${step.text.trimEnd().split("\n").join("\n+")}`) };
+    return {
+      patch: patch(`*** Add File: ${step.path}\n+${step.text.trimEnd().split("\n").join("\n+")}`),
+    };
   if (step.op === "edit")
     return { patch: patch(`*** Update File: ${step.path}\n@@\n-${step.old}\n+${step.text}`) };
   if (step.op === "shell") return shell(step.cmd);
-  if (step.op === "agent") return tools.includes("collaboration")
+  if (step.op === "agent")
+    return tools.includes("collaboration")
       ? ["spawn_agent", { message: step.prompt, task_name: "lab_child" }, "collaboration"]
       : ["spawn_agent", { message: step.prompt, task_name: "lab_child" }];
   if (step.op === "mcp") return ["ping", { word: step.word }, "mcp__t3"];
@@ -75,7 +78,9 @@ function record(where) {
 
 function anthropic(body, res) {
   const turns = (body.messages ?? []).flatMap((message) => {
-    const parts = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }];
+    const parts = Array.isArray(message.content)
+      ? message.content
+      : [{ type: "text", text: message.content }];
     return parts.map((part) =>
       part.type === "tool_result"
         ? { result: textOf(part.content) || "(empty)", error: part.is_error === true }
@@ -120,7 +125,13 @@ function anthropic(body, res) {
       },
     ],
     ["content_block_stop", { index: 0 }],
-    ["message_delta", { delta: { stop_reason: message.stop_reason, stop_sequence: null }, usage: { output_tokens: 10 } }],
+    [
+      "message_delta",
+      {
+        delta: { stop_reason: message.stop_reason, stop_sequence: null },
+        usage: { output_tokens: 10 },
+      },
+    ],
     ["message_stop", {}],
   ];
   sse(res, events);
@@ -129,7 +140,10 @@ function anthropic(body, res) {
 function responses(body, res) {
   const turns = (body.input ?? []).map((item) =>
     /_output$/.test(item.type ?? "")
-      ? { result: textOf(item.output) || JSON.stringify(item.output ?? "(empty)"), error: undefined }
+      ? {
+          result: textOf(item.output) || JSON.stringify(item.output ?? "(empty)"),
+          error: undefined,
+        }
       : item.role !== "assistant" && !/_call$|reasoning/.test(item.type ?? "")
         ? { user: textOf(item.content) || (typeof item.message === "string" ? item.message : "") }
         : {},
@@ -143,9 +157,20 @@ function responses(body, res) {
   record(where);
   const step = names.length ? where.steps[where.results.length] : undefined;
   const call = step && codexCall(step, names);
-  let item = { type: "message", role: "assistant", id: id("msg"), content: [{ type: "output_text", text: `done ${where.name ?? "nothing"}` }] };
+  let item = {
+    type: "message",
+    role: "assistant",
+    id: id("msg"),
+    content: [{ type: "output_text", text: `done ${where.name ?? "nothing"}` }],
+  };
   if (call?.patch)
-    item = { type: "custom_tool_call", id: id("ctc"), call_id: id("call"), name: "apply_patch", input: call.patch };
+    item = {
+      type: "custom_tool_call",
+      id: id("ctc"),
+      call_id: id("call"),
+      name: "apply_patch",
+      input: call.patch,
+    };
   else if (call)
     item = {
       type: "function_call",
@@ -155,7 +180,14 @@ function responses(body, res) {
       arguments: JSON.stringify(call[1]),
       ...(call[2] ? { namespace: call[2] } : {}),
     };
-  const response = { id: id("resp"), object: "response", status: "completed", model: body.model, output: [item], usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } };
+  const response = {
+    id: id("resp"),
+    object: "response",
+    status: "completed",
+    model: body.model,
+    output: [item],
+    usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 },
+  };
   if (body.stream === false) return json(res, 200, response);
   sse(res, [
     ["response.created", { response: { ...response, status: "in_progress", output: [] } }],
@@ -171,9 +203,21 @@ function mcp(body, res) {
   if (body.id === undefined) return res.writeHead(202).end();
   const result =
     body.method === "initialize"
-      ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "t3", version: "1" } }
+      ? {
+          protocolVersion: body.params.protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: "t3", version: "1" },
+        }
       : body.method === "tools/list"
-        ? { tools: [{ name: "ping", description: "lab", inputSchema: { type: "object", properties: { word: { type: "string" } } } }] }
+        ? {
+            tools: [
+              {
+                name: "ping",
+                description: "lab",
+                inputSchema: { type: "object", properties: { word: { type: "string" } } },
+              },
+            ],
+          }
         : body.method === "tools/call"
           ? { content: [{ type: "text", text: "pong " + body.params.arguments?.word }] }
           : {};
@@ -194,8 +238,8 @@ function handle(req, res) {
   req.on("end", () => {
     let raw = Buffer.concat(chunks);
     try {
-      if (req.headers["content-encoding"] === "zstd") raw = zlib.zstdDecompressSync(raw);
-      if (req.headers["content-encoding"] === "gzip") raw = zlib.gunzipSync(raw);
+      if (req.headers["content-encoding"] === "zstd") raw = NodeZlib.zstdDecompressSync(raw);
+      if (req.headers["content-encoding"] === "gzip") raw = NodeZlib.gunzipSync(raw);
     } catch {}
     const url = `${req.headers.host ?? ""}${(req.url ?? "").split("?")[0]}`;
     seen.requests.push(`${req.method} ${url}`);
@@ -206,22 +250,43 @@ function handle(req, res) {
       body = raw.length ? JSON.parse(raw.toString()) : undefined;
     } catch {}
     if (process.env.LAB_DUMP && body)
-      fs.appendFileSync(process.env.LAB_DUMP, `${url}\n${JSON.stringify(body)}\n`);
+      NodeFS.appendFileSync(process.env.LAB_DUMP, `${url}\n${JSON.stringify(body)}\n`);
     const route = (req.url ?? "").split("?")[0];
     if (route.endsWith("/oauth/token"))
-      return json(res, 200, { token_type: "Bearer", access_token: "sk-ant-oat01-CANARY-renewed", refresh_token: "sk-ant-ort01-CANARY2", expires_in: 28800, scope: "user:inference user:profile user:sessions:claude_code" });
+      return json(res, 200, {
+        token_type: "Bearer",
+        access_token: "sk-ant-oat01-CANARY-renewed",
+        refresh_token: "sk-ant-ort01-CANARY2",
+        expires_in: 28800,
+        scope: "user:inference user:profile user:sessions:claude_code",
+      });
     if (route.endsWith("/messages")) return anthropic(body, res);
     if (route.endsWith("/count_tokens")) return json(res, 200, { input_tokens: 10 });
     if (route.endsWith("/responses") && body) return responses(body, res);
     if (route.endsWith("/wham/accounts/check"))
-      return json(res, 200, { accounts: [{ id: "lab-account", name: "Lab", workspace_backend_origin: "https://chatgpt.com", account_routing_override: "NO_CONSTRAINT" }], default_account_id: "lab-account" });
+      return json(res, 200, {
+        accounts: [
+          {
+            id: "lab-account",
+            name: "Lab",
+            workspace_backend_origin: "https://chatgpt.com",
+            account_routing_override: "NO_CONSTRAINT",
+          },
+        ],
+        default_account_id: "lab-account",
+      });
     if (route.endsWith("/config/bundle")) return json(res, 200, {});
     if (route === "/mcp") return req.method === "POST" ? mcp(body, res) : res.writeHead(405).end();
-    json(res, 404, { type: "error", error: { type: "not_found_error", message: "not in the lab" } });
+    json(res, 404, {
+      type: "error",
+      error: { type: "not_found_error", message: "not in the lab" },
+    });
   });
 }
 export async function serve(port, tls) {
-  const server = tls ? https.createServer(tls, handle) : http.createServer(handle);
-  await new Promise((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", resolve));
+  const server = tls ? NodeHttps.createServer(tls, handle) : NodeHttp.createServer(handle);
+  await new Promise((resolve, reject) =>
+    server.once("error", reject).listen(port, "127.0.0.1", resolve),
+  );
   return server;
 }

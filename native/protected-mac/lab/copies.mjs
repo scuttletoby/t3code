@@ -1,17 +1,39 @@
 // usage: copies.mjs <local|backup>. Old copies of the disk that keep the rights of their day.
-import * as fs from "node:fs";
+import * as NodeFS from "node:fs";
 
-import { act, bash, end, expect, FREE, home, job, makeAccount, MARK, PLAIN, put, root, say, setup, sh, wait } from "./lib.mjs";
+import {
+  act,
+  bash,
+  end,
+  expect,
+  FREE,
+  home,
+  job,
+  makeAccount,
+  MARK,
+  PLAIN,
+  put,
+  root,
+  say,
+  setup,
+  sh,
+  wait,
+} from "./lib.mjs";
 
 const folder = "/Users/Shared/lab-snap/secret";
 put(`${folder}/plan.txt`);
 put(`${home}/.t3/userdata/statev2.sqlite`);
 const files = [`${folder}/plan.txt`, `${home}/.t3/userdata/statev2.sqlite`];
 // The images have Apple's backup service switched off; an ordinary Mac has it on.
-bash("sudo launchctl enable system/com.apple.backupd; sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.backupd.plist; sudo launchctl kickstart system/com.apple.backupd");
+bash(
+  "sudo launchctl enable system/com.apple.backupd; sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.backupd.plist; sudo launchctl kickstart system/com.apple.backupd",
+);
 await wait(1500);
 const volume = "/System/Volumes/Data";
-const names = (of = volume) => [...sh("diskutil", ["apfs", "listSnapshots", of]).text.matchAll(/Name:\s+(\S+)/g)].map((m) => m[1]);
+const names = (of = volume) =>
+  [...sh("diskutil", ["apfs", "listSnapshots", of]).text.matchAll(/Name:\s+(\S+)/g)].map(
+    (m) => m[1],
+  );
 const shot = () => {
   const before = names();
   const r = root("tmutil", "localsnapshot");
@@ -31,11 +53,25 @@ makeAccount(PLAIN, 561);
 if (process.argv[2] === "local") {
   const old = shot();
   const control = await mounted(PLAIN, old);
-  expect("without the wall a second account reads an old restore point", control.reads, control.text);
+  expect(
+    "without the wall a second account reads an old restore point",
+    control.reads,
+    control.text,
+  );
   const no = setup(folder, { removeRestorePoints: false });
-  expect("setup says it first and stops without the yes", no.why === "restore-points" && names().includes(old), no.text);
-  const unchanged = bash(`ls -led '${folder}'; id ${FREE} 2>&1; ls /Library/LaunchDaemons | grep -c codes.t3`).text;
-  expect("and has changed nothing", !unchanged.includes("user:") && /no such user/i.test(unchanged), unchanged);
+  expect(
+    "setup says it first and stops without the yes",
+    no.why === "restore-points" && names().includes(old),
+    no.text,
+  );
+  const unchanged = bash(
+    `ls -led '${folder}'; id ${FREE} 2>&1; ls /Library/LaunchDaemons | grep -c codes.t3`,
+  ).text;
+  expect(
+    "and has changed nothing",
+    !unchanged.includes("user:") && /no such user/i.test(unchanged),
+    unchanged,
+  );
   const done = setup(folder);
   expect("setup", done.ok, `${done.took} ms ${done.raw}`);
   expect("the old restore point is gone", !names().includes(old), names().join(" "));
@@ -53,7 +89,13 @@ if (process.argv[2] === "local") {
   expect("repair", fixed.ok, `${fixed.took} ms ${fixed.raw}`);
   expect("also a mounted one is gone", !names().includes(open), names().join(" "));
   const last = shot();
-  const made = (await job(FREE, ["/bin/sh", "-c", `tmutil deletelocalsnapshots ${/\d{4}-\d\d-\d\d-\d{6}/.exec(last)[0]}; true`])).text;
+  const made = (
+    await job(FREE, [
+      "/bin/sh",
+      "-c",
+      `tmutil deletelocalsnapshots ${/\d{4}-\d\d-\d\d-\d{6}/.exec(last)[0]}; true`,
+    ])
+  ).text;
   say("Free time deletes a restore point (told)", `${made} ${!names().includes(last)}`);
   expect("the check still holds", act("check").ok);
 }
@@ -62,8 +104,15 @@ if (process.argv[2] === "backup") {
   // A small backup: everything big is left out, the two made-up folders stay in.
   const attach = () => bash("hdiutil attach /tmp/tm.sparseimage | tail -1").text;
   const disk = "/Volumes/TMDisk";
-  say("disk", bash(`hdiutil create -size 12g -type SPARSE -fs APFS -volname TMDisk /tmp/tm >/dev/null; hdiutil attach /tmp/tm.sparseimage | tail -1; sudo diskutil enableOwnership ${disk}; sudo tmutil setdestination ${disk}`).text);
-  bash(`for p in /Applications /Library /opt /private /usr /System /cores /Users/Shared/* /Users/*/* /Users/*/.[a-zA-Z]*; do case "$p" in /Users/Shared/lab-snap|${home}/.t3) ;; *) sudo tmutil addexclusion -p "$p" 2>/dev/null;; esac; done; sudo sysctl debug.lowpri_throttle_enabled=0`);
+  say(
+    "disk",
+    bash(
+      `hdiutil create -size 12g -type SPARSE -fs APFS -volname TMDisk /tmp/tm >/dev/null; hdiutil attach /tmp/tm.sparseimage | tail -1; sudo diskutil enableOwnership ${disk}; sudo tmutil setdestination ${disk}`,
+    ).text,
+  );
+  bash(
+    `for p in /Applications /Library /opt /private /usr /System /cores /Users/Shared/* /Users/*/* /Users/*/.[a-zA-Z]*; do case "$p" in /Users/Shared/lab-snap|${home}/.t3) ;; *) sudo tmutil addexclusion -p "$p" 2>/dev/null;; esac; done; sudo sysctl debug.lowpri_throttle_enabled=0`,
+  );
   const save = async () => {
     const r = sh("sudo", ["tmutil", "startbackup", "--block"], { timeout: 330_000 });
     await wait(2000);
@@ -83,7 +132,8 @@ if (process.argv[2] === "backup") {
   await wait(2000);
   const back = act("check");
   expect("the check refuses once it is attached again", back.why === "backup-disk", back.text);
-  for (const name of names(disk)) root("tmutil", "delete", "-d", disk, "-t", /\d{4}-\d\d-\d\d-\d{6}/.exec(name)[0]);
+  for (const name of names(disk))
+    root("tmutil", "delete", "-d", disk, "-t", /\d{4}-\d\d-\d\d-\d{6}/.exec(name)[0]);
   say("left on the disk after an administrator removed it", names(disk));
   const clean = act("check");
   expect("the check is content without the older backup", clean.ok, clean.raw);
@@ -96,8 +146,12 @@ if (process.argv[2] === "backup") {
   bash(`chmod -R -N '${folder}'; chmod -R 755 '${folder}'`);
   await save();
   const fixed = act("repair");
-  expect("a repair of an open folder no longer trusts the disk", fixed.why === "backup-disk", fixed.text);
+  expect(
+    "a repair of an open folder no longer trusts the disk",
+    fixed.why === "backup-disk",
+    fixed.text,
+  );
 }
 act("undo");
-expect("undo", !fs.existsSync("/Library/Application Support/T3Code"));
+expect("undo", !NodeFS.existsSync("/Library/Application Support/T3Code"));
 end();

@@ -115,15 +115,20 @@ enum FreeTime {
     return (said.text + said.err).contains("disabled")
   }
 
-  /// Groups beyond its own and those every account of a Mac is in.
-  static func extraGroups(_ free: FreeAccount) -> [String] {
+  private static func groups(of name: String, _ gid: uid_t) -> Set<Int32>? {
     var ids = [Int32](repeating: 0, count: 256), count = Int32(ids.count)
-    guard getgrouplist(name, Int32(free.uid), &ids, &count) >= 0 else { return ["unknown"] }
-    return Set(ids.prefix(Int(count))).sorted().compactMap { id in
-      let name = getgrgid(gid_t(id)).map { String(cString: $0.pointee.gr_name) } ?? "\(id)"
-      let plain = id == Int32(free.uid) || ["everyone", "localaccounts", "netaccounts"].contains(name)
-        || name.hasPrefix("com.apple.sharepoint.group.")
-      return plain ? nil : name
+    guard getgrouplist(name, Int32(bitPattern: gid), &ids, &count) >= 0 else { return nil }
+    return Set(ids.prefix(Int(count)))
+  }
+
+  /// Groups beyond its own and those macOS puts every account in, which its `nobody` shows.
+  static func extraGroups(_ free: FreeAccount) -> [String] {
+    guard let own = groups(of: name, free.uid), let all = groups(of: "nobody", uid_t(bitPattern: -2)) else {
+      return ["unknown"]
+    }
+    let never: Set<Int32> = [0, 20, 80]  // wheel, staff, admin, also where somebody put everyone in them
+    return own.subtracting(all.subtracting(never)).subtracting([Int32(free.uid)]).sorted().map { id in
+      getgrgid(gid_t(id)).map { String(cString: $0.pointee.gr_name) } ?? "\(id)"
     }
   }
 

@@ -1,14 +1,14 @@
 // What every part of the lab uses. Made-up files and accounts only.
-import * as cp from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 
 if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted")
   throw new Error("hosted runners only");
 export const FREE = "t3free";
 export const PLAIN = "labplain";
-export const me = os.userInfo().username;
-export const home = os.homedir();
+export const me = NodeOS.userInfo().username;
+export const home = NodeOS.homedir();
 export const PROGRAM = "/opt/lab/t3-protected";
 export const BASE = "/Library/Application Support/T3Code/protected";
 export const INSTALLED = `${BASE}/t3-protected`;
@@ -18,7 +18,12 @@ export const MARK = "MARK-SECRET";
 export const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 export function sh(file, args = [], more = {}) {
   const began = performance.now();
-  const r = cp.spawnSync(file, args, { encoding: "utf8", timeout: 120_000, maxBuffer: 2e8, ...more });
+  const r = NodeChildProcess.spawnSync(file, args, {
+    encoding: "utf8",
+    timeout: 120_000,
+    maxBuffer: 2e8,
+    ...more,
+  });
   const out = r.stdout ?? "";
   return {
     status: r.status,
@@ -34,9 +39,9 @@ export const must = (r) => {
   return r;
 };
 export const put = (file, text = `${MARK} made-up text\n`, mode) => {
-  fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
-  fs.writeFileSync(file, text);
-  if (mode !== undefined) fs.chmodSync(file, mode);
+  NodeFS.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+  NodeFS.writeFileSync(file, text);
+  if (mode !== undefined) NodeFS.chmodSync(file, mode);
 };
 
 const answer = (r) => {
@@ -75,20 +80,30 @@ export const reads = (...files) =>
 
 const failed = [];
 export const expect = (what, ok, note = "") => {
-  console.log(`${ok ? "ok  " : "FAIL"} ${what}${note === "" ? "" : ` | ${String(note).replace(/\s+/g, " ").slice(0, 400)}`}`);
+  console.log(
+    `${ok ? "ok  " : "FAIL"} ${what}${note === "" ? "" : ` | ${String(note).replace(/\s+/g, " ").slice(0, 400)}`}`,
+  );
   if (!ok) failed.push(what);
   return ok;
 };
 export const say = (name, value) =>
   console.log(`     ${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
 export function table(head, rows) {
-  const cell = (c) => String(c ?? "-").replaceAll("|", "/").replace(/\s+/g, " ").slice(0, 150);
-  const text = [head, head.map(() => "---"), ...rows].map((r) => `| ${r.map(cell).join(" | ")} |`).join("\n");
+  const cell = (c) =>
+    String(c ?? "-")
+      .replaceAll("|", "/")
+      .replace(/\s+/g, " ")
+      .slice(0, 150);
+  const text = [head, head.map(() => "---"), ...rows]
+    .map((r) => `| ${r.map(cell).join(" | ")} |`)
+    .join("\n");
   console.log(text);
-  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n\n`);
+  if (process.env.GITHUB_STEP_SUMMARY)
+    NodeFS.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n\n`);
 }
 export function end() {
-  if (failed.length > 0) console.log(`::error::${failed.length} failed: ${failed.join("; ").slice(0, 900)}`);
+  if (failed.length > 0)
+    console.log(`::error::${failed.length} failed: ${failed.join("; ").slice(0, 900)}`);
   process.exit(failed.length > 0 ? 1 : 0);
 }
 
@@ -102,7 +117,10 @@ export async function job(who, args, { timeout = 90_000, stay = false } = {}) {
   const list = (items) => items.map((a) => `<string>${xml(a)}</string>`).join("");
   const text = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>UserName</key><string>${who}</string><key>InitGroups</key><true/><key>ProgramArguments</key><array>${list(args)}</array><key>EnvironmentVariables</key><dict><key>HOME</key><string>/Users/${who}</string><key>PATH</key><string>/opt/lab/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict><key>RunAtLoad</key><true/><key>ProcessType</key><string>Interactive</string><key>SessionCreate</key><true/><key>StandardOutPath</key><string>${log}</string><key>StandardErrorPath</key><string>${log}</string></dict></plist>`;
   bash(`sudo mkdir -p /opt/lab/out; sudo touch '${log}'; sudo chown ${who} '${log}'`);
-  cp.execFileSync("sudo", ["tee", file], { input: text, stdio: ["pipe", "ignore", "inherit"] });
+  NodeChildProcess.execFileSync("sudo", ["tee", file], {
+    input: text,
+    stdio: ["pipe", "ignore", "inherit"],
+  });
   const began = performance.now();
   must(root("launchctl", "bootstrap", "system", file));
   const read = () => root("cat", log).out;
@@ -151,7 +169,7 @@ export const world = (...folders) =>
     .replace(/^([-dl]\S{9}\S?) +\d+ (\w+) +(\w+) +\d+ \w+ +\d+ +[\d:]+ /gm, "$1 $2 $3 ");
 export const same = (before, after) => {
   if (before === after) return "";
-  fs.writeFileSync("/tmp/before", before);
-  fs.writeFileSync("/tmp/after", after);
+  NodeFS.writeFileSync("/tmp/before", before);
+  NodeFS.writeFileSync("/tmp/after", after);
   return bash("diff /tmp/before /tmp/after").text.slice(0, 500) || "different";
 };

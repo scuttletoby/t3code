@@ -82,10 +82,14 @@ func find(_ path: String, _ number: FolderNumber) -> Opened? {
   return nil
 }
 
+func refuseNetwork(_ drive: Drive) throws {
+  if !drive.local { throw Reason.folderNotLocal(place: "a network drive") }
+}
+
 func refuseDrive(_ drive: Drive, of path: String) throws {
   let name = (drive.mount as NSString).lastPathComponent
   let shown = drive.mount == "/System/Volumes/Data" || name.isEmpty ? "of this Mac" : name
-  if !drive.local { throw Reason.folderNotLocal(place: "a network drive") }
+  try refuseNetwork(drive)
   let format = drive.formatName
   if drive.format != "apfs", drive.format != "hfs" { throw Reason.driveCannotHold(drive: shown, format: format) }
   if !drive.owners { throw Reason.driveCannotHold(drive: shown, format: "\(format), set to ignore owners") }

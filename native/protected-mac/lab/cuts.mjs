@@ -1,5 +1,20 @@
 // usage: cuts.mjs <setup|undo|repair> [part/parts]. Cut off before each step, run again, run a third time.
-import { act, BASE, bash, end, expect, home, press, put, reads, same, say, setup, table, world } from "./lib.mjs";
+import {
+  act,
+  BASE,
+  bash,
+  end,
+  expect,
+  home,
+  press,
+  put,
+  reads,
+  same,
+  say,
+  setup,
+  table,
+  world,
+} from "./lib.mjs";
 
 const [verb, share = "1/1"] = process.argv.slice(2);
 const [mine, parts] = share.split("/").map(Number);
@@ -7,11 +22,16 @@ const shared = "/Users/Shared/lab-life/secret";
 const inHome = `${home}/projects/inner`;
 const files = (dir) => [`${dir}/plan.txt`, `${dir}/sub/deep/last.txt`];
 for (const dir of [shared, inHome]) for (const file of files(dir)) put(file);
-bash(`chmod +a 'group:everyone allow read' '${shared}/plan.txt'; chflags uchg '${shared}/plan.txt'; chmod 750 '${inHome}'`);
+bash(
+  `chmod +a 'group:everyone allow read' '${shared}/plan.txt'; chflags uchg '${shared}/plan.txt'; chmod 750 '${inHome}'`,
+);
 const folders = [shared, inHome];
 const all = folders.flatMap(files);
 const before = world(...folders);
-const open = () => bash(`chmod -R 755 '${shared}' '${inHome}' 2>/dev/null; chflags nouchg '${shared}/plan.txt'; chmod -R -N '${shared}'; chflags uchg '${shared}/plan.txt'`);
+const open = () =>
+  bash(
+    `chmod -R 755 '${shared}' '${inHome}' 2>/dev/null; chflags nouchg '${shared}/plan.txt'; chmod -R -N '${shared}'; chflags uchg '${shared}/plan.txt'`,
+  );
 
 const first = setup(folders);
 expect("setup without a cut", first.ok && !reads(...all), `${first.took} ms ${first.raw}`);
@@ -27,14 +47,29 @@ for (let n = 1; n < 60; n++) {
   if (step === undefined) break;
   const truth = reads(...all);
   const check = act("check");
-  const asPerson = bash(`test -e '${BASE}'`).status === 0 ? press("check") : { ok: false, why: "nothing there" };
+  const asPerson =
+    bash(`test -e '${BASE}'`).status === 0 ? press("check") : { ok: false, why: "nothing there" };
   const again = verb === "setup" ? setup(folders) : act(verb);
   const third = verb === "setup" ? setup(folders) : act(verb);
-  rows.push([step, truth ? "readable" : "refused", check.why ?? "closed", asPerson.why ?? "closed", again.why ?? "ok", third.why ?? "ok"]);
-  expect(`${verb} cut before ${step}: never "closed" while readable`, !(truth && (check.ok || asPerson.ok)));
+  rows.push([
+    step,
+    truth ? "readable" : "refused",
+    check.why ?? "closed",
+    asPerson.why ?? "closed",
+    again.why ?? "ok",
+    third.why ?? "ok",
+  ]);
+  expect(
+    `${verb} cut before ${step}: never "closed" while readable`,
+    !(truth && (check.ok || asPerson.ok)),
+  );
   // A cut after the last change may already be finished; before that the check has to say so.
   if (verb !== "repair" && check.ok) say("already finished", step);
-  expect(`${verb} cut before ${step}: the next run finishes`, again.ok && third.ok, `${again.why ?? ""} ${third.why ?? ""} ${again.raw.slice(0, 300)}`);
+  expect(
+    `${verb} cut before ${step}: the next run finishes`,
+    again.ok && third.ok,
+    `${again.why ?? ""} ${third.why ?? ""} ${again.raw.slice(0, 300)}`,
+  );
   if (verb === "undo") {
     const left = same(before, world(...folders));
     expect(`undo cut before ${step}: everything as before`, left === "", left);
@@ -44,7 +79,17 @@ for (let n = 1; n < 60; n++) {
   }
 }
 expect("steps were cut", rows.length > 3, rows.length);
-table([`${verb} cut before step`, "truth then", "check", "check as the person", "again", "a third time"], rows);
+table(
+  [
+    `${verb} cut before step`,
+    "truth then",
+    "check",
+    "check as the person",
+    "again",
+    "a third time",
+  ],
+  rows,
+);
 act("undo");
 const left = same(before, world(...folders));
 expect("after undo everything is as before", left === "", left);
