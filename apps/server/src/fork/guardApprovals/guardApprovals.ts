@@ -172,7 +172,7 @@ export const openRequests = (read: Extract<RequestsRead, { readonly ok: true }>,
  * The requests that are cards (issue 3377): an agent asked for them, or an older guard kit filed them
  * by itself and their thread stopped and waits. A refusal alone is the agent's business.
  */
-export const cardsOnly = (
+const cardsOnly = (
   requests: ReadonlyArray<GuardRequest>,
   stoppedToWait: (request: GuardRequest) => Effect.Effect<boolean> = () => Effect.succeed(true),
 ) =>

@@ -17,5 +17,6 @@ export function StepFrom({
       : machine === null
         ? gt`Asked by ${{ thread: task }}`
         : gt`Asked by ${{ thread: task }} on ${{ machine: machine.label }}`;
-  return [who, age].filter(Boolean).join(" · ");
+  // The age first: a long thread title is cut at the end of a folded card.
+  return [age, who].filter(Boolean).join(" · ");
 }
