@@ -205,19 +205,18 @@ function traceSchema(tree) {
 }
 
 /**
- * What loads beneath the modules the schema takes only a fixed string from. An edit there cannot
- * change that string, so these files stay free, but none may bring a schema statement: they are
- * walked to be scanned (see compareTrees). So this walk follows more than the closure's does: whole
- * barrels, every file a path could mean, packages linked from a folder, and imports that only the raw
- * text shows (in case lex misread the file). `files`: what it reached, with the patches of imported
- * packages. `unread`: what it could not follow, each with a key that stays the same while the import
- * does. `local` and `remote`: the package imports that resolve in this repository, and outside it.
+ * What loads beneath the modules the schema takes only a fixed string from. It cannot change that
+ * string, so it stays free, but compareTrees searches it for schema statements. `files`: what was
+ * reached; `unread`: imports it could not follow, by a key that lasts as long as the import does;
+ * `local`/`remote`: package imports that resolve in this repository, and outside it.
  */
 function traceBeneath(tree, workspace, literals, walked) {
   const files = new Set();
   const unread = new Map();
   const local = new Set();
   const remote = new Set();
+  // This follows more than the closure's walk: whole barrels, every file a path could mean, linked
+  // folders, and imports only the raw text shows (in case lex misread the file).
   const quiet = {
     tree,
     ...workspace,
@@ -365,10 +364,9 @@ function linkedFiles(ctx, specs, subpath) {
 
 /**
  * The text with comments and the contents of strings, templates and regular expressions blanked
- * (`code`), at the same offsets as the text. `open` says the text ends inside a block comment or a
- * template; `unclear`, that a string or a slash in it can be read in two ways, so `code` may be
- * wrong. `group(match, n)` reads a match's group `n` (found in `code`, `d` flag) from the text,
- * where strings are intact.
+ * (`code`), at the same offsets. `open`: it ends inside a block comment or a template; `unclear`: a
+ * string or slash in it can be read in two ways. `group(match, n)` reads a match's group `n` (found
+ * in `code`, `d` flag) from the text, where strings are intact.
  */
 function lex(text) {
   const code = text.split("");
@@ -1051,9 +1049,8 @@ function guardFileChanges(changes, { staleCommits = 0 } = {}) {
 /**
  * One reason per refused file. `changes`: one entry per path changed since the merge-base, with its
  * `before`/`after` texts (undefined when absent), `sameAsBase` (equals the base's copy) and
- * `fromOldMain` (a commit already on main left it). `staleCommits`: commits the base holds rebased.
- * `beneath`: files to search for statements wherever they are (see traceBeneath).
- * A guard file's own edit is not refused (guardFileChanges lists it).
+ * `fromOldMain` (a commit already on main left it). `staleCommits`: commits the base holds rebased;
+ * `beneath`: see traceBeneath. A guard file's own edit is listed by guardFileChanges, not refused.
  */
 function findSchemaChanges(changes, { closure, beneath = new Set(), staleCommits = 0 }) {
   const reasons = [];
