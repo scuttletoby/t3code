@@ -272,6 +272,7 @@ def collect_file(directory, name, identity, path, archive):
     compressed = kind == "codex" and name.endswith(".zst")
     with source as stream, decoded(stream, compressed) as data:
         validation = Counter() if os.name == "nt" else archive.counts
+        unresolved = validation["unresolved"]
         valid = (
             database
             or (category != "session" and kind != "codex")
@@ -291,7 +292,9 @@ def collect_file(directory, name, identity, path, archive):
         if second and valid and before == after and archive.second_copy(identity, path):
             archive.counts["filesRead"] += 1
             return
-        archive.file_read(identity, before, after, valid and matched)
+        # A torn file is still archived whole. One that names another session proves nothing.
+        torn = matched and not valid and validation["unresolved"] == unresolved
+        archive.file_read(identity, before, after, valid and matched, torn)
 
 
 def collect(root, sub, scope, archive):

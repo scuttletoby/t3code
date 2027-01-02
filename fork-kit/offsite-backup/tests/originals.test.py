@@ -706,6 +706,44 @@ class Archive(unittest.TestCase):
             self.assertEqual(self.check()["unverified"], 1)
             self.assertEqual(self.restored()[0][1].read_bytes(), LINE)
 
+    def test_a_settled_torn_transcript_expires_and_an_unsettled_one_is_a_loss(self):
+        project = self.claude().parent
+        torn = LINE.replace(b"1", b"2") + b'{"cut":'
+        file = project / f"{ID.replace('1', '2')}.jsonl"
+
+        def scan(action, **expected):
+            result = action()
+            self.assertEqual({k: result[k] for k in vault.FAILURES if result[k]}, expected)
+            return result
+
+        file.write_bytes(torn)
+        scan(self.capture, torn=1)
+        file.unlink()
+        # Gone after one look: its writer may have been in the middle of a line.
+        for action in (self.capture, self.check):
+            scan(action, missing=1, unverified=1)
+
+        file.write_bytes(torn)
+        scan(self.capture, torn=1)
+        scan(self.check, torn=1)
+        file.write_bytes(torn + b"1")
+        scan(self.check, torn=1, pending=1)
+        file.unlink()  # Check saw bytes that no capture stored.
+        scan(self.capture, missing=1, unverified=1)
+
+        file.write_bytes(torn + b"1")
+        scan(self.capture, torn=1)
+        scan(self.check, torn=1)
+        file.unlink()
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.capture()
+        for action in (self.capture, self.check, self.capture):
+            self.assertEqual(scan(action)["archivedOnly"], 1)
+        self.assertIn(torn + b"1", [p.read_bytes() for _, p in self.restored()])
+
     def version_one(self):
         # Rebuild the original v1 head over the actual ordered revision bytes.
         key = (self.archive / "inventory.key").read_bytes()

@@ -522,7 +522,10 @@ keeps readable originals and reports gaps. Register a trusted recovery directory
 as another root with the same provider, origin, owner and account. A verified
 session or sidecar absent from those roots counts as `archivedOnly`. So does a second
 copy with the same session ID: two different copies count as `conflicts` while both
-exist, and each stays archived under its own path. Archived
+exist, and each stays archived under its own path. A torn session or sidecar counts as
+`torn` while it exists. It expires like the others once a later scan found it unchanged
+after its capture. Gone before that it stays `missing`, because its writer may have
+been in the middle of a line. Archived
 sessions also satisfy matching native and history references. Empty inputs,
 unavailable roots, unresolved retries, shorter files and other missing items
 still fail. Returning files are read again.
