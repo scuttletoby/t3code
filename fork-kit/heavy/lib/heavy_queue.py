@@ -2630,7 +2630,7 @@ class HoldSampler(Sampler):
     def record(self, wait=None, stopped=False):
         if self.peak:
             try:
-                ok = not stopped and self.status is not None and os.waitstatus_to_exitcode(self.status) == 0
+                ok = self.status is not None and not stopped and os.waitstatus_to_exitcode(self.status) == 0
             except ValueError:
                 ok = False
             record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait, step=self.step, ok=ok)

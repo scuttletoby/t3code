@@ -667,7 +667,7 @@ function owedOf(
         const seen = Math.min(starting.length, measured[measured.length - 1]!.agents);
         const startingMb = sumOf(starting);
         pooledMb += startingMb;
-        // Above the last point its amount in proportion, but never more than the further ones owe whole (#3427),
+        // Above the last point its amount in proportion, but never more than the further ones owe whole,
         // nor than all of these owe beside the amount of the others.
         const grownMb = Math.min(
           agentGrowthMb(measured, starting.length),
