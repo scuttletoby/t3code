@@ -2104,6 +2104,20 @@ class State(Case):
         learned = self.facts('--fresh')[1]['memory']['owedMb']
         self.assertEqual(learned, hq.reservation('build', self.cost(build), state, out=lambda m: None)[0])
         self.assertGreater(learned, start)
+        # #2850: one old outlier: the capacity rule charges what the queue books, by the same heavy.queue.booking
+        runs = [self.cost(build) * 3] + [self.cost(build)] * 12
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'build': runs}, 'steps': {'build': {'s': {'runs': [[r, 1] for r in runs],
+                                                                                   'at': 1}}}}, f)
+        charged = {}
+        for booking in ('recent', 'highest'):
+            self.machine_file({'version': 1, 'heavy': {'queue': {'booking': booking}}})
+            want = hq.reservation('build', self.cost(build), state, out=lambda m: None, booking=booking)[0]
+            charged[booking] = want
+            self.assertEqual(self.facts('--fresh')[1]['memory']['owedMb'], want, booking)
+            self.assertEqual(self.facts('--kind', 'build', '--step', 's', '--mb', '128', '--fresh')[1]['memory']['costMb'],
+                             want, booking)
+        self.assertLess(charged['recent'], charged['highest'])
         for text in ('{broken', '', '[]'):
             with open(os.path.join(state, 'peaks.json'), 'w') as f:
                 f.write(text)
