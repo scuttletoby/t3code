@@ -66,7 +66,7 @@ if "refuse" in parts:
     code, out = vin("mkdir -p /usr/local/lib/t3code /home/p/x && cp /root/lab/guard.py /usr/local/lib/t3code/ && (adduser -D p || useradd p) 2>/dev/null; chown -R p /home/p; cat /etc/passwd > /tmp/b; %s setup --person p /home/p/x; echo; cmp /etc/passwd /tmp/b && ls -d /etc/t3code /var/lib/t3code-free 2>&1" % G)
     print(out); sys.exit(0 if '"ok": false' in out and "t3free" not in vin("cat /etc/passwd")[1] else 1)
 for part in parts:
-    if part in ("boot", "again"):
+    if part in ("boot", "again", "hunt"):
         continue
     print("# %s" % part, flush=True)
     if vin("cd /root/lab && %s -u %s.py" % (PY, part), 1500, show=True)[0]:
@@ -142,5 +142,26 @@ if "again" in parts:
     print("## started after %d of 10 restarts" % good)
     if good < 10:
         failed.append("again")
+if "hunt" in parts:
+    # The exact order of the restart that failed: linger switched on again, its own service written, sync, reboot. Then only looking.
+    print(vin(PY + " -c \"import sys;sys.path.insert(0,'/root/lab');import lab;lab.person();print(lab.setup())\"")[1])
+    vin("mkdir -p /var/log/journal; systemd-tmpfiles --create --prefix /var/log/journal; systemctl restart systemd-journald; printf 'sleep 9999' > /var/lib/t3code-free/start; chown t3free /var/lib/t3code-free/start")
+    print(vin("systemctl --version | head -1; findmnt -no SOURCE,FSTYPE,OPTIONS /var; systemctl cat systemd-logind user@.service sshd | grep -E '^(After|Before|Wants|Requires)'")[1])
+    boot_id = lambda: vin("cat /proc/sys/kernel/random/boot_id", 10)[1]
+    bad = 0
+    for n in range(40):
+        old = boot_id()
+        vin("loginctl disable-linger lab-person; sleep 1; loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config; sync; reboot" % PY, 20)
+        time.sleep(8); up(); first = boot_id(); began = time.time(); live = False; other = first == old
+        while time.time() - began < 90 and not live:
+            live = vin("systemctl is-active t3code-free", 10)[1] == "active"; time.sleep(0.5)
+        took = time.time() - began
+        print("| restart %d | %s | %.1f s after ssh answered | first answer from the %s start |" % (n + 1, "started" if live else "**NOT STARTED**", took, "OLD" if other else "new"), flush=True)
+        if not live or took > 5 or other:
+            bad += 1
+            if bad < 6:
+                print(vin("cat /proc/sys/kernel/random/boot_id; uptime; ls -l /var/lib/systemd/linger; systemctl list-jobs --no-pager; systemctl status user@$(id -u lab-person) systemd-logind --no-pager -n 15; journalctl -b --no-pager -o short-monotonic | grep -vE 'kernel: (ACPI|pci|acpi)' | tail -250")[1][-24000:], flush=True)
+                print("---- the start before", vin("journalctl -b -1 --no-pager -o short-monotonic | tail -40")[1][-4000:], flush=True)
+    print("## late or not started: %d of 40" % bad)
 power_cut()
 print("## not as wanted: %s" % failed); sys.exit(1 if failed else 0)

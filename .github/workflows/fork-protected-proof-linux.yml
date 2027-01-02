@@ -3,7 +3,7 @@ name: Fork protected proof Linux
 # Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, with made-up files and sign-ins.
 on:
   push:
-    branches: [research/protected-proof-linux-3229]
+    branches: [research/protected-linux-restarts-3229]
 
 permissions: {}
 
