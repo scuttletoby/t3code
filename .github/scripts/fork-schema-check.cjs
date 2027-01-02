@@ -979,10 +979,14 @@ function parseApprovals(text) {
   return data.approvals;
 }
 
-/** The approvals at `rev` (none without a rev). */
+/** The approvals at `rev` (none without a rev). The seam check reads them too. */
 function readApprovals(rev) {
   if (!rev) return [];
-  return parseApprovals(blobAt(rev, APPROVALS) && git(["show", `${rev}:${APPROVALS}`]));
+  try {
+    return parseApprovals(blobAt(rev, APPROVALS) && git(["show", `${rev}:${APPROVALS}`]));
+  } catch (error) {
+    throw new Error(`${APPROVALS} at ${rev} cannot be read: ${error.message}`, { cause: error });
+  }
 }
 
 /**
@@ -1118,7 +1122,7 @@ function main(argv) {
   try {
     approvals = readApprovals(configRef);
   } catch (error) {
-    console.error(`${APPROVALS} at ${configRef} cannot be read: ${error.message}`);
+    console.error(error.message);
     return 2;
   }
   const mergeBase = git(["merge-base", base, head]).trim();
@@ -1180,6 +1184,8 @@ function main(argv) {
 }
 
 module.exports = {
+  APPROVALS,
+  approvedEdits,
   compareTrees,
   findSchemaChanges,
   guardFileChanges,
@@ -1187,6 +1193,7 @@ module.exports = {
   lex,
   parseApprovals,
   parseRawDiff,
+  readApprovals,
   schemaClosure,
   traceSchema,
   CHECK_FILES,

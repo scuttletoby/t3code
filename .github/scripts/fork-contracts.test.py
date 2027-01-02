@@ -7283,8 +7283,8 @@ CHECK_STEPS = {
     "Refuse changes to upstream files the fork leaves alone": ('node .github/scripts/fork-upstream-files-check.cjs '
                                                                '--config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" '
                                                                '"$UPSTREAM_FILES"', RANGE_ENV),
-    "Fork lines in upstream files": ('node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" '
-                                     '"$HEAD_SHA"', {**UPSTREAM_ENV, "DEFAULT_SHA": "${{ github.sha }}",
+    "Fork lines in upstream files": ('node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" '
+                                     '--approvals-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"', {**UPSTREAM_ENV, "DEFAULT_SHA": "${{ github.sha }}",
                                                      "FORK_SEAM_FROM_UPSTREAM": "${{ steps.range.outputs.upstream != '' }}"}),
 }
 

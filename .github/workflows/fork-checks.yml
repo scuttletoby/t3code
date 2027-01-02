@@ -324,7 +324,7 @@ jobs:
           BASE_SHA: ${{ steps.range.outputs.upstream || steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
           FORK_SEAM_FROM_UPSTREAM: ${{ steps.range.outputs.upstream != '' }}
-        run: node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
+        run: node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" --approvals-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
 
       # Hosted CI job volume is a budget (#2387 S4): speed work cuts jobs, never adds parallel shards. No fork workflow's
       # matrix job may run more parallel jobs than the base's .github/fork-matrix-budget.json allows (fork-tests.yml's

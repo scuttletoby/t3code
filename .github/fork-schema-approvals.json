@@ -1,7 +1,8 @@
 {
   "about": [
     "Approved edits of a migration's text: one file, its exact old blob, its exact new blob, one line why.",
-    "fork-schema-check.cjs reads this file from the default branch, so an entry counts only once it is merged, in a",
+    "fork-schema-check.cjs and fork-seam-check.cjs (the upstream lines the edit takes out) read this file from the",
+    "default branch, so an entry counts only once it is merged, in a",
     "pull request of its own (a gate file: its critical lenses check the entry). It approves that one edit and",
     "nothing else: another old or new text, the way back, a delete, a rename or a mode change stays refused.",
     "Only for a new text that makes the same schema: installs that ran the old one never run the new one.",

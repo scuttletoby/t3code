@@ -888,7 +888,9 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
         env:
           SEAM_REF: ${{ needs.changes.outputs.light == 'true' && 'HEAD' || 'HEAD^1' }}
-        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" --no-upstream HEAD^1 HEAD
+          # Approved edits of a migration count from main only, as in the schema step below.
+          MAIN_SHA: ${{ needs.changes.outputs.tested_main }}
+        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" ${MAIN_SHA:+--approvals-ref "$MAIN_SHA"} --no-upstream HEAD^1 HEAD
 
       # Fork checks skips light runs. For a stacked PR the merge's first parent isn't main.
       - name: Check pull request upstream approvals
