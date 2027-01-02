@@ -315,6 +315,41 @@ class Archive(unittest.TestCase):
         self.assertEqual(health['bytes'], 8)
         self.assertIn(self.day, health['incomplete'])
 
+    def test_log_that_grows_without_a_seal_fails(self):
+        # Never sealed: no pins row, and every other fact looks healthy.
+        live = self.home / 'server.trace.ndjson'
+        live.touch()
+        st = live.stat()
+        os.link(live, self.queue / f'{st.st_dev}-{st.st_ino}-1.pin')
+        self.assertTrue(self.collect()['ok'])
+        os.truncate(live, archive.STUCK + 1)
+        result = self.collect()
+        self.assertEqual((result['ok'], result['stuck']), (False, 1))
+        self.assertEqual(result['streams']['trace'], 'no-rotations')
+        # Its last name goes without a receipt: never silent, and the pin stays.
+        os.truncate(live, 1)
+        self.assertEqual(self.collect()['errors'], 0)
+        live.unlink()
+        self.assertEqual(self.collect()['errors'], 1)
+        self.assertEqual(len(list(self.queue.glob('*.pin'))), 1)
+
+    def test_only_a_shrinking_backlog_passes(self):
+        def queue(count):
+            with self.db:
+                for _ in range(count):
+                    self.db.execute("""INSERT INTO receipts(stream,generation,kind,pin,lo,hi,reason,at,mtime)
+                        SELECT stream,max(generation)+1,kind,pin,0,8,'idle',at,mtime FROM receipts""")
+        self.add()
+        queue(3)
+        with patch.object(archive, 'BATCH', 1):
+            first, second = self.collect(), self.collect()
+            self.assertEqual([(r['ok'], r['draining'], r['pending']) for r in (first, second)],
+                             [(True, True, 3), (True, True, 2)])
+            queue(1)
+            stalled = self.collect()
+            self.assertEqual((stalled['ok'], stalled['pending']), (False, 2))
+        self.assertTrue(self.collect()['ok'])
+
     def test_interrupted_retirement_releases_only_acknowledged_pins(self):
         pin = self.add()
         (self.home / 'provider').unlink()
