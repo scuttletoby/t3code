@@ -6,7 +6,7 @@ Only on a disposable lab machine: it refuses without /etc/t3-lab-disposable."""
 import ctypes, errno, grp, hashlib, json, os, pwd, shutil, signal, socket, stat, struct, subprocess, sys, time
 
 ACCOUNT, HOME, ROOT = "t3free", "/var/lib/t3code-free", "/var/lib/t3code-root"
-ETC = "/etc/t3code"
+ETC, LINGER = "/etc/t3code", "/var/lib/systemd/linger/" + ACCOUNT
 POLICY, SECRET = ETC + "/policy.json", ETC + "/protected"  # the first is open to all and names nothing
 RECORD, BEFORE = SECRET + "/record.json", SECRET + "/before.json"
 ME, UNITS = "/usr/local/lib/t3code/guard.py", "/etc/systemd/system/"
@@ -92,7 +92,7 @@ def check_computer():
         raise Refuse("systemd %d is too old, %d is needed" % (version, MIN_SYSTEMD))
     if not os.path.exists("/sys/fs/cgroup/cgroup.controllers"):
         raise Refuse("the old control groups (v1) are in use")
-    if any(m["fs"] == "9p" and m["at"].startswith("/mnt/") for m in mounts()) or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop"):
+    if any(m["fs"] == "9p" and m["at"].startswith("/mnt/") for m in mounts()) or "microsoft" in os.uname().release.lower():
         if not os.environ.get("LAB_ALLOW_WSL"):
             raise Refuse("this Linux runs inside Windows (WSL)")
     return version
@@ -116,7 +116,7 @@ def folder_problems(folder, person):
         out.append("a whole home or drive cannot be protected: " + folder)
     if st.st_uid != person.pw_uid:
         out.append("the folder belongs to somebody else: " + folder)
-    here = os.path.normpath(m["root"] + "/" + os.path.relpath(folder, m["at"]))
+    here = os.path.join(m["root"], os.path.relpath(folder, m["at"]))
     for other in rows:
         if other["at"] != m["at"] and other["dev"] == m["dev"] and inside(other["root"], here):
             out.append("a part of the folder is also shown at " + other["at"])
@@ -168,18 +168,17 @@ def close_one(path, want, saved, save):
         os.close(fd)
 
 
-def linked_files(folder):
-    """Files with a second name: the closed top folder does not cover the other name."""
+def special_files(folder, free_uid):
+    """Files with a second name, which the closed top folder does not cover, and whatever still belongs to Free time."""
     stack = [folder]
     while stack:
         with os.scandir(stack.pop()) as it:
             for e in it:
-                if e.is_dir(follow_symlinks=False):
+                s = e.stat(follow_symlinks=False)
+                if stat.S_ISDIR(s.st_mode):
                     stack.append(e.path)
-                elif e.is_file(follow_symlinks=False):
-                    s = e.stat(follow_symlinks=False)
-                    if s.st_nlink > 1:
-                        yield e.path, s
+                if s.st_uid == free_uid or (stat.S_ISREG(s.st_mode) and s.st_nlink > 1):
+                    yield e.path, s
 
 
 def rights(record, fix):
@@ -203,10 +202,12 @@ def rights(record, fix):
                 jobs.append((up, lambda mode: mode & ~0o022))
             up = os.path.dirname(up)
     for f in record["folders"]:
-        for path, s in linked_files(f["path"]):
+        for path, s in special_files(f["path"], record["uid"]):
             if s.st_uid != person.pw_uid:
-                found.append("a file of another account has a second name: " + path)
-                if fix:  # its owner can always reopen it, so the project gets a copy of its own
+                found.append("it belongs to another account: " + path)
+                if fix and not (stat.S_ISREG(s.st_mode) and s.st_nlink > 1):
+                    os.chown(path, person.pw_uid, person.pw_gid, follow_symlinks=False)
+                elif fix:  # its owner can always reopen it, so the project gets a copy of its own
                     fd = open_safe(path); tmp = path + ".t3-own"
                     with os.fdopen(fd, "rb") as src, open(tmp, "xb") as dst:
                         shutil.copyfileobj(src, dst); os.fchown(dst.fileno(), person.pw_uid, person.pw_gid); os.fchmod(dst.fileno(), stat.S_IMODE(s.st_mode) & 0o700)
@@ -245,11 +246,11 @@ def nologin_date():
     return None, None
 
 
-def make_account():
+def make_account(uid=-1):
     if not account():
-        if os.path.lexists(HOME):
-            raise Refuse("a folder is already at " + HOME)
-        must("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", HOME, "--shell", "/bin/bash", "--comment", "T3 Code Free time", ACCOUNT)
+        own_group = ["--gid", ACCOUNT] if sh("getent", "group", ACCOUNT)[0] == 0 else ["--user-group"]
+        same_number = ["--uid", str(uid)] if uid > 0 and sh("getent", "passwd", str(uid))[0] else []
+        must("useradd", "--system", *own_group, *same_number, "--no-create-home", "--home-dir", HOME, "--shell", "/bin/bash", "--comment", "T3 Code Free time", ACCOUNT)
     cut("account-made")
     who = account()
     # Locked and expired: no screen, ssh, cron or su sign-in. systemd starts it without a sign-in.
@@ -261,8 +262,14 @@ def make_account():
             lines = open(f).readlines(); keep = [l for l in lines if l.split(":")[0] not in (ACCOUNT, str(who.pw_uid))]
             if keep != lines:
                 write(f, "".join(keep))
+    if os.path.exists(LINGER):
+        os.unlink(LINGER)
     if not os.path.isdir(HOME):
         os.mkdir(HOME, 0o700)
+    elif os.lstat(HOME).st_uid != who.pw_uid:  # the account was deleted and made again with another number
+        for base, dirs, files in os.walk(HOME):
+            for n in dirs + files:
+                os.chown(base + "/" + n, who.pw_uid, who.pw_gid, follow_symlinks=False)
     os.chown(HOME, who.pw_uid, who.pw_gid); os.chmod(HOME, 0o700)
     return who
 
@@ -291,7 +298,7 @@ RootDirectory=%s
 MountAPIVFS=yes
 BindReadOnlyPaths=/usr /etc %s -/run/systemd/resolve -/run/NetworkManager/resolv.conf -/var/lib/ca-certificates -/mnt/wsl/resolv.conf
 BindPaths=%s
-InaccessiblePaths=-%s
+InaccessiblePaths=-%s -/etc/shadow -/etc/gshadow -/etc/shadow- -/etc/gshadow-
 TemporaryFileSystem=/dev/shm:mode=1777
 PrivateTmp=yes
 PrivateDevices=yes
@@ -486,7 +493,7 @@ def check(record=None, state="protected"):
     shown = sh("systemctl", "show", "t3code-free.service", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "NeedDaemonReload")[1]
     if sorted(shown.split("\n")) != ["DropInPaths=", "FragmentPath=" + UNITS + "t3code-free.service", "NeedDaemonReload=no"]:
         bad.append("something changes the unit: " + shown.replace("\n", " "))
-    if sh("systemctl", "is-enabled", "user@%d.service" % who.pw_uid)[1] != "masked":
+    if sh("systemctl", "is-enabled", "user@%d.service" % who.pw_uid)[1] != "masked" or os.path.exists(LINGER):
         bad.append("the Free time account may run things on its own")
     missing = False
     for f in record["folders"]:
@@ -521,7 +528,12 @@ def setup(person_name, folders):
     person = pwd.getpwnam(person_name)
     if person.pw_uid == 0:
         raise Refuse("the person is the administrator account")
-    old = load(RECORD)
+    try:
+        old = load(RECORD)
+    except Refuse:
+        old = None
+    if not old and os.path.exists(BEFORE):  # only the record was lost: the old rights are still known
+        old = {"state": "setting up", "uid": account().pw_uid if account() else -1}
     if not old and (account() or os.path.lexists(HOME)):
         raise Refuse("this computer already has an account or folder of that name")
     if old and old["state"] == "undoing":
@@ -542,7 +554,7 @@ def setup(person_name, folders):
     left = stop()
     if left:
         raise Refuse("old programs of the account do not end")
-    who = make_account(); record["uid"] = who.pw_uid
+    who = make_account(record["uid"]); record["uid"] = who.pw_uid
     write(RECORD, json.dumps(record), 0o600); cut("account")
     make_units(record, who); cut("units")
     probe_files(record)
@@ -564,7 +576,7 @@ def repair():
     left = stop()
     if left:
         raise Refuse("Free time does not stop: restart the computer")
-    who = make_account()
+    who = make_account(record["uid"])
     if who.pw_uid != record["uid"]:
         raise Refuse("the Free time account is another one: run setup")
     make_units(record, who)
@@ -587,6 +599,8 @@ def tidy():
 def undo():
     record = load(RECORD)
     if record is None:
+        if os.path.exists(BEFORE) or account():
+            raise Refuse("the record is missing: run setup again, then remove")
         return tidy()
     record["state"] = "undoing"
     write(RECORD, json.dumps(record), 0o600); cut("undo-record")

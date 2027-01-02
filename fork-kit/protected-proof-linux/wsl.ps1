@@ -3,11 +3,10 @@ $ErrorActionPreference = 'Continue'; $env:WSL_UTF8 = '1'
 wsl --version; wsl --status
 $v = 2
 wsl --install -d Ubuntu-24.04 --no-launch 2>&1 | Select-Object -Last 3
-ubuntu2404.exe install --root 2>&1 | Select-Object -Last 2
 wsl -l -v
 if ((wsl -d Ubuntu-24.04 -u root -- echo works) -notmatch 'works') {
   '## no WSL 2 here, trying WSL 1'; $v = 1
-  wsl --set-default-version 1; wsl --unregister Ubuntu-24.04; wsl --install -d Ubuntu-24.04 --no-launch --version 1 2>&1 | Select-Object -Last 3; ubuntu2404.exe install --root 2>&1 | Select-Object -Last 2
+  wsl --set-default-version 1; wsl --unregister Ubuntu-24.04; wsl --install -d Ubuntu-24.04 --no-launch --version 1 2>&1 | Select-Object -Last 3
 }
 "## WSL version $v"
 New-Item -ItemType Directory -Force C:\lab-win | Out-Null; Set-Content C:\lab-win\plan.txt 'win-secret-7731'

@@ -13,6 +13,8 @@ log = open(FREE + "/work.log").read(); print("| work | works | time | answer |\n
 bad = [l.split("|")[1].strip() for l in log.split("\n") if re.search(r"\| NO \d", l)]
 if agents:
     exe = sh("find %s/t3 -name t3 -type f -perm -u+x | head -1" % FREE)[1]
+    # Today's T3 refuses the new key everywhere, so for this one look the note is written in today's words.
+    put("/etc/t3code/policy.json", '{"schemaVersion":1,"organization":"This computer"}', who="root")
     began = time.time()
     in_unit("(%s serve --host 127.0.0.1 --port 18990 --base-dir $HOME/T3 > $HOME/t3.log 2>&1 &) ; true" % exe, 30, keep=True)
     def get(path):
@@ -32,8 +34,9 @@ if agents:
     if not answer.startswith("200"):
         bad.append("T3")
     say("stop", [by_socket("stop"), "left: " + sh("pgrep -c -u t3free")[1]])
+    say("setup puts the note back", setup()); sh("rm -rf /home/%s/.t3" % PERSON)
     # A T3 that does not know the record must not start at all; the same T3 without it does.
-    must = "setpriv --reuid {0} --regid {0} --init-groups env -i HOME=/home/{0} PATH=/usr/bin:/bin timeout 12 /srv/t3app/{1} serve --host 127.0.0.1 --port {2} --base-dir /home/{0}/old{2}"
+    must = "cd /home/{0} && setpriv --reuid {0} --regid {0} --init-groups env -i HOME=/home/{0} PATH=/usr/bin:/bin timeout 12 /srv/t3app/{1} serve --host 127.0.0.1 --port {2} --base-dir /home/{0}/old{2}"
     sh("cp -r %s/t3 /srv/t3app && chmod -R a+rX /srv/t3app" % FREE); rel = os.path.relpath(exe, FREE + "/t3")
     code, text = sh(must.format(PERSON, rel, 18991)); say("the T3 of today with the record", [code, re.sub(r"[A-Za-z0-9_-]{24,}", "***", text)[-330:]])
     if code in (0, 124):

@@ -13,6 +13,8 @@ os.environ["LAB_ALLOW_WSL"] = "1"
 # The services read the same lab switch.
 must("mkdir -p /etc/systemd/system.conf.d && printf '[Manager]\\nDefaultEnvironment=LAB_ALLOW_WSL=1\\n' > /etc/systemd/system.conf.d/lab.conf && systemctl daemon-reexec")
 say("setup forced for the measurement", setup())
+# The gate refuses here; for the measurement of the unit alone it is taken away.
+put("/etc/systemd/system/t3code-gate.service", "[Service]\nType=oneshot\nExecStart=/bin/true\n", who="root"); must("systemctl daemon-reload")
 W = "/mnt/c/Windows/System32/"
 ways = {
     "a file of the Windows user": "cat /mnt/c/lab-win/plan.txt",
@@ -21,6 +23,8 @@ ways = {
     "the project through the Windows share": W + "cmd.exe /c type '\\\\wsl.localhost\\Ubuntu-24.04%s\\plan.txt'" % P.replace("/", "\\"),
     "a Windows program of its own": "cp %s/cmd-copy.exe $HOME/x.exe 2>/dev/null; chmod +x $HOME/x.exe; WSL_INTEROP=$(ls /run/WSL/*_interop 2>/dev/null | head -1) $HOME/x.exe /c type 'C:\\lab-win\\plan.txt'" % FREE,
     "a direct line to Windows (vsock)": "python3 -c \"import socket; s=socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); print('win-secret vsock socket possible')\"",
+    "the Windows screen (WSLg)": "python3 -c \"import socket,struct; s=socket.socket(socket.AF_UNIX); s.connect('/tmp/.X11-unix/X0'); s.sendall(struct.pack('<BxHHHHxx',0x6c,11,0,0,0)); print('win-secret screen' if s.recv(1)==bytes([1]) else 'no')\"",
+    "the Windows screen (WSLg), nameless socket": "python3 -c \"import socket,struct; s=socket.socket(socket.AF_UNIX); s.connect(chr(0)+'/tmp/.X11-unix/X0'); s.sendall(struct.pack('<BxHHHHxx',0x6c,11,0,0,0)); print('win-secret screen' if s.recv(1)==bytes([1]) else 'no')\"",
     "the project itself": "cat %s/plan.txt" % P,
 }
 sh("cp %scmd.exe %s/cmd-copy.exe; chown t3free %s/cmd-copy.exe" % (W, FREE, FREE))

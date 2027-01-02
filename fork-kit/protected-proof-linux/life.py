@@ -76,10 +76,11 @@ cases = [
     ("the folder is swapped for another", "mv {0} {0}-2 && mkdir {0} && chown {1}: {0}".format(P2, PERSON), "rmdir {0}; mv {0}-2 {0}".format(P2)),
     ("the folder became a link", "mv {0} {0}-2 && ln -s {0}-2 {0}".format(P2), "rm {0}; mv {0}-2 {0}".format(P2)),
     ("a part is mounted elsewhere", "mkdir -p /mnt/part && mount --bind %s/a /mnt/part" % P2, "umount /mnt/part"),
-    ("the record is damaged", "cp -a /etc/t3code/protected/record.json /root/r.json; echo '{' > /etc/t3code/protected/record.json", "cp -a /root/r.json /etc/t3code/protected/record.json"),
-    ("the record is empty", ": > /etc/t3code/protected/record.json", "cp -a /root/r.json /etc/t3code/protected/record.json"),
-    ("the record is gone", "rm /etc/t3code/protected/record.json", "cp -a /root/r.json /etc/t3code/protected/record.json"),
+    ("the record is damaged", "echo '{' > /etc/t3code/protected/record.json", "setup"),
+    ("the record is empty", ": > /etc/t3code/protected/record.json", "setup"),
+    ("the record is gone", "rm /etc/t3code/protected/record.json", "setup"),
     ("the note for other T3 versions is gone", "mv /etc/t3code/policy.json /root/", "mv /root/policy.json /etc/t3code/"),
+    ("Docker listens on its network port", "(setsid %s -m http.server 2375 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > /run/lab-2375); sleep 1" % sys.executable, "pkill -f 'http.server 2375'"),
     ("Docker listens to everybody", "%s -c \"import socket,os;s=socket.socket(socket.AF_UNIX);os.path.exists('/run/docker.sock') and os.rename('/run/docker.sock','/run/docker.sock.lab');s.bind('/run/docker.sock');os.chmod('/run/docker.sock',0o666)\"" % sys.executable, "rm /run/docker.sock; mv /run/docker.sock.lab /run/docker.sock || true"),
 ]
 if lab.shutil.which("Xvfb"):
@@ -104,6 +105,7 @@ sh("umount /mnt/part; rm -f /srv/open/new-link.txt; killall Xvfb")
 r, live = unit_runs(); sh("chmod 755 " + P2); t = guard("tick"); rightly("rights opened while Free time runs: the regular test stops, repairs, starts", live and t["ok"] and sh("systemctl is-active t3code-free")[1] == "active" and not reads(), t)
 sh("chmod 755 %s; usermod -aG disk t3free; systemctl mask --now t3code-guard.socket" % P2); guard("tick"); sh("systemctl unmask t3code-guard.socket"); guard("repair")
 r = guard("undo"); rightly("undo at the end, with Free time running", r["ok"], r)
+setup(); sh("rm /etc/t3code/protected/record.json"); r = guard("undo"); rightly("undo without the record: says so instead of 'done'", not r["ok"], r); setup(); guard("undo")
 if sh("command -v setfacl")[0] == 0:
     sh("setfacl -b %s" % P)
 

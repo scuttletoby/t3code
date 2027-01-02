@@ -5,7 +5,7 @@ case $(uname -m) in aarch64) A=arm64;; *) A=x64;; esac
 go() { local name=$1 t0=$(date +%s%3N); shift; local out; out=$(timeout 200 bash -c "$*" 2>&1); local c=$?
   printf '| %s | %s | %s ms | %s |\n' "$name" "$([ $c = 0 ] && echo yes || echo "NO $c")" $(($(date +%s%3N)-t0)) "$(tail -c $([ $c = 0 ] && echo 90 || echo 700) <<<"$out" | tr '\n|' '  ' | sed -E 's/[A-Za-z0-9_-]{30,}/***/g')"; }
 export PATH="$HOME/tools/node/bin:$HOME/tools/npm/bin:$HOME/.cargo/bin:$PATH" npm_config_prefix="$HOME/tools/npm" npm_config_update_notifier=false
-go "who and where" 'id; ls -m / /home /srv 2>&1'
+go "who and where" 'id; ls -m / /home'
 go "own Node from nodejs.org" "curl -fsSL https://nodejs.org/dist/v24.13.0/node-v24.13.0-linux-$A.tar.xz | tar xJ -C tools && mv tools/node-v* tools/node && node --version"
 cd work
 go "git clone over https" 'git config --global user.name Free; git config --global user.email free@example.invalid; git clone -q --depth 1 https://github.com/octocat/Hello-World hw && ls hw'
