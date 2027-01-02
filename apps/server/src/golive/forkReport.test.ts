@@ -1233,6 +1233,7 @@ describe("__fork-report settings", () => {
       "names the repo the lens tools of reviewRules (counted) act on; switches nothing",
     pullRequestHold:
       "names a project's pull request hold check and skip labels; only narrows failure alerts",
+    folderLimit: "one project's folder limit: saved only so far; nothing reads it yet",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     limitResumeChildMaxAge:

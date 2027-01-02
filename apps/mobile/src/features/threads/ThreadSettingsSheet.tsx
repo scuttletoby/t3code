@@ -1,3 +1,4 @@
+import { ForkFolderRow } from "./forkFolderRow"; // Fork (folder switch)
 import {
   getPromptControlledTraits,
   getTraitSelectChange,
@@ -319,6 +320,7 @@ export type ExistingThreadSettingsRouteParams = {
 };
 
 type ThreadSettingsSessionValue = {
+  readonly projectId: ProjectId | null; // Fork (folder switch)
   readonly environmentId: EnvironmentId | null;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
@@ -588,6 +590,7 @@ function ThreadSettingsSessionProvider(
 
   const value = {
     environmentId,
+    projectId: props.projectId, // Fork (folder switch)
     ...(providerInstanceId ? { providerInstanceId } : {}),
     providerGroups,
     runtimeMode: compatibleRuntimeMode,
@@ -919,6 +922,7 @@ function ThreadSettingsOptionsItem(props: {
             </Animated.View>
           );
         })}
+        <ForkFolderRow {...session} Row={OptionMenu} />
         <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
           <OptionMenu
             isLast

@@ -196,6 +196,7 @@ describe("fork settings seam", () => {
       "reviewRules",
       "placementNeeds",
       "pullRequestHold",
+      "folderLimit",
     ] as const) {
       const project = decodeProjectOverrides({ [key]: null, defaultAutoPull: false });
       expect(Object.hasOwn(project, key), key).toBe(false);
@@ -280,6 +281,11 @@ describe("fork settings seam", () => {
     expect(personOnlyKeysFromRepoFile({}, { waitChecks: { field: "scripts" } })).toEqual([
       "waitChecks",
     ]);
+  });
+
+  it("reads a folder limit it does not know as the limit, never as no limit", () => {
+    expect(decodeProjectOverrides({ folderLimit: "anywhere" }).folderLimit).toBe("anywhere");
+    expect(decodeProjectOverrides({ folderLimit: "ask" }).folderLimit).toBe("only");
   });
 
   it("reads and validates pullRequestHold, keeping bad values off and matching hold rules", () => {

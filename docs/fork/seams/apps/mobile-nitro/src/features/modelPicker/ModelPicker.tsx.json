@@ -1,4 +1,12 @@
 {
-  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
-  "added": ["readonly onPickPermission?: () => void;", "target.onPickPermission?.();"]
+  "why": "Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode. One choice beside the access mode, saved per project: may its agents use files outside it? (fork files fork/folderSwitch and forkFolderRow, #3229). Hidden until an agent keeps the choice.",
+  "added": [
+    "readonly onPickPermission?: () => void;",
+    "target.onPickPermission?.();",
+    "import { forkFolderRows } from \"./forkFolderRow.tsx\"; // Fork (folder switch)",
+    "readonly project: readonly [EnvironmentId | undefined, ProjectId | null]; // Fork (folder switch)",
+    "rows.push(...forkFolderRows(...state.project, OptionMenuRow)); // Fork (folder switch)",
+    "const projectId = draftTarget ? draftTarget.projectId : threadPicks.projectId; // Fork (folder switch)",
+    "project: [target?.environmentId, projectId], // Fork (folder switch)"
+  ]
 }

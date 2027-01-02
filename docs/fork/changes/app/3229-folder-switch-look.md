@@ -1,0 +1,5 @@
+- Change: one choice beside the access mode, saved per project: may its agents use files outside it, or only the project. Hidden and without effect until an agent keeps it.
+- Why: a person wants to keep work in one project away from the rest of the computer, without accounts, setup or an administrator.
+- Setting: `projectOverride.folderLimit`
+- Default: not set (anywhere, as before)
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)

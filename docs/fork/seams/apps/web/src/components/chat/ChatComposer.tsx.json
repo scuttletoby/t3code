@@ -1,5 +1,5 @@
 {
-  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Include the stable ref in the effect dependencies. #3227: Explain setup before sending and keep the draft when the user presses Enter without an agent. #3229: Manage the active project's folders from the composer.",
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Include the stable ref in the effect dependencies. #3227: Explain setup before sending and keep the draft when the user presses Enter without an agent. #3229: Manage the active project's folders from the composer. One choice beside the access mode, saved per project: may its agents use files outside it? (fork files fork/folderSwitch and forkFolderRow, #3229). Hidden until an agent keeps the choice.",
   "added": [
     "}, [submitComposerRef, submitComposerStable]);",
     "import { showSetupHint } from \"../fork/firstStart/setupHint\";",
@@ -25,6 +25,7 @@
     "setupHint",
     "{...(showSetupPlaceholder ? { placeholder: setupHint } : {})}",
     "import { ProjectFoldersButton } from \"../fork/ProjectFoldersButton\";",
-    "<ProjectFoldersButton env={environmentId} id={activeProjectId} cwd={gitCwd} />"
+    "<ProjectFoldersButton env={environmentId} id={activeProjectId} cwd={gitCwd} />",
+    "projectId={activeProjectId} // Fork (folder switch)"
   ]
 }
