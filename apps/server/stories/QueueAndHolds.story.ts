@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
 
 import { typedQueueStories } from "./forkTypedQueue.ts";
+import { usageHoldStories } from "./forkUsageHold.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
@@ -10,6 +11,7 @@ const claudeModel = { instanceId: ProviderInstanceId.make("claude"), model: "cla
 
 describe("Spec: Queue and Holds", () => {
   typedQueueStories();
+  usageHoldStories();
   it.effect.each(["provider_error", "usage_limit"] as const)(
     "holds a queued message after a %s failure until resumed or reset passes",
     (failureClass) => {

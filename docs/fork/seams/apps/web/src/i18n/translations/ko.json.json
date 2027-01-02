@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"로컬 모델\",",
     "\"2ff1149c36eb04b0\": \"이 컴퓨터에서 실행\",",
@@ -175,6 +175,13 @@
     "\"b168d2ff1cdedc15\": \"이 이슈의 라벨을 변경할 권한이 없습니다.\",",
     "\"890b403d88d95060\": \"완료가 저장되지 않았습니다.\",",
     "\"3d9a5f0a58c2fd27\": \"해당 스레드 열기\",",
-    "\"d2ebeef61d64f220\": \"완료로 표시됨\","
+    "\"d2ebeef61d64f220\": \"완료로 표시됨\",",
+    "\"85763292411f761e\": [[\"account\"], \"의 사용량이 소진되었습니다. 재설정: \", [\"time\"], \".\"],",
+    "\"31bd5c3727b8b831\": \"이 메시지들은 아직 전송되지 않았습니다. 그때 전송됩니다.\",",
+    "\"ced6378dab22abb7\": \"이 메시지는 아직 전송되지 않았습니다. 그때 전송됩니다.\",",
+    "\"17d92bc7d0d96b75\": \"계정 전환\",",
+    "\"6613dec18998c6c2\": \"그래도 보내기\",",
+    "\"8b208b812f0b175b\": \"같은 계정을 기다리는 중\",",
+    "\"1fde8e922113f4b4\": \"계정을 전환하지 못했습니다\","
   ]
 }

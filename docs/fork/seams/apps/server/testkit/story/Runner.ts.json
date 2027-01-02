@@ -1,0 +1,23 @@
+{
+  "why": "#3116: A message sent while its account is known to be out of usage waits in the queue; stories can change what is outside the server, such as usage readings.",
+  "added": [
+    "import type * as Scope from \"effect/Scope\";",
+    "import type * as ThreadQueueGate from \"../../src/fork/threadQueueGate.ts\"; // Fork",
+    "import type * as ProjectionStore from \"../../src/orchestration-v2/ProjectionStore.ts\"; // Fork",
+    "/** Fork: what `attach` reads from the story's server. */",
+    "export type AttachContext =",
+    "| EventSink.EventSinkV2",
+    "| Orchestrator.OrchestratorV2",
+    "| ProjectionStore.ProjectionStoreV2",
+    "| ThreadQueueGate.ThreadQueueGate;",
+    "/** Fork: starts services over the story's own server (forkAccounts.ts). */",
+    "readonly attach?: (",
+    "runtime: Context.Context<AttachContext>,",
+    ") => Effect.Effect<void, never, Scope.Scope>;",
+    "attach,",
+    "if (attach !== undefined) yield* attach(runtime); // Fork",
+    "// Fork: see Step.act.",
+    "case \"Act\":",
+    "return yield* Effect.andThen(step.run, settle);"
+  ]
+}

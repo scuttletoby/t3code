@@ -1,14 +1,17 @@
 // Fork (issue 1499 part 3, S5): one line under a queued row saying whether it steers into the running
 // turn's next step, waits for the turn to end or is paused with its queue, and why (forkQueuedDelivery.ts).
+import { usageHoldLabels, waitsForUsage } from "@t3tools/client-runtime/fork/usage-hold";
 import {
   resolveActiveThreadRun,
   type QueuedThreadRun,
 } from "@t3tools/client-runtime/state/thread-workflows";
+import { useMessages } from "gt-react";
 
 import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
 import { useQuietThreadProjection } from "~/state/entities";
 import { useUpdatePause } from "../fork/updatePause/useForkUpdatePauseItems";
+import { ForkUsageHoldNote, type ForkUsageHold } from "../fork/usageHold/ForkUsageHoldNote";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   awaitingDelivery,
@@ -55,15 +58,32 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
 export function ForkQueuedDeliveryNote({
   entry,
   sending,
-}: {
+  note = null,
+  activeRunId = null,
+  canAct = false,
+  canSend = false,
+}: Partial<ForkUsageHold> & {
   readonly entry: QueuedThreadRun | undefined;
   readonly sending: boolean;
 }) {
   const context = useDeliveryContext(entry);
+  const messages = useMessages();
+  const environmentId = useThreadRouteRef()?.environmentId;
   if (sending || entry === undefined) {
     return (
       <span role="status" className="me-1 text-xs text-foreground">
         {awaitingDelivery(sending)}
+      </span>
+    );
+  }
+  // The first row that waits for its account's usage.
+  if (note !== null && environmentId !== undefined)
+    return <ForkUsageHoldNote {...{ note, environmentId, activeRunId, canAct, canSend }} />;
+  // Below the row whose note names the account and the reset (ForkUsageHoldNote.tsx).
+  if (waitsForUsage(entry)) {
+    return (
+      <span className="me-1 text-xs leading-none text-muted-foreground">
+        {usageHoldLabels(messages).waits}
       </span>
     );
   }

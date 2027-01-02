@@ -3064,6 +3064,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : Effect.void;
       // A limited provider would fail and consume every waiting message.
       if (
+        forkQueueGate?.startsPastLimit(queuedRun) !== true && // Fork: issue 3116
         usageLimitHoldsQueue(
           projection,
           queuedRun.providerInstanceId,
@@ -3104,6 +3105,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
+        !(failureClass === "usage_limit" && forkQueueGate?.startsPastLimit(queuedRun)) && // Fork
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // Holding the next fresh occurrence blocks every later tick of the same task.
@@ -19341,6 +19343,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItemRunId: latest.id,
             },
           );
+          // Fork (issue 3116): a person sends this waiting message anyway, so no limit is judged.
+          const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun);
+          const runs = sentAnyway ? [] : projection.runs;
           if (usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,

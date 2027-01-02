@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"Локальная модель\",",
     "\"2ff1149c36eb04b0\": \"Запускать на этом компьютере\",",
@@ -175,6 +175,13 @@
     "\"b168d2ff1cdedc15\": \"У вас нет прав менять метки этой задачи.\",",
     "\"890b403d88d95060\": \"«Готово» не сохранено.\",",
     "\"3d9a5f0a58c2fd27\": \"Открыть его тред\",",
-    "\"d2ebeef61d64f220\": \"Отмечено как готовое\","
+    "\"d2ebeef61d64f220\": \"Отмечено как готовое\",",
+    "\"85763292411f761e\": [\"Лимит \", [\"account\"], \" исчерпан до \", [\"time\"], \".\"],",
+    "\"31bd5c3727b8b831\": \"Эти сообщения ещё не отправлены. Они будут отправлены тогда.\",",
+    "\"ced6378dab22abb7\": \"Это сообщение ещё не отправлено. Оно будет отправлено тогда.\",",
+    "\"17d92bc7d0d96b75\": \"Сменить аккаунт\",",
+    "\"6613dec18998c6c2\": \"Всё равно отправить\",",
+    "\"8b208b812f0b175b\": \"Ждёт тот же аккаунт\",",
+    "\"1fde8e922113f4b4\": \"Не удалось сменить аккаунт\","
   ]
 }
