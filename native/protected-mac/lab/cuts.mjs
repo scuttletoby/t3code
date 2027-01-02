@@ -1,4 +1,6 @@
 // usage: cuts.mjs <setup|undo|repair> [part/parts]. Cut off before each step, run again, run a third time.
+import * as NodeFS from "node:fs";
+
 import {
   act,
   BASE,
@@ -9,6 +11,7 @@ import {
   press,
   put,
   reads,
+  RECORD,
   same,
   say,
   setup,
@@ -63,6 +66,11 @@ for (let n = 1; n < 60; n++) {
     `${verb} cut before ${step}: never "closed" while readable`,
     !(truth && (check.ok || asPerson.ok)),
   );
+  if (verb === "setup")
+    expect(
+      `setup cut before ${step}: no record while readable`,
+      !(truth && NodeFS.existsSync(RECORD)),
+    );
   // A cut after the last change may already be finished; before that the check has to say so.
   if (verb !== "repair" && check.ok) say("already finished", step);
   expect(

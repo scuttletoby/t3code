@@ -1,5 +1,6 @@
 // The way of a Mac with a window: no sudo, macOS's own administrator question. Nobody can click here, so macOS is
-// told to answer it: first no, then yes. That the person sees exactly one question stays a look on a real Mac.
+// told to answer it: yes. That the person sees exactly one question stays a look on a real Mac.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 
 import {
@@ -18,6 +19,7 @@ import {
   request,
   same,
   sh,
+  wait,
   world,
 } from "./lib.mjs";
 
@@ -37,14 +39,27 @@ const rule = (name) =>
 const old = bash("sudo security authorizationdb read system.privilege.admin 2>/dev/null").out;
 const wanted = JSON.stringify(request(folder));
 
-rule("deny");
-const no = ask("setup", wanted);
+// Left as it is, the question waits. Escape is the person's no.
+NodeFS.writeFileSync("/tmp/request.json", wanted);
+const open = NodeChildProcess.spawn(PROGRAM, ["setup", "/tmp/request.json"]);
+let out = "";
+open.stdout.on("data", (d) => (out += d));
+const closed = new Promise((done) => open.on("exit", () => done(true)));
+await wait(5000);
+const untouched = () => !exists(FREE) && !NodeFS.existsSync(BASE);
+expect("nothing changes while the question is open", open.exitCode === null && untouched(), out);
+let ended = false;
+for (let i = 0; i < 5 && !ended; i++) {
+  bash(`osascript -e 'tell application "System Events" to key code 53'`, { timeout: 5000 });
+  ended = await Promise.race([closed, wait(2000)]);
+}
 expect(
-  "a no changes nothing",
-  no.ok === false && !exists(FREE) && !NodeFS.existsSync(BASE),
-  no.raw,
+  "a no is told and changes nothing",
+  /"declined":true/.test(out) && untouched(),
+  out || "still open",
 );
 expect("and the request is not left behind", bash('ls "$TMPDIR" | grep t3-protected-').text === "");
+if (!ended) bash("killall osascript SecurityAgent; sudo killall SecurityAgent");
 rule("allow");
 const yes = ask("setup", wanted);
 expect(

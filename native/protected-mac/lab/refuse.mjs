@@ -157,7 +157,10 @@ for (const [name, type] of [
 }
 // Another disk mounted inside the project keeps rights of its own.
 NodeFS.mkdirSync(`${good}/inner`);
-bash(`hdiutil attach /tmp/LABEX.dmg -mountpoint '${good}/inner'`);
+const mounted = bash(
+  `hdiutil detach /Volumes/LABEX -force; hdiutil attach /tmp/LABEX.dmg -mountpoint '${good}/inner'; mount`,
+).text;
+expect("another disk is mounted inside", mounted.includes(`${good}/inner`), mounted);
 const inner = setup(good);
 expect(
   "another disk inside the folder: not closed",

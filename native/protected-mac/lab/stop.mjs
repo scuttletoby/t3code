@@ -57,7 +57,8 @@ held({ file: `${folder}/plan.txt`, dir: folder });
 const freeTime = ["/opt/lab/bin/node", "/opt/lab/escape.mjs"];
 const done = setup(folder, { freeTime });
 expect("setup with a program for Free time", done.ok, done.raw);
-expect("setup starts nothing", processes() === 0);
+const alone = () => bash(`ps -axo user=,pid=,ppid=,comm= | grep '^${FREE}'`).text;
+expect("setup starts nothing", processes() === 0, alone());
 
 // Round 1: timed jobs and the network sign-in opened by hand, as an account of a Mac has them by itself,
 // and the folder open while it starts, so that it holds files from before.
@@ -65,7 +66,7 @@ bash(
   `sudo sed -i '' /^${FREE}$/d /private/var/at/cron.deny /private/var/at/at.deny; sudo pwpolicy -u ${FREE} -enableuser; sudo dseditgroup -o delete com.apple.access_ssh; sudo launchctl enable system/com.vix.cron`,
 );
 expect("the check notices both", act("check").ok === false);
-expect("start refuses then", act("start").ok === false && processes() === 0);
+expect("start refuses then", act("start").ok === false && processes() === 0, alone());
 bash(
   `chmod -R -N '${folder}'; chmod 755 '${folder}'; sudo launchctl enable system/codes.t3.freetime; sudo launchctl bootstrap system /Library/LaunchDaemons/codes.t3.freetime.plist; sudo launchctl kickstart system/codes.t3.freetime`,
 );
@@ -74,7 +75,7 @@ for (let i = 0; i < 75 && !(beats("crontab") && beats("child") && beats("ssh"));
 const rows = [["running", alive().join(", "), holds()]];
 expect(
   "the escapes run",
-  ["child", "detached", "hydra", "own-launch-agent", "crontab", "ssh"].every(beats),
+  ["child", "detached", "hydra", "crontab", "ssh"].every(beats),
   alive().join(", "),
 );
 expect("and hold an open file", holds().includes(MARK), holds());

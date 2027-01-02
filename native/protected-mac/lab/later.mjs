@@ -276,6 +276,11 @@ bash(
     folder +
     "'/{new,locked,theirs}.txt",
 );
+expect("nothing of ours is left on a file", !/deny|t3free/.test(bash(`ls -leR '${folder}'`).text));
+// The rows above changed modes and rights of their own.
+bash(
+  `chmod -R -N '${folder}'; chmod -R u=rwX,go=rX '${folder}'; chmod a-x ${files.map((f) => `'${f}'`).join(" ")}`,
+);
 const left = same(clean, world(folder));
 expect("everything as before", left === "" && !exists(FREE), left);
 expect(

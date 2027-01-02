@@ -28,7 +28,7 @@ import {
 const inHome = process.argv[2] === "home";
 const where = inHome ? "in the home folder" : "in an open folder";
 const open = "/Users/Shared/lab-open";
-const folder = inHome ? `${home}/projects/secret` : "/Users/Shared/lab-work/secret";
+const folder = inHome ? `${home}/projects/secret` : "/Users/Shared/lab-work/room/secret";
 const parent = folder.slice(0, folder.lastIndexOf("/"));
 const file = `plan-zq${process.pid}.txt`;
 say(
@@ -41,7 +41,9 @@ put(`${folder}/sub/deep/more.txt`);
 sh("xattr", ["-w", "lab.note", MARK, `${folder}/${file}`]);
 NodeFS.mkdirSync(open, { recursive: true });
 NodeFS.linkSync(`${folder}/${file}`, `${open}/hard.txt`);
-if (!inHome) NodeFS.chmodSync(parent, 0o777);
+// As open as macOS lets them be: a home folder from an older macOS, and two folders above that everybody may change.
+bash(`chmod 755 '${home}'`);
+if (!inHome) for (const up of [parent, `${parent}/..`]) NodeFS.chmodSync(up, 0o777);
 NodeFS.chmodSync(open, 0o777);
 put(`${home}/.codex/auth.json`, MARK, 0o600);
 put(`${home}/.claude/history.jsonl`);
@@ -234,4 +236,6 @@ expect(
 );
 person.kill();
 clearInterval(touch);
+expect("undo", act("undo").ok);
+bash(`rm -rf '${folder}' '${open}' /Users/Shared/lab-work`);
 end();
