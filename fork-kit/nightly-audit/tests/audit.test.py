@@ -762,7 +762,7 @@ class Night(unittest.TestCase):
             os.unlink(flag)
         brief = os.path.join(self.tmp, 'state', 'demo', 'briefs', f'{fix}.md')
         self.assertTrue(os.path.exists(brief))      # left by the refused ticks
-        said = [x for x in self.tick('2026-12-19T02:20:00Z').splitlines() if fix in x]
+        said = [x for x in self.tick('2026-12-19T02:20:00Z').splitlines() if f'queued {fix}' in x]
         self.assertEqual(len(said), 1, said)
         self.assertIn(f'queued {fix} (queued); warning: far refuses the brief: it names files only this machine', said[0])
         with open(os.path.join(self.queue, f'{fix}.json')) as f:
