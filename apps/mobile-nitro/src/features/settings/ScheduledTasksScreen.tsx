@@ -1,3 +1,4 @@
+import * as TaskMode from "@t3tools/client-runtime/fork/task-permissions";
 import { useAtomValue } from "@effect/atom-react";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import {
@@ -496,6 +497,8 @@ function newTaskDraft(
   resolve: MessageResolver,
 ): ScheduledTaskDraft {
   const draft = createDraft(project?.id ?? null, scheduledTaskDefaultModel(config, project));
+  // Before the editor session mounts, the picker already needs the project default.
+  Object.assign(draft, TaskMode.taskDefault(config, draft.projectId, true));
   return template === undefined
     ? draft
     : {
@@ -567,7 +570,10 @@ function ScheduledTaskEditor(props: {
   const environmentId = activeSession?.environmentId ?? props.initialEnvironmentId;
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const fallbackProject = defaultProjectForEnvironment(allProjects, environmentId);
+  const [pickedPermission, setPickedPermission] = useState(false);
+  const followsDefault = !props.task && !pickedPermission;
   const draft: ScheduledTaskDraft =
+    TaskMode.defaultDraft(config, activeSession?.draft, followsDefault) ??
     activeSession?.draft ??
     (props.task !== null
       ? editDraft(props.task)
@@ -795,6 +801,7 @@ function ScheduledTaskEditor(props: {
       interactionMode: task?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(offersGateScripts ? { gateScript: currentDraft.gateScript.trim() || null } : {}),
       creationSource: task?.creationSource ?? "mobile",
+      ...TaskMode.taskDefault(config, currentDraft.projectId, followsDefault),
     };
     submissionPending.current = true;
     setSaving(true);
@@ -975,6 +982,7 @@ function ScheduledTaskEditor(props: {
               projectId: draft.projectId,
               selection: draft.modelSelection,
               runtimeMode: effectiveRuntimeMode,
+              onPickPermission: () => setPickedPermission(true),
               onSelectModel: (modelSelection) =>
                 updateDraft((current) => ({
                   ...current,
@@ -1001,6 +1009,8 @@ function ScheduledTaskEditor(props: {
               }))}
               onSelect={(id) => {
                 const match = allowedRuntimeModes.find((choice) => choice.mode === id);
+                if (!match || managedRuntimeModeDenial(config?.managedPolicy, match.mode)) return;
+                setPickedPermission(true);
                 if (match) updateDraft((current) => ({ ...current, runtimeMode: match.mode }));
               }}
             />

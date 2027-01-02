@@ -2,6 +2,8 @@ import { UserButton, useAuth } from "@clerk/react";
 import { T, useMessages } from "gt-react";
 import { LogInIcon, RotateCwIcon } from "lucide-react";
 
+import { useEffect } from "react";
+import { forkConnectOff, requestForkSignIn, takeForkSignInPrompt } from "../../cloud/forkConnect";
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { retryClerkLoad, useClerkLoadFailed } from "./clerkLoadFailure";
@@ -9,6 +11,7 @@ import { T3_CONNECT_ACCOUNT_PAGES } from "./T3ConnectAccountPages";
 import { useT3ConnectAuthPrompt } from "./useT3ConnectAuthPrompt";
 
 export function T3ConnectSidebarSignIn() {
+  if (forkConnectOff && window.desktopBridge?.connectConfig) return <ForkSignInButton />;
   if (!hasCloudPublicConfig()) return null;
 
   return <ConfiguredT3ConnectSidebarSignIn />;
@@ -55,6 +58,10 @@ function ConfiguredT3ConnectSidebarSignIn() {
   const loadFailed = useClerkLoadFailed();
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Open the requested Clerk modal once its provider finishes loading.
+  useEffect(() => {
+    if (isLoaded && !isSignedIn && takeForkSignInPrompt()) openAuthPrompt();
+  }, [isLoaded, isSignedIn, openAuthPrompt]);
   if (loadFailed) {
     return (
       <SidebarMenu>
@@ -70,7 +77,10 @@ function ConfiguredT3ConnectSidebarSignIn() {
     );
   }
   if (!isLoaded || isSignedIn) return null;
+  return <ForkSignInButton openAuthPrompt={openAuthPrompt} />;
+} // Fork: share the same button before and after the provider loads.
 
+function ForkSignInButton({ openAuthPrompt = requestForkSignIn }: { openAuthPrompt?: () => void }) {
   return (
     <SidebarMenu>
       <SidebarMenuItem>

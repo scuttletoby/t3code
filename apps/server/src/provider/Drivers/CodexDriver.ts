@@ -377,6 +377,7 @@ export const CodexDriver: ProviderDriver<
         return provider;
       }),
       checkUsageLimits,
+      refreshUsageOnInterval: checkUsageLimits,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

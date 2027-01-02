@@ -1,3 +1,4 @@
+import { projectScopeOnly } from "./fork/subjects/selection";
 import { useAtomValue } from "@effect/atom-react";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { fileDisplayName, foldSearchText } from "@t3tools/shared/path";
@@ -87,6 +88,7 @@ export function SettingsScopeSentence() {
   const pathname = useRenderedSettingsPathname();
   const { environments } = useEnvironments();
   if (scope === null || SETTINGS_DEVICE_ONLY_PATHS.has(pathname)) return null;
+
   const props: SettingsScopeMenuProps = {
     value: scope.search,
     singleEnvironment: scope.singleEnvironment,
@@ -99,6 +101,8 @@ export function SettingsScopeSentence() {
   const project = <ProjectScopeMenu {...props} />;
   const environment = <EnvironmentScopeMenu {...props} />;
   const checkout = <CheckoutScopeMenu {...props} />;
+  if (environments.length < 2 && !scope.search.machine && scope.scope.kind !== "unavailable")
+    return projectScopeOnly(scope.groups.length, project, hasCheckouts && checkout);
   const onEnvironment = scope.search.machine || scope.scope.kind === "checkout";
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4">

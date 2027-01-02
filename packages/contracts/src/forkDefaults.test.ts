@@ -1,12 +1,7 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  FORK_SETTING_DEFAULTS,
-  type ForkSettingScope,
-  forkSettingAsSaved,
-  pinnedPart,
-} from "./forkDefaults.ts";
+import { FORK_SETTING_DEFAULTS, forkSettingAsSaved, pinnedPart } from "./forkDefaults.ts";
 import {
   FORK_SERVER_SETTING_KEYS,
   ForkClientSettingsFields,
@@ -24,7 +19,7 @@ const discovered = [
 ];
 const rowId = (row: { readonly scope: string; readonly key: string }) => `${row.scope}.${row.key}`;
 
-const decoded: Readonly<Record<ForkSettingScope, Readonly<Record<string, unknown>>>> = {
+const decoded = {
   server: Schema.decodeSync(ServerSettings)({}),
   projectOverride: Schema.decodeSync(ProjectSettingsOverrides)({}),
   client: Schema.decodeSync(ClientSettingsSchema)({}),
@@ -47,7 +42,10 @@ describe("fork setting defaults", () => {
   it.each(FORK_SETTING_DEFAULTS.map((row) => [rowId(row), row] as const))(
     "pins the default of %s",
     (_id, row) => {
-      const saved = forkSettingAsSaved(row, decoded[row.scope][row.key]);
+      const saved = forkSettingAsSaved(
+        row,
+        (decoded[row.scope] as Readonly<Record<string, unknown>>)[row.key],
+      );
       expect(pinnedPart(row, saved)).toEqual(row.default);
       expect(row.reason.trim()).not.toBe("");
       expect(row.decidedIn).toMatch(/^#\d+$/);
@@ -56,18 +54,59 @@ describe("fork setting defaults", () => {
 
   it("keeps every fork switch off by default except those explicitly enabled", () => {
     expect(FORK_SETTING_DEFAULTS.filter((row) => !row.off).map(rowId)).toEqual([
+      "server.automaticUpdates",
       "server.usagePacingGate",
+      "server.accountFailover",
+      "server.proactiveDelegation",
       "server.waitFor",
       "server.handoff",
+      "server.modelPolicy",
+      "server.placement",
       "server.agentSlots",
       "server.headlessUsageRefreshInterval",
       "server.antigravityUsageLimits",
-      "server.assistant",
+      "server.stopFinishedChildren",
       "server.autoUnlinkFinishedPullRequests",
+      "server.childPullRequestWatch",
+      "server.limitReportOnce",
       "server.limitResumeChildMaxAge",
-      "client.desktopUpdatesOncePerDay",
+      "server.limitResumesPerAccount",
+      "client.calmSidebarEnabled",
       "client.ownerQuestionsPage",
     ]);
+  });
+
+  it("allows delegation and waits while keeping review rules off", () => {
+    const server = decoded.server;
+    const client = decoded.client;
+    expect(server.autoResumeLimitedThreads).toBe(true);
+    expect(server.stopFinishedChildren.enabled).toBe(true);
+    expect(server.childPullRequestWatch).toBe(true);
+    expect(server.limitReportOnce).toBe(true);
+    expect(server.automaticUpdates).toBe(true);
+    expect(server.autoUpdateProviders).toBe(true);
+    expect(server.accountFailover).toBe(true);
+    expect(server.modelPolicy.mode).toBe("advise");
+    expect(server.modelPolicy.allow.length).toBeGreaterThan(0);
+    expect(server.placement.mode).toBe("enforce");
+    expect(client.notificationMode).toBe("notifications");
+    expect(client.inAppNotificationsEnabled).toBe(true);
+    expect(client.notificationsOnlyWhenNeeded).toBe(true);
+    expect(client.calmSidebarEnabled).toBe(true);
+    expect(server.assistant.enabled).toBe(false);
+    expect(client.desktopUpdatesOncePerDay).toBe(false);
+    expect(server.fastWorktreeCheckout).toBe(false);
+    expect(server.guestSharingEnabled).toBe(false);
+    expect(server.workflowsEnabled).toBe(false);
+    expect(server.threadGroupsEnabled).toBe(false);
+    expect(server.activityProbe).toBe(false);
+    expect(server.proactiveDelegation).toBe(true);
+    expect(server.reviewRules).toEqual({ preset: "off" });
+    expect(server.hostTools).toEqual({ computers: {}, projects: [] });
+    expect(server.playtest.enabled).toBe(false);
+    expect(server.lanes.enabled).toBe(false);
+    expect(server.armedSweep.mode).toBe("off");
+    expect(server.orchestratorState).toEqual({ sources: [] });
   });
 });
 
@@ -101,6 +140,7 @@ describe("settings saved by an older build", () => {
         "server.assistant",
         "server.stopFinishedChildren",
         "server.childPullRequestWatch",
+        "server.checkoutCleanupCommand",
         "server.limitReportOnce",
         "server.lanes",
         "server.hostTools",

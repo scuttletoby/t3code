@@ -1,0 +1,13 @@
+{
+  "why": "The Machines section fork-ci/actions/issue-state checks in the fork's pull requests (#3374).",
+  "added": [
+    "## Machines",
+    "<!-- Fork only, checked (\"Issues named\"). One line per kind of machine T3 runs on: \"works:\" and how that was proven there,",
+    "or \"refuses:\" and the sentence the person sees, in quotes. \"Not tried\", \"later\" or an empty line fails.",
+    "Delete this section only when the PR changes nothing but documentation, tests or CI. -->",
+    "- Windows PC:",
+    "- Windows Server without a window:",
+    "- Mac:",
+    "- Linux:"
+  ]
+}

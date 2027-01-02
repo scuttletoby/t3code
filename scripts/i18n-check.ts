@@ -8,6 +8,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
+import "./fork-i18n-check.ts"; // Fork: checks upstream's files and the fork's own texts together.
+
 const APPS = ["apps/web", "apps/mobile", "apps/desktop"];
 const root = NodePath.resolve(import.meta.dirname, "..");
 let failed = false;

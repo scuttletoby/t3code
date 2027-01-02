@@ -101,6 +101,7 @@ import {
   managedRuntimeModeCeilingMessage,
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { Quiescence } from "@t3tools/shared/Quiescence"; // Fork: see parentTaskSyncRetries
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
@@ -275,8 +276,10 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 import * as Notices from "../fork/busyNotices.ts";
+import * as ResultsJoinTurn from "../fork/resultsJoinTurn.ts";
 import * as ForkRemoteParentRunRecord from "../fork/remoteParentRunRecord.ts"; // Fork: a remote task under the settled run
 import * as ForkLimitReport from "../fork/limitReportDelivery.ts"; // Fork: a usage limit stop is reported once
+import * as ForkQueuedAlarm from "../fork/supervise/queuedAlarm.ts"; // Fork: issue 3213
 import * as ForkThreadQueueGate from "../fork/threadQueueGate.ts"; // Fork: an owner's sends run first and alone
 
 const isMessageQuestionAnswer = Schema.is(
@@ -1994,6 +1997,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const forkQueueGate = Option.getOrUndefined(
     yield* Effect.serviceOption(ForkThreadQueueGate.ThreadQueueGate),
   ); // Fork: an owner's sends run first and alone
+  const forkQueuedAlarm = yield* Effect.serviceOption(ForkQueuedAlarm.QueuedAlarm); // Fork: issue 3213
+  const childWakes = ResultsJoinTurn.make(projectionStore, providerSessions, providerAdapters);
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   // Usage snapshots repeat the running turn. Once the queue is empty, only parking
   // another steer under the thread lock can give this attempt something to deliver.
@@ -2980,9 +2985,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
+      // prettier-ignore
       while (
         storedQueuedRun !== undefined &&
+        ( // Fork: a supervisor alarm whose reason went while it waited starts no turn (issue 3213).
         isStalePullRequestWatchWake(projection, storedQueuedRun)
+        || (yield* ForkQueuedAlarm.isOver(forkQueuedAlarm, storedQueuedRun)))
       ) {
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
@@ -3062,6 +3070,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : Effect.void;
       // A limited provider would fail and consume every waiting message.
       if (
+        forkQueueGate?.startsPastLimit(queuedRun) !== true && // Fork: issue 3116
         usageLimitHoldsQueue(
           projection,
           queuedRun.providerInstanceId,
@@ -3102,6 +3111,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
+        !(failureClass === "usage_limit" && forkQueueGate?.startsPastLimit(queuedRun)) && // Fork
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // Holding the next fresh occurrence blocks every later tick of the same task.
@@ -8644,6 +8654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         source !== undefined && (yield* stopReachedRun(command, command.threadId, source.id));
       if (
         source === undefined ||
+        ResultsJoinTurn.hasOwnRun(source, command) ||
         command.dispatchMode.type !== "queue_after_active" ||
         !projection.messages.some(
           (message) => message.id === command.messageId && message.runId === source.id,
@@ -9834,6 +9845,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
               ) + 1),
         requestedAt: now,
+        ...ResultsJoinTurn.keptRequestTime(projection.runs, command, delegatedCompletion),
         startedAt: null,
         completedAt: null,
         checkpointId: null,
@@ -14258,7 +14270,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${queuedRun.id} is missing message or execution state.`,
       });
     }
+    // Fork: only the server moves a result into a turn, and only when its loss would show.
+    const joinsTurn = yield* childWakes.mayJoin(projection, queuedMessage, command);
+    // prettier-ignore
     if (
+      !joinsTurn &&
       queuedMessage.delegatedCompletion !== undefined ||
       queuedMessage.notification !== undefined
     ) {
@@ -14310,6 +14326,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return yield* unattendedRefusal;
     }
+    if (TypedQueue.keepForHandoff(projection, target, queuedMessage, modelSelection))
+      return yield* new OrchestratorDispatchError(TypedQueue.handoffWait(command));
     // A compacting turn cannot take steering input, so steering skips the compaction instead.
     if (
       target !== undefined &&
@@ -14570,6 +14588,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedMessage.idleCompaction === undefined
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
+      ...(joinsTurn ? { delegatedCompletion: queuedMessage.delegatedCompletion } : {}),
       forceRestart: false,
     });
   });
@@ -16093,6 +16112,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const run of runs) {
       if (run.delegatedCompletion?.delivery != null) cohortRunIds.add(run.id);
     }
+    // Fork: Stop also drops a result that joined the stopped turn unread.
+    const taken = yield* childWakes.inTurn(thread.id, runs).pipe(mapDispatchError(input.command));
+    for (const parentRunId of taken) cohortRunIds.add(parentRunId);
     for (const task of subagents) {
       const delivery = task.completionDelivery?.state;
       if (
@@ -18512,6 +18534,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // before loading the cohort state needed to settle an actual delivery.
     const message = yield* projectionStore.getRunMessage(threadId, runId);
     if (message?.delegatedCompletion === undefined) return;
+    // Fork: the wake joined another run's turn. That turn settles it, not this queue entry.
+    if (message.runId !== runId) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "messages", "subagents"],
@@ -18618,12 +18642,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         turnItemStatuses: ["pending", "cancelled"],
         turnItemRunIds: [runId],
       });
+      // Fork: an interrupt that leaves the queue running never dropped a result waiting in
+      // it, so one that joined the interrupted turn goes back. Stop closed its cohort instead.
+      const joined = yield* childWakes.joinedInterrupted(threadId, runId);
       const unread = delegated.flatMap((message) => {
         const itemId = idAllocator.derive.userTurnItem({ messageId: message.id });
         const item = turnItems.find((candidate) => candidate.id === itemId);
         const ownership = message.delegatedCompletion;
+        if (joined?.has(message.id) === false) return [];
         return item === undefined || ownership === undefined ? [] : [{ message, item, ownership }];
       });
+      // A steer the interrupt beat has no item yet. Its delivery is still open and is offered again.
+      for (const owedRunId of ResultsJoinTurn.unaccepted(joined, delegated, unread))
+        yield* offerDelegatedCompletionDelivery(threadId, owedRunId);
+      // prettier-ignore
+      if (joined === undefined)
       if (unread.length === 0 || (yield* projectionStore.hasRunInterruptRequest(threadId, runId)))
         return;
       for (const parentRunId of new Set(unread.map(({ ownership }) => ownership.parentRunId))) {
@@ -19287,6 +19320,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
+        // An older client's Send now must not unhold or reorder the queue between sessions.
+        if (selectedRun && forkQueueGate?.isHeld(command.threadId))
+          return yield* new OrchestratorDispatchError(TypedQueue.handoffWait(command));
         const orderedQueued = queuedRunsInDeliveryOrder(projection);
         // Fork: while the queue gate is held, `startNextQueuedRun` will start the gate-passing run
         // rather than `orderedQueued[0]`, so judge usage limits against the run that will start.
@@ -19313,6 +19349,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItemRunId: latest.id,
             },
           );
+          // Fork (issue 3116): a person sends this waiting message anyway, so no limit is judged.
+          const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun);
+          const runs = sentAnyway ? [] : projection.runs;
           if (usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
@@ -20140,6 +20179,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Waiting on a busy parent must not block the child's next reaction or steer.
   const parentUpdates = yield* KeyedLock.makeRunner<ThreadId>();
   const parentTaskSyncRetries = yield* FiberSet.make();
+  const quiescence = yield* Quiescence; // Fork: a retry counts as work, as the first try does
   const syncDelegatedParentTask = Effect.fn("Orchestrator.syncDelegatedParentTask")(function* (
     childThreadId: ThreadId,
     options: { readonly syncRunId: RunId | undefined; readonly retry: boolean },
@@ -20221,6 +20261,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }).pipe(
           Effect.andThen(
             syncDelegatedParentTask(childThreadId, { syncRunId, retry: true }).pipe(
+              quiescence.busy, // Fork: each try, not the wait between tries
               Effect.retry({ schedule: parentTaskSyncRetry }),
               Effect.delay("1 second"),
               Effect.catchCause((cause) =>
@@ -20437,10 +20478,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 candidate.activeAttemptId === turn.runAttemptId && candidate.status === "running",
             );
             if (run === undefined) return;
+            const waiting = yield* TypedQueue.handoffSteers(projectionStore, run, projection.runs);
             const pending = projection.runs
               .filter(
                 (queued) => queued.status === "queued" && queued.steerWhenReadyRunId === run.id,
               )
+              .concat(waiting)
               .toSorted(
                 (left, right) =>
                   (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
@@ -20466,6 +20509,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
               );
             }
+            // Fork: results that wait for their own turn join this one, after people's steers.
+            const tried = yield* childWakes.offer(run, projection.runs, dispatchWithReceiptEffect);
+            // A declined handoff steer or result stays queued. Usage updates must not keep retrying it.
+            if ((waiting.length > 0 || tried) && turn.runAttemptId !== null)
+              checkedSteers.set(run.threadId, turn.runAttemptId);
           },
           (effect, stored) => threadDispatch.withLock(stored.event.threadId, effect),
           Effect.catchCause((cause) =>
@@ -20538,6 +20586,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.logWarning("Failed to inspect unread steers during recovery", { cause }),
       ),
     );
+    // Fork: a server that stops ends the turn without the run-end reaction above.
+    yield* childWakes.reopenAtStart(threadDispatch.withLock, reopenUnreadDelegatedSteers);
     yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
       Effect.tap((threadIds) =>
         Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),

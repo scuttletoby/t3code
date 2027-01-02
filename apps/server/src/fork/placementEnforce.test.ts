@@ -467,6 +467,24 @@ describe("fork placement enforce (P8)", () => {
       );
     });
 
+    it.effect(
+      "no linked computers at all: does nothing quietly (no sends, no pick, no note)",
+      () => {
+        const world = newWorld();
+        world.cpu.clear();
+        world.access.clear();
+        return run(
+          world,
+          Effect.gen(function* () {
+            assert.strictEqual(success(yield* delegateIn(world)), undefined);
+            assert.deepStrictEqual(world.sent, []);
+            assert.strictEqual(yield* storedPick(), undefined);
+            assert.isUndefined(yield* adviceNote(world));
+          }),
+        );
+      },
+    );
+
     it.effect("no full-access link: runs here, and a narrower link is never sent to", () => {
       const world = newWorld();
       world.access.set(boxId, "auto");

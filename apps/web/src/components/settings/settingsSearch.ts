@@ -1,3 +1,4 @@
+import { forkDownloadUrl } from "@t3tools/shared/forkReleases";
 import { HOSTED_APP_CHANNEL } from "~/branding";
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
@@ -17,6 +18,7 @@ import type { MessageResolver } from "../../i18n/messages";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
 import { FORK_SETTINGS_LABEL, FORK_SETTINGS_SEARCH_ITEMS } from "./forkSettingsSearchItems"; // Fork
+import * as ForkSettingsSearch from "./forkSettingsSearchWords"; // Fork
 
 export type SettingsPath =
   | "/settings/projects"
@@ -1938,6 +1940,7 @@ export function settingsForThisPlatform(
   return items.filter(
     (item) =>
       (isElectron || item.desktopOnly !== true) &&
+      (!item.releaseChannelOnly || forkDownloadUrl === null) &&
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&
       (!item.windowsOnly || isWindowsPlatform(platform)),
@@ -1956,6 +1959,14 @@ export function searchSettings(
   items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS,
   translate: (message: string | Msg) => string = mSource,
 ): ReadonlyArray<SettingsSearchItem> {
+  const forkMatches = ForkSettingsSearch.searchSettingsWithForkWords(
+    query,
+    settingsForThisPlatform(items),
+    SETTINGS_SECTION_LABELS,
+    SETTINGS_NAV_LABELS,
+    translate,
+  ); // Fork
+  if (forkMatches !== null) return forkMatches; // Fork
   const normalizedQuery = normalizeSearchText(query);
   if (normalizedQuery.length === 0) return [];
   const queryTokens = normalizedQuery.split(" ");
@@ -2010,6 +2021,7 @@ export function isAdvancedTypographyTarget(targetId: string): boolean {
  * stay on after the jump.
  */
 export function revealSettingsSearchTarget(targetId: string): void {
+  if (!ForkSettingsSearch.shouldPersistSearchTargetReveal(targetId)) return; // Fork
   if (isAdvancedTypographyTarget(targetId)) {
     writeLocalStorageValue(TYPOGRAPHY_ADVANCED_STORAGE_KEY, true, false, Schema.Boolean);
   }

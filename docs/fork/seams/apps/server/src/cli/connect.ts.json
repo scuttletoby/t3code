@@ -1,9 +1,18 @@
 {
-  "why": "`serve --hold-work`: a held copy's home shares the live server's T3 Connect environment id and sign-in. The CLI's unlink path (disconnectCloud) and its turn-Connect-on check (requireConnectAllowed) each call the refusal in cloud/holdWorkConnect.ts once.",
+  "why": "`serve --hold-work`: a held copy's home shares the live server's T3 Connect environment id and sign-in. The CLI's unlink path (disconnectCloud) and its turn-Connect-on check (requireConnectAllowed) each call the refusal in cloud/holdWorkConnect.ts once. Check the running server again after waiting for the host request lock and identify the unlink session. Return the result of the live tunnel check to Windows host setup and allow the Windows prerequisite check.",
   "added": [
+    "import type { ChildProcessSpawner } from \"effect/process\";",
+    "import { withBootMode } from \"./forkBootMode.ts\";",
+    "import { requireConnectOwner, withConnectSubject } from \"../cloud/forkConnectOwner.ts\";",
     "import * as HoldWorkConnect from \"../cloud/holdWorkConnect.ts\";",
+    "// The host request lock can delay us past a server restart. Recheck before the POST.",
+    "yield* requireConnectOwner(runtimeState.value.forkConnect);",
+    "Effect.updateService(EnvironmentAuth.EnvironmentAuth, withConnectSubject),",
+    "return false;",
     "// Fork: a held copy shares the live server's environment id; refuse before the relay delete.",
     "yield* HoldWorkConnect.refuseCliOnHeldCopy(yield* ServerConfig.ServerConfig);",
+    "| ChildProcessSpawner.ChildProcessSpawner",
+    "if (\"alwaysOn\" in flags && flags.alwaysOn) run = withBootMode(run, BootService.BootService);",
     "yield* HoldWorkConnect.refuseCliOnHeldCopy(yield* ServerConfig.ServerConfig); // Fork: a held copy"
   ]
 }

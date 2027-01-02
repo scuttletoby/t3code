@@ -151,6 +151,7 @@ class Config:
         self.home = os.path.normpath(values['home'])
         self.pinned_version = self.target_version = values['targetVersion']
         self.target_asked = False  # True once a command named its target (with_target)
+        self.manual_update = False  # an in-app request, never permission to interrupt busy work
         self.automatic = False  # True for an update no person asked for just now (with_automatic)
         self.release_base_url = values['releaseBaseUrl']
         self.stage_dir = os.path.normpath(values['stageDir'])

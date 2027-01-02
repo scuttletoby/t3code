@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import * as ForkBackgroundReads from "../fork/supervise/backgroundReads.ts";
+import * as ForkUnreadableThreads from "../fork/unreadableThreads.ts";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -2464,6 +2465,7 @@ export function threadShellFromProjection(
   }
   const latestUserMessage = userMessages[0] ?? null;
   const pendingBackgroundTasks = derivePendingBackgroundWork({
+    backgroundOwner: projection.thread,
     latestRun,
     providerThreads: projection.providerThreads,
     turnItems: projection.turnItems,
@@ -7274,6 +7276,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND CASE WHEN json_valid(item.payload_json)
                     THEN (item.type = 'user_message' AND json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer'))
                       OR (item.type = 'notification' AND json_extract(item.payload_json, '$.source.kind') = 'system' AND json_extract(item.payload_json, '$.source.launchedThreadId') IS NOT NULL)
+                      OR (item.type = 'notification' AND json_extract(item.payload_json, '$.source.kind') = 'delegated_task' AND json_extract(item.payload_json, '$.outcome') <> 'updated')
                     ELSE 0 END
               `;
             case "delegated-completions":
@@ -7303,6 +7306,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       AND json_extract(requested.payload_json, '$.delegatedTaskId') IS NOT NULL
                       AND requested.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
                       AND task.child_thread_id = child.thread_id
+                      AND json_valid(task.payload_json) -- Fork: one damaged row fails every thread's read
                       AND json_extract(task.payload_json, '$.origin') = 'app_owned'
                       AND json_extract(task.payload_json, '$.result') IS NULL
                   ) OR (
@@ -7315,6 +7319,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     )
                     AND (SELECT status FROM orchestration_v2_projection_runs
                          WHERE thread_id = child.thread_id
+                           AND (status <> 'queued' OR json_valid(payload_json)) -- Fork: as above
                            AND NOT (status = 'queued' AND json_extract(payload_json, '$.queueHeld') IS 1)
                          ORDER BY ordinal DESC LIMIT 1
                     ) IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
@@ -13043,6 +13048,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   pendingRuntimeRequest: null,
                   pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
                   pendingBackgroundTasks: derivePendingBackgroundWork({
+                    backgroundOwner: thread,
                     latestRun:
                       latestRunId === null || status === "idle"
                         ? null
@@ -13291,6 +13297,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               };
         const pendingBackgroundTasks = [
           ...derivePendingBackgroundWork({
+            backgroundOwner: thread,
             latestRun: latestRunForBackground,
             providerThreads,
             turnItems: pendingTurnItems,
@@ -14240,6 +14247,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getPlan: readOnReader(getPlan),
       getProviderControlContext: readOnReader(getProviderControlContext),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
+      ...ForkUnreadableThreads.isolateLimitReads(sql, readOnReader(getLimitRecoveryCandidates)),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       ...ForkBackgroundReads.makeBackgroundReads(sql, providerThreadHasPendingBackgroundTasks),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),

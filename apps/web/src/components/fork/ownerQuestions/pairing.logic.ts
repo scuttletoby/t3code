@@ -3,11 +3,10 @@
  * and a machine link that expired or ends within 5 days (upstream's `peerLinkHealth`). A link that
  * is only unreachable or failing is left out: no new pairing code fixes it.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import type { EnvironmentId, PeerLinkSummary } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 
 export interface PairingMachine {
   readonly environmentId: EnvironmentId;
@@ -30,8 +29,8 @@ export interface PairingHost {
 export interface ApprovalWait {
   readonly environmentId: EnvironmentId;
   readonly machineLabel: string;
-  /** Where to approve: the connection's own words (with the code) when it gave some. */
-  readonly step: string;
+  /** The connection's own words (where to approve, the code), when it gave some. */
+  readonly detail: string | null;
 }
 
 export interface LinkWait {
@@ -41,8 +40,8 @@ export interface LinkWait {
   readonly linkedLabel: string;
   /** Days left before it ends, or null once it has ended. */
   readonly expiresInDays: number | null;
-  readonly title: string;
-  readonly step: string;
+  /** When it ended (ms), as far as that is known: one the other machine ended early has no time. */
+  readonly expiredAt: number | null;
 }
 
 export interface PairingView {
@@ -50,7 +49,7 @@ export interface PairingView {
   readonly links: ReadonlyArray<LinkWait>;
   /** Labels of connected machines whose link list could not be read. */
   readonly unreadHosts: ReadonlyArray<string>;
-  readonly count: number;
+  readonly loading: boolean;
 }
 
 /** One host's link list as read: a structural view of the atom's AsyncResult. */
@@ -98,15 +97,11 @@ function approvalWait(machine: PairingMachine): ApprovalWait | null {
   if (!machine.enabled || machine.phase !== "reconnecting" || !machine.awaitingApproval) {
     return null;
   }
-  const detail = machine.detail?.trim() || null;
   return {
     environmentId: machine.environmentId,
     machineLabel: machine.label,
-    // The connection's own words already say "Approve this device on <machine>", so they replace
-    // that sentence instead of repeating it.
-    step: detail
-      ? `${detail} It is in ${machine.label}'s Settings → Connections, or on another device signed in to it.`
-      : `Approve this device on ${machine.label}, in its Settings → Connections, or from another device signed in to it.`,
+    // The row's title says that sentence already.
+    detail: machine.detail?.replace(`Approve this device on ${machine.label}.`, "").trim() || null,
   };
 }
 
@@ -115,19 +110,16 @@ function linkWait(host: PairingHost, link: PeerLinkSummary, now: DateTime.Utc): 
   const expired = health.kind === "expired";
   const daysLeft = health.kind === "reachable" ? health.expiresInDays : null;
   if (!expired && daysLeft === null) return null;
-  const renew = `Link ${link.label} from ${host.label} again with a new pairing code from ${link.label}`;
   return {
     hostEnvironmentId: host.environmentId,
     hostLabel: host.label,
     linkedEnvironmentId: link.environmentId,
     linkedLabel: link.label,
     expiresInDays: expired ? null : daysLeft,
-    title: expired
-      ? `${host.label}'s link to ${link.label} expired`
-      : `${host.label}'s link to ${link.label} expires in ${daysLeft === 1 ? "1 day" : `${daysLeft} days`}`,
-    step: expired
-      ? `${renew}. Agents on ${host.label} cannot work on ${link.label} until then.`
-      : `${renew} before then.`,
+    expiredAt:
+      expired && DateTime.isLessThanOrEqualTo(link.expiresAt, now)
+        ? DateTime.toEpochMillis(link.expiresAt)
+        : null,
   };
 }
 
@@ -165,6 +157,6 @@ export function pairingWaits(input: {
     approvals,
     links,
     unreadHosts: unreadHosts.toSorted(byText),
-    count: approvals.length + links.length,
+    loading: input.hosts.some((host) => host.links === "loading"),
   };
 }

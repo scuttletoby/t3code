@@ -1,4 +1,7 @@
 {
-  "why": "#2689 (part of #2333 list-only seam sync): includes promoteEndsFinishedRun in queueWorkflowStatesEqual so UI state updates when an active run's attempt ends.",
-  "added": ["left.promoteEndsFinishedRun === right.promoteEndsFinishedRun &&"]
+  "why": "#2689 (part of #2333 list-only seam sync): includes promoteEndsFinishedRun in queueWorkflowStatesEqual so UI state updates when an active run's attempt ends. #3288: Explain the wait and keep Send now out of a session handoff.",
+  "added": [
+    "left.promoteEndsFinishedRun === right.promoteEndsFinishedRun &&",
+    "left.handoffWait === right.handoffWait &&"
+  ]
 }

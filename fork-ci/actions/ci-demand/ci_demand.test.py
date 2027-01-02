@@ -457,7 +457,7 @@ class State(Case):
             ('job completed_at empty', 'jobs', lambda b: [j.update(completed_at=None) for j in b['jobs']]),
             ('job without runner_name', 'jobs', lambda b: [j.pop('runner_name') for j in b['jobs']]),
             ('job without status', 'jobs', lambda b: [j.pop('status') for j in b['jobs']]),
-            ('job not completed', 'jobs', lambda b: [j.update(status='in_progress') for j in b['jobs']]),
+            ('job not finished', 'jobs', lambda b: [j.update(status='in_progress', conclusion=None) for j in b['jobs']]),
             ('job without conclusion', 'jobs', lambda b: [j.pop('conclusion') for j in b['jobs']]),
             ('run without status', 'workflow_runs', lambda b: [r.pop('status') for r in b['workflow_runs']]),
             ('run without conclusion', 'workflow_runs', lambda b: [r.pop('conclusion') for r in b['workflow_runs']]),
@@ -1187,6 +1187,42 @@ class Batch(Case):
         self.numbers('--jobs', 'batch')
         self.assertEqual([q['variables']['ids'] for q in self.queries()], [['WFR_101', 'WFR_102', 'WFR_201'],
                                                                            ['WFR_201']])
+
+    def test_a_job_github_never_finishes_is_closed_a_day_after_its_run_in_both_reads(self):
+        # #3305: a job still queued, and one in progress although it has its result and end, on completed runs.
+        ends = {'status': 'queued', 'conclusion': None, 'completed_at': None}
+        for r in self.pages[DAY1]['workflow_runs'] + self.pages[DAY2]['workflow_runs']:
+            r['updated_at'] = '2026-11-03T12:00:00Z'   # 24 hours before NOW: not yet over the limit
+        self.pages[J102]['jobs'][1].update(ends, started_at='2026-11-01T11:00:00Z')
+        self.pages[J201]['jobs'][0]['status'] = 'in_progress'
+        nodes = [NODES[101], node(102, NODES[102]['checkSuite']['checkRuns']['nodes'][0], check_run(
+            5, None, '2026-11-01T11:00:00Z', None, status='QUEUED')), node(201, check_run(
+                6, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:50:00Z', status='IN_PROGRESS'))]
+        self.serve({**{k: [ok(v)] for k, v in self.pages.items()},
+                    'graphql': [gql(*nodes), gql(nodes[1])] * 2})
+        count = lambda doc: [doc['days']['total'][k] for k in (
+            'ci_hours', 'jobs_result_unknown', 'still_queued_jobs', 'never_started_jobs', 'runs_without_jobs')]
+        for mode, asked in (('rest', J102), ('batch', 'graphql')):
+            with self.subTest(mode):
+                shutil.rmtree(self.cache, True)
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                self.clock = NOW
+                code, doc = self.numbers('--jobs', mode)
+                self.assertEqual((code, count(doc)[:2], count(doc)[3:]), (0, [3.25, 0], [0, 0]), self.err)
+                self.clock = NOW + 1   # only the young unsettled run is asked for again, and now closed
+                n = len(self.calls())
+                code, doc = self.numbers('--jobs', mode)
+                self.assertEqual((code, count(doc)), (0, [3.25, 1, 0, 0, 0]), self.err)
+                self.assertEqual([c[-1] for c in self.calls()[n:]], [asked])
+                code, doc = self.numbers('--jobs', mode)
+                self.assertEqual((code, count(doc), doc['requests']), (0, [3.25, 1, 0, 0, 0], 0), self.err)
+        self.assertIn('never finished (result unknown): 1', self.run_main()[1])
+
+    def test_a_re_run_still_going_is_not_closed_by_the_age_of_the_attempt_before_it(self):
+        run = {'id': 7, 'run_attempt': 1, 'status': 'completed', 'updated_at': '2026-11-01T00:00:00Z'}
+        jobs = [{'id': a, 'run_attempt': a, 'status': 'queued'} for a in (1, 2)]
+        self.assertEqual([j['status'] for j in M.close_jobs({'jobs': jobs}, run)['jobs']], ['result_unknown', 'queued'])
 
     def test_graphql_points_count_in_a_share_of_their_own(self):
         share_file = os.path.join(self.d, 'share.json')

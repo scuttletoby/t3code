@@ -1,7 +1,9 @@
 {
-  "why": "Upstream's test graph is now the server's own, which brings the fork's agent slot gate along (the continuation worker's wake). One import and one layer that keep the gate quiet there: no slot limit and no 30 s readings (slots/replaySlots.testkit.ts). Tests only.",
+  "why": "Upstream's test graph is now the server's own, which brings the fork's agent slot gate along (the continuation worker's wake). One import and one layer that keep the gate quiet there: no slot limit and no 30 s readings (slots/replaySlots.testkit.ts). Tests only. #3116: A message sent while its account is known to be out of usage waits in the queue; the replay server exposes the queue gate its orchestrator reads.",
   "added": [
     "import * as ReplaySlots from \"../src/slots/replaySlots.testkit.ts\"; // Fork",
-    "Layer.provide(ReplaySlots.layer), // Fork: no agent slot limit in replays"
+    "Layer.provide(ReplaySlots.layer), // Fork: no agent slot limit in replays",
+    "import * as ForkThreadQueueGate from \"../src/fork/threadQueueGate.ts\";",
+    "ForkThreadQueueGate.layer, // Fork: the orchestrator's queue gate"
   ]
 }

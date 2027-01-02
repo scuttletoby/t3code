@@ -1,5 +1,5 @@
 {
-  "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble. Also #2689 (part of #2333 list-only seam sync): offers Send now when workflow.promoteEndsFinishedRun is true so a queued message can close a running run whose attempt already ended (lost counts 3/3). #2931: Show pending Send now feedback and distinguish an enabled button from a disabled one.",
+  "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble. Also #2689 (part of #2333 list-only seam sync): offers Send now when workflow.promoteEndsFinishedRun is true so a queued message can close a running run whose attempt already ended (lost counts 3/3). #2931: Show pending Send now feedback and distinguish an enabled button from a disabled one. #3288: Explain the wait and keep Send now out of a session handoff. #3116: A message sent while its account is known to be out of usage waits in the queue; the first waiting row carries the note with Switch account, Send anyway and Cancel.",
   "added": [
     "import { ForkQueuedDeliveryNote } from \"./forkQueuedDeliveryNote\"; // Fork (steer in)",
     "(!startsOwnTurn ||",
@@ -13,7 +13,20 @@
     "const sending = sendingId !== null && sendingId === item.runId;",
     "const entry = queued[item.serverIndex ?? -1];",
     "aria-busy={sending}",
-    "<ForkQueuedDeliveryNote entry={entry} sending={sending} />"
+    "const handoffWait = workflow?.handoffWait;",
+    "{handoffWait && <small role=\"status\">{handoffWait}</small>}",
+    "import { usageHoldNote } from \"@t3tools/client-runtime/fork/usage-hold\"; // Fork (usage hold)",
+    "const usageHold = handoffWait ? null : usageHoldNote(queued); // Fork (usage hold)",
+    "const canSendQueued = canSendRun; // Fork (usage hold)",
+    "// Fork (usage hold): the first waiting row's note has the actions.",
+    "const held = usageHold?.first === entry && {",
+    "note: usageHold,",
+    "activeRunId: activeRun?.id ?? null,",
+    "canAct: props.canOperateThread && !isEditing,",
+    "canSend: canSendQueued(item.startsOwnTurn) && busyRunId === null,",
+    "}; // Fork (usage hold)",
+    "const canSendRun: typeof canSendQueued = (...row) => !held && canSendQueued(...row);",
+    "{!handoffWait && <ForkQueuedDeliveryNote entry={entry} sending={sending} {...held} />}"
   ],
   "announced": {
     "since": "2026-12-27",

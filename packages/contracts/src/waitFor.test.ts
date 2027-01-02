@@ -44,10 +44,10 @@ const record = {
 };
 
 describe("wait settings", () => {
-  it("decodes a missing settings block to the working-setup defaults", () => {
+  it("enables waits and limits on fresh installs and preserves sparse wait blocks", () => {
     const settings = decodeServerSettings({});
-    expect(settings.waitFor).toEqual(decodeWaitFor({}));
-    expect(settings.waitFor.enabled).toBe(true);
+    expect(settings.waitFor).toEqual(decodeWaitFor({ enabled: true }));
+    expect(decodeServerSettings({ waitFor: { maxPerThread: 7 } }).waitFor.enabled).toBe(false);
     expect(settings.waitChecks).toEqual({});
     expect(settings.agentSlots.enabled).toBe(true);
     expect(settings.agentSlots.mode).toBe("observe");

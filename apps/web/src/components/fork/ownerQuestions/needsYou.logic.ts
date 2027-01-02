@@ -4,10 +4,12 @@
  * sign-in anywhere clears its row on the next status push. A machine that is not connected now is
  * named as not read: its last statuses may be stale, so none of them is listed.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
-
-import type { NeedsYouStepsView } from "./needsYouSteps.logic";
+import type {
+  EnvironmentId,
+  ProviderInstanceId,
+  ServerProvider,
+  PromptIndex,
+} from "@t3tools/contracts";
 
 export interface NeedsYouMachine {
   readonly environmentId: EnvironmentId;
@@ -20,13 +22,11 @@ export interface SignedOutProvider {
   readonly machineLabel: string;
   readonly instanceId: ProviderInstanceId;
   readonly providerName: string;
-  /** What the owner does, in one sentence. */
-  readonly step: string;
 }
 
 export interface NeedsYouView {
   readonly signedOut: ReadonlyArray<SignedOutProvider>;
-  /** Labels of the machines whose providers were not read because they are not connected. */
+  /** Labels of the machines whose current provider statuses are unknown. */
   readonly unread: ReadonlyArray<string>;
 }
 
@@ -48,12 +48,6 @@ export function isSignedOut(provider: ServerProvider): boolean {
     provider.installed &&
     provider.auth.status === "unauthenticated"
   );
-}
-
-function signInStep(provider: ServerProvider): string {
-  return provider.setup?.canAuthenticate === true || provider.driver === "antigravity"
-    ? "Open provider settings to sign in."
-    : "Sign in from a terminal on that machine, then refresh provider status in settings.";
 }
 
 /**
@@ -85,18 +79,18 @@ export function needsYou(
   const signedOut: SignedOutProvider[] = [];
   const unread: string[] = [];
   for (const machine of machines) {
-    if (!machine.connected) {
+    const providers = machine.connected ? providersOf(machine.environmentId) : undefined;
+    if (!providers) {
       unread.push(machine.label);
       continue;
     }
-    for (const provider of providersOf(machine.environmentId) ?? []) {
+    for (const provider of providers) {
       if (!isSignedOut(provider)) continue;
       signedOut.push({
         environmentId: machine.environmentId,
         machineLabel: machine.label,
         instanceId: provider.instanceId,
         providerName: providerName(provider),
-        step: signInStep(provider),
       });
     }
   }
@@ -110,42 +104,44 @@ export function needsYou(
   return { signedOut, unread: unread.toSorted(byText) };
 }
 
-/**
- * The page's first line: owner questions, and the sign-ins and steps that wait on a machine, in one
- * line, so it never reads "nothing" beside either of them. When this server cannot read issues, it
- * gives only what waits on the machines.
- */
-export function needsYouCountText(
-  questions: number,
-  signIns: number,
-  steps: number,
-  issuesSupported = true,
-): string {
-  const onMachines = [
-    signIns === 0 ? null : signIns === 1 ? "1 sign-in" : `${signIns} sign-ins`,
-    steps === 0 ? null : steps === 1 ? "1 step" : `${steps} steps`,
-  ].filter((part): part is string => part !== null);
-  if (!issuesSupported) {
-    if (onMachines.length === 0) return "No sign-in waits on your machines.";
-    return `${onMachines.join(" and ")} ${signIns + steps === 1 ? "waits" : "wait"} on your machines.`;
-  }
-  const questionText =
-    questions === 0
-      ? "No open questions"
-      : questions === 1
-        ? "1 open question"
-        : `${questions} open questions`;
-  if (onMachines.length === 0) return `${questionText} across your projects.`;
-  return `${questionText} across your projects, and ${onMachines.join(" and ")} on your machines.`;
+/** Local steps have their own section and Done action. The index supplies linked steps only. */
+export function pagePromptIndex(index: PromptIndex): PromptIndex {
+  return {
+    ...index,
+    entries: index.entries.filter(({ entry }) => entry.kind !== "step" || entry.machine !== null),
+  };
 }
 
-/**
- * The empty state's title when no owner question waits: "Nothing is waiting on you" only when no
- * other row waits (sign-ins, updates, pairing) and the machine steps were read as none (not while
- * they load or cannot be read).
- */
-export function waitingEmptyTitle(otherWaits: number, steps: NeedsYouStepsView): string {
-  return otherWaits === 0 && steps.nothingWaits
-    ? "Nothing is waiting on you"
-    : "No question is waiting";
+/** Prefer a machine's own answer to a linked server's cached view of the same request. */
+export function combinePrompts(
+  primary: EnvironmentId,
+  reads: ReadonlyArray<{ id: EnvironmentId; label: string; index: PromptIndex | null }>,
+): PromptIndex {
+  const sources = new Set(reads.filter((r) => r.index !== null).map((r) => r.id));
+  const rows = new Map<string, PromptIndex["entries"][number]>();
+  let unavailable = false;
+  for (const { id, label, index } of reads) {
+    if (!index || index.unavailable) unavailable = true;
+    for (const { reading, entry } of index?.entries ?? []) {
+      const origin = entry.machine?.environmentId ?? id;
+      if (origin !== id) {
+        if (!sources.has(origin)) unavailable = true;
+        continue;
+      }
+      if (entry.status !== "open") {
+        unavailable = true;
+        continue;
+      }
+      // Older indexes need not name their own machine. Use the connected source's label.
+      const machine =
+        id === primary
+          ? null
+          : { environmentId: id, label: label.trim() || entry.machine?.label || id };
+      rows.set(JSON.stringify([origin, entry.childThreadId, entry.promptId]), {
+        reading,
+        entry: { ...entry, machine },
+      });
+    }
+  }
+  return { entries: [...rows.values()], unavailable };
 }

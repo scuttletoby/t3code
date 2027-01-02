@@ -6,7 +6,7 @@ The accounts a delegated task moves through when its own is at its limit, first 
 task the agent named no instance for would start on an account that is spent (a window whose usage
 is current is at or over 100 minus its `usagePacing` reserve, as the pacer releases it over the
 window's last 12 hours), it starts on the first account in the order that has room and can run the
-same model, options and runtime mode, and the reply says so in one line. Empty: nothing moves.
+same model, options and runtime mode, and the reply says so in one line. An empty server list uses [automatic switching](server.accountFailover.md) when enabled. An explicit empty project list disables switching for that project.
 
 - Only accounts of the same provider, never another instance of the same login (it shares the
   limits), and never one the project turned off.

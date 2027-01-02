@@ -1,6 +1,6 @@
 # `server.limitReportOnce`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#881](https://github.com/scuttletoby/t3code/issues/881).
+Default: `true`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 A delegated task that stops on a usage limit tells its parent about the account once per reset
 window, not once per task. Without it, every task of a parent that runs out on the same account

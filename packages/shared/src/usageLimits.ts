@@ -21,7 +21,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { forkAccountOrderSelection } from "./fork/accountOrderSelection.ts"; // Fork (account order)
-import { weeklyCappedMember } from "./fork/weeklyCap.ts"; // Fork (weekly cap)
+import * as weeklyCap from "./fork/weeklyCap.ts"; // Fork (weekly cap)
 export * from "./fork/weeklyCap.ts"; // Fork (weekly cap)
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
@@ -33,6 +33,7 @@ export function planUsageWindows(
   driver: string | undefined,
   windows: ReadonlyArray<ServerProviderUsageWindow>,
 ) {
+  if (driver === "antigravity") return weeklyCap.antigravityPlanWindows(windows);
   return driver === "codex" && windows.some(({ id }) => id === "primary" || id === "secondary")
     ? windows.filter(({ id }) => id !== "individual")
     : windows;
@@ -753,6 +754,7 @@ export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
 ): readonly LimitPool[] {
+  accounts = accounts.map((account) => weeklyCap.withSpentSessions(account, now));
   const byDriver = new Map<ServerProvider["driver"], LimitAccount[]>();
   for (const account of accounts) {
     const list = byDriver.get(account.driver);
@@ -813,7 +815,7 @@ function poolKey(driver: ServerProvider["driver"], window: ServerProviderUsageWi
 }
 
 function poolMember(account: LimitAccount, reported: ServerProviderUsageWindow, now: number) {
-  const weeklyCapped = weeklyCappedMember(account, reported, now); // Fork (weekly cap)
+  const weeklyCapped = weeklyCap.weeklyCappedMember(account, reported, now); // Fork (weekly cap)
   if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)
   const spentWeekly =
     reported.kind === "session"

@@ -19,6 +19,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -35,13 +36,17 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
+import * as LimitResumeTurn from "./limitResumeTurn.ts";
 import { type SlotWorld, slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
+import * as SpentAccountHold from "./spentAccountHold.ts";
 
 const INSTANCE = ProviderInstanceId.make("codex");
 const OTHER = ProviderInstanceId.make("claude");
@@ -111,6 +116,8 @@ interface Options {
   readonly prompts?: Array<Prompt>;
   /** With `slots`: each list of line keys the scheduled runs ask the gate to leave, in order. */
   readonly leaves?: Array<ReadonlyArray<string>>;
+  /** With `slots`: the accounts' usage readings, which the server's gate asks first. */
+  readonly accounts?: ReadonlyArray<object>;
 }
 
 /** The gate `layer` builds, each list of keys it is asked to leave noted in `leaves` first. */
@@ -126,6 +133,25 @@ const spyLeaves = <E, R>(
         Effect.sync(() => leaves.push(keys)).pipe(Effect.andThen(gate.leave(keys))),
     })),
   ).pipe(Layer.provide(layer));
+
+/** The gate `layer` builds, asked as the server's is: each start's account first. */
+const accountsFirst = <E, R>(
+  layer: Layer.Layer<SlotGate.SlotGate, E, R>,
+  accounts: ReadonlyArray<object>,
+) =>
+  SlotGate.layerAccounts.pipe(
+    Layer.provide(layer),
+    Layer.provide(SpentAccountHold.layerOver),
+    Layer.provide(LimitResumeTurn.layerOver),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => accounts as never) }),
+        Layer.mock(ActiveRunShells.ActiveRunShells)({
+          read: Effect.succeed({ threads: [], archivedThreads: [] } as never),
+        }),
+      ),
+    ),
+  );
 
 /** Lets forked work (a scheduled run, a webhook delivery) run until it waits on the clock again. */
 const settle = Effect.forEach(
@@ -215,6 +241,12 @@ const boot = <A, E>(body: (harness: Harness) => Effect.Effect<A, E>, options: Op
             slotGateOver(options.slots, INSTANCE).pipe(
               Layer.provide(Layer.mergeAll(settings, NodeServices.layer)),
               (gateLayer) => (leaves === undefined ? gateLayer : spyLeaves(gateLayer, leaves)),
+              (gateLayer) =>
+                options.accounts === undefined
+                  ? gateLayer
+                  : accountsFirst(gateLayer, options.accounts).pipe(
+                      Layer.provide(Layer.mergeAll(base, settings)),
+                    ),
             ),
           );
     return yield* Effect.gen(function* () {
@@ -306,6 +338,87 @@ const webhookRequest = (
   headers: { "content-type": "application/json" },
   body: new TextEncoder().encode(body),
   bodyText: body,
+});
+
+describe("scheduled runs on an account that is out of usage (#3118)", () => {
+  const RESET = START + 2 * EVERY_MS;
+  const resetsAt = DateTime.formatIso(DateTime.makeUnsafe(RESET));
+  const spent = {
+    instanceId: INSTANCE,
+    driver: "codex",
+    displayName: "Codex 2",
+    auth: { status: "authenticated" },
+    usageLimits: {
+      checkedAt: resetsAt,
+      windows: [
+        { id: "primary", kind: "session", label: "5-hour limit", usedPercent: 100, resetsAt },
+      ],
+    },
+  };
+  const options = (started: Array<string>): Options => ({
+    slots: slotWorld([]),
+    accounts: [spent],
+    started,
+  });
+
+  it.effect(
+    "the run stays due with the reason, also over a restart, and runs once at the reset",
+    () =>
+      Effect.gen(function* () {
+        const started: Array<string> = [];
+        let id = "";
+        yield* boot(
+          ({ service, sql, poll }) =>
+            Effect.gen(function* () {
+              const task = yield* dueTask(service, {});
+              id = task.id;
+              const before = yield* rowOf(sql, id);
+              yield* poll;
+              yield* poll;
+              const waiting = yield* rowOf(sql, id);
+              assert.equal(waiting.next_run_at, before.next_run_at);
+              assert.equal(waiting.run_count, 0);
+              assert.equal(
+                waiting.last_run_error,
+                `Waiting for its account: Codex 2 is out of usage (5-hour limit) until ${resetsAt}. The run starts after the reset.`,
+              );
+            }),
+          options(started),
+        );
+        assert.deepEqual(started, []);
+        yield* boot(
+          ({ sql, poll }) =>
+            Effect.gen(function* () {
+              yield* poll;
+              assert.deepEqual(started, []);
+              yield* TestClock.setTime(RESET);
+              yield* poll;
+              yield* poll;
+              assert.equal(launches(started).length, 1);
+              assert.equal((yield* rowOf(sql, id)).last_run_error, null);
+            }),
+          options(started),
+        );
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("paused while it waits: its note goes, and the reset starts nothing", () => {
+    const started: Array<string> = [];
+    return withService(
+      ({ service, sql, poll, notesWorker }) =>
+        Effect.gen(function* () {
+          const task = yield* dueTask(service, {});
+          yield* poll;
+          yield* sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id = ${task.id}`;
+          yield* notesWorker;
+          assert.equal((yield* rowOf(sql, task.id)).last_run_error, null);
+          yield* TestClock.setTime(RESET);
+          yield* poll;
+          assert.deepEqual(started, []);
+        }),
+      options(started),
+    );
+  });
 });
 
 describe("scheduled runs through the agent slot gate (#706)", () => {

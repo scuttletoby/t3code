@@ -48,8 +48,9 @@ const rules = (policy: { readonly mode: unknown; readonly allow: unknown }) => (
 });
 
 describe("model policy in the settings file", () => {
-  it("reads a file without the key as off with nothing allowed", () => {
-    expect(DEFAULT_MODEL_POLICY).toEqual({ mode: "off", allow: [] });
+  it("advises on cost without requiring high effort on new installs", () => {
+    expect(DEFAULT_MODEL_POLICY.mode).toBe("advise");
+    expect(DEFAULT_MODEL_POLICY.allow.every((row) => row.efforts?.includes("medium"))).toBe(true);
     expect(decodeServer({}).modelPolicy).toEqual(DEFAULT_MODEL_POLICY);
   });
 
@@ -146,14 +147,15 @@ describe("model policy saves", () => {
     for (const partial of [{}, { mode: "advise" }, { allow: [ROW] }]) {
       expect(() => decodePatch({ modelPolicy: partial }), JSON.stringify(partial)).toThrow();
     }
-    expect(decodePatch({ modelPolicy: { mode: "off", allow: [] } }).modelPolicy).toEqual(
-      DEFAULT_MODEL_POLICY,
-    );
+    expect(decodePatch({ modelPolicy: { mode: "off", allow: [] } }).modelPolicy).toEqual({
+      mode: "off",
+      allow: [],
+    });
   });
 });
 
-describe("the fork's start rows (#126)", () => {
-  it("are Opus 5.5, Opus 5.6, Fable 5.2 and Gemini 4 Neon, and save as they are", () => {
+describe("the fork's start rows (#126, #3249)", () => {
+  it("offer editable examples with explicit effort levels", () => {
     expect(
       MODEL_POLICY_START_ROWS.map((row) => [row.driver, row.model, row.efforts, row.defaultEffort]),
     ).toEqual([
@@ -181,8 +183,12 @@ describe("the fork's start rows (#126)", () => {
     }
   });
 
-  it("are not the setting's default: a file without rows keeps meaning none", () => {
-    expect(decodeServer({}).modelPolicy.allow).toEqual([]);
+  it("never fill a saved sparse policy", () => {
+    expect(decodeServer({}).modelPolicy).toEqual(DEFAULT_MODEL_POLICY);
+    expect(decodeFile(decodeStrict(DEFAULT_MODEL_POLICY))).toEqual(DEFAULT_MODEL_POLICY);
+    const custom = { mode: "advise", allow: DEFAULT_MODEL_POLICY.allow };
+    expect(decodeFile(decodeStrict(custom))).toEqual(custom);
+    expect(decodeServer({ modelPolicy: {} }).modelPolicy).toEqual({ mode: "off", allow: [] });
     expect(decodeServer({ modelPolicy: { mode: "enforce" } }).modelPolicy.allow).toEqual([]);
   });
 });
@@ -492,7 +498,12 @@ describe("one pick against the rows", () => {
         unreadable: true,
       });
     }
-    expect(modelPolicyStance(DEFAULT_MODEL_POLICY)).toEqual({ mode: "off" });
+    expect(modelPolicyStance({ mode: "off", allow: [] })).toEqual({ mode: "off" });
+    expect(modelPolicyStance(DEFAULT_MODEL_POLICY)).toEqual({
+      mode: "advise",
+      allow: DEFAULT_MODEL_POLICY.allow,
+      unreadable: false,
+    });
     expect(modelPolicyStance({ mode: "advise", allow: rows })).toEqual({
       mode: "advise",
       allow: rows,

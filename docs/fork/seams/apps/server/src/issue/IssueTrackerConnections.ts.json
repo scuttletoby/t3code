@@ -1,0 +1,8 @@
+{
+  "why": "#2616: Accept one validated GitHub scope from the Settings binding RPC.",
+  "added": [
+    "import { validateGitHubBinding } from \"../fork/issueRepos.ts\";",
+    "} else if (input.binding.tracker === \"github\") {",
+    "yield* validateGitHubBinding(input.binding);"
+  ]
+}

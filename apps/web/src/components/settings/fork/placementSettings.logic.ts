@@ -159,7 +159,7 @@ export function placementSavePatch(
 export function isDefaultPlacement(placement: PlacementSettings): boolean {
   return (
     unreadablePlacementText(placement) === null &&
-    placement.mode === "off" &&
+    placement.mode === DEFAULT_PLACEMENT_SETTINGS.mode &&
     placement.labels.length === 0 &&
     placement.factsCommand === "" &&
     placement.never.length === 0 &&

@@ -9,10 +9,10 @@ check failed gets one fix-red writer ([Red PRs](#red-prs)). With a focus it star
 and one area's work is one unit: one pull request for its issues, one lens run for its ready lens items ([Focus and
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or copy the matching
-[`common/`](../common/) directory alongside `bin/`. Install `common/filler_work.py` before updating the executable. It shares the
-make-room and template readers and owner instructions with the caretaker. A rendered brief that differs
-from its expansion must be corrected before launch.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or [install](#install) it: the
+installed copy has the matching [`common/`](../common/) beside it. In a copy made by hand, install
+`common/filler_work.py` before updating the executable. It shares the make-room and template readers and owner
+instructions with the caretaker. A rendered brief that differs from its expansion must be corrected before launch.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
@@ -28,21 +28,23 @@ uses):
   ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
   `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. A start sends
   the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
-  result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
-  run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
-  can take a child) T3 holds a parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  result. On a linked machine an idle parent's last ended run can take the task. If T3 automatically settled
+  a delegate, its next start first reopens it through the same silent wake used for local starts. T3 holds a
+  parent run until the child is recorded, then ends it without starting a model turn. All of `delegate_task`'s
+  checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet, `orchestration_error` when
   the look-up itself failed), and never starts.
-  `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
-  its children, so their slots stay counted until each ends.
+  `GET` on a gone parent answers 404 `parent_missing` with `parentGone` set to `archived`, `deleted` or `missing`.
+  It still lists any children so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
   (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
-- `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
-  `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
-  was settled by hand.
+- `GET /api/fork/delegate?parentThreadId=...` lists the parent's `children` and reports whether settlement
+  blocks starts in `parentSettled`. This remains false for an automatically settled delegate, even for an old kit.
+  `parentSettlement` gives the reason (`explicit`, `automatic`, `automatic-delegate`, `unknown`, or null when open).
+  A settled flag without a reason on an older server still blocks starts.
 - `GET /api/fork/delegate/links` answers `{links: [{environmentId, label, status}]}`: each linked machine as
   `t3_environment_links` lists it (`reachable`, `unreachable` or `expired`). The filler asks it once per run when
   a machine has an `environmentId` (see [Offline machines](#offline-machines)).
@@ -214,11 +216,17 @@ For inline launches the filler saves the sent instructions from the launch marke
 Retries use the original sent text even if the brief or machine settings change. Keep the private files
 with their starts when moving a queue. Repeating jobs discard old copies with their old start records.
 
-If a queued task fails, the filler asks the child's machine whether a turn ever began. Only a confirmed failure
+If a queued task fails, the filler asks the child's machine whether a turn ever began. Normally only a confirmed failure
 before the first turn puts the original item back automatically. The failed account on that machine waits 15 minutes
 for this item. Other allowed accounts and machines can take it immediately. Three consecutive failures trigger one
 message to the parent. An unavailable machine is asked again later. Starts from before this kit version have no
 saved queue item and still need a manual retry.
+
+An unread tiered second lens of an open nightly audit can also retry after its turn began. The filler checks
+the latest failed child's account for a full meter, usage limit or active quota hold. It requeues the original
+seat on the same tier, preferring a fresh model. The tier's usage checks still apply to every start. The
+read-only `slot-filler audit-reviewers` takes a JSON list of seat IDs on stdin and returns their latest launch
+models and families, or marks a pending replacement as waiting.
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
@@ -269,11 +277,11 @@ per workstream, that each queue their own work and get their own children's resu
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
   has spaces around it is refused and kept too, never asked of T3. A left-over start (marker) whose parent left
   the list since is only looked up, never started.
-- **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
-  ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
-  parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
-  that run, so its other items are not asked. Archiving a parent frees no slot: T3 still lists its children, and
-  they count until each ends.
+- **A closed parent** holds only its own items. The filler logs why and tells the configured `parentThreadId`
+  once per held item and parent, grouping siblings. Failed notifications retry. A person settling a thread, a
+  handover, an archive or a deletion all block starts. Only a delegate with a matching automatic settlement can
+  reopen on start. A parent that answers `parent_missing` at a start is marked gone for the rest of that run.
+  Its children still count until each ends.
 - **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
   This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
   thread.
@@ -413,8 +421,9 @@ only find out later:
 Before queueing, `add` checks the brief as each listed machine would receive it, including its preamble and any
 lens format. With no `machines` list it checks every machine that takes the item's kind. If any machine would
 refuse the brief, `add` names the machine and the reason, including any file only this machine can read. Put the
-file's contents in the brief or narrow `machines`. To queue it anyway, use `--allow-brief-refusal`. The receipt
-includes a warning (`warning` with `--json`) and the timer still checks each start. Both `status` and
+file's contents in the brief or narrow `machines`. To queue it for the machines that take it, use
+`--allow-brief-refusal`. The receipt then names the refusing machines in a warning (`warning` with `--json`), and the
+timer checks each start and skips them. An item that no other machine can run is refused with that option too. Both `status` and
 `status --parent` check queued briefs again, so an edit can clear the warning without requeueing.
 
 It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
@@ -1085,6 +1094,24 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
 - `maxAgents`, `maxWriters` (optional, whole numbers): a count cap, an owner setting only. Without them there is
   none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
   count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
+- Add `"maxAgentsPerAccount": {"example": 2}` at the top level to let the filler start up to two agents
+  on the provider instance `example` across projects, parents and machines. Use the instance id after the
+  machine's `accounts` mapping. Use the same id wherever a subscription is shared. Each limit is a whole
+  number of zero or more. Zero blocks new starts. Omitted accounts have no limit.
+  - The filler checks the timed hold first, then the account limit, then usage. This applies to every queued
+    or backlog item, including automatic jobs. An account list or model tier tries the next allowed instance.
+    Otherwise the job waits for a place in the usual priority order. `slot-filler status` shows live and
+    in-flight counts. A usage reset leaves both counts intact.
+  - With limits set, the existing default parent read requests `accountAgents=1`. T3 counts active local
+    threads using its slot gate's rules and includes live app-owned children under every parent, including
+    linked children and manual starts. A local child with an active run counts once. Older servers only
+    expose the children of parents the filler knows, and the filler logs that narrower scope. Work started
+    independently on a different server is invisible here. The limit controls this filler's starts only.
+  - An unanswered start takes a place until reconciled by request id. For a linked machine marked offline,
+    its reported work and unresolved starts keep their places for 15 minutes from the first offline pass.
+    After that the other machines can use those places. A job stays pinned to its original machine, and
+    counts again when it returns. A long network partition can therefore temporarily put an account over
+    its limit. The filler waits for places to free up and leaves running work alone.
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `diskFloor` (optional) protects the volume holding this machine's worktrees. Set `mount` to the exact mount point
   reported in `t3_environment_read` under `hostResources.disks` (for example `/work` or the Windows drive root
@@ -1249,7 +1276,7 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   `catch-up-rebase`; each left out keeps its default. `maxRunsPer10Minutes` and `maxRunsPerHour` are accepted and
   ignored (#2438).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
-- Slots are counted from the children of every parent the filler knows (see
+- Machine and host slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
 
@@ -1395,7 +1422,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **Usage & pacing:** Claude, Codex, and Antigravity readings fail closed on missing, stale, future-dated,
   corrupt, all-expired, or `probeFailed` data (preserving Codex's explicit `unsupported` cooldown fallback).
   Antigravity reads T3's usage cache (`<cacheDir>/<meter>.json`) and/or history
-  (`<usageReadingsDir>/<meter>.jsonl`) and requires fresh matching bucket evidence for the requested model
+  (`<usageReadingsDir>/<meter>~.jsonl`, each capital as `~` plus its lowercase letter; also the
+  `<meter>.jsonl` of older T3 versions, newest reading wins) and requires fresh matching bucket evidence for the requested model
   (`gemini-*`, `gemini-argon-*`, `gemini-carbon-*`, or `3p-*`). Pace math matches T3's `UsagePacer` (no window
   duration inference, `burnFirstWindows: []` applies even pace to all windows). Repeat runs stay quiet while held
   even when usage or pace percentages tick under the same hold reason.
@@ -1403,7 +1431,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   aliases such as `anthropic`, `chatgpt`/`codex`, and `gemini`/`antigravity`; unrecognized labels are rejected).
   An item's `excludeFamilies` (list) or `otherReviewerFamily` (string) excludes matching families, and second-seat
   critical tiers (`requiresDifferentFamily: true` / `critical-review-second`) require valid family evidence and
-  fail closed when it is missing. A tier's `"soleReviewer": true` requirement is non-overridable (items may tighten
+  fail closed when it is missing. For a nightly second seat without that requirement, `otherReviewerFamily`
+  puts matching families last. Explicit `excludeFamilies` still applies. A tier's `"soleReviewer": true`
+  requirement is non-overridable (items may tighten
   to `true`, never relax to `false`), so an entry with `"soleReviewer": false` never fills a sole-reviewer seat.
 - **Crash recovery & isolation:** an in-flight start stores its complete `target` (`providerInstanceId`,
   `driverKind`, `model`, `options`) and `tierChoice` in `stateDir/inflight/<id>.json` and retries with the same
@@ -1590,7 +1620,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
   the thread that runs now"); every other parent's items go on in the same run. Its children still hold their
   slots until they end.
-- **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
+- **A parent explicitly settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
   parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
   and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
   log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds
@@ -1847,11 +1877,32 @@ starts while they work.
 
 ## Install
 
+```sh
+fork-kit/slot-filler/bin/slot-filler-user-install [--config FILE]   # install, or update to this checkout
+fork-kit/slot-filler/bin/slot-filler-user-install --uninstall       # settings, queue, state and jobs stay
+```
+
+Or list `{ "dir": "slot-filler" }` in
+[fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it
+follows each release. Linux and macOS, as the user whose T3 and queue it uses. Windows is refused: a Windows PC gets
+its work from a linked Linux or macOS machine.
+
+- **The copy:** both tools and the `common/` they import, in `~/.local/share/fork-kit/slot-filler`, switched as one
+  folder. The commands `~/.local/lib/slot-filler/slot-filler` and `.../catch-up-rebase` become links to it, so units and
+  other kits keep their paths. Their first line names the Python that ran the installer; run them as commands on
+  macOS, where `/usr/bin/python3` is too old for them. A copy an older installer left at those paths is replaced; its `~/.local/lib/common`
+  is no longer used.
+- **Your settings stay:** no install writes the config, also not to add a new key; a key that is missing has its
+  default ([Config](#config)). The new copy first reads the config: a key it does not know is ignored, and with a
+  value it refuses (or with no config) nothing is installed and the old copy keeps running.
+- **Your jobs stay:** the installer starts, stops and changes no unit.
+- **Run again or stopped half-way:** the same result; each command is the old or the new copy, and both are whole.
+
 Install this filler before a config without `maxAgents`: an older filler reads a missing `maxAgents` as 0 and
 starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
 
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B <path>/bin/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
+`%h/.local/lib/slot-filler/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
 when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
 child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
 `server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with

@@ -114,7 +114,33 @@ const refusal = (value: ModelPolicy | undefined, pick: ModelPolicyPick) => {
 };
 
 describe("the answer for a pick, per policy state", () => {
-  it("off (the default, or a file without the key): every pick runs, nothing is said", () => {
+  it("only advises about known costly picks on fresh installs, even after serialization", () => {
+    const defaults = DEFAULT_SERVER_SETTINGS.modelPolicy;
+    for (const pick of [
+      { driver: "cursor", model: "auto" },
+      { driver: "opencode", model: "local" },
+      claude("claude-haiku-5-5", "high"),
+      claude("haiku"),
+      claude("claude-sonnet-5-6"),
+      claude(undefined),
+    ]) {
+      assert.deepStrictEqual(answer(structuredClone(defaults), pick), {});
+      const saved = answer(policy("advise", defaults.allow), pick);
+      assert.isTrue("warn" in saved && saved.warn === true);
+    }
+    for (const pick of [
+      claude(FABLE),
+      claude("claude-opus-5-6", "max"),
+      claude("claude-sonnet-5-6", "xhigh"),
+    ]) {
+      const result = answer(defaults, pick);
+      assert.isTrue("warn" in result && result.warn === true);
+      assert.include("note" in result ? result.note : "", "cost");
+      assert.isFalse("refuse" in result);
+    }
+  });
+
+  it("off: every pick runs, nothing is said", () => {
     for (const pick of [claude(OPUS, "high"), claude("gpt-5.4"), claude(undefined)]) {
       assert.deepStrictEqual(answer(policy("off"), pick), {});
       assert.deepStrictEqual(answer(policy("off", []), pick), {});
@@ -231,7 +257,10 @@ describe("the answer for a pick, per policy state", () => {
         JSON.stringify(raw),
       );
       assert.include(text, "so every agent pick is refused", JSON.stringify(raw));
-      assert.include(text, `Settings → Fork → ${SETTINGS_HEADING}`);
+      assert.include(
+        text,
+        `Settings → How agents work → Agent limits, model rules, waits & handoffs → ${SETTINGS_HEADING}`,
+      );
     }
     const advise = answer(unreadable({ mode: "advise", allow: [{ model: OPUS }] }), claude("x"));
     assert.isFalse("refuse" in advise);

@@ -57,6 +57,7 @@ export const EMPTY_MCP_PROVIDER_SESSION_TOOLS: McpProviderSessionTools = {
 };
 
 export interface McpProviderSessionConfig {
+  readonly handsOn?: boolean; // Fork: delegate only on request
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagent?: boolean;

@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
+import * as Windows from "./forkWindowsService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
@@ -92,6 +93,7 @@ function quoteSystemdValue(value: string): string {
 const quoteWindowsArgument = (value: string) => `"${value.replace(/(\\+)$/, "$1$1")}"`;
 
 export interface BootServicePlan {
+  readonly alwaysOn?: boolean;
   readonly program: ReadonlyArray<string>;
   readonly baseDir: string;
   readonly logPath: string;
@@ -221,6 +223,7 @@ export function renderBootServiceTask(
   plan: BootServicePlan,
   options: { readonly userId: string; readonly homeDir: string; readonly conhostPath: string },
 ): string {
+  if (plan.alwaysOn) return Windows.renderBootTask(plan, options, renderBootServiceTask);
   const launcherArguments = [
     ...plan.program,
     "--base-dir",
@@ -820,6 +823,7 @@ export type BootServiceError =
   | PinnedRuntimePreflightBlockedError;
 
 export interface BootServiceStatus {
+  readonly alwaysOn?: boolean;
   readonly supported: boolean;
   readonly installed: boolean;
   readonly current: boolean;
@@ -836,6 +840,7 @@ export class BootService extends Context.Service<
   BootService,
   {
     readonly install: (options?: {
+      readonly alwaysOn?: boolean;
       readonly allowDowngrade?: boolean;
       readonly start?: boolean;
       readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
@@ -910,6 +915,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             processRunner.run({ ...request, env: { ...userManagerEnv, ...request.env } }),
         };
   const host = input.host ?? { execPath: hostExecPath };
+  const taskPrompt = yield* Windows.taskPrompt;
   const runtimePaths = pinnedRuntimePaths(path, input.baseDir, input.cliVersion, platform);
   const { dbPath } = yield* ServerConfig.deriveServerPaths(input.baseDir, undefined);
   const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
@@ -1200,6 +1206,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }),
     ).pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
   const planForUnit = (unit: string): BootServicePlan => {
+    if (platform === "win32" && Windows.passwordTask(unit)) return Windows.bootPlan(plan, path);
     const effectiveInstallBinDir =
       installBinDir || serviceUnitEnvironmentValueOf(unit, "T3CODE_INSTALL_BIN_DIR");
     return effectiveInstallBinDir ? { ...plan, installBinDir: effectiveInstallBinDir } : plan;
@@ -1231,6 +1238,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     args: ReadonlyArray<string>,
     options?: { readonly timeout?: Duration.Input },
   ) {
+    if (command === schtasks && args[0] === "/Create" && args[2] === unitPath)
+      if (yield* Windows.isBootUnit(readUnit())) args = ["/Change", ...windowsTask, "/ENABLE"];
     return yield* runner.run({ command, args, timeout: options?.timeout }).pipe(
       Effect.mapError((cause) => new BootServiceCommandError({ step, cause })),
       Effect.filterOrFail(
@@ -1397,6 +1406,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (Option.isNone(task) || task.value.code !== 0 || serviceTaskIsDisabled(task.value.stdout)) {
       problems.push("service-disabled");
     }
+    const drifted = yield* Windows.taskDrifted(task, unit, windowsSession, runner);
+    if (drifted && !problems.length) problems.push("service-disabled");
     if (!running) problems.push("service-stopped");
     return problems;
   });
@@ -1425,6 +1436,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     runSteps(handoff.prepare).pipe(Effect.andThen(stopForRestart(handoff.restart, true)));
 
   const install = Effect.fn("cloud.boot_service.install")(function* (options?: {
+    readonly alwaysOn?: boolean;
     readonly allowDowngrade?: boolean;
     readonly start?: boolean;
     readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
@@ -1448,6 +1460,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
     });
     yield* refuseOtherBaseDir;
+    const windows = { windowsSession, taskPrompt, runningInsideService, runner, isThisHome, path };
+    const boot = yield* Windows.prepare(windows, manager, plan, options, readUnit());
+    if (boot) manager = boot.manager;
     yield* fs
       .makeDirectory(input.logsDir, { recursive: true })
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1536,6 +1551,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       installed && start && runningInsideService && manager.kind === "schtasks"
         ? manager.handoff
         : undefined;
+    if (!installed && start && boot?.hasTask) yield* stopForRestart(manager.stop);
     if (installed && start && handoff === undefined) {
       yield* stopForRestart(manager.stop);
     }
@@ -1619,12 +1635,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               return yield* new BootServiceUpdatePendingError();
             }
           }
+          if (boot) yield* boot.publish(runtimePaths.entryPath, input.cliVersion);
           if (manager.launcherDir !== undefined) yield* publishLauncher;
           const unit = manager.render(plan);
           yield* writeDurably(
             unitPath,
             manager.kind === "schtasks" ? encodeServiceTask(unit) : unit,
           );
+          if (boot) return yield* boot.register;
           if (!start && manager.kind === "schtasks") yield* refreshWindowsTask(unit);
           return plan;
         }),
@@ -1748,6 +1766,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     )
       return false;
     yield* runSteps(manager.deactivate);
+    if (manager.kind === "schtasks" && (yield* Windows.isBootUnit(readUnit())))
+      yield* Windows.removeLauncher(input.baseDir, fs);
     yield* fs.remove(unitPath).pipe(
       Effect.andThen(
         manager.launcherDir === undefined
@@ -1809,6 +1829,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     return {
       supported: true,
       installed: true,
+      ...(Windows.passwordTask(unit) ? { alwaysOn: true } : {}),
       ...(installedVersion === undefined ? {} : { installedVersion }),
       ...(installedBaseDir === undefined ? {} : { installedBaseDir }),
       ...(otherBaseDir === undefined ? {} : { otherBaseDir }),
@@ -1819,6 +1840,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         normalizeUnit(thisHomeUnit) === normalizeUnit(manager.render(planForUnit(unit))) &&
         runtimeIsCurrent &&
         launcherIsCurrent &&
+        (!Windows.passwordTask(unit) ||
+          (yield* fs.exists(Windows.launcherPath(input.baseDir, path)))) &&
         state?.activeVersion === input.cliVersion &&
         state?.update?.status !== "pending",
       unitPath,

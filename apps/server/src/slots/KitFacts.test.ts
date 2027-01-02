@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as KitFacts from "./KitFacts.ts";
 
@@ -37,6 +38,12 @@ const kitIn = (dir: string, body: string) => {
   return path;
 };
 
+/** The server's own layer, with a state folder of its own. */
+const serverKit = KitFacts.layer.pipe(
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-kit-facts-state-" })),
+  Layer.provide(NodeServices.layer),
+);
+
 const realRunner = ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer));
 const askReal = (path: string) => KitFacts.askKit(path, UID, ASK).pipe(Effect.provide(realRunner));
 
@@ -47,10 +54,7 @@ it.effect(
       const readOn = (platform: NodeJS.Platform) =>
         KitFacts.KitFacts.use((kit) =>
           Effect.all({ reading: kit.reading(["agent-writer"]), answer: kit.ask(ASK) }),
-        ).pipe(
-          Effect.provide(KitFacts.layer.pipe(Layer.provide(NodeServices.layer))),
-          Effect.provideService(HostProcess.Platform, platform),
-        );
+        ).pipe(Effect.provide(serverKit), Effect.provideService(HostProcess.Platform, platform));
       assert.deepStrictEqual(yield* readOn("win32"), {
         reading: { costs: {}, tier: "windows" },
         answer: { type: "absent" },
@@ -81,7 +85,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       Effect.gen(function* () {
         const home = scratch();
         const reading = KitFacts.KitFacts.use((kit) => kit.reading(["agent-writer"])).pipe(
-          Effect.provide(KitFacts.layer.pipe(Layer.provide(NodeServices.layer))),
+          Effect.provide(serverKit),
           Effect.provideService(HostProcess.Platform, "darwin"),
           Effect.provideService(HostProcess.HomeDirectory, home),
         );
@@ -169,6 +173,9 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           `{"mode":"real","byAgents":[{"agents":6,"mb":2100},{"agents":11,"mb":2000}]}`,
           `{"mode":"real","byAgents":[null]}`,
           `null`, // as an older kit, which has no such key
+          `{"mode":"real","byAgents":${points},"byStarting":[{"agents":2,"mb":4000}]}`,
+          `{"mode":"real","byAgents":${points},"byStarting":null}`,
+          `{"mode":"real","byAgents":null,"byStarting":[{"agents":2,"mb":4000}]}`,
         ]) {
           const path = kitIn(
             dir,
@@ -177,16 +184,133 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           const reading = yield* KitFacts.readKit(path, UID, ["agent-writer"]).pipe(
             Effect.provide(realRunner),
           );
-          read.push(reading.agentGrowth);
+          const { agentGrowth, startGrowth } = reading;
+          read.push([agentGrowth, startGrowth]);
         }
+        const all = [
+          { agents: 6, mb: 2100 },
+          { agents: 11, mb: 3400 },
+        ];
         assert.deepStrictEqual(read, [
-          [
-            { agents: 6, mb: 2100 },
-            { agents: 11, mb: 3400 },
-          ],
-          [{ agents: 1, mb: 0 }],
-          ...Array.from({ length: 5 }, () => undefined),
+          [all, undefined],
+          [[{ agents: 1, mb: 0 }], undefined],
+          ...Array.from({ length: 5 }, () => [undefined, undefined]),
+          [all, [{ agents: 2, mb: 4000 }]],
+          [all, undefined],
+          [undefined, undefined],
         ]);
+      }),
+    );
+
+    it.live(
+      "books held slots as the kit's own reservations, and asks for one from its folder",
+      () =>
+        Effect.gen(function* () {
+          const dir = scratch();
+          const path = kitIn(dir, `printf '{"v":1,"free":true,"at":"%s"}' "$now"`);
+          const reserveDir = NodePath.join(dir, "config", "reserve.d");
+          const stateDir = NodePath.join(dir, "state");
+          const files = () => (NodeFS.existsSync(reserveDir) ? NodeFS.readdirSync(reserveDir) : []);
+          const lines = () =>
+            files().flatMap((name) =>
+              NodeFS.readFileSync(NodePath.join(reserveDir, name), "utf8")
+                .split("\n")
+                .filter((line) => line !== "" && !line.startsWith("#")),
+            );
+          const askedFrom = () => NodeFS.readFileSync(NodePath.join(dir, "cwd"), "utf8").trim();
+          const untilMs = Date.parse("2027-01-02T09:16:09.424Z");
+          const withKit = <A, E>(
+            heavy: string,
+            state: string,
+            body: (kit: KitFacts.KitFacts["Service"]) => Effect.Effect<A, E>,
+          ) =>
+            KitFacts.KitFacts.use(body).pipe(
+              Effect.provide(
+                KitFacts.layerAt(heavy, UID, { reserveDir, stateDir: state }).pipe(
+                  Layer.provide(realRunner),
+                ),
+              ),
+            );
+          // No kit: nobody would read them, so nothing is written.
+          const missing = NodePath.join(dir, "none", "heavy");
+          assert.isFalse(
+            yield* withKit(missing, stateDir, (kit) =>
+              kit.book!([{ holder: "a", mb: 1, untilMs }]),
+            ),
+          );
+          assert.deepStrictEqual(files(), []);
+          yield* withKit(path, stateDir, (kit) =>
+            Effect.gen(function* () {
+              // Another server of this user keeps its own.
+              NodeFS.mkdirSync(reserveDir, { recursive: true });
+              NodeFS.writeFileSync(NodePath.join(reserveDir, "other.conf"), "");
+              assert.isTrue(
+                yield* kit.book!([
+                  { holder: "a", mb: 3071.2, untilMs },
+                  { holder: "a", mb: 3072, untilMs: untilMs - 1_000 },
+                  { holder: "b", mb: 3072, untilMs },
+                ]),
+              );
+              const [first, wake, second] = lines().map((line) => line.split(" "));
+              assert.deepStrictEqual(
+                [first![0], first![2], wake![2]],
+                ["3072", "until=2027-01-02T09:16:09.424Z", "until=2027-01-02T09:16:08.424Z"],
+              );
+              assert.strictEqual(wake![1], first![1]);
+              assert.notStrictEqual(second![1], first![1]);
+              // The holder's own ask is made where the kit does not hold its booking back.
+              yield* kit.ask({ ...ASK, bookedFor: "a" });
+              assert.strictEqual(askedFrom(), first![1]);
+              yield* kit.ask(ASK);
+              assert.strictEqual(askedFrom(), "/");
+              // Written whole each time: what is not named is gone, its folder too.
+              assert.isTrue(yield* kit.book!([{ holder: "b", mb: 3072, untilMs }]));
+              assert.deepStrictEqual(lines(), [second!.join(" ")]);
+              assert.isFalse(NodeFS.existsSync(first![1]!));
+              yield* kit.ask({ ...ASK, bookedFor: "a" });
+              assert.strictEqual(askedFrom(), "/");
+              assert.isTrue(yield* kit.book!([]));
+              assert.isTrue(yield* kit.book!([]));
+              assert.deepStrictEqual(files(), ["other.conf"]);
+            }),
+          );
+          // A path the kit's line cannot hold is not booked, never written wrong.
+          assert.isFalse(
+            yield* withKit(path, NodePath.join(dir, "a b"), (kit) =>
+              kit.book!([{ holder: "a", mb: 1, untilMs }]),
+            ),
+          );
+          assert.deepStrictEqual(files(), ["other.conf"]);
+        }),
+    );
+
+    it.live("busy on the budget alone says what is free beside the start, in both forms", () =>
+      Effect.gen(function* () {
+        const spare = (reason: string, level: string, accepts: string, form: KitFacts.KitForm) => {
+          const path = kitIn(
+            scratch(),
+            `printf '{"v":1,"free":false,"at":"%s","reason":"${reason}","level":"${level}","accepts":[${accepts}],"memory":{"freeMb":2999}}' "$now"; exit 75`,
+          );
+          return KitFacts.askKit(
+            path,
+            UID,
+            {
+              kind: "agent-writer",
+              mb: 3072,
+              pending: [{ kind: "agent-writer", count: 1, mb: 3072 }],
+            },
+            form,
+          ).pipe(
+            Effect.map((answer) => (answer.type === "busy" ? answer.spareMb : answer.type)),
+            Effect.provide(realRunner),
+          );
+        };
+        const budget = "agent-writer: budget (2999 MB free, 3072 MB needed, level ok)";
+        // By kind the kit owes the pending start already; in one sum it is part of the ask.
+        assert.strictEqual(yield* spare(budget, "ok", '"pending"', { pending: true }), 2999);
+        assert.strictEqual(yield* spare(budget, "ok", "", { pending: false }), 2999 - 3072);
+        assert.isUndefined(yield* spare(budget, "elevated", "", { pending: false }));
+        assert.isUndefined(yield* spare("agent-writer: ceiling (x)", "ok", "", { pending: false }));
       }),
     );
 
@@ -287,6 +411,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             // Not in this answer (as from an older kit): null, never a guess.
             agents: null,
           },
+          spareMb: 901,
         });
       }),
     );

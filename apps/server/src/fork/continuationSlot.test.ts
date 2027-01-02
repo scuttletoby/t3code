@@ -363,7 +363,10 @@ describe("provider continuations take an agent slot", () => {
         yield* offer(request(A, { delegatedCompletion: completion }));
         yield* TestClock.adjust("6 seconds");
         assert.strictEqual(yield* Queue.size(dispatched), 0);
-        assert.isDefined(world.asks[0]?.place);
+        // The supervisor finds it in the line by its thread.
+        const line = [world.asks[0]!.place!.key];
+        assert.isTrue(ContinuationSlot.resultWaitsForSlot(line, A));
+        assert.isFalse(ContinuationSlot.resultWaitsForSlot(line, B));
         assert.deepStrictEqual(world.asks[1]?.place, world.asks[0]?.place);
         world.free = 1;
         yield* TestClock.adjust("5 seconds");

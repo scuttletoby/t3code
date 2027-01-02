@@ -1,0 +1,5 @@
+- Change: Choose whether agents can delegate without being asked, wait for results, resume after updates or run the permanent Assistant.
+- Why: Control each behavior separately.
+- Setting: `server.proactiveDelegation`, `server.waitFor`, `server.assistant`
+- Default: delegation and agent waits on, resuming after updates and the Assistant off. Upgrades keep previous settings.
+- PR: [#3231](https://github.com/scuttletoby/t3code/issues/3231)

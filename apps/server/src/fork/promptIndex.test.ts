@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, type HttpServerRequest } from "effect/http";
 
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -57,6 +58,8 @@ const NODE = NodeId.make("node:open");
 const BOX_SESSION = "session:box-link";
 
 interface World {
+  unreadable?: ThreadId;
+  parentStatus?: "cancelled" | "interrupted";
   /** Open prompts per thread here: the records a read finds. */
   questions: Record<string, ReadonlyArray<string>>;
   secrets: Record<string, ReadonlyArray<string>>;
@@ -65,6 +68,7 @@ interface World {
   /** What the linked machine answers; `null`: it does not answer. */
   box: ReadonlyArray<PromptIndex.PeerPrompt> | null;
   boxAsks: number;
+  boxPartial?: boolean;
   /** Whether this machine is linked to the box now, and when that pairing was made. */
   boxLinked: boolean;
   boxLinkedAt: number;
@@ -137,18 +141,21 @@ const layers = (world: World) =>
     Layer.mock(ThreadManagement.ThreadManagementService)({
       ensureLegacyTranscript: () => Effect.void,
       getThreadShell: (threadId) =>
-        Effect.succeed(
-          SHELLS[threadId] === undefined
-            ? null
-            : ({
-                id: threadId,
-                projectId: PROJECT,
-                title: `Title of ${threadId}`,
-                deletedAt: null,
-                archivedAt: null,
-                ...SHELLS[threadId],
-              } as never),
-        ),
+        threadId === world.unreadable
+          ? Effect.die("failed shell read")
+          : Effect.succeed(
+              SHELLS[threadId] === undefined
+                ? null
+                : ({
+                    id: threadId,
+                    status: threadId === ORCHESTRATOR ? world.parentStatus : "running",
+                    projectId: PROJECT,
+                    title: `Title of ${threadId}`,
+                    deletedAt: null,
+                    archivedAt: null,
+                    ...SHELLS[threadId],
+                  } as never),
+            ),
       getThreadRecords: ((threadId: ThreadId) =>
         Effect.succeed(records(world, threadId) as never)) as never,
     }),
@@ -202,12 +209,18 @@ const reader = (world: World) =>
         ].map((id) => ThreadId.make(id));
       }),
       steps: Effect.sync(() => world.steps),
+      projectTitles: (ids) =>
+        Effect.succeed(new Map([...ids].map((id) => [id, "Photo Library"] as const))),
       readPeer: () =>
         Effect.sync(() => {
           world.boxAsks += 1;
           return world.box === null
             ? ({ type: "unreachable" } as const)
-            : ({ type: "known", prompts: world.box } as const);
+            : ({
+                type: "known",
+                prompts: world.box,
+                unavailable: world.boxPartial === true,
+              } as const);
         }),
     }).pipe(Effect.provide(context));
   });
@@ -240,6 +253,55 @@ const makeWorld = (): World => ({
 });
 
 describe("the prompt index", () => {
+  it.effect("the multi-machine inbox gets local rows without waiting for linked machines", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.box = null;
+      const { localPage } = yield* reader(world);
+      expect((yield* localPage).entries.map(({ entry }) => entry.promptId)).toContain(
+        "request:launched-question",
+      );
+      yield* localPage;
+      expect(world.boxAsks).toBe(0);
+      expect(world.listed).toBe(1);
+      world.questions = {};
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* localPage).entries.map(({ entry }) => entry.promptId)).not.toContain(
+        "request:launched-question",
+      );
+    }),
+  );
+
+  it.effect("a row names its project and since when it waits; an older machine's has neither", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.steps = [step("step_1", LAUNCHED)];
+      const asked = {
+        threadId: ThreadId.make("thread:remote"),
+        title: "Remote",
+        kind: "question",
+        label: null,
+        readingThreadId: ORCHESTRATOR,
+        direct: true,
+      } as const;
+      world.box = [
+        { ...asked, promptId: "request:new", project: "Web Shop", since: 2_000 },
+        { ...asked, promptId: "request:old" },
+      ];
+      const { reader: index } = yield* reader(world);
+      const rows = new Map(
+        (yield* index.read).index.map(({ entry }) => [
+          entry.promptId,
+          [entry.project, entry.since],
+        ]),
+      );
+      expect(rows.get("request:launched-question")).toEqual(["Photo Library", 1_000]);
+      expect(rows.get("step_1")).toEqual(["Photo Library", 1_000]);
+      expect(rows.get("request:new")).toEqual(["Web Shop", 2_000]);
+      expect(rows.get("request:old")).toEqual([undefined, undefined]);
+    }),
+  );
+
   it.effect("answers and run completion between lookups cannot produce a partial prompt set", () =>
     Effect.gen(function* () {
       const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
@@ -359,56 +421,169 @@ describe("the prompt index", () => {
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("a launched thread's and its sub-agent's prompts show once in the launcher", () =>
+  it.effect(
+    "only direct asks reach the launcher; the helper still gets its own child's secret",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const { reader: index } = yield* reader(world);
+        const { index: entries } = yield* index.read;
+        expect(orchestratorCards(entries)).toEqual([
+          [null, LAUNCHED, "request:launched-question", "open"],
+        ]);
+        expect(
+          PromptIndex.cardsFor(entries, HERE, LAUNCHED, [], []).map((e) => e.promptId),
+        ).toEqual(["item:subagent-secret"]);
+        const secret = entries.find((entry) => entry.entry.kind === "secret")!.entry;
+        expect(secret).toMatchObject({ taskId: null, label: "Deploy token", machine: null });
+        // A reason or value never reaches a card.
+        expect(JSON.stringify(entries)).not.toContain("to ship");
+        // A second read of the same records gives the same cards, not more.
+        expect(orchestratorCards((yield* index.read).index)).toEqual(orchestratorCards(entries));
+      }),
+  );
+
+  it.effect("a step shows in its own chat and its direct starter until done", () =>
     Effect.gen(function* () {
       const world = makeWorld();
+      world.questions = {};
+      world.secrets = {};
+      // A step's whole text shows on its card, with its reason.
+      const long = "Allow the disk access prompt for the backup helper. ".repeat(4).trim();
+      world.steps = [{ ...step("step:disk", SUBAGENT), step: long }];
       const { reader: index } = yield* reader(world);
       const { index: entries } = yield* index.read;
-      expect(orchestratorCards(entries)).toEqual([
-        [null, LAUNCHED, "request:launched-question", "open"],
-        [null, SUBAGENT, "item:subagent-secret", "open"],
-      ]);
-      const secret = entries.find((entry) => entry.entry.kind === "secret")!.entry;
-      expect(secret).toMatchObject({ taskId: null, label: "Deploy token", machine: null });
-      // A reason or value never reaches a card.
-      expect(JSON.stringify(entries)).not.toContain("to ship");
-      // A second read of the same records gives the same cards, not more.
-      expect(orchestratorCards((yield* index.read).index)).toEqual(orchestratorCards(entries));
+      expect(orchestratorCards(entries)).toEqual([]);
+      expect(PromptIndex.cardsFor(entries, HERE, SUBAGENT, [], [])).toHaveLength(1);
+      expect(entries[0]!.entry).toMatchObject({
+        kind: "step",
+        label: long,
+        why: "the backup reads the photos folder",
+      });
+      // A task card for the child covers its other prompts, never its step (it shows none).
+      const covered = PromptIndex.cardsFor(
+        entries,
+        HERE,
+        LAUNCHED,
+        [],
+        [{ machine: null, childThreadId: SUBAGENT }],
+      );
+      expect(covered.map((entry) => entry.promptId)).toEqual(["step:disk"]);
+      // Marked done on Waiting on you: the next read has no card, nothing is kept.
+      world.steps = [{ ...world.steps[0]!, state: "done", settledAt: 2_000 }];
+      yield* TestClock.adjust("3 seconds");
+      expect(PromptIndex.cardsFor((yield* index.read).index, HERE, LAUNCHED, [], [])).toEqual([]);
     }),
   );
 
   it.effect(
-    "a child's needs-you step shows in the orchestrator, task card or not, until done",
+    "a stopped run leaves the chat’s step and its helper’s question in the index and chat",
     () =>
       Effect.gen(function* () {
         const world = makeWorld();
-        world.questions = {};
-        world.secrets = {};
-        // A step's whole text shows on its card, with its reason.
-        const long = "Allow the disk access prompt for the backup helper. ".repeat(4).trim();
-        world.steps = [{ ...step("step:disk", SUBAGENT), step: long }];
+        world.steps = [step("step:login", ORCHESTRATOR)];
         const { reader: index } = yield* reader(world);
-        const { index: entries } = yield* index.read;
-        expect(orchestratorCards(entries)).toEqual([[null, SUBAGENT, "step:disk", "open"]]);
-        expect(entries[0]!.entry).toMatchObject({
-          kind: "step",
-          label: long,
-          why: "the backup reads the photos folder",
-        });
-        // A task card for the child covers its other prompts, never its step (it shows none).
-        const covered = PromptIndex.cardsFor(
-          entries,
-          HERE,
-          ORCHESTRATOR,
-          [],
-          [{ machine: null, childThreadId: SUBAGENT }],
-        );
-        expect(covered.map((entry) => entry.promptId)).toEqual(["step:disk"]);
-        // Marked done on Waiting on you: the next read has no card, nothing is kept.
-        world.steps = [{ ...world.steps[0]!, state: "done", settledAt: 2_000 }];
-        yield* TestClock.adjust("3 seconds");
-        expect(orchestratorCards((yield* index.read).index)).toEqual([]);
+        for (const status of ["cancelled", "interrupted"] as const) {
+          world.parentStatus = status;
+          yield* TestClock.adjust("3 seconds");
+          const rows = (yield* index.read).index;
+          expect(orchestratorCards(rows)).toEqual([
+            [null, LAUNCHED, "request:launched-question", "open"],
+            [null, ORCHESTRATOR, "step:login", "open"],
+          ]);
+        }
       }),
+  );
+
+  it.effect("failed reads flag partial lists locally and over a link until recovery", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.unreadable = ThreadId.make("thread:unreadable");
+      world.steps = [step("step:missing", world.unreadable), step("step:live", SUBAGENT)];
+      const { reader: index, forPeer, localPage } = yield* reader(world);
+      expect((yield* localPage).unavailable).toBe(true);
+      const partial = yield* index.read;
+      expect(partial.world.unavailable).toBe(true);
+      expect(partial.index.map(({ entry }) => entry.promptId)).toContain("step:live");
+      expect((yield* forPeer(BOX, BOX_SESSION, true))?.unavailable).toBe(true);
+      delete world.unreadable;
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* localPage).unavailable).toBeUndefined();
+      expect((yield* index.read).world.unavailable).toBe(false);
+      expect((yield* forPeer(BOX, BOX_SESSION, true))?.unavailable).toBeUndefined();
+    }),
+  );
+
+  it.effect("a failed candidate query cannot look like an empty inbox", () =>
+    Effect.gen(function* () {
+      // The in-memory SQL service is present but the projection tables do not exist.
+      const context = yield* Layer.build(layers(makeWorld()));
+      const { reader: index } = yield* PromptIndex.makeReader({
+        steps: Effect.succeed([]),
+        readPeer: () => Effect.succeed({ type: "known" as const, prompts: [] }),
+      }).pipe(Effect.provide(context));
+      expect((yield* index.read).world.unavailable).toBe(true);
+    }),
+  );
+
+  it.effect("a partial peer answer stays partial in cache until a fresh complete answer", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.boxPartial = true;
+      const { reader: index } = yield* reader(world);
+      expect((yield* index.read).world.unavailable).toBe(true);
+      world.boxPartial = false;
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(true);
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(false);
+    }),
+  );
+
+  it.effect("a full batch is complete only if the query has no further candidates", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.secrets = {};
+      world.questions = Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [`thread:${i}`, []]),
+      );
+      const { reader: index } = yield* reader(world);
+      expect((yield* index.read).world.unavailable).toBe(false);
+      world.questions[SUBAGENT] = ["request:more"];
+      yield* TestClock.adjust("3 seconds");
+      expect((yield* index.read).world.unavailable).toBe(true);
+    }),
+  );
+
+  it.effect("a broken starter stays in the inbox and an inactive chat loses its step", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.questions = {};
+      world.secrets = {};
+      const orphan = ThreadId.make("thread:orphan");
+      SHELLS[orphan] = { lineage: { parentThreadId: ThreadId.make("missing") } };
+      try {
+        world.steps = [
+          { ...step("step:orphan", orphan), link: "https://example.org/login", code: "A  B" },
+        ];
+        const { reader: index } = yield* reader(world);
+        const { index: rows } = yield* index.read;
+        expect(orchestratorCards(rows)).toEqual([]);
+        expect(rows).toMatchObject([
+          {
+            entry: { code: "A  B", link: "https://example.org/login" },
+            reading: { type: "waiting_list" },
+          },
+        ]);
+        for (const inactive of [{ archivedAt: "yesterday" }, { deletedAt: "today" }]) {
+          SHELLS[orphan] = { lineage: { parentThreadId: null }, ...inactive };
+          yield* TestClock.adjust("3 seconds");
+          expect((yield* index.read).index).toEqual([]);
+        }
+      } finally {
+        delete SHELLS[orphan];
+      }
+    }),
   );
 
   it.effect("an answer given where it was asked drops its card on the next read", () =>
@@ -419,43 +594,39 @@ describe("the prompt index", () => {
       world.questions = {};
       // Past the moment reads share.
       yield* TestClock.adjust("3 seconds");
-      expect(orchestratorCards((yield* index.read).index)).toEqual([
-        [null, SUBAGENT, "item:subagent-secret", "open"],
-      ]);
+      expect(orchestratorCards((yield* index.read).index)).toEqual([]);
     }),
   );
 
-  it.effect(
-    "a linked machine's card stays, offline, while it does not answer; a restart forgets",
-    () =>
-      Effect.gen(function* () {
-        const world = makeWorld();
-        world.questions = {};
-        world.secrets = {};
-        world.box = [
-          {
-            threadId: BOX_THREAD,
-            title: "Box work",
-            kind: "approval",
-            promptId: "request:box-approval",
-            label: "command",
-            readingThreadId: LAUNCHED,
-          },
-        ];
-        const { reader: index } = yield* reader(world);
-        // Its chain enters here at the launched thread, which walks on to the orchestrator.
-        expect(orchestratorCards((yield* index.read).index)).toEqual([
-          [BOX, BOX_THREAD, "request:box-approval", "open"],
-        ]);
-        world.box = null;
-        yield* TestClock.adjust("6 seconds");
-        expect(orchestratorCards((yield* index.read).index)).toEqual([
-          [BOX, BOX_THREAD, "request:box-approval", "offline"],
-        ]);
-        // A new reader (a restart) holds nothing: no card it cannot back with an answer.
-        const { reader: restarted } = yield* reader(world);
-        expect(orchestratorCards((yield* restarted.read).index)).toEqual([]);
-      }),
+  it.effect("a direct linked request leaves chat when offline, and remains in the index", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.questions = {};
+      world.secrets = {};
+      world.box = [
+        {
+          threadId: BOX_THREAD,
+          title: "Box work",
+          kind: "approval",
+          promptId: "request:box-approval",
+          label: "command",
+          readingThreadId: ORCHESTRATOR,
+          direct: true,
+        },
+      ];
+      const { reader: index } = yield* reader(world);
+
+      expect(orchestratorCards((yield* index.read).index)).toEqual([
+        [BOX, BOX_THREAD, "request:box-approval", "open"],
+      ]);
+      world.box = null;
+      yield* TestClock.adjust("6 seconds");
+      expect(orchestratorCards((yield* index.read).index)).toEqual([]);
+      expect((yield* index.read).index[0]?.entry.status).toBe("offline");
+      // A new reader (a restart) holds nothing: no card it cannot back with an answer.
+      const { reader: restarted } = yield* reader(world);
+      expect(orchestratorCards((yield* restarted.read).index)).toEqual([]);
+    }),
   );
 
   it.effect("a machine relinked while offline: its old cards are gone, read between or not", () =>
@@ -470,25 +641,22 @@ describe("the prompt index", () => {
           kind: "approval",
           promptId: "request:box-approval",
           label: "command",
-          readingThreadId: LAUNCHED,
+          readingThreadId: ORCHESTRATOR,
+          direct: true,
         },
       ];
       const { reader: index } = yield* reader(world);
       yield* index.read;
       world.box = null;
       yield* TestClock.adjust("6 seconds");
-      expect(orchestratorCards((yield* index.read).index)).toEqual([
-        [BOX, BOX_THREAD, "request:box-approval", "offline"],
-      ]);
+      expect((yield* index.read).index[0]?.entry.status).toBe("offline");
       // Links that cannot be read for a moment forget no machine's kept cards.
       world.namesFail = true;
       yield* TestClock.adjust("6 seconds");
       expect(orchestratorCards((yield* index.read).index)).toEqual([]);
       world.namesFail = false;
       yield* TestClock.adjust("6 seconds");
-      expect(orchestratorCards((yield* index.read).index)).toEqual([
-        [BOX, BOX_THREAD, "request:box-approval", "offline"],
-      ]);
+      expect((yield* index.read).index[0]?.entry.status).toBe("offline");
       // Unlinked and paired again with no read in between, still not answering: nothing from
       // before the unlink.
       world.boxLinkedAt = 50_000;
@@ -513,7 +681,6 @@ describe("the prompt index", () => {
       const { reader: index } = yield* reader(world);
       expect(orchestratorCards((yield* index.read).index)).toEqual([
         [null, LAUNCHED, "request:launched-question", "open"],
-        [null, SUBAGENT, "item:subagent-secret", "open"],
       ]);
     }),
   );
@@ -540,13 +707,16 @@ describe("the prompt index", () => {
       expect(orchestratorCards((yield* index.read).index)).toEqual([
         [null, LAUNCHED, "request:launched-question", "open"],
       ]);
-      expect(yield* forPeer(BOX, BOX_SESSION, false)).toEqual([
+      expect((yield* forPeer(BOX, BOX_SESSION, false))?.prompts).toEqual([
         {
           threadId: delegated,
           title: `Title of ${delegated}`,
           kind: "question",
           promptId: "request:delegated-question",
           label: null,
+          project: "Photo Library",
+          since: 1_000,
+          direct: true,
           readingThreadId: BOX_THREAD,
         },
         {
@@ -555,16 +725,22 @@ describe("the prompt index", () => {
           kind: "pairing",
           promptId: "item:delegated-link",
           label: "pc-a",
+          project: "Photo Library",
+          direct: true,
           readingThreadId: BOX_THREAD,
         },
       ]);
-      expect(yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION, false)).toEqual(
-        [],
-      );
+      expect(
+        (yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION, false))?.prompts,
+      ).toEqual([]);
       // A build that reads steps asks for them: its step, with its reason, after the other prompts.
       const withSteps = yield* forPeer(BOX, BOX_SESSION, true);
-      expect(withSteps?.map((prompt) => prompt.kind)).toEqual(["question", "pairing", "step"]);
-      expect(withSteps?.at(-1)?.why).toBe("the backup reads the photos folder");
+      expect(withSteps?.prompts.map((prompt) => prompt.kind)).toEqual([
+        "question",
+        "pairing",
+        "step",
+      ]);
+      expect(withSteps?.prompts.at(-1)?.why).toBe("the backup reads the photos folder");
       delete SHELLS[delegated];
     }),
   );
@@ -585,7 +761,7 @@ describe("the prompt index", () => {
         // Not the owner's own prompts (thread ids, titles, secret labels) to a self-named caller.
         expect(yield* forPeer(HERE, "session:any-link", false)).toBeNull();
         // Another link calling itself the box: the delegated thread is not its session's work.
-        expect(yield* forPeer(BOX, "session:other-link", false)).toEqual([]);
+        expect((yield* forPeer(BOX, "session:other-link", false))?.prompts).toEqual([]);
         delete SHELLS[delegated];
       }),
   );
@@ -629,7 +805,7 @@ describe("the prompt index", () => {
           PromptIndex.PROMPT_INDEX_PEER_PATH,
           PromptIndex.handlePeer(auth, (caller, sessionId, withSteps) => {
             asked.push(`${caller} over ${sessionId}${withSteps ? " with steps" : ""}`);
-            return Effect.succeed(caller === HERE ? null : []);
+            return Effect.succeed(caller === HERE ? null : { prompts: [] });
           }),
         );
         const services = yield* Layer.build(
@@ -707,8 +883,27 @@ describe("the prompt index", () => {
         yield* item("i:2", "t:link", "link_request", "waiting");
         yield* item("i:3", "t:answered", "secret_request", "completed");
         yield* item("i:4", "t:message", "assistant_message", "waiting");
-        const ids = yield* PromptIndex.threadsWithOpenPrompts();
+        yield* request("r:5", "t:link", "pending");
+        let compiled: readonly [string, ReadonlyArray<unknown>] | undefined;
+        const ids = yield* PromptIndex.threadsWithOpenPrompts().pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            compiled = statement.compile();
+            return Effect.succeed(statement);
+          }),
+        );
         expect([...ids].toSorted()).toEqual(["t:link", "t:question", "t:secret"]);
+        // Starts from the open prompts, never from every thread.
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${compiled![0]}`,
+          compiled![1],
+        );
+        const steps = plan.map((row) => row.detail);
+        expect(steps.filter((step) => /^SCAN/.test(step))).toEqual([
+          "SCAN request USING COVERING INDEX orchestration_v2_projection_requests_recovery_idx",
+          "SCAN item USING INDEX orchestration_v2_projection_turn_items_active_run_idx",
+          "SCAN prompted",
+        ]);
+        expect(steps.some((step) => /^SEARCH t .*\(thread_id=\?\)/.test(step))).toBe(true);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

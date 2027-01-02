@@ -16,6 +16,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Tracer from "effect/Tracer";
 import { OtlpResource, OtlpTracer, OtlpSerialization } from "effect/observability";
 
+import { openLogArchive } from "./forkLogArchive.ts";
 import { makeAsyncRotatingFileSink } from "./logging.ts";
 import { keepRoutineSample, ROUTINE_ATTRIBUTE, SLOW_ROUTINE_SPAN_NANOS } from "./routineSpan.ts";
 
@@ -423,7 +424,11 @@ const redactUrlCredentials = (text: string) =>
   text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>");
 
 export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: TraceSinkOptions) {
+  const archive = yield* openLogArchive(options.filePath, "trace");
+  if (archive) yield* Effect.addFinalizer(() => Effect.sync(() => archive.close()));
+  if (archive) yield* Effect.forkScoped(archive.pulse);
   const sink = yield* makeAsyncRotatingFileSink({
+    archive,
     filePath: options.filePath,
     maxBytes: options.maxBytes,
     maxFiles: options.maxFiles,
@@ -472,6 +477,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
       const startedAt = performance.now();
       const written = yield* sink.write(chunk).pipe(Effect.result);
       if (Result.isFailure(written)) {
+        archive?.gap("write");
         // Drop the batch after disk failure to avoid an ever-growing retry backlog.
         writeFailing = true;
         droppedCount += records.length - persistedCount;
@@ -550,8 +556,10 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
       try {
         const text = `${redactUrlCredentials(JSON.stringify(record))}\n`;
         const bytes = Buffer.byteLength(text);
+        if (bytes > options.maxBytes) archive?.gap("oversize");
         if (bytes > options.maxBytes) return;
         if (bufferBytes + bytes > maxBufferBytes) {
+          archive?.gap("buffer");
           droppedCount++;
           return;
         }
@@ -574,6 +582,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
       buffer = [];
       bufferBytes = 0;
       try {
+        if (archive) return archive.appendSync(options.filePath, text);
         NodeFS.appendFileSync(options.filePath, text);
       } catch {
         return;

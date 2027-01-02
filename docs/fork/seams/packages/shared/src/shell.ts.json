@@ -1,0 +1,10 @@
+{
+  "why": "An npm launcher of a script starts as node, without cmd.exe, which would take a node.cmd in the project first (#3229).",
+  "added": [
+    "import { nodeLauncherCommand } from \"./fork/windowsPrograms.ts\";",
+    "export * from \"./fork/windowsPrograms.ts\";",
+    "const findNode = () => resolveExecutable(\"node\", platform, env);",
+    "const nodeLaunch = yield* Effect.promise(() => nodeLauncherCommand(resolvedCommand, findNode));",
+    "if (nodeLaunch) return { ...nodeLaunch, args: [...nodeLaunch.args, ...args], shell: false };"
+  ]
+}

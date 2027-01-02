@@ -1248,6 +1248,17 @@ def local_records(root, since, args):
         except OSError as e:
             print('gh-cache: trace unavailable:', e, file=sys.stderr)
     if args.archive:
+        # Keep the existing span-id deduplication across live, sealed and legacy traces.
+        if args.archive == '~/.local/share/t3-log-archive/trace':
+            import gzip
+            import zlib
+            for path in glob.iglob(os.path.expanduser('~/.local/share/t3-log-archive/v2/trace/*.gz')):
+                try:
+                    if not os.path.islink(path) and os.stat(path).st_mtime >= since:
+                        with gzip.open(path, 'rb') as f:
+                            yield from records(f, since, spans, True)
+                except (OSError, EOFError, zlib.error):
+                    print('gh-cache: incomplete sealed trace archive', file=sys.stderr)
         try:
             paths = [
                 p

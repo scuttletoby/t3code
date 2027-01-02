@@ -62,9 +62,28 @@ null: just started) still owes its whole debt, so starts in a row never share on
 (#2523) does too, less what it uses, in both forms: its reader marks it for its first 10 minutes (`AGENT_SETTLE_MS`,
 `AGENT_SETTLE_SECONDS`). That is the time the points cover: they say what agents at any moment grow in the next 10
 minutes, which agents that all just started do not follow. Half of the writers measured peak within that time; a
-shorter window lets waves in before they grow, a longer one keeps memory free that agents do not use. The rule file has no
-points: the kit passes them in its mode `real` (`heavy.capacity.mode`, fork-kit/heavy/README.md), the server takes
-them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
+shorter window lets waves in before they grow, a longer one keeps memory free that agents do not use.
+
+**The same while agents start (`startGrowth`, #2523).** New agents hardly ever all grow to their cost either, and a
+machine where each run starts a new agent always has new ones: on the always-on host six new agents that used 1.2 GB
+held 13.5 GB, and nothing else could start. So the machine measures this too: points `[{agents, mb}]` by the number
+of `starting` agents, the p99 of how much all agents together (new and older) grew in the next 10 minutes while at
+least that many were new. With them, in the `agentGrowth` form:
+
+```
+joined   = the starting agents that were read
+amount   = max(amount(n), min(startAmount(joined), amount(n) + debts of joined))
+owed     = sum over jobs and agents with no reading yet: debt
+         + min(debts of the settled and the joined, amount)
+```
+
+Above the last point `startAmount` is its amount in proportion to the count, as `amount(n)` is, but never more than the
+last amount plus the whole debts of the agents beyond it (the largest ones). Until #3427 each of those owed its whole
+debt: with five measured at 3.7 GB and eight new, the other three held 8.3 GB more, while all agents of that host never
+grew by more than 3.7 GB in any 10 minutes with six or more new. No points: every new agent owes its whole debt.
+
+The rule file has no points of either kind: the kit passes them in its mode `real` (`heavy.capacity.mode`,
+fork-kit/heavy/README.md), the server takes them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
 first-job allowance do not change.
 
 **What a running job can still grow (`owesMb`, #2850).** A job's reader may say how much the job can still grow
@@ -142,8 +161,15 @@ that step after `elevatedConfirmSeconds` of consecutive calm readings. This requ
 below both calm thresholds, enough available memory for calm, no running jobs and a kernel reading
 that confirms the slice is empty. The separate `idleSinceMs` timer resets on any other reading.
 The first job can then use its existing floor. All groups step from `elevated` to `ok` after
-`elevatedClearSeconds` of readings under the `calm` limits. The caller keeps `{level, calmSinceMs, swapFreeMb,
-elevatedSeenMs, idleSinceMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
+`elevatedClearSeconds` of readings under the `calm` limits. One short stall does not restart that wait (#2778):
+avg10 keeps 300 ms of stall above the calm lines for about 10 s, so a machine with one a minute and plenty of memory
+stayed `elevated` for good. The first reading in a running wait that is not calm because of PSI alone (under the
+severe line, available memory and swap calm), at most half of `elevatedConfirmSeconds` after the reading before it
+(`waitReadMs`; readings further apart cannot tell one stall from many), is noted in `elevatedSeenMs`; readings within `elevatedConfirmSeconds`
+of it are the same sample. The step to `ok` then also needs `elevatedConfirmSeconds` of calm after it
+(`stallOverMs`: its first calm reading). A later stall in the same wait, or any other reason, restarts the wait at
+once, so steady or frequent stalls keep the level. The caller keeps `{level, calmSinceMs, swapFreeMb,
+elevatedSeenMs, stallOverMs, waitReadMs, idleSinceMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
 `elevatedSeenMs` (an older caller's) has none pending; no previous state means the raw level; no
 clock means no step down; a clock that went back restarts the wait.
 

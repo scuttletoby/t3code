@@ -1,0 +1,13 @@
+{
+  "tests": [
+    "fork-kit/log-archive/tests/archive.test.py",
+    "fork-kit/log-archive/tests/install.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/log-archive/**",
+      "reads": ["fork-kit/common/user_kit.py", "fork-kit/log-archive/**"],
+      "why": "receipt collector, replay and retention fixtures, and the installers' shared user_kit.py"
+    }
+  ]
+}

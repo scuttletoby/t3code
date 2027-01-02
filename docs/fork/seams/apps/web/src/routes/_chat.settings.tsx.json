@@ -1,0 +1,13 @@
+{
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3239: Show the English subject navigation, scope and rows at the original settings addresses. #3239: Restore device defaults is marked by its wrapper (fork/subjects/RestoreTarget.tsx).",
+  "added": [
+    "import { SubjectPage } from \"../components/settings/fork/subjects/SubjectPage\";",
+    "import * as subjects from \"../components/settings/fork/subjects/navigation\";",
+    "import { onDevice } from \"../components/settings/fork/deviceRestore\";",
+    "children = <SubjectPage pathname={pathname}>{children}</SubjectPage>;",
+    "const DeviceReset = onDevice(RestoreDeviceDefaultsButton);",
+    "const RestoreDeviceDefaultsButton = DeviceReset;",
+    "<subjects.SubjectLinks pathname={pathname} />",
+    "...subjects.retainSubjectHash(router.state.location.pathname, router.state.location.hash),"
+  ]
+}

@@ -1,53 +1,45 @@
-/**
- * Fork: the "Waiting on you" page's list of what waits on the owner on a
- * machine: each connected machine's signed-out provider, with the step and a button to its
- * provider settings. needsYou.logic.ts decides the rows.
- */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+/** Fork: a "Waiting on you" row for a provider a connected machine reports as signed out. */
 import { useNavigate } from "@tanstack/react-router";
+import { T, useGT } from "gt-react";
 import { KeyRoundIcon } from "lucide-react";
 
 import { Button } from "~/components/ui/button";
 
-import type { NeedsYouView } from "./needsYou.logic";
-import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
+import type { SignedOutProvider } from "./needsYou.logic";
+import type { WaitingPlace } from "./waitingList.logic";
+import { WaitingRow } from "./WaitingRow";
 
-export function NeedsYouOnMachines({ view }: { readonly view: NeedsYouView }) {
+export function SignInRow({
+  place,
+  row,
+}: {
+  readonly place: WaitingPlace;
+  readonly row: SignedOutProvider;
+}) {
+  const gt = useGT();
   const navigate = useNavigate();
-  if (view.signedOut.length === 0 && view.unread.length === 0) return null;
+  const { providerName: provider, machineLabel: machine } = row;
   return (
-    <section aria-label="Needs you on a machine" className="flex flex-col gap-1">
-      {view.signedOut.length > 0 ? (
-        <h2 className="px-3 text-xs font-medium text-muted-foreground">Needs you on a machine</h2>
-      ) : null}
-      {view.signedOut.map((row) => (
-        <div key={`${row.environmentId}\u0000${row.instanceId}`} className={NEEDS_YOU_ROW}>
-          <KeyRoundIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
-            <p className="text-sm">
-              {row.providerName} is signed out on {row.machineLabel}
-            </p>
-            <p className="text-xs text-muted-foreground">{row.step}</p>
-          </div>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() =>
-              void navigate({
-                to: "/settings/providers",
-                search: { environmentId: row.environmentId, instanceId: row.instanceId },
-              })
-            }
-          >
-            Provider settings
-          </Button>
-        </div>
-      ))}
-      {view.unread.length > 0 ? (
-        <p className="px-3 py-1 text-xs text-muted-foreground">
-          Couldn’t check sign-ins on disconnected machines: {view.unread.join(", ")}.
-        </p>
-      ) : null}
-    </section>
+    <WaitingRow
+      place={place}
+      icon={KeyRoundIcon}
+      title={gt`Sign in to ${{ provider }} on ${{ machine }}`}
+      project={gt`All projects`}
+      until={gt`Until then no ${{ provider }} work runs on ${{ machine }}`}
+      button={
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() =>
+            void navigate({
+              to: "/settings/providers",
+              search: { environmentId: row.environmentId, instanceId: row.instanceId },
+            })
+          }
+        >
+          <T>Sign in</T>
+        </Button>
+      }
+    />
   );
 }

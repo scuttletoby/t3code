@@ -38,6 +38,7 @@ import type { InstancePace } from "../usage/UsagePacer.ts";
 import { makeWorkAdmissionGate, memoryDrainStore, WorkAdmission } from "../workAdmission.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as DelegateChecks from "./delegateChecks.ts";
+import { FillerStart } from "./fillerParentRun.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { STARTER_MCP_PROFILES_FILE } from "./starterMcpProfiles.ts";
@@ -124,10 +125,10 @@ describe("fork delegation checks: upstream seat calls", () => {
 
   it("the fork lines in the upstream file stay pinned", () => {
     // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
-    // 8: endsTaskWait's seat. 9: seat 2's command id and input (the sub-agent's MCP profile).
-    // 11: placement P7 (seat 1's isolation, the remote pushed worktree child). 13: a person's
-    // steer ends the task wait, and its read says so (fork/steerIn.ts).
-    assert.strictEqual(count(source, "// Fork:"), 13);
+    // 8: endsTaskWait's seat. 9: seat 2's command id and input. 11: placement P7's two lines.
+    // 13: a person's steer ends the task wait, and its read says so (fork/steerIn.ts).
+    // 15: a send without a free agent slot is held, after upstream's checks (fork/heldMessages.ts).
+    assert.strictEqual(count(source, "// Fork:"), 15);
   });
 });
 
@@ -173,10 +174,17 @@ const untouched = Layer.merge(
   untouchedButSettings,
   Layer.mock(ServerSettings.ServerSettingsService)({ getSettings: Effect.die("settings read") }),
 );
+/** Settings with model policy and automatic failover off (so no provider lookup runs). */
+const NO_POLICY_SETTINGS = {
+  ...DEFAULT_SERVER_SETTINGS,
+  accountFailover: false,
+  modelPolicy: { mode: "off" as const, allow: [] },
+};
+
 /**
- * As {@link untouched}, but settings read the defaults (every thread on MCP profile `all`), and
- * each read counts: a new `create_threads` thread reads them for its MCP profile check. Saves go
- * to `saved`.
+ * As {@link untouched}, but settings read with model policy and failover off (every thread on MCP
+ * profile `all`), and each read counts: a new `create_threads` thread reads them for its MCP
+ * profile check. Saves go to `saved`.
  */
 const settingsCounted = (reads: { count: number }, saved: Array<unknown> = []) =>
   Layer.merge(
@@ -184,12 +192,12 @@ const settingsCounted = (reads: { count: number }, saved: Array<unknown> = []) =
     Layer.mock(ServerSettings.ServerSettingsService)({
       getSettings: Effect.sync(() => {
         reads.count += 1;
-        return DEFAULT_SERVER_SETTINGS;
+        return NO_POLICY_SETTINGS;
       }),
       updateSettings: (patch) =>
         Effect.sync(() => {
           saved.push(patch);
-          return DEFAULT_SERVER_SETTINGS;
+          return NO_POLICY_SETTINGS;
         }),
     }),
   );
@@ -304,7 +312,7 @@ const placementIn = (mode: "off" | "advise") =>
   Layer.mergeAll(
     Layer.mock(ServerSettings.ServerSettingsService)({
       getSettings: Effect.succeed({
-        ...DEFAULT_SERVER_SETTINGS,
+        ...NO_POLICY_SETTINGS,
         usagePacingGate: "off",
         agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, enabled: false },
         placement: { ...DEFAULT_PLACEMENT_SETTINGS, mode },
@@ -604,10 +612,12 @@ describe("fork delegation checks: a child's own options", () => {
     "the task's role reaches the slot gate as its kind; no role or target is a writer",
     () => {
       const asked: Array<string | undefined> = [];
+      const callers: Array<ThreadId | null> = [];
       const gate = Layer.mock(SlotGate.SlotGate)({
         acquire: (input) =>
           Effect.sync(() => {
             asked.push(input.kind);
+            callers.push(input.callerThreadId);
             return { type: "allow" as const, token: null };
           }),
         release: () => Effect.void,
@@ -640,6 +650,12 @@ describe("fork delegation checks: a child's own options", () => {
         // Literal names: the capacity rule's kinds (capacity-rule.json).
         const [light, writer] = ["agent-light", "agent-writer"];
         assert.deepStrictEqual(asked, [light, light, writer, writer, writer]);
+        assert.isTrue(callers.every((id) => id === callerThreadId));
+        // A filler starts under the parent but cannot spend its slot or pass its waiting wake.
+        yield* checks
+          .afterWorkspace({ isRetry: false, callerThreadId, target: given })
+          .pipe(Effect.provideService(FillerStart, true));
+        assert.isNull(callers.at(-1));
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(pacingOff("off"), gate)));
     },
   );

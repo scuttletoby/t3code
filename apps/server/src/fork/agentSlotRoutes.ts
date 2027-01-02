@@ -38,6 +38,7 @@ import { checkLinkedLaunchPacing } from "./linkedLaunchPacing.ts";
 import { refuseWhileDrained } from "./machineDrain.ts";
 import { markAsked } from "./outsideInputMarks.ts";
 import { makeScheduledTaskMcpProfiles } from "./scheduledTaskMcpProfile.ts";
+import { accountWaitReason } from "./spentAccountHold.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 
 type Refused = Extract<SlotGate.SlotAcquire, { readonly type: "refuse" }>;
@@ -77,6 +78,8 @@ export interface RouteStart {
   readonly keepsHeld?: boolean | undefined;
   /** Its place in the gate's one line: a start that asks again while refused. */
   readonly place?: SlotGate.SlotPlace | undefined;
+  /** The model of a start into no thread yet (`SlotGate.acquire`). */
+  readonly model?: string | undefined;
 }
 
 const ENDED: RouteSlot = { type: "allow", end: () => Effect.void, unused: () => Effect.void };
@@ -102,6 +105,7 @@ const admit = (
             ...(start.intoThreadId === undefined ? {} : { intoThreadId: start.intoThreadId }),
             ...(start.keepsHeld === undefined ? {} : { keepsHeld: start.keepsHeld }),
             ...(start.place === undefined ? {} : { place: start.place }),
+            ...(start.model === undefined ? {} : { model: start.model }),
           });
           if (outcome.type === "refuse") return outcome;
           const token = outcome.token;
@@ -145,7 +149,9 @@ const reasonThere = (decision: FullDecision) =>
 export const reasonHere = (refusal: SlotGate.SlotRefusal) =>
   refusal.type === "full"
     ? slotRefusalReason(refusal.decision)
-    : `the running agents could not be counted (${unreadReason(refusal.problem)})`;
+    : refusal.type === "account"
+      ? accountWaitReason(refusal)
+      : `the running agents could not be counted (${unreadReason(refusal.problem)})`;
 
 /**
  * The refusal of a start no agent here asked for (a linked machine or the owner's client): it
@@ -154,7 +160,9 @@ export const reasonHere = (refusal: SlotGate.SlotRefusal) =>
 export const noCallerRefusalText = (refusal: SlotGate.SlotRefusal): string =>
   refusal.type === "full"
     ? `No agent was started: the machine asked to start it has no free agent slot (${reasonThere(refusal.decision)}).`
-    : `No agent was started: the machine asked to start it could not count its running agents (${unreadReason(refusal.problem)}).`;
+    : refusal.type === "account"
+      ? `No agent was started: on the machine asked to start it, ${accountWaitReason(refusal)}.`
+      : `No agent was started: the machine asked to start it could not count its running agents (${unreadReason(refusal.problem)}).`;
 
 /** The refusal for a route: an agent that asked gets the gate's own text (it may wait for a slot). */
 const refusalFor = (callerThreadId: ThreadId | null, slot: Refused) =>
@@ -260,6 +268,20 @@ export const admitSend = (
     ...(send.place === undefined ? {} : { place: send.place }),
   });
 
+const EXTERNAL_RETRY_WINDOW = Duration.minutes(6);
+/**
+ * External wake senders have no thread to register a slot wait. Keep one place per
+ * receiver across five-minute retries, with room for the read and send. A one-off
+ * gets the usual short count offer. A memory refusal protects one writer until the
+ * next retry or expiry, even across a temporary run on the receiver.
+ */
+export const externalSendPlace = (threadId: ThreadId): SlotGate.SlotPlace => ({
+  key: `external-send:${threadId}`,
+  staleAfter: EXTERNAL_RETRY_WINDOW,
+  retryHoldFor: EXTERNAL_RETRY_WINDOW,
+  reserveMemory: true,
+});
+
 /**
  * `t3_thread_send` and `t3_thread_send_attachments`, last before the send: {@link admitSend},
  * refused `slots_full` with nothing sent (an agent that asked is told to wait for a slot; a
@@ -284,15 +306,8 @@ export const checkSendSlot = Effect.fn("AgentSlotRoutes.checkSendSlot")(function
   );
   if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return;
   const caller = callerThreadId ?? null;
-  // External wake senders have no thread to register a slot wait. Keep one place per
-  // receiver across five-minute retries, with room for the read and send. A one-off
-  // gets only the usual short offer. Local agents use their own slot waits.
-  const retryWindow = Duration.minutes(6);
   const slot = yield* admitSend(gate, {
-    place:
-      caller === null
-        ? { key: `external-send:${threadId}`, staleAfter: retryWindow, retryHoldFor: retryWindow }
-        : undefined,
+    place: caller === null ? externalSendPlace(threadId) : undefined,
     callerThreadId: caller,
     threadId,
     instanceId: shell.modelSelection.instanceId,
@@ -399,10 +414,14 @@ export interface ScheduledSlot {
 
 /** How a waiting run's history note starts; one note per due time (a run clears it). */
 export const WAITING_NOTE_PREFIX = "Waiting for an agent slot: ";
+/** The same note while the run waits for its account's usage, or for its turn on it. */
+const ACCOUNT_NOTE_PREFIX = "Waiting for its account: ";
 
 /** The history note of a run on its schedule that waits for a slot. */
 export const waitingNote = (refusal: SlotGate.SlotRefusal) =>
-  `${WAITING_NOTE_PREFIX}${reasonHere(refusal)}. The run starts when a slot is free.`;
+  refusal.type === "account"
+    ? `${ACCOUNT_NOTE_PREFIX}${reasonHere(refusal)}. The run starts ${refusal.spent === null ? "when its turn comes" : "after the reset"}.`
+    : `${WAITING_NOTE_PREFIX}${reasonHere(refusal)}. The run starts when a slot is free.`;
 
 /** How a refused "run now" starts; `runNowSlotRefusal` answers it `slots_full`. */
 export const RUN_NOW_REFUSED_PREFIX = "Not run, no agent slot: ";
@@ -577,11 +596,19 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
    */
   const targetOf = (task: ScheduledTask) =>
     task.threadId === null
-      ? Effect.succeed({ instanceId: task.modelSelection.instanceId, intoThreadId: undefined })
+      ? Effect.succeed({
+          instanceId: task.modelSelection.instanceId,
+          intoThreadId: undefined,
+          model: task.modelSelection.model as string | undefined,
+        })
       : threads.getThreadShell(task.threadId).pipe(
           Effect.map((shell) => shell?.modelSelection.instanceId ?? task.modelSelection.instanceId),
           Effect.orElseSucceed(() => task.modelSelection.instanceId),
-          Effect.map((instanceId) => ({ instanceId, intoThreadId: task.threadId ?? undefined })),
+          Effect.map((instanceId) => ({
+            instanceId,
+            intoThreadId: task.threadId ?? undefined,
+            model: undefined,
+          })),
         );
 
   /**
@@ -592,6 +619,7 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
     target: {
       readonly instanceId: ProviderInstanceId;
       readonly intoThreadId: ThreadId | undefined;
+      readonly model: string | undefined;
     },
     place: SlotGate.SlotPlace | undefined,
   ) =>
@@ -599,6 +627,7 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
       callerThreadId: null,
       targetInstanceId: target.instanceId,
       intoThreadId: target.intoThreadId,
+      model: target.model,
       ...(place === undefined ? {} : { place }),
     });
 
@@ -1058,7 +1087,8 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
     const nowIso = DateTime.formatIso(DateTime.toUtc(yield* DateTime.now));
     yield* sql`
       UPDATE scheduled_tasks SET last_run_error = NULL
-      WHERE substr(last_run_error, 1, ${WAITING_NOTE_PREFIX.length}) = ${WAITING_NOTE_PREFIX}
+      WHERE (substr(last_run_error, 1, ${WAITING_NOTE_PREFIX.length}) = ${WAITING_NOTE_PREFIX}
+          OR substr(last_run_error, 1, ${ACCOUNT_NOTE_PREFIX.length}) = ${ACCOUNT_NOTE_PREFIX})
         AND last_run_status <> 'running'
         AND (enabled = 0 OR next_run_at IS NULL OR next_run_at > ${nowIso})
     `;

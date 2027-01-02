@@ -91,7 +91,13 @@ case "$method $path" in
   "POST repos/me/t3code/releases") # a new draft, id 50, 51, ...
     tag="${fields[0]#tag_name=}" id=$((50 + $(cat "$api/drafts" 2> /dev/null || echo 0)))
     echo $((id - 49)) > "$api/drafts"
-    for f in "${fields[@]}"; do [[ "$f" != body=@* ]] || cp "${f#body=@}" "$api/notes"; done
+    for f in "${fields[@]}"; do
+      case "$f" in
+        body=@*) cp "${f#body=@}" "$api/notes" ;;
+        name=*) echo "${f#name=}" > "$api/title" ;;
+      esac
+    done
+    [[ " ${fields[*]} " == *" prerelease=false "* ]] || exit 2
     jq --argjson id "$id" --arg tag "$tag" '. + [{id: $id, draft: true, tag_name: $tag}]' "$api/releases.json" > "$api/r.tmp"
     mv "$api/r.tmp" "$api/releases.json"
     echo "$id" > "$api/rel/$tag"
@@ -162,6 +168,9 @@ case "$method $path" in
     mv "$api/r.tmp" "$api/releases.json"
     echo "deleted $id" >> "$api/writes"; exit 0 ;;
   "PATCH repos/me/t3code/releases/"*)
+    if [[ "${fields[*]}" == "draft=false make_latest=true" ]]; then
+      jq -r --argjson id "${path##*/}" '.[] | select(.id == $id) | .tag_name' "$api/releases.json" > "$api/latest"
+    fi
     echo "patched ${path##*/} ${fields[*]}" >> "$api/writes"; exit 0 ;;
   *) echo "fake gh: no route for $method $path" >&2; exit 1 ;;
 esac
@@ -594,6 +603,8 @@ mk_published() {
     mk_asset "$tag" "$name.blockmap" "map $name"
     sums+="$(sum_of "$name")  $name"$'\n'
   done
+  mk_asset "$tag" T3-Code-Mac.dmg "T3-Code-$mac-arm64.dmg"
+  sums+="$(sum_of "T3-Code-$mac-arm64.dmg")  T3-Code-Mac.dmg"$'\n'
   mk_asset "$tag" latest-mac.yml "$(feed "$mac")"
   mk_asset "$tag" SHA256SUMS "${sums%$'\n'}"
   jq --arg tag "$tag" --argjson id "$2" --arg at "${4:-2026-12-2${2}T00:00:00Z}" \
@@ -636,11 +647,13 @@ feed_ok() { # feed_ok TAG VERSION
 mac_whole() { # mac_whole TAG VERSION
   local name left
   feed_ok "$1" "$2" || return 1
-  for name in "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
+  [[ "$(body_of "$1" T3-Code-Mac.dmg)" == "$(body_of "$1" "T3-Code-$2-arm64.dmg")" ]] || return 1
+  [[ "$(grep -c '  T3-Code-Mac.dmg$' <<< "$(body_of "$1" SHA256SUMS)")" == 1 ]] || return 1
+  for name in T3-Code-Mac.dmg "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
     grep -qx "$(body_of "$1" "$name" | sha256sum | cut -d' ' -f1)  $name" <<< "$(body_of "$1" SHA256SUMS)" || return 1
   done
   grep -q "  t3-${1#v}-linux-x64.tar.gz$" <<< "$(body_of "$1" SHA256SUMS)" || return 1
-  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -v -- "-$2-arm64\." || true)"
+  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -vE -- "-$2-arm64\.|^T3-Code-Mac\.dmg$" || true)"
   [[ -z "$left" ]]
 }
 # Runs the follow-up's two steps: mac-sums, then mac-add.
@@ -763,6 +776,20 @@ else
   fail "mac-add: stopped inside the swap (no feed), the next run renames the waiting feed without a build"
 fi
 
+# The fixed Mac download is swapped last. A stop here must not trigger a second build
+# or leave a stale download after the updater feed has already advanced.
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+printf '%s\n' "PATCH repos/me/t3code/releases/assets/*" 2 > "$root/api/stop_at"
+mac_follow "$new" "$root/mac/b1" || true
+if feed_ok "$new" 0.1.9-fork.2 && grep -qx T3-Code-Mac.dmg.new <<< "$(assets_of "$new")" \
+  && run "$root/work" mac-state "$new" && grep -qx macos=finish "$root/out" \
+  && run "$root/work" mac-add "$new" 0.1.9-fork.2 "$root/mac/empty" && mac_whole "$new" 0.1.9-fork.2; then
+  pass "mac-add: a stop after the feed moves is repaired for the download page without rebuilding"
+else
+  fail "mac-add: a stop after the feed moves is repaired for the download page without rebuilding"
+fi
+
 # A newer release first: at the start nothing is written; during the run, the old feed stays.
 carried_release
 mk_build "$root/mac/b1" 0.1.9-fork.2 one
@@ -823,11 +850,16 @@ reset_api
 echo '[{"id":5,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.1"},
        {"id":9,"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"}]' > "$root/api/releases.json"
 draft_9 v0.1.9-fork.2
-if run "$root/work" publish 9 v0.1.9-fork.2 0.1.9-fork.2 && grep -qx "patched 9 draft=false make_latest=true" "$root/api/writes" \
+# Direct downloads and updater discovery both read Latest. Stop immediately before
+# the single publication, then retry with the previous version still visible.
+echo "$old" > "$root/api/latest"
+echo "PATCH repos/me/t3code/releases/9" > "$root/api/stop_at"
+if ! run "$root/work" publish 9 "$new" "${new#v}" && [[ "$(cat "$root/api/latest")" == "$old" ]] \
+  && run "$root/work" publish 9 "$new" "${new#v}" && [[ "$(cat "$root/api/latest")" == "$new" ]] \
   && grep -qx "published=true" "$root/out"; then
-  pass "publish: a version above every release is marked latest"
+  pass "publish: a stop leaves both pages on the old version, retry advances both together"
 else
-  fail "publish: a version above every release is marked latest"
+  fail "publish: a stop leaves both pages on the old version, retry advances both together"
 fi
 
 reset_api
@@ -929,11 +961,48 @@ if ! RELEASE_FILES="$RELEASE_FILES$root/files/*.dmg" new_draft && grep -q "no fi
 else
   fail "draft: a pattern that matches no file fails before anything is written"
 fi
+# fork.97 had both files in the build directory but only published the AppImage.
+echo app > "$root/files/T3-Code-x86_64.AppImage"
+echo deb > "$root/files/extra.deb"
+printf '%s\n' 'files:' '  - url: T3-Code-x86_64.AppImage' '  - url: extra.deb' 'path: T3-Code-x86_64.AppImage' > "$root/files/latest-linux.yml"
+linux_files="$RELEASE_FILES$root/files/*.AppImage
+$root/files/latest-linux.yml"
+if ! RELEASE_FILES="$linux_files" new_draft && grep -q 'unpublished file: extra.deb' "$root/out" && [[ ! -e "$root/api/calls" ]] \
+  && sed -i '/extra.deb/d' "$root/files/latest-linux.yml" && RELEASE_FILES="$linux_files" new_draft; then
+  pass "draft: rejects a feed advertising an unshipped package and accepts the AppImage alone"
+else
+  fail "draft: rejects a feed advertising an unshipped package and accepts the AppImage alone"
+fi
+
 for _ in {1..3000}; do echo "- one of many changes, long enough to pass the limit"; done > "$root/notes.md"
 if new_draft && (($(wc -c < "$root/api/notes") < 125000)) && [[ "$(tail -n 2 "$root/api/notes")" == "- one of many changes, long enough to pass the limit"$'\n'"(The list is cut"* ]]; then
   pass "draft: notes over GitHub's limit are cut at a whole line"
 else
   fail "draft: notes over GitHub's limit are cut at a whole line"
+fi
+
+# A missed tag and a draft above the previous release, then a rebase replaying its change.
+new_upstream
+new_fork v0.1.8
+fork_tag v0.1.8-fork.1
+new_fork v0.1.9
+fork_tag v0.1.9-fork.1
+(cd "$root/work" && git commit -q --allow-empty -m "fix(web): show the account" \
+  && git commit -q --allow-empty -m "perf(ci): cache builds" && git push -q origin main)
+reset_api
+mkdir -p "$root/api/asset" "$root/api/rel"
+echo 100 > "$root/api/next_asset"
+echo '[{"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"},
+       {"draft":false,"prerelease":false,"tag_name":"v0.1.8-fork.1","published_at":"2026-01-01"}]' > "$root/api/releases.json"
+echo "Install" > "$root/notes.md"
+if run "$root/work" draft v0.1.9-fork.3 "$(git -C "$root/work" rev-parse HEAD)" "$root/notes.md" \
+  && grep -Fxq 'Update files — show the account (v0.1.9-fork.3)' "$root/api/title" \
+  && grep -q 'since v0.1.8-fork.1' "$root/api/notes" && ! grep -q 'own change' "$root/api/notes" \
+  && grep -qx -- '- show the account' <<< "$(grep -A2 '^### In the app' "$root/api/notes")" \
+  && grep -qx -- '- cache builds' <<< "$(grep -A4 'Other changes' "$root/api/notes")"; then
+  pass "draft: shows app changes since the last publication across a rebase, missing release and draft"
+else
+  fail "draft: shows app changes since the last publication across a rebase, missing release and draft"
 fi
 
 # --- on-main -----------------------------------------------------------------------------------

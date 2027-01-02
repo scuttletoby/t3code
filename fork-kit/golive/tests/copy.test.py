@@ -2,13 +2,14 @@
 (tests/golive_fixture.py): the service manager is faked (stop kills a fake server, start spawns a new one), the T3
 home is a temp folder, hooks and the quiet command are stub scripts. Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/copy.test.py"""
-import errno, hashlib, io, itertools, json, os, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
+import contextlib, errno, hashlib, io, itertools, json, os, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
+import threading, time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import barrier, check, coldcopy, config, journal, live, osadapter, pause, strays  # noqa: E402
+from golive import barrier, check, coldcopy, config, dbcopy, journal, live, osadapter, pause, strays  # noqa: E402
 
 # A stub command: appends ["<name>", <env facts>] to the shared call log, then exits with the next code from
 # <name>.codes (one per line; the last one repeats; none: 0).
@@ -202,8 +203,8 @@ class Copy(CopyBase):
         # The journal: every step done, the manifest after the read-back, T3 verified, the run ended ok.
         run = self.last_run()
         self.assertEqual([s for s, p in self.steps(run) if p == 'done'],
-                         ['pre-copy', 'guard', 'pre-hooks', 'stop-service', 'cold-copy', 'read-back', 'manifest',
-                          'start-service', 'verify', 'post-hooks'])
+                         ['pre-copy', 'guard', 'pause-marker', 'pre-hooks', 'stop-service', 'cold-copy', 'read-back',
+                          'manifest', 'start-service', 'verify', 'post-hooks'])
         self.assertEqual(run['end']['result'], 'ok')
         self.assert_t3_runs_again(old_pid)
         self.assertEqual(check.run_check(config.load(), self.adapter)[0], 0)
@@ -602,10 +603,11 @@ class Copy(CopyBase):
         # A restore (or a link) that appears during the wait or the pre hooks: refused, T3 never stopped.
         real = coldcopy._hooks
 
-        def hooks(run, name, paths, home):
+        def hooks(run, name, *args):
             if name == 'pre-hooks':
                 self.m.write(f'home/userdata/{coldcopy.RESTORE_MARK}', json.dumps({'oldHome': []}))
-            return real(run, name, paths, home)
+            return real(run, name, *args)
+
         with mock.patch.object(coldcopy, '_hooks', hooks), self.assertRaises(journal.Refused) as e:
             self.copy(owner_says_go=True)
         self.assertIn('a restore stopped half-way', str(e.exception))
@@ -754,6 +756,149 @@ class Copy(CopyBase):
         self.assertEqual(self.last_run()['end']['result'], 'refused')
 
 
+# Every commit sets n in all rows, and the WAL is folded into the database every 20 pages: a torn copy holds two n.
+ALL_ROWS = '''import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute('PRAGMA journal_mode=WAL')
+c.execute('PRAGMA wal_autocheckpoint=20')
+c.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT)')
+c.execute('BEGIN')
+c.executemany('INSERT INTO t (n, body) VALUES (0, ?)', [('x' * 900,)] * 400)
+c.execute('COMMIT')
+while True:
+    c.execute('UPDATE t SET n = n + 1')
+    print('', flush=True)
+'''
+
+# Runs each line of SQL it reads, without checkpoints of its own, and answers each; `close` is T3's clean stop.
+TOLD = '''import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute('PRAGMA wal_autocheckpoint=0')
+for line in sys.stdin:
+    c.close() if line == 'close\\n' else c.execute(line).fetchall()
+    print('', flush=True)
+'''
+
+
+class CopyDatabase(CopyBase):
+    """t3-golive copy-database (#3459): the live database copied while T3 writes it."""
+
+    def setUp(self):
+        super().setUp()
+        self.db, self.folder = self.m.path('home/userdata/statev2.sqlite'), self.m.path('look')
+        for n in (self.db, self.db + '-wal', self.db + '-shm'):
+            if os.path.exists(n):
+                os.unlink(n)
+        os.mkdir(self.folder)
+        self.target = os.path.join(self.folder, 'copy.sqlite')
+        self.t3 = subprocess.Popen([sys.executable, '-I', '-c', ALL_ROWS, self.db], stdout=subprocess.PIPE)
+        self.addCleanup(self.t3.stdout.close)
+        self.addCleanup(self.t3.wait)
+        self.addCleanup(self.t3.kill)
+        self.commits(1)
+
+    def commits(self, n):
+        for _ in range(n):
+            self.assertEqual(self.t3.stdout.readline(), b'\n')
+
+    def n_of_every_row(self, path):
+        with contextlib.closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as c:
+            self.assertEqual(c.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+            [(n, rows)] = c.execute('SELECT n, count(*) FROM t GROUP BY n').fetchall()
+        self.assertEqual(rows, 400)
+        return n
+
+    def half_then_commits(self, src, dst):
+        """A clone that stops half-way through the file while T3 commits and checkpoints; the rest is copied after."""
+        half = os.fstat(src).st_size // 8192 * 4096
+        os.pwrite(dst, os.pread(src, half, 0), 0)
+        self.commits(30)
+        return half, 0.0
+
+    def test_it_is_one_moment_of_the_database_while_t3_commits_and_checkpoints(self):
+        last = 0
+        for i in range(3):
+            with mock.patch.object(coldcopy, '_clone_live_fd', self.half_then_commits):
+                got = dbcopy.copy_database(config.load(), f'{self.target}{i}')
+            n = self.n_of_every_row(got['path'])
+            self.assertGreater(n, last)
+            last = n
+        self.assertEqual(sorted(os.listdir(self.folder)), [f'copy.sqlite{i}' for i in range(3)])
+
+    def told(self):
+        """T3 doing only what it is told, in place of the one that commits all the time: a function that tells it."""
+        self.t3.kill()
+        self.t3.wait()
+        t3 = subprocess.Popen([sys.executable, '-I', '-c', TOLD, self.db], text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+        for clean in (t3.stdout.close, t3.stdin.close, t3.wait, t3.kill):
+            self.addCleanup(clean)
+
+        def tell(*lines):
+            for line in lines:
+                t3.stdin.write(line + '\n')
+                t3.stdin.flush()
+                self.assertEqual(t3.stdout.readline(), '\n')
+        tell('PRAGMA wal_checkpoint(TRUNCATE)', 'UPDATE t SET n = 0')
+        return tell
+
+    def test_t3_stopping_before_the_wal_is_copied_does_not_take_the_wal_away(self):
+        # the last connection folds the WAL into the database and deletes it, unless this process still has its lock
+        tell, real, copies = self.told(), dbcopy._copy, []
+        tell('PRAGMA wal_checkpoint(TRUNCATE)', 'UPDATE t SET n = 1')  # n = 1 is in the WAL alone
+
+        def copy(*args):
+            done = real(*args)
+            copies.append(done)
+            if len(copies) == 1:  # the database file is copied, its WAL is not
+                tell('close')
+            return done
+        with mock.patch.object(dbcopy, '_copy', copy):
+            dbcopy.copy_database(config.load(), self.target)
+        self.assertEqual(self.n_of_every_row(self.target), 1)
+
+    def test_a_wal_that_starts_over_while_it_is_copied_is_copied_again(self):
+        # all of it is in the database at the start, so T3 may write it again from its first frame during the copy
+        tell, real, calls = self.told(), coldcopy._clone_live_fd, []
+        tell('PRAGMA wal_checkpoint(TRUNCATE)', 'UPDATE t SET n = 1 WHERE id <= 200', 'UPDATE t SET n = 2',
+             'PRAGMA wal_checkpoint(PASSIVE)')
+
+        def clone(src, dst):
+            calls.append(src)
+            if len(calls) != 2:
+                return real(src, dst)
+            half = os.fstat(src).st_size // 8192 * 4096  # the first UPDATE and a part of the second
+            os.pwrite(dst, os.pread(src, half, 0), 0)
+            tell('UPDATE t SET n = 3')
+            return half, 0.0
+        with mock.patch.object(coldcopy, '_clone_live_fd', clone):
+            dbcopy.copy_database(config.load(), self.target)
+        self.assertIn(self.n_of_every_row(self.target), (2, 3))
+
+    def test_what_it_refuses_leaves_nothing_and_a_killed_copy_is_no_obstacle(self):
+        cfg = config.load()
+        os.mkdir(self.target + '.partial')  # a run killed half-way
+        open(os.path.join(self.target + '.partial', 'copy.sqlite'), 'w').close()
+        out = io.StringIO()
+        self.assertEqual(check.main(['copy-database', self.target], out=out, err=out), 0, out.getvalue())
+        self.n_of_every_row(self.target)
+        self.assertEqual(os.listdir(self.folder), ['copy.sqlite'])
+        self.assertEqual(os.stat(self.target).st_mode & 0o777, 0o600)
+        other, floor = os.path.join(self.folder, 'other.sqlite'), coldcopy.floor_bytes(cfg, self.folder)[0]
+        with self.assertRaisesRegex(journal.Refused, 'never goes over'):
+            dbcopy.copy_database(cfg, self.target)
+        with self.assertRaisesRegex(journal.Refused, 'inside the T3 home'):
+            dbcopy.copy_database(cfg, self.m.path('home/userdata/x.sqlite'))
+        with mock.patch.object(coldcopy, '_free_bytes', return_value=floor), \
+                self.assertRaisesRegex(journal.Refused, 'the clone and the WAL'):
+            dbcopy.copy_database(cfg, other)
+        with mock.patch.object(coldcopy, '_clone_live_fd', return_value=(0, 0.0)), \
+                mock.patch.object(coldcopy, '_free_bytes', side_effect=[1 << 50, floor]), \
+                self.assertRaisesRegex(journal.Refused, 'cannot clone'):
+            dbcopy.copy_database(cfg, other)
+        self.assertEqual(os.listdir(self.folder), ['copy.sqlite'])
+
+
 class PreCopy(CopyBase):
     """The copy taken while T3 runs, and the final pass in the stop window that makes it the stopped home's."""
 
@@ -800,6 +945,8 @@ class PreCopy(CopyBase):
         self.assertEqual(self.steps(run)[:2], [('pre-copy', 'started'), ('pre-copy', 'done')])
         [cold] = [s['data'] for s in run['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
         self.assertEqual(cold['copiedAtStop'], 2)
+        [pre] = [s['data'] for s in run['steps'] if s['step'] == 'pre-copy' and s['phase'] == 'done']
+        self.assertEqual(set(pre['copied']['statev2.sqlite']), {'bytes', 'how', 'seconds', 'longestCallSeconds'})
 
     def test_at_the_stop_only_the_changed_chunks_of_a_pre_copied_file_are_written_into_it(self):
         # #2198: the stop's checkpoint always changes the database; its size must not decide how long T3 is down
@@ -822,6 +969,94 @@ class PreCopy(CopyBase):
         [cold] = [s['data'] for s in self.last_run()['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
         self.assertEqual(cold['bytesAtStop'], 4096 + 1000 + 100)
         self.assertEqual(os.stat(os.path.join(result['copy'], 'userdata/statev2.sqlite')).st_ino, inode[0])
+
+    @contextlib.contextmanager
+    def clone_calls(self, before_call=lambda n: None, held=contextlib.nullcontext()):
+        """Linux's two clone calls on any disk, by the kernel's rules for a range; held: what the kernel locks for the
+        whole of one call; before_call(n) runs before call n (from 0), outside it. Yields the list of ranges cloned."""
+        ranges = []
+
+        def ioctl(dst, request, arg):
+            src, at, length, to = (arg, 0, 0, 0) if request == 0x40049409 else struct.unpack('qQQQ', arg)
+            before_call(len(ranges))
+            with held:
+                size = os.fstat(src).st_size
+                length = length or size - at
+                if at >= size > 0 or at + length > size or (at + length < size and length % 4096):
+                    raise OSError(errno.EINVAL, 'test')
+                os.pwrite(dst, os.pread(src, length, at), to)
+                ranges.append((at, length))
+        with mock.patch.object(coldcopy.sys, 'platform', 'linux'), mock.patch.object(coldcopy.fcntl, 'ioctl', ioctl):
+            yield ranges
+
+    def assert_the_final_pass_ends_with(self, src, dst, got):
+        size, digest = got[:2]
+        self.assertEqual((size, digest), (os.path.getsize(dst), sha(dst)), 'the pre-copy answers for what it wrote')
+        coldcopy._patch_file(src, dst, None, 0o600, coldcopy._hash_blocks(dst)[1], coldcopy._sig(os.stat(dst)))
+        self.assertEqual(sha(dst), sha(src))
+
+    def test_a_reader_and_a_writer_of_the_live_file_get_in_while_it_is_cloned(self):
+        # #3459: btrfs before Linux 6.10 locks the file for the whole of one clone call; T3 waited up to 186 s
+        src, dst = self.m.write('live.bin', os.urandom((4 << 20) + 5)), self.m.path('live-copy.bin')
+        file_lock, stop, done = threading.Lock(), threading.Event(), {'read': 0, 'write': 0}
+
+        def use(kind):
+            with open(src, 'r+b', buffering=0) as f:
+                while not stop.is_set():
+                    with file_lock:
+                        os.pread(f.fileno(), 4096, 4096) if kind == 'read' else os.pwrite(f.fileno(), os.urandom(64), 9)
+                        done[kind] += 1
+                    time.sleep(0.0005)
+
+        def both_get_in(n):  # the lock is free here; give each its turn
+            until, was = time.monotonic() + 10, dict(done)
+            while n and any(done[k] == was[k] for k in done) and time.monotonic() < until:
+                time.sleep(0.0005)
+            during.append(dict(done))
+        during, users = [], [threading.Thread(target=use, args=(k,)) for k in done]
+        for t in users:
+            t.start()
+        try:
+            with self.clone_calls(both_get_in, file_lock):
+                got = coldcopy._precopy_file(src, dst)
+        finally:
+            stop.set()
+            for t in users:
+                t.join()
+        for kind in done:
+            self.assertGreater(during[-1][kind], during[0][kind], f'no {kind} got in between the first and last call')
+        self.assert_the_final_pass_ends_with(src, dst, got)
+
+    def test_a_live_file_of_any_size_or_one_that_changes_size_is_copied_to_its_end(self):
+        part, data = coldcopy.CLONE_RANGE, os.urandom(3 * coldcopy.CLONE_RANGE + 5)
+
+        def refuse(_n):
+            raise OSError(errno.EOPNOTSUPP, 'test')
+
+        def append(path, more):
+            with open(path, 'ab') as f:
+                f.write(more)
+
+        def at_second_call(do):
+            return lambda n: do() if n == 1 else None
+        src, dst = self.m.path('sized.bin'), self.m.path('sized-copy.bin')
+        cases = [(f'{n} bytes', n, None, None) for n in (0, 1, 4096, part, part + 5, 3 * part)]
+        cases += [('grows', 2 * part + 5, at_second_call(lambda: append(src, data[:part])), 4),
+                  ('shrinks', 3 * part, at_second_call(lambda: os.truncate(src, 100)), 1),
+                  ('shrinks to a block', 3 * part, at_second_call(lambda: os.truncate(src, part + 4096)), 1),
+                  ('no clone support', 2 * part + 5, refuse, 0),
+                  ('clone support ends half-way', 2 * part + 5, at_second_call(lambda: refuse(1)), 1)]
+        for name, size, before_call, ranges in cases:
+            with self.subTest(name):
+                self.m.write('sized.bin', data[:size])
+                if before_call is None:  # this disk's own clone call, or its plain copy
+                    got = coldcopy._precopy_file(src, dst)
+                else:
+                    with self.clone_calls(before_call) as cloned:
+                        got = coldcopy._precopy_file(src, dst)
+                    self.assertEqual(len(cloned), ranges)
+                self.assert_the_final_pass_ends_with(src, dst, got)
+                os.unlink(dst)
 
     def test_a_file_changed_less_than_two_seconds_before_the_pre_copy_is_copied_again_at_the_stop(self):
         # Its ctime may not move on a write in the same clock tick as the pre-copy's read: never trusted.
@@ -1127,8 +1362,10 @@ os.rename = lambda src, dst: kill() if dst.endswith('manifest.json') else real_r
         self.assertEqual(self.calls(), ['stop'])
 
 
-class Barrier(CopyBase):
+class Barrier(fx.PreStopFailures, CopyBase):
     """#886 S10: the practice stop too waits for every run to pause, not for a quiet point."""
+
+    update = CopyBase.copy
 
     def setUp(self):
         super().setUp()
@@ -1140,9 +1377,35 @@ class Barrier(CopyBase):
         self.addCleanup(patcher.stop)
 
     def test_the_stop_lies_between_raise_and_lift(self):
+        with pause.hooks_lock(self.m.state):
+            pause.mark(self.m.state, 't3-golive copy', 'previous', runId='earlier')
         self.copy()
+        self.assertIsNone(pause.read(self.m.state))
+        self.assertEqual(self.calls().count('post'), 1)
         self.assertEqual([c for c in self.calls() if c in ('raise', 'stop', 'start', 'lift')],
                          ['raise', 'stop', 'start', 'lift'])
+
+    def test_a_dead_guard_and_failed_post_hook_still_release_this_copy(self):
+        self.adapter.guard_alive = False
+        self.codes('post', 4)
+        with self.assertRaisesRegex(RuntimeError, 'guard .*not running.*post hook failed.*exited 4'):
+            self.copy()
+        self.assertIsNone(self.barrier.barrier)
+        self.assertFalse(barrier.needs_lift(self.last_run()))
+        self.assertIsNotNone(journal.unfinished(self.m.state))
+        self.assertNotIn('stop', self.calls())
+
+    def test_a_marker_sync_error_still_lifts_the_copy_barrier(self):
+        self.adapter.guard_alive = False
+        with (
+            mock.patch.object(pause, '_fsync_dir', side_effect=[None, OSError('cannot sync marker')]),
+            self.assertRaisesRegex(RuntimeError, 'guard .*not running.*cannot sync marker'),
+        ):
+            self.copy()
+        self.assertIsNone(self.barrier.barrier)
+        self.assertFalse(barrier.needs_lift(self.last_run()))
+        self.assertIsNotNone(journal.unfinished(self.m.state))
+        self.assertNotIn('stop', self.calls())
 
     def test_a_copy_that_dies_while_it_waits_leaves_no_barrier_and_nothing_to_settle(self):
         self.barrier.busy = lambda: [{'title': 'Long build', 'why': 'tool call running'}]

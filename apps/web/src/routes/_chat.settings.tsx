@@ -1,3 +1,6 @@
+import { SubjectPage } from "../components/settings/fork/subjects/SubjectPage";
+import * as subjects from "../components/settings/fork/subjects/navigation";
+import { onDevice } from "../components/settings/fork/deviceRestore";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { Outlet, createFileRoute, useLocation, useRouter } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
@@ -117,6 +120,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
       </SettingsScopeNotice>
     );
   }
+  children = <SubjectPage pathname={pathname}>{children}</SubjectPage>;
   // Scheduled tasks shows disconnected machines itself and must keep an open editor's draft.
   if (
     SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
@@ -152,7 +156,10 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   return children;
 }
 
+const DeviceReset = onDevice(RestoreDeviceDefaultsButton);
+
 function SettingsContentLayout() {
+  const RestoreDeviceDefaultsButton = DeviceReset;
   const gt = useGT();
   const contentArea = workspaceAreaProps("settings", 1, gt`Settings content`);
   const navPathname = useLocation({ select: (location) => location.pathname });
@@ -182,6 +189,7 @@ function SettingsContentLayout() {
               <AppRouteModalClose />
             </div>
           </header>
+          <subjects.SubjectLinks pathname={pathname} />
           <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
             <SettingsScopeBoundary pathname={pathname}>
               <Outlet />
@@ -219,6 +227,7 @@ function SettingsRouteLayout() {
             checkout: next.checkout,
           }),
           hash: "",
+          ...subjects.retainSubjectHash(router.state.location.pathname, router.state.location.hash),
           resetScroll: false,
         });
       }}

@@ -366,7 +366,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
     writesThread((input) =>
       Effect.gen(function* () {
-        if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals
+        if (ForkApprovals.isForkAnswer(input)) return yield* ForkApprovals.respond(input); // Fork: task approvals
         const requestId = yield* required(input.requestId, "requestId");
         const answers = yield* required(input.answers, "answers");
         const { threads, projection, item } = yield* readQuestion({

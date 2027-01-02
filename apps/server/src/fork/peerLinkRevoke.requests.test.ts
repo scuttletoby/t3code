@@ -22,9 +22,12 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
@@ -163,7 +166,7 @@ const makeLaptopWith = (
     );
     const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-      Layer.provideMerge(PeerLinkRequests.layer),
+      Layer.provideMerge(PeerLinkRequests.layer.pipe(Layer.provide(layerDatabase))),
       Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
       Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
       Layer.provide(Layer.succeedContext(answering)),
@@ -195,6 +198,23 @@ const makeLaptopWith = (
     const server = Context.get(here, McpServer.McpServer);
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
+      restart: Effect.scoped(
+        PeerLinkRequests.layer.pipe(
+          Layer.provide(layerDatabase),
+          Layer.provide(
+            Layer.succeed(
+              ThreadManagement.ThreadManagementService,
+              Context.get(here, ThreadManagement.ThreadManagementService),
+            ),
+          ),
+          Layer.provide(Layer.succeedContext(linking)),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-restart-links-" })),
+          Layer.provide(NodeServices.layer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.build,
+          Effect.asVoid,
+        ),
+      ),
       linksSql: Context.get(linking, SqlClient.SqlClient),
       peers: Context.get(linking, PeerMcpClient.PeerMcpClient),
       requests: Context.get(here, PeerLinkRequests.PeerLinkRequests),
@@ -414,6 +434,11 @@ it.live("a revoked link's card refuses use-existing; a hint-only card links agai
     Effect.gen(function* () {
       yield* seedThread(a);
       yield* linkTo(a.links, b);
+      const byAddress = { hint: "Box", url: b.url };
+      expect((yield* a.call(byAddress)).structuredContent).toMatchObject({
+        status: "linked",
+        environmentId: box.environmentId,
+      });
       yield* revokeThere(a, b);
 
       const named = yield* a.call({ environmentId: box.environmentId });
@@ -438,6 +463,162 @@ it.live("a revoked link's card refuses use-existing; a hint-only card links agai
       expect((yield* linkCards(a)).map((card) => card.linkStatus)).toEqual(["failed", "linked"]);
       expect(yield* noop(a)).toEqual({});
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
+    }),
+  ),
+);
+
+it.live("a link outside the card settles only proven matches and never wakes an ended run", () =>
+  withBoth((a, b) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      yield* a.call({ hint: "box", requestedAccess: "approval-required" });
+      yield* a.call({ environmentId: box.environmentId, requestedAccess: "auto" });
+      yield* a.call({ hint: "Box", requestedAccess: "full-access" });
+      yield* a.call({ hint: "Box", environmentId: laptop.environmentId });
+      yield* a.call({ url: b.url });
+      yield* a.call({ hint: "Box", url: b.url });
+      const run = (yield* a.orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* a.sink.write({
+        commandId: CommandId.make("command:end"),
+        events: [
+          {
+            id: EventId.make("event:end"),
+            type: "run.updated",
+            threadId,
+            runId,
+            nodeId: rootNode,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...run, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* linkTo(a.links, b, "auto");
+      expect((yield* linkCards(a)).map((card) => card.linkStatus)).toEqual([
+        "linked",
+        "linked",
+        "pending",
+        "pending",
+        "pending",
+        "linked",
+      ]);
+      const projection = yield* a.orchestrator.getThreadProjection(threadId);
+      expect(projection.messages.filter((message) => message.notification)).toHaveLength(0);
+      expect(projection.runs).toHaveLength(1);
+      expect(yield* b.linkedSessions).toHaveLength(1);
+    }),
+  ),
+);
+
+it.live(
+  "startup repairs three old hint cards once, leaving expired and ambiguous links alone",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptopWith(({ linkCards: _, ...links }) => links);
+        yield* a.restart;
+        yield* seedThread(a);
+        for (const target of [
+          { hint: "Box" },
+          { hint: "Box", url: `${b.url}/` },
+          { hint: "Desk" },
+          { hint: "Box", url: "https://other.invalid" },
+        ]) {
+          yield* a.call({ ...target, requestedAccess: "full-access" });
+        }
+        // Simulate a stop between saving the links and recording the outcomes.
+        yield* linkTo(a.links, b, "full-access");
+        yield* Ref.set(b.descriptor, descriptorOf("environment-desk", "Desk"));
+        const link = yield* linkTo(a.links, b, "full-access");
+        yield* a.linksSql`UPDATE peer_environment_links SET label = 'Box'`;
+        yield* a.restart;
+        expect((yield* linkCards(a)).map((card) => card.linkStatus)).toEqual([
+          "pending",
+          "pending",
+          "pending",
+          "pending",
+        ]);
+        yield* a.linksSql`UPDATE peer_environment_links SET label = 'Desk' WHERE environment_id = 'environment-desk'`;
+        yield* a.linksSql`UPDATE peer_environment_links SET expires_at = linked_at`;
+        yield* a.restart;
+        expect((yield* linkCards(a)).map((card) => card.linkStatus)).toEqual([
+          "pending",
+          "pending",
+          "pending",
+          "pending",
+        ]);
+        yield* a.linksSql`UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(link.expiresAt)}`;
+        yield* a.restart;
+        const repaired = yield* linkCards(a);
+        expect(repaired.map((card) => card.linkedLabel)).toEqual(["Box", "Box", "Desk", undefined]);
+        expect(repaired[3]?.linkStatus).toBe("pending");
+        yield* a.restart;
+        expect(yield* linkCards(a)).toEqual(repaired);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("a link made while a card is being answered leaves that card to the person", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox;
+      const started = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const a = yield* makeLaptopWith((links) => ({
+        ...links,
+        link: (input) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(resume);
+            return yield* links.link(input);
+          }),
+      }));
+      yield* seedThread(a);
+      yield* a.call({ hint: "Box" });
+      const card = yield* pendingCard(a);
+      const pairing = yield* b.auth.issuePairingCredential();
+      const answer = yield* a.requests
+        .answer({
+          threadId,
+          turnItemId: card.id,
+          answer: {
+            type: "link",
+            urls: [b.url],
+            access: "full-access",
+            pairingCode: pairing.credential,
+          },
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* linkTo(a.links, b);
+      yield* pendingCard(a);
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(answer);
+      expect(yield* cardOf(a)).toMatchObject({ linkStatus: "linked", linkedAccess: "full-access" });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live("an agent can withdraw only its own pending link card, once, without a notification", () =>
+  withBoth((a) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      yield* a.call({ hint: "Box" });
+      const card = yield* pendingCard(a);
+      const args = { withdraw: card.id };
+      expect((yield* a.call(args, { ...scope, requestNamespace: "other" })).isError).toBe(true);
+      yield* pendingCard(a);
+      for (let i = 0; i < 2; i++) {
+        expect((yield* a.call(args)).structuredContent).toEqual({ status: "cancelled" });
+      }
+      expect((yield* linkCards(a)).map((item) => item.linkStatus)).toEqual(["cancelled"]);
+      expect(
+        (yield* a.orchestrator.getThreadProjection(threadId)).messages.filter(
+          (message) => message.notification,
+        ),
+      ).toHaveLength(0);
     }),
   ),
 );

@@ -1178,6 +1178,34 @@ class UserInstall(unittest.TestCase):
         self.report()
         self.assertEqual(sum(c[0] == 'ssh-keygen' for c in self.calls), 1)
 
+    def test_an_update_keeps_the_timer_as_it_was_and_an_error_keeps_the_old_copy(self):
+        import contextlib, io
+        config = os.path.join(self.tmp, 'config.json')
+
+        def install():
+            self.calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.m.install(config)
+            return out.getvalue()
+        enable = ['systemctl', '--user', 'enable', '--now', 'caretaker.timer']
+        install()
+        self.assertIn(enable, self.calls)
+        self.answers[('systemctl', '--user', 'is-active')] = [(3, '')]
+        self.assertIn('the timer is off, as it was', install())
+        self.assertNotIn(enable, self.calls)
+        self.answers[('systemctl', '--user', 'show')] = [(0, 'ActiveState=inactive\nResult=success\nInvocationID=a\n'),
+                                                         (0, 'ActiveState=inactive\nResult=success\nInvocationID=b\n')]
+        self.report()                                         # the reporter's first install starts its timer
+        self.calls.clear()
+        self.report()
+        self.assertFalse([c for c in self.calls if 'enable' in c or 'start' in c], self.calls)
+        old = os.path.join(self.m.DEST, 'old')
+        open(old, 'w').close()
+        self.answers[(sys.executable,)] = [(2, 'bad config')]
+        with self.assertRaises(SystemExit):
+            install()
+        self.assertTrue(os.path.exists(old))
+
     def test_linux_a_run_going_at_reinstall_is_waited_out_not_taken_for_the_new_one(self):
         unit = 'ActiveState={}\nResult={}\nExecMainStatus={}\nExecMainPID={}\nInvocationID={}\n'.format
         self.answers[('systemctl', '--user', 'show')] = [

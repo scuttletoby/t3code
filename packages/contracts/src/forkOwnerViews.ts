@@ -28,6 +28,7 @@ import {
   RoleQuestionsRead,
 } from "./forkRoleQuestions.ts";
 import { EndUpdatePauseAnswer, UpdatePause } from "./forkUpdatePause.ts";
+import { WaitingFacts } from "./forkWaitingFacts.ts";
 
 /** The method names. Not in upstream's `WS_METHODS`: they are the fork's own. */
 export const FORK_OWNER_READ_METHOD = "fork.ownerRead" as const;
@@ -54,6 +55,8 @@ export const ForkOwnerReadInput = Schema.Union([
   Schema.Struct({ view: Schema.Literal("machineDrain") }),
   /** Whether the machine still has no newer build for its system, after it answered so. */
   Schema.Struct({ view: Schema.Literal("newestBuild") }),
+  /** Since when things wait here, and which owner questions to check again. */
+  Schema.Struct({ view: Schema.Literal("waitingFacts") }),
 ]);
 export type ForkOwnerReadInput = typeof ForkOwnerReadInput.Type;
 
@@ -70,6 +73,7 @@ export const ForkOwnerReadAnswer = Schema.Union([
   Schema.Struct({ view: Schema.Literal("guardApprovals"), approvals: GuardApprovals }),
   Schema.Struct({ view: Schema.Literal("machineDrain"), status: MachineDrainStatus }),
   Schema.Struct({ view: Schema.Literal("newestBuild"), read: NewestBuildRead }),
+  Schema.Struct({ view: Schema.Literal("waitingFacts"), facts: WaitingFacts }),
   /**
    * The server cannot answer it: the part does not run there (`not_run`), the thread is not there
    * (`thread_not_here`), or the read failed now (`failed`). Never shown as "nothing waits".

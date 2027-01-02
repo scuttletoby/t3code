@@ -84,6 +84,42 @@ in again, so a tick somebody takes off stays off. Leave that line in. An issue w
 
 An unknown key or a wrong value fails both commands.
 
+## Kinds of machines
+
+For a project whose product runs on several kinds of machines. With a `machines` section beside `state`, the same check
+wants one line per kind in the body of every pull request that changes something a person can use:
+
+```markdown
+## Machines
+
+- Windows PC: works: the new unit test passed on windows-2025, opened by hand on Windows 11
+- Mac: refuses: "This needs macOS 15 or newer."
+```
+
+`works` needs how it was proven (three words or more), `refuses` the sentence the person sees, in quotes. A kind without
+its line, an empty line, "not tried" and "later" are lacking. The check cannot tell a true proof from an invented one.
+
+```json
+{
+  "state": { "mode": "require", "mergedSince": "2026-12-07" },
+  "machines": {
+    "kinds": ["Windows PC", "Mac"],
+    "from": 120,
+    "free": ["evals/*"]
+  }
+}
+```
+
+| Key     | Default    | Meaning                                                                          |
+| ------- | ---------- | -------------------------------------------------------------------------------- |
+| `kinds` | (required) | the names of the kinds, as the lines start                                       |
+| `from`  | `1`        | the first pull request number it counts for; an older one is not judged at all   |
+| `free`  | none       | more paths that are documentation, tests or CI here (globs; `*` crosses folders) |
+
+Whether the section is needed is read from the changed files, never from the body. Free everywhere: `*.md`, `*.mdx`,
+`docs/`, `.github/` and test files. `state`'s `mode`, `requireFrom`, `exemptBots` and `exemptBranches` count here too. A
+list of changed files that GitHub does not give is `could-not-read`.
+
 ## Use
 
 Two workflows: the check only reads, and the job that writes never starts on a pull request event, so it runs only the
@@ -141,9 +177,11 @@ The check also lists open issues whose text names a changed file by its full pat
 most 5. That list only warns, and an error while making it does not change the result.
 
 `check --body-file FILE` (`-`: stdin) judges a body that is not on GitHub yet, with `--pr N` for an existing pull
-request or `--head BRANCH` for a new one (`exemptBranches`; a new one counts as past `requireFrom`). It reads GitHub in
-one query at most and skips the changed-files list. agent-guards' `issues-named-guard` runs it, from the clone's main,
-when an agent writes a pull request body, so a body the check refuses is refused before it costs a CI round.
+request or `--head BRANCH` for a new one (`exemptBranches`; a new one counts as past `requireFrom`). It reads GitHub
+in one query at most and skips the changed-files list. `--files-from FILE` (`git diff --name-only -z`) gives a new
+pull request's files for the Machines section; without it, that section is left to CI. agent-guards'
+`issues-named-guard` runs it, from the clone's main, when an agent writes a pull request body, so a body the check
+refuses is refused before it costs a CI round.
 
 ## State
 

@@ -4,8 +4,8 @@
 Each run (one at a time: a flock; a second run exits at once):
  1. asks T3 for the children of each parent thread it knows (the config's `parentThreadId`, the `parents` list,
     and each queue, backlog, in-flight or started item's own `parentThreadId`): one pool of slots for all of them.
-    A parent settled by hand (handed over to a new orchestrator) or gone stops only the items that report to it
-    (kept, the log says why); the others start as before;
+    A closed parent stops only its items. The configured orchestrator hears why once. An automatically settled
+    delegate reopens on its next start;
  2. finishes what a stopped run or an unclear answer left: an intent marker (state/inflight/<id>.json) is asked
     again on its machine, with its request id and parent, which the server answers with the task it already
     started, if any; a start never runs twice. A marker of an older parent is only looked up, never started. Each
@@ -74,7 +74,7 @@ The state question (what happens when it runs again, stops half-way, or meets ol
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
 from concurrent.futures import ThreadPoolExecutor
-import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import argparse, collections, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -450,6 +450,29 @@ def base_item_id(iid, item=None):
             return RETRY_RUN_SUFFIX_RE.sub('', ro) or ro
     s = str(iid or '')
     return RETRY_RUN_SUFFIX_RE.sub('', s) or s
+
+
+def audit_second(it):
+    root = it.get('retryOf') or it.get('id', '')
+    return bool(it.get('kind') == 'lens' and isinstance(root, str) and root.endswith('-b') and daytime_review
+                and daytime_review.NIGHT_ID.fullmatch(root) and job_kind_of(it))
+
+
+def latest_audit_runs(records):
+    """Latest dispatch per seat. A retry has a fresh run id, but reports under the original item id."""
+    latest = {}
+    for rec in records:
+        if rec.get('kind') != 'lens' or not isinstance(rec.get('chosenModel'), dict):
+            continue
+        root = rec.get('retryOf') or rec.get('id')
+        if not (isinstance(root, str) and isinstance(rec.get('id'), str) and daytime_review
+                and daytime_review.NIGHT_ID.fullmatch(root)):
+            continue
+        number = re.search(r'\.r(\d+)$', rec['id'])
+        attempt = int(number[1]) if number else 1
+        if root not in latest or latest[root][0] < attempt:
+            latest[root] = (attempt, rec)
+    return {root: rec for root, (_, rec) in latest.items()}
 
 
 def item_id_variants(iid, item=None):
@@ -1479,6 +1502,10 @@ def load_config(path):
                 raise ConfigError(f'config {path}: "machines.{name}.inlinePreamble" must map kinds (or "default") '
                                   'to files')
             m['inlinePreamble'] = {k: expand(v) for k, v in pre.items()}
+    limits = c.get('maxAgentsPerAccount', {})
+    if not isinstance(limits, dict) or any(
+            not t3_codex_usage.valid_instance_id(k) or whole_mb(v) is None or v < 0 for k, v in limits.items()):
+        raise ConfigError(f'config {path}: "maxAgentsPerAccount" must map instance ids to whole numbers, 0 or more')
     hosts = c.get('hosts')
     if hosts is not None and not isinstance(hosts, dict):
         raise ConfigError(f'config {path}: "hosts" must map a host to {{"maxAgents": N, "maxWriters": N}}')
@@ -1616,15 +1643,30 @@ class LensFormatMissing(BriefTooLong):
 ApiError = t3_api.ApiError
 
 
+class ParentMissing(ApiError):
+    def __init__(self, parent, data):
+        kids = data.get('children')
+        super().__init__(f'parent thread {parent}: parent_missing', 'parent_missing',
+                         kids if isinstance(kids, list) else None)
+        self.reason = data.get('parentGone')
+        self.account_agents = data.get('accountAgents')
+
+
 class Api(t3_api.Client):
     def __init__(self, cfg):
         s = cfg.get('server') or {}
+        self.account_parent = cfg['parentThreadId'] if cfg.get('maxAgentsPerAccount') else None
         super().__init__(s.get('url'), expand(s.get('tokenFile') or '~/.config/slot-filler/token'),
                          s.get('timeoutSeconds') or 90)
 
     def children(self, parent):
         """The answer: {'children': [...], 'parentSettled': bool}."""
-        status, data = self._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.request.quote(parent, safe=''))
+        query = urllib.request.quote(parent, safe='')
+        if parent == self.account_parent:
+            query += '&accountAgents=1'
+        status, data = self._call('GET', '/api/fork/delegate?parentThreadId=' + query)
+        if status == 404 and data.get('code') == 'parent_missing':
+            raise ParentMissing(parent, data)
         if status != 200:
             kids = data.get('children')
             raise ApiError(f'parent thread {parent}: {data.get("code", status)}', data.get('code'),
@@ -2177,6 +2219,11 @@ class Filler:
         self.backlog_dir = cfg.get('backlogDir') or os.path.join(os.path.dirname(self.q.rstrip('/')), 'backlog')
         self.idle_path = os.path.join(self.state, 'idle.json')
         self.live_tasks = set()
+        self.account_limits = cfg.get('maxAgentsPerAccount', {})
+        self.account_agents = None
+        self.account_live = collections.Counter()
+        self.account_pending = {}     # item id -> instance, including unanswered starts in this pass
+        self.account_expired = set()  # offline machines past their account grace
         self.parents = {}         # parent thread -> T3's answer for it (ask_parent), read once per run
         self.workflow_answers = {}   # (repo, PR) -> touches .github/workflows/ (None: gh could not say), this run
         self.workflow_caps = {}      # machine -> its workflow-push record (workflow_record), read once per run
@@ -2537,26 +2584,32 @@ class Filler:
             except ApiError as e:
                 if e.code != 'parent_missing':
                     raise
-                a = {'gone': True, 'children': e.children}
+                a = {'gone': True, 'children': e.children, 'parentGone': getattr(e, 'reason', None),
+                     'accountAgents': getattr(e, 'account_agents', None)}
+            if parent == self.cfg['parentThreadId']:
+                self.account_agents = a.get('accountAgents')
             # A job make-room stopped goes on later: until then it is live, so nothing starts a second one for its work.
             stopped = filler_work.stopped_tasks(self.rooms())
             kids = [dict(c, live=True, status='waiting') if c.get('taskId') in stopped else c
                     for c in a.get('children') or []]
             self.parents[parent] = {'children': kids, 'settled': a.get('parentSettled') is True,
-                                    'gone': a.get('gone') is True}
+                                    'gone': a.get('gone') is True, 'goneReason': a.get('parentGone'),
+                                    'settlement': a.get('parentSettlement')}
         return self.parents[parent]
 
     def parent_hold(self, parent):
         """None when children may start under this parent now, else why not."""
         p = self.ask_parent(parent)
         if p['gone']:
-            return (f'its parent thread {parent} is gone or archived: nothing starts under it (give the item another '
-                    'parentThreadId, or delete it)')
-        if p['settled']:
-            return (f'its parent thread {parent} was settled by hand (handed over to a new orchestrator?): nothing '
-                    'starts under it; set parentThreadId (the item\'s, or the config\'s for items without one) to '
-                    'the thread that runs now')
-        return None
+            reason = {'archived': 'is archived', 'deleted': 'was deleted', 'missing': 'is missing'}.get(
+                p['goneReason'], 'is gone or archived')
+        elif p['settled']:
+            reason = {'explicit': 'was explicitly settled', 'automatic': 'was automatically settled'}.get(
+                p['settlement'], 'was settled (source unknown)')
+        else:
+            return None
+        return (f'its parent thread {parent} {reason}: nothing starts under it; set parentThreadId to the thread '
+                'that runs now')
 
     def known_parents(self):
         """Every parent thread whose children may hold a slot: the config's, the `parents` list, and those named
@@ -3598,11 +3651,11 @@ class Filler:
         shape = daytime_review.review_shape(title, '', role=role, kind=kind)
         if not shape:
             return None
-        texts = [it.get('id'), title, self.brief_of(it.get('brief'), {})]
+        texts = [it.get('retryOf') or it.get('id'), title, self.brief_of(it.get('brief'), {})]
         ok, how = daytime_review.decide(shape, texts, self.w.now(), self.night_dir())
         if ok:
             return None
-        gone = daytime_review.replaced(it.get('id'), self.night_dir()) if shape == 'review' else None
+        gone = daytime_review.replaced(it.get('retryOf') or it.get('id'), self.night_dir()) if shape == 'review' else None
         if gone and gone[2]:      # covered, replaced_night moves it aside (a backlog item: the general refusal)
             how = (f'night {gone[0]} was replaced by {gone[1]}, which does not cover {", ".join(gone[2])}: this lens '
                    'never starts, and deleting it leaves those changes unreviewed')
@@ -3619,7 +3672,7 @@ class Filler:
         if daytime_review is None or daytime_review.review_shape(
                 it.get('title'), '', role=it.get('role'), kind=it.get('kind')) != 'review':
             return None
-        gone = daytime_review.replaced(it.get('id'), self.night_dir())
+        gone = daytime_review.replaced(it.get('retryOf') or it.get('id'), self.night_dir())
         if not gone or gone[2]:
             return None
         return f'night {gone[0]} was replaced by {gone[1]}, which covers its changes'
@@ -5277,14 +5330,71 @@ class Filler:
         self.offline = off
         return off
 
+    def account_offline(self):
+        """Keep an unreachable machine's last reported work for one claim period. claimed() refreshes askedAt
+        while offline, so track uninterrupted absence separately, without changing request recovery."""
+        if not self.account_limits:
+            return
+        path = os.path.join(self.state, 'account-offline.json')
+        try:
+            before = read_json(path)
+        except (OSError, ValueError):
+            before = {}
+        now, since = self.w.now(), {}
+        for name in self.offline:
+            start = parse_time(before.get(name)) if isinstance(before, dict) else None
+            if start is None or start > now:
+                start = now
+            since[name] = iso(start)
+            end = start.timestamp() + CLAIM_S
+            if now.timestamp() >= end:
+                self.account_expired.add(name)
+                self.note(f'account-offline/{name}', f'{name} still offline: its work no longer takes account slots')
+            else:
+                self.wakes.append((end, f'account slots on offline {name} released'))
+        if before != since and not self.preview:
+            write_json(path, since)
+
+    def count_accounts(self, children):
+        """Rebuild from the server and unresolved starts, before recovery and again after its normal reread."""
+        if not self.account_limits:
+            return
+        agents = self.account_agents
+        if agents is None:
+            self.note('account-scope', 'older T3: account limits cover only children of known parents')
+            agents = [c for c in children if c.get('live', c.get('status') not in SETTLED)]
+        self.account_live = collections.Counter(
+            c.get('providerInstanceId') for c in agents
+            if not c.get('environmentId') or self.machine_of_env(c['environmentId']) not in self.account_expired)
+        self.account_pending.clear()
+        for iid, machine in self.pinned(stopped=False).items():
+            if machine in self.account_expired:
+                continue
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                intent = read_json(self.marker(iid))
+                self.account_pending[iid] = ((intent.get('target') or {}).get('providerInstanceId')
+                                             or self.accounts(intent['item'])[0])
+
+    def account_room(self, account, retry=None):
+        limit = self.account_limits.get(account)
+        if limit is None:
+            return None
+        # A replay can take its own place, never another unclear start's.
+        used = self.account_live[account] + sum(a == account and iid != retry
+                                                for iid, a in self.account_pending.items())
+        if used >= limit:
+            return f'waiting for a place on account {account} ({used}/{limit} agents)'
+        return None
+
     def machine_of_env(self, env):
         for name, m in self.cfg['machines'].items():
             if (m.get('environmentId') or None) == (env or None):
                 return name
         return None
 
-    def started_records(self, *, resuming=None):
-        """For give-back, index every matching file, including batch members. A partial read cannot clear a room."""
+    def started_records(self, seats=None, *, resuming=None):
+        """`seats` reads only the files of those item ids. For give-back, index every matching file, including batch
+        members. A partial read cannot clear a room."""
         out = {}
         try:
             names = os.listdir(self.started_dir)
@@ -5293,6 +5403,8 @@ class Filler:
                 raise
             return out
         for n in names:
+            if seats is not None and base_item_id(n[:-5]) not in seats:
+                continue
             if not n.endswith('.json'):
                 continue
             path = os.path.join(self.started_dir, n)
@@ -5315,6 +5427,8 @@ class Filler:
     def count(self, children):
         """{machine: {'agents': n, 'writers': n}} of live children; unknown machines under None."""
         recs = self.recs = self.started_records()
+        by_thread = {r['childThreadId']: r for r in sorted(recs.values(), key=lambda r: str(r.get('startedAt') or ''))
+                     if r.get('childThreadId')}
         unknown_as = self.cfg.get('unknownKindCountsAs', 'writer')
         counts = {name: {'agents': 0, 'writers': 0} for name in self.cfg['machines']}
         for c in children:
@@ -5323,7 +5437,9 @@ class Filler:
             m = self.machine_of_env(c.get('environmentId'))
             slot = counts.setdefault(m, {'agents': 0, 'writers': 0})
             slot['agents'] += 1
-            kind = (recs.get(c.get('taskId')) or {}).get('kind', unknown_as)
+            # A message to a finished child starts a new task in the same thread: its newest start there (#2685).
+            rec = recs.get(c.get('taskId')) or by_thread.get(c.get('childThreadId')) or {}
+            kind = rec.get('kind', unknown_as)
             if kind == 'writer':
                 slot['writers'] += 1
         return counts
@@ -6339,6 +6455,17 @@ class Filler:
             return os.path.join(os.path.dirname(expand(u['cacheDir']).rstrip('/')), 'userdata', 'usage-readings')
         return expand('~/.t3/userdata/usage-readings')
 
+    def _usage_history_files(self, u, meter):
+        """The meter's existing history files: T3's present name (`historyFileName` in UsageReadingsHistory.ts) and the
+        `<meter>.jsonl` of older versions, by exact listed name: a volume that ignores case opens another meter's."""
+        folder = self._usage_readings_dir(u)
+        present = re.sub('[A-Z]', lambda m: '~' + m.group().lower(), meter) + '~.jsonl'
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            return []
+        return [os.path.join(folder, n) for n in (present, meter + '.jsonl') if n in names]
+
     def _parse_antigravity_reading(self, lim):
         if not isinstance(lim, dict):
             return None, 'not an object'
@@ -6366,7 +6493,6 @@ class Filler:
     def _read_antigravity_sources(self, u, meter):
         """Read Antigravity usage from T3's cache JSON and/or usage-readings JSONL. Fails closed on corrupt files."""
         cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), meter + '.json')
-        readings_path = os.path.join(self._usage_readings_dir(u), meter + '.jsonl')
         readings = []
         if os.path.exists(cache_path):
             try:
@@ -6378,7 +6504,11 @@ class Filler:
             if err:
                 return None, f'corrupt usage reading for {meter} ({err})'
             readings.append(parsed)
-        if os.path.exists(readings_path):
+        try:
+            history_files = self._usage_history_files(u, meter)
+        except OSError:
+            return None, f'corrupt usage reading for {meter}'
+        for readings_path in history_files:
             try:
                 with open(readings_path, encoding='utf-8') as f:
                     lines = [ln.strip() for ln in f if ln.strip()]
@@ -6393,17 +6523,14 @@ class Filler:
             readings.append(parsed)
         if not readings:
             return None, f'no usage reading for {meter}'
-        if len(readings) == 1:
-            return readings[0], None
-        # Both exist: newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
-        a, b = readings[0], readings[1]
-        if a['checked'] is None or b['checked'] is None:
-            return (a if a['unavailable'] else b), None
-        if a['checked'] > b['checked']:
-            return a, None
-        if b['checked'] > a['checked']:
-            return b, None
-        return (a if a['unavailable'] else b), None
+        # Newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
+        best = readings[0]
+        for r in readings[1:]:
+            if best['checked'] is None or r['checked'] is None or best['checked'] == r['checked']:
+                best = best if best['unavailable'] else r
+            elif r['checked'] > best['checked']:
+                best = r
+        return best, None
 
     def _has_antigravity_meter(self, u, name, account):
         env = self.cfg['machines'][name].get('environmentId')
@@ -6412,8 +6539,10 @@ class Filler:
                 return True
             return bool(((u.get('remoteAccounts') or {}).get(env) or {}).get(account))
         cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), account + '.json')
-        readings_path = os.path.join(self._usage_readings_dir(u), account + '.jsonl')
-        return os.path.exists(cache_path) or os.path.exists(readings_path)
+        try:
+            return os.path.exists(cache_path) or bool(self._usage_history_files(u, account))
+        except OSError:
+            return True                                # an unreadable folder is a meter that cannot be read, not no meter
 
     def antigravity_usage_problem(self, u, name, instance, model):
         """None when Antigravity `instance` has usage left under cap and pace line, else why not (fails closed)."""
@@ -6603,10 +6732,10 @@ class Filler:
                                'unknown': st['why'], 'started': True, 'kind': got[0], 'reason': got[1][:300],
                                'title': str(it.get('title') or '')[:120], 'item': it['id']}, self.w.now())
 
-    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
-        """None when the account has usage left on that machine, else why not (its hold file, then as usage-guard
-        decides)."""
-        hold = self.hold_file(account)
+    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False, retry=None,
+              check_room=True):
+        """Check the timed hold, the shared account limit and the usage meter, in that order."""
+        hold = self.hold_file(account) or (check_room and self.account_room(account, retry))
         if hold:
             return hold
         # An item named by account only (no `provider`) reads its Codex account's meter too.
@@ -6765,13 +6894,17 @@ class Filler:
                 if fam is None:
                     return [], [f'unknown model family in excludeFamilies ({str(x)[:40]})']
                 excluded.add(fam)
+        needs_diff = bool(tier.get('requiresDifferentFamily')) or jk == 'critical-review-second'
+        prefer_other = None
         orf = it.get('otherReviewerFamily')
         if orf is not None:
             fam = canonical_family(orf)
             if fam is None:
                 return [], [f'unknown otherReviewerFamily ({str(orf)[:40]})']
-            excluded.add(fam)
-        needs_diff = bool(tier.get('requiresDifferentFamily')) or jk == 'critical-review-second'
+            if audit_second(it) and not needs_diff:
+                prefer_other = fam
+            else:
+                excluded.add(fam)
         if needs_diff and not excluded:
             return [], [f'{jk} requires valid otherReviewerFamily or excludeFamilies']
         # A tier's soleReviewer=True is non-overridable: an item may tighten to True, never relax to False.
@@ -6781,11 +6914,11 @@ class Filler:
             label = tier_entry_label(entry)
             entry_fam, fam_err = resolve_entry_family(
                 entry.get('provider'), entry.get('model'), explicit_family=entry.get('family'),
-                require_verified=(needs_diff or bool(excluded)))
+                require_verified=(needs_diff or bool(excluded) or bool(prefer_other)))
             if fam_err:
                 skipped.append(f'{label} {fam_err}')
                 continue
-            if (needs_diff or excluded) and entry_fam is None:
+            if (needs_diff or excluded or prefer_other) and entry_fam is None:
                 skipped.append(f'{label} has undetermined model family')
                 continue
             if entry_fam in excluded:
@@ -6795,6 +6928,8 @@ class Filler:
                 skipped.append(f'{label} may not review alone')
                 continue
             allowed.append(entry)
+        if prefer_other:
+            allowed.sort(key=lambda entry: entry['family'] == prefer_other)
         return allowed, skipped
 
     def target_for_entry(self, entry, name, instance, it):
@@ -6949,14 +7084,24 @@ class Filler:
         return inline, '', None, fmt
 
     def brief_refusals(self, it):
+        return '; '.join(self.brief_refusers(it).values())
+
+    def brief_refusers(self, it):
+        """{machine: why} of the item's machines whose start would refuse its brief."""
         machines = it.get('machines') or [m for m in self.cfg['machines'] if self.takes(m, it['kind'])]
-        reasons = []
+        refusers = {}
         for name in dict.fromkeys(machines):
             try:
                 self.brief_parts(it, name)
             except (OSError, UnicodeError, BriefTooLong) as e:
-                reasons.append(f'{name} refuses the brief: {e}')
-        return '; '.join(reasons)
+                refusers[name] = f'{name} refuses the brief: {e}'
+        return refusers
+
+    def runs_apart_from(self, it, refusers):
+        """Whether a machine that does not refuse the brief could run the item (takes its kind, has an account and a
+        project for it): an item without one would wait in the queue for ever."""
+        return any(self.takes(m, it['kind']) and self.accounts_on(m, it) and not self.project_on(m, it)[1]
+                   for m in it.get('machines') or self.cfg['machines'] if m not in refusers)
 
     def new_prompt(self, it, name):
         inline, preamble, text, fmt = self.brief_parts(it, name)
@@ -7279,7 +7424,9 @@ class Filler:
                     )
                     return 'malformed'
         # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
+        retry_account = None
         if retry and saved_target is not None and parent == current and not hold:
+            retry_account = saved_target['providerInstanceId']
             saved_tier = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else {}
             saved_dk = saved_target.get('driverKind')
             saved_prov = ((PROVIDER_BY_DRIVER_KIND.get(saved_dk) if isinstance(saved_dk, str) else None)
@@ -7289,7 +7436,11 @@ class Filler:
             hold = self.usage(machine, saved_target['providerInstanceId'], saved_model,
                               saved_target if saved_prov == 'codex' else None,
                               provider=(saved_prov if isinstance(saved_prov, str) and saved_prov in SUPPORTED_PROVIDERS else None),
-                              require_active=is_tiered)
+                              require_active=is_tiered, retry=it['id'])
+        elif retry and parent == current and not hold:
+            # Account-only markers predate saved targets. They too must respect holds and the account limit.
+            retry_account = self.accounts(intent['item'])[0]
+            hold = self.hold_file(retry_account) or self.account_room(retry_account, it['id'])
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != current or bool(hold)
         if retry and not look_only:
@@ -7314,6 +7465,8 @@ class Filler:
                 if retry:
                     intent['unknownOriginal'] = True  # a legacy marker may already have started with different text
             write_marker(mk, intent)
+            if self.account_limits:
+                self.account_pending[it['id']] = body['task']['target']['providerInstanceId']
         try:
             ans = self.w.api.start(body)
         except ApiError as e:
@@ -7348,6 +7501,13 @@ class Filler:
                 self.log(f'dropped the intent for {it["id"]} on {machine}: its parent thread {parent} is gone or '
                          f'archived and request {rid} has no task there ({code}); the item stays queued')
                 return 'parent_missing'
+            # A newly lowered limit can leave more outstanding requests than places. Once T3 confirms
+            # absence past the same claim as reconcile_gone, let the queue choose again in priority order.
+            if (code == 'not_found' and retry_account and self.account_room(retry_account, it['id'])
+                    and not self.claimed(mk, intent)):
+                os.remove(mk)
+                self.log(f'released the place for {it["id"]} on {retry_account}: request {rid} has no task')
+                return 'not_found'
             if hold:
                 self.note(f'inflight/{it["id"]}', f'kept the intent for {it["id"]} on {machine}: {hold}; it is '
                           f'only looked up (request {rid}: {code}), and recorded as started if found; delete {mk} '
@@ -7367,6 +7527,7 @@ class Filler:
         if code in DEFINITE:
             # A clear refusal: nothing started under this id (the server looks a started one up first).
             os.remove(mk)
+            self.account_pending.pop(it['id'], None)
             used_acct = (saved_target or {}).get('providerInstanceId') or self.accounts(intent['item'])[0]
             used_model = (saved_target or {}).get('model') if isinstance(saved_target, dict) else None
             then = self.refused(it['id'], machine, code, parent, used_acct, per_account=is_tiered, model=used_model)
@@ -7526,6 +7687,9 @@ class Filler:
         self.save_inline(intent, rec, start)
         write_json(start, rec)
         self.began.add(it['id'])
+        if self.account_limits:
+            self.account_pending.pop(it['id'], None)
+            self.account_live[instance] += 1
         record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
         self.finish_batch(it, rec, self.source(intent))
         if intent.get('keep') and it.get('backlog'):
@@ -7602,6 +7766,45 @@ class Filler:
                     write_json(queue, watch['item'], exclusive=True)
             self.log(f'{why}; queued again (failure {count})')
             os.remove(path)
+
+    def retry_audit_seats(self, children):
+        """A failed turn normally ends the watch. Recover unread second seats from started/ too, including
+        failures the previous kit already retired. The queue's normal retry checks still gate every start."""
+        if not daytime_review:
+            return
+        failed = {c['taskId'] for c in children if c.get('taskId') and c.get('status') == 'failed' and not c.get('live')}
+        if not any(audit_second(self.recs.get(tid, {})) for tid in failed):
+            return
+        unread = {}
+        for root, rec in latest_audit_runs(self.recs.values()).items():
+            if rec.get('taskId') not in failed or not audit_second(rec):
+                continue
+            path = os.path.join(self.q, root + '.json')
+            if os.path.exists(path) or os.path.exists(os.path.join(self.held_dir, root + '.json')):
+                continue
+            project = daytime_review.NIGHT_ID.fullmatch(root)[1]
+            if project not in unread:
+                state = daytime_review._state(self.night_dir(), project)
+                cur = daytime_review._open(state)
+                unread[project] = {i for g in daytime_review._groups(cur) for i in g.get('items') or []
+                                   if i not in (g.get('reports') or {}) and not g.get('done')}
+            if root not in unread[project] or self.dropped_by_hand(root):
+                continue
+            chosen, machine = rec['chosenModel'], rec.get('machine')
+            if (not isinstance(machine, str) or machine not in self.cfg['machines']
+                    or not t3_codex_usage.valid_instance_id(chosen.get('instance'))
+                    or chosen.get('provider') not in SUPPORTED_PROVIDERS or not isinstance(rec.get(ITEM_ASKED), dict)):
+                continue
+            # A busy account says nothing about why a past turn failed.
+            why = self.usage(machine, chosen['instance'], chosen.get('model'), provider=chosen['provider'],
+                             check_room=False)
+            if not why or not any(msg in why for msg in (' is full (', ' out of usage until ', ' hit a usage limit until ')):
+                continue
+            item = {k: rec[k] for k in ADD_FIELDS + ADD_QUEUE_FIELDS if k in rec and k not in START_PICKS}
+            item.update(rec[ITEM_ASKED], id=root)
+            with contextlib.suppress(FileExistsError):
+                write_json(path, item, exclusive=True)
+                self.log(f'{root} failed with no usage ({why}); queued again on its tier')
 
     def prune_runs(self, bid):
         """Keeps the newest KEEP_RUNS records of a repeating item's runs: the newest is its last run (the live and
@@ -8269,8 +8472,8 @@ class Filler:
                 continue
             picks[name] = self.pick_account(name, it)
             account, why = picks[name]
-            if account is not None:
-                return it
+            if account is not None or any(self.account_room(a) and not self.hold_file(a) for a in runs):
+                return it     # waiting for a place alone is no reason to switch to a different model
             (out_of_usage if runs else no_account).append(why)
         whys = out_of_usage or ([] if offline else no_account)
         if not whys:
@@ -8289,6 +8492,10 @@ class Filler:
         unallowed model; waits and logs why once when no allowed model has usage on a fitting machine."""
         jk = job_kind_of(it)
         candidates, filtered = self.tier_candidates(it)
+        if it.get('retryOf') and audit_second(it):
+            tried = {r['chosenModel'].get('model') for r in self.recs.values()
+                     if (r.get('retryOf') or r.get('id')) == it['retryOf'] and isinstance(r.get('chosenModel'), dict)}
+            candidates.sort(key=lambda entry: entry.get('model') in tried)
         if not candidates:
             self.note(key, f'waiting {it["id"]}: no allowed model for {jk} ({"; ".join(filtered) or "empty tier"})')
             return
@@ -8852,9 +9059,15 @@ class Filler:
         self.settle_rooms()
         self.children_now = children = self.children()
         self.read_offline(self.pinned())
+        self.account_offline()
+        self.count_accounts(children)
         if self.recover():
             self.parents = {k: v for k, v in self.parents.items() if v['gone']}   # ask again, gone stays gone
             self.children_now = children = self.children()
+            # A gone default parent was not reread. Keep this pass's reservations and confirmed
+            # starts instead of replacing them with its pre-recovery snapshot.
+            if self.account_agents is None or not self.parents[self.cfg['parentThreadId']]['gone']:
+                self.count_accounts(children)
         self.retry_failed_starts()
         self.release_held()        # first: what queues items below then sees the released ones
         self.render_lenses()
@@ -8870,6 +9083,7 @@ class Filler:
         except Exception as e:  # noqa: BLE001 - a bug there never stops the filling
             self.note('recovery/error', f'recovery branches: stopped this check: {type(e).__name__}: {str(e)[:200]}')
         counts = self.count(children)
+        self.retry_audit_seats(children)
         self.read_pending(children)
         pinned = self.pinned()
         self.stopped = self.pinned(stopped=True)
@@ -8900,6 +9114,15 @@ class Filler:
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
         self.publish_choices()
+        # Include starts still pinned after a lost answer, and items fill did not visit once all machines filled.
+        # tell_refusals groups siblings and tell falls back to the configured orchestrator for a closed parent.
+        for it, _, _, src, _ in queue + backlog:
+            parent = self.parent_of(it)
+            hold = self.parent_hold(parent)
+            if hold and os.path.exists(src or os.path.join(self.q, it['id'] + '.json')):
+                self.waiting_work(it, wanted)    # the idle alarm must not repeat this same warning
+                key = hashlib.sha256(json.dumps([parent, it['id']]).encode()).hexdigest()[:24]
+                self.refusals.setdefault(parent, {})[f'closed-parent:{key}'] = (it['id'], hold)
         self.tell_refusals()
         self.save_run_cap(queued | backlog_ids)
         self.note_batched()
@@ -9126,6 +9349,11 @@ def status(cfg, world=None, out=None):
             offline = {}
         offline = offline if isinstance(offline, dict) else {}
         f.offline = offline       # an offline machine's memory is not asked
+        f.account_offline()
+        f.count_accounts(children)
+        for account, limit in sorted(f.account_limits.items()):
+            pending = sum(a == account for a in f.account_pending.values())
+            print(f'account {account}: {f.account_live[account]} live, {pending} in flight, limit {limit}', file=out)
         for name in sorted(set(offline) - set(cfg['machines'])):
             print(f'{name}: offline (last run): {offline[name]}', file=out)
         pinned = list(f.pinned(stopped=False).values())
@@ -9181,10 +9409,10 @@ def status(cfg, world=None, out=None):
                       f'{free_a} more agents / {free_w} writers by memory{mem}', file=out)
         if counts.get(None, {}).get('agents'):
             print(f'unknown machine: {counts[None]["agents"]} live', file=out)
-        for parent, a in f.parents.items():
-            if a['gone'] or a['settled']:
-                print(f'parent {parent} was {"gone or archived" if a["gone"] else "settled by hand"}: the filler '
-                      'starts nothing that reports to it', file=out)
+        for parent in f.parents:
+            hold = f.parent_hold(parent)
+            if hold:
+                print(f'waiting: {hold}', file=out)
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
@@ -9915,7 +10143,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
     why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
-    brief_warning = warning = f.brief_refusals(it)
+    refusers = f.brief_refusers(it)
+    brief_warning = warning = '; '.join(refusers.values())
     if legacy:
         warning = ('upgrade the calling kit to include ownerChoices. ' + warning).strip()
     if os.path.exists(path):
@@ -9926,6 +10155,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse(f.choices_help())
     if brief_warning and not allow_brief_refusal:
         return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
+    if brief_warning and not f.runs_apart_from(it, refusers):
+        return refuse(f'{iid}: {brief_warning}; no other machine can run it')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
     # Replays above publish nothing. Stage new conditional adds off the watched directories.
@@ -10105,7 +10336,7 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'tier-families', 'record-finding', 'add', 'probe-workflows', 'restore',
+                    choices=('run', 'status', 'tier-families', 'audit-reviewers', 'record-finding', 'add', 'probe-workflows', 'restore',
                              'make-room', 'give-back'))
     ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id; make-room '
                                             'and give-back: the host')
@@ -10114,7 +10345,7 @@ def main(argv=None):
     ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--allow-brief-refusal', action='store_true',
-                    help='add: accept an item even when a listed machine will refuse its brief')
+                    help='add: accept an item when some of its machines refuse its brief and another can run it')
     ap.add_argument('--if-unchanged', action='store_true', help='add: require the caretaker work snapshot on stdin')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
@@ -10171,6 +10402,23 @@ def main(argv=None):
     except ConfigError as e:
         receipt(sys.stdout, sys.stderr, a.json, 'refused', None, f'slot-filler: {e}', why=str(e))
         return 2
+    if a.command == 'audit-reviewers':
+        try:
+            ids = json.load(sys.stdin)
+        except ValueError as e:
+            ap.error(f'invalid seat ids: {e}')
+        if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.fullmatch(i) for i in ids):
+            ap.error('expected a list of seat ids')
+        f = Filler(cfg, World(cfg), preview=True)
+        launches = {}
+        for iid, rec in latest_audit_runs(f.started_records(set(ids)).values()).items():
+            if any(os.path.exists(os.path.join(d, iid + '.json')) for d in (f.q, f.held_dir)):
+                launches[iid] = {'waiting': True}
+            else:
+                chosen = rec['chosenModel']
+                launches[iid] = dict(model=chosen.get('model'), family=chosen.get('family'), retry=bool(rec.get('retryOf')))
+        print(json.dumps(launches))
+        return 0
     if a.command == 'tier-families':
         f = Filler(cfg, World(cfg), preview=True)
         if f.model_tiers_error:

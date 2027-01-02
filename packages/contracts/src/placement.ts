@@ -147,7 +147,7 @@ const PlacementStored = Schema.Struct({
 /**
  * The setting as the server holds it. `unreadable` and `problem` are set only when the file's value
  * is bad: the person's text, kept so a save of another setting writes it back unchanged, and why it
- * could not be read (for Settings to show). The rest is then {@link DEFAULT_PLACEMENT_SETTINGS}:
+ * could not be read (for Settings to show). The rest is then {@link OFF_PLACEMENT_SETTINGS}:
  * placement is off. A save of the key replaces it.
  */
 export const PlacementSettings = Schema.Struct({
@@ -157,10 +157,14 @@ export const PlacementSettings = Schema.Struct({
 });
 export type PlacementSettings = typeof PlacementSettings.Type;
 
-/** Off, no labels, no facts command, no never groups, no weights. */
-export const DEFAULT_PLACEMENT_SETTINGS: PlacementSettings = Schema.decodeSync(PlacementSettings)(
-  {},
-);
+/** Off, no labels, no facts command, no never groups, no weights (used for sparse or unreadable files). */
+export const OFF_PLACEMENT_SETTINGS: PlacementSettings = Schema.decodeSync(PlacementSettings)({});
+
+/** Fresh installs place worktree tasks on linked machines with room once any machine is linked. */
+export const DEFAULT_PLACEMENT_SETTINGS: PlacementSettings = {
+  ...OFF_PLACEMENT_SETTINGS,
+  mode: "enforce",
+};
 
 /** A key nobody defined (a typo such as `label`) is an error, never dropped. */
 const REFUSE_UNKNOWN_KEYS = { onExcessProperty: "error" } as const;
@@ -313,7 +317,7 @@ export const placementOnPlatform = (
   if (problem === undefined) return placement;
   const { mode, labels, factsCommand, never, weights } = placement;
   const unreadable = encodeStoredSync({ mode, labels, factsCommand, never, weights });
-  return { ...DEFAULT_PLACEMENT_SETTINGS, unreadable, problem };
+  return { ...OFF_PLACEMENT_SETTINGS, unreadable, problem };
 };
 
 /**

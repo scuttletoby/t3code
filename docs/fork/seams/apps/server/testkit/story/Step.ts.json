@@ -1,0 +1,8 @@
+{
+  "why": "#3116: A message sent while its account is known to be out of usage waits in the queue; stories can change what is outside the server, such as usage readings.",
+  "added": [
+    "| { readonly _tag: \"Act\"; readonly label: string; readonly run: Effect.Effect<void> } // Fork",
+    "/** Fork: something outside the server happens, such as a new usage reading. */",
+    "export const act = (label: string, run: Effect.Effect<void>): Step => ({ _tag: \"Act\", label, run });"
+  ]
+}

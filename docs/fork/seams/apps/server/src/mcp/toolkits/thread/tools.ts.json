@@ -3,6 +3,6 @@
   "added": [
     "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
     "...ForkApprovals.parameterFields, // Fork: task approvals",
-    "ForkApprovals.ListSuccess, // Fork: task approvals"
+    "ForkApprovals.ForkSuccess, // Fork: task approvals"
   ]
 }

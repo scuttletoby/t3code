@@ -1289,6 +1289,56 @@ class Configured(unittest.TestCase):
                     self.assertEqual(g.SETTINGS['heavyCommands'], [])
 
 
+
+class LiveDatabase(unittest.TestCase):
+    """liveDatabase (#3459): a file of ruleGuard.liveDatabases is not copied with a file tool while it is in use."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        os.makedirs(os.path.join(self.home, '.app/data'))
+        self.db = os.path.join(self.home, '.app/data/live.sqlite')
+        open(self.db, 'w').close()
+        os.symlink(self.db, os.path.join(self.home, 'link'))
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        machine = fx.machine_file(tempfile.mkdtemp(dir=self.home), {'ruleGuard': {
+            'liveDatabases': [{'file': '~/.app/data/live.sqlite', 'use': 'app copy-database NEW_FILE'}]}})
+        env = mock.patch.dict(os.environ, {'HOME': self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        self.g = fx.load_hook('rule-guard', machine)
+        fx.use_machine(machine)
+
+    def fast_passes(self, cmd, cwd):
+        from agent_guards import fast
+        return fast.rule(json.dumps({'tool_name': 'Bash', 'cwd': cwd, 'tool_input': {'command': cmd}}).encode(), {})
+
+    def test_a_copy_of_it_is_refused_with_the_command_that_copies_it(self):
+        for cmd in ('cp ~/.app/data/live.sqlite /w/a.sqlite', f'cp --reflink=always {self.db} a.sqlite',
+                    'cd ~/.app/data && cp live.sqlite /w/', 'cp "$HOME/.app/data/live.sqlite" /w/a',
+                    'cp ${HOME}/.app/data/live.sqlite{,-wal} /w/', 'cp ~/.app/data/live.sqlite* /w/',
+                    'cp -t /w ~/.app/data/live.sqlite', 'cp ~/link /w/a', 'cp -a ~/.app /w/', 'cp -r ~/.app/* /w/', 'sudo cp -r ~/.app/data /w',
+                    'install -m 600 ~/.app/data/live.sqlite /w/a', 'rsync -a ~/.app/ /w/',
+                    'rsync --info=progress2 ~/.app/data/live.sqlite host:/w/', f'dd if={self.db} of=/w/a bs=1M',
+                    f'dd < {self.db} > /w/a', 'cat ~/.app/data/live.sqlite > /w/a', f'cat < {self.db} >> /w/a',
+                    f"xfs_io -f -c 'reflink {self.db}' /w/a", f"bash -c 'cp {self.db} /w/a'"):
+            with self.subTest(cmd=cmd):
+                self.assertIn('`app copy-database NEW_FILE`', self.g.decide(cmd, '/tmp') or 'passed')
+                self.assertFalse(self.fast_passes(cmd, '/tmp'), 'the fast path must leave it to the guard')
+
+    def test_reading_it_naming_it_and_other_copies_pass(self):
+        for cmd in (f'sqlite3 -readonly {self.db} "SELECT 1"', f"sqlite3 'file:{self.db}?mode=ro' .tables",
+                    f'ls -l {self.db}', f'sha256sum < {self.db}', f'cat {self.db} 2>/dev/null | head -c 16',
+                    f'dd if={self.db} of=/dev/null', f'cp /w/old.sqlite {self.db}', f'echo "never cp {self.db} /w"',
+                    f"git commit -m 'cp {self.db} a is refused'", f"cat > /w/n.md <<'EOF'\ncp {self.db} /w/a\nEOF",
+                    'cp ~/.app/data/other.sqlite /w/', 'cp ~/.app/* /w/', 'cp /w/data/live.sqlite /w/b',
+                    'cp "$COPY/live.sqlite" /w/b', 'rsync -a --exclude data ~/.app/ /w/', 'rsync -a ~/other/ /w/',
+                    "rsync -a --exclude='live.sqlite*' ~/.app/ /w/", f"ssh host 'cp {self.db} /w/a'",
+                    'app copy-database /w/a.sqlite'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, '/tmp'))
+
+
 class Scripts(unittest.TestCase):
     """`vp run NAME` (and pnpm, npm, bun, yarn) runs a package.json script: judged as the command it runs, in the
     nearest package.json from the folder it runs in. The repo's root `test`, `typecheck` and `tc` are whole-repo
@@ -1383,12 +1433,17 @@ class Scripts(unittest.TestCase):
         fx.use_machine(fx.NO_MACHINE)
 
 
-def heavy_on_path(tmp):
-    """PATH with a `heavy` in it (the part's fix runs it): the job parts need one on the machine (#1616)."""
+# what `heavy reservation --json` says where heavy runs jobs, and a Mac's heavy, which only answers facts (#3444)
+RUNS_JOBS = '#!/bin/sh\necho \'{"v": 1, "inHeavy": false}\'\n'
+FACTS_ONLY = '#!/bin/sh\necho "heavy: reservation: cannot read the cgroup of this process" >&2\nexit 1\n'
+
+
+def heavy_on_path(tmp, answer=RUNS_JOBS):
+    """PATH with a `heavy` in it that runs jobs (the part's fix runs it): the job parts need one (#1616, #3444)."""
     os.makedirs(os.path.join(tmp, 'heavy-bin'), exist_ok=True)
     path = os.path.join(tmp, 'heavy-bin', 'heavy')
     with open(path, 'w') as f:
-        f.write('#!/bin/sh\n')
+        f.write(answer)
     os.chmod(path, 0o755)
     return mock.patch.dict(os.environ, {'PATH': os.path.dirname(path) + ':/usr/bin:/bin'})
 
@@ -1434,6 +1489,16 @@ class TestJobs(unittest.TestCase):
                     self.assertIn(f'`heavy --kind test --mb 1024 -- {run}`', why)
         self.assertIn('without --kind is not enough', self.g.decide('heavy vitest run', self.tmp))
         self.assertIn('"test" script of', self.g.decide('npm test', self.tmp))
+
+    def test_a_playwright_run_is_a_bigger_job_of_its_own_kind(self):
+        """#2840: half a GB a worker; several runs at once took 4.8 GB in one agent's session."""
+        for cmd in ('playwright test', 'npx playwright test a.spec.ts --workers=1', 'pnpm exec playwright test',
+                    'pnpm playwright test'):
+            with self.subTest(cmd=cmd):
+                self.assertIn(f'`heavy --kind test.playwright --mb 2304 -- {cmd}`', self.g.decide(cmd, self.tmp) or '')
+        for cmd in ('npx playwright install chromium', 'playwright test --help',
+                    'heavy --kind test.playwright --mb 2304 -- npx playwright test'):
+            self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
 
     def test_a_test_run_already_in_a_heavy_job_passes_so_nothing_is_wrapped_twice(self):
         for cmd in ('heavy --kind test --mb 1024 -- vitest run a.test.ts', 'heavy --kind=test.unit pytest -q',
@@ -1484,15 +1549,25 @@ class TestJobs(unittest.TestCase):
         self.assertIn('whole', G.decide('echo "vp test" | bash', self.tmp))
         self.assertIsNone(self.g.decide('echo "vitest run" | tee notes.txt', self.tmp))
 
-    def test_with_no_heavy_on_path_the_part_is_off_and_says_so(self):
-        """#1616: a refusal whose fix (`heavy --kind test ..`) cannot run here helps nobody: the machine file says
-        heavy works, but it is not there. The part keeps its default (off) and the problem is said on every call."""
-        with mock.patch.dict(os.environ, {'PATH': '/nonexistent'}):
-            g = fx.load_hook('rule-guard', self.machine)
-        self.assertIsNone(g.decide('vitest run a.test.ts', self.tmp))
-        self.assertIn('heavy', g.SETTINGS_PROBLEM)
-        self.assertIn('ruleGuard.testJobs', g.SETTINGS_PROBLEM)
-        fx.use_machine(fx.NO_MACHINE)
+    def test_where_heavy_runs_no_jobs_the_command_runs_and_the_hook_says_why_once(self):
+        """#1616, #3444: a refusal whose fix (`heavy --kind test ..`) cannot run here would block every test. No heavy, or
+        one that only answers facts: the test runs, and the session is told once."""
+        folder = os.path.join(self.tmp, 'no-jobs')
+        os.makedirs(folder)
+        event = {'hook_event_name': 'PreToolUse', 'session_id': 'no-jobs', 'tool_name': 'Bash', 'cwd': self.tmp,
+                 'tool_input': {'command': 'vitest run a.test.ts'}}
+        with heavy_on_path(folder, FACTS_ONLY):
+            facts_only = os.environ['PATH']
+        for path, why in ((facts_only, 'cannot read the cgroup'), ('/usr/bin:/bin', 'no `heavy` on PATH')):
+            with self.subTest(why):
+                env = {'PATH': path, 'HOME': folder}
+                r = fx.run_hook('rule-guard', event, self.machine, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                said = json.loads(r.stdout)['systemMessage']
+                self.assertIn('ruleGuard.testJobs cannot be on here', said)
+                self.assertIn(why, said)
+                r = fx.run_hook('rule-guard', event, self.machine, env=env)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_off_unless_the_machine_file_says_heavy_works_here(self):
         """A host where the agent has no systemd user manager (heavy cannot start a scope there) or no heavy kit:
@@ -1514,6 +1589,7 @@ class TypecheckJobs(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix='rule-guard-tests-')
         with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
             json.dump({'scripts': {'check': 'vp run --filter m typecheck && effect-tsgo vp check',
+                                   'check:changed': 'node scripts/check-changed.ts',
                                    'tc:job': 'heavy --kind typecheck -- tsc --noEmit', 'fmt': 'vp fmt'}}, f)
         with heavy_on_path(cls.tmp):
             cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'typecheckJobs': True}}))
@@ -1528,7 +1604,7 @@ class TypecheckJobs(unittest.TestCase):
                           'npx effect-tsgo tsc --noEmit -p tsconfig.json'),
                          ('npx tsc --noEmit', 'npx tsc --noEmit'), ('tsgo -p .', 'tsgo -p .'),
                          ('effect-tsgo tsc@next --build', 'effect-tsgo tsc@next --build'),
-                         ('vp lint src/a.ts', 'vp lint src/a.ts'), ('vp run check src/a.ts', 'vp run check src/a.ts'),
+                         ('vp lint src', 'vp lint src'), ('vp run check src/a.ts', 'vp run check src/a.ts'),
                          ('vp run --filter x typecheck', 'vp run --filter x typecheck'),
                          ('timeout 900 heavy --wait 60 -- effect-tsgo vp check a.ts', 'effect-tsgo vp check a.ts')):
             with self.subTest(cmd=cmd):
@@ -1537,6 +1613,19 @@ class TypecheckJobs(unittest.TestCase):
                 self.assertIn('typecheck job', why)
                 self.assertIn(f'`heavy --kind typecheck -- {run}`', why)
         self.assertIn('without --kind is not enough', self.g.decide('heavy tsc', self.tmp))
+
+    def test_a_lint_of_named_files_and_the_forks_lint_scripts_get_their_own_smaller_job(self):
+        """#2840: one file's lint (1.3 GB) must not reserve what the whole repo's check learned (6 GB)."""
+        for cmd, job in (('vp lint src/a.ts', 'typecheck.files --mb 1536'),
+                         ('npx effect-tsgo vp lint --quiet src/a.tsx b.ts', 'typecheck.files --mb 1536'),
+                         ('node scripts/lint-staged.ts a.ts', 'typecheck.files --mb 1536'),
+                         ('node scripts/check-changed.ts', 'typecheck.changed --mb 5248'),
+                         ('vp run check:changed', 'typecheck.changed --mb 5248')):
+            with self.subTest(cmd=cmd):
+                self.assertIn(f'`heavy --kind {job} -- {cmd}`', self.g.decide(cmd, self.tmp) or '')
+                self.assertIsNone(self.g.decide(f'heavy --kind {job} -- {cmd}', self.tmp))
+        for cmd in ('node --check scripts/check-changed.test.ts', 'cat scripts/check-changed.ts'):
+            self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
 
     def test_a_type_check_in_a_heavy_job_or_no_type_check_passes(self):
         for cmd in ('heavy --kind typecheck -- npx effect-tsgo tsc --noEmit', 'heavy --kind=test -- vp lint a.ts',
@@ -1602,6 +1691,19 @@ class RenderJobs(unittest.TestCase):
             ('X=1 blender -b a.blend -a', 'blender -b a.blend -a'),
             ('heavy --mb 900 -- blender -b a.blend -a', 'blender -b a.blend -a')])
 
+    def test_headless_chrome_is_a_small_job_and_a_custom_list_replaces_the_row(self):
+        """#2840: one page takes up to 0.5 GB, so its job is small; a loop of them in one session took 6 GB."""
+        for cmd in ('chromium --headless=new --screenshot=a.png a.html', '/opt/google/chrome/chrome --no-sandbox --headless a',
+                    'google-chrome-stable --headless --dump-dom a', '~/x/chrome-headless-shell --screenshot a.html'):
+            with self.subTest(cmd=cmd):
+                self.assertIn('`heavy --kind render.page --mb 640 -- ', self.g.decide(cmd, self.tmp) or '')
+        self.assertIsNotNone(self.g.decide('for i in 1 2; do chromium --headless --screenshot=$i.png a.html; done', self.tmp))
+        for cmd in ('chromium a.html', 'chromium --version', 'pkill chrome', 'conhost.exe --headless x',
+                    'heavy --kind render.page --mb 640 -- chromium --headless a.html'):
+            self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+        with mock.patch.dict(self.g.SETTINGS, {'renderCommands': [{'words': ['blender', '-b']}]}):
+            self.assertIsNone(self.g.decide('chromium --headless a.html', self.tmp))
+
     def test_a_render_a_script_starts_is_refused_with_the_script_as_the_job(self):
         self.assert_refused([
             ('cd tools && ./render desk 1 > a.log 2>&1 && ./render phone 1 > b.log 2>&1; tail -2 a.log', './render desk 1'),
@@ -1627,7 +1729,7 @@ class RenderJobs(unittest.TestCase):
         self.assertFalse(fx.config.defaults('ruleGuard')['renderJobs'])
         with mock.patch.dict(os.environ, {'PATH': '/nonexistent'}):
             g = fx.load_hook('rule-guard', self.machine)
-        self.assertIn('ruleGuard.renderJobs', g.SETTINGS_PROBLEM)
+        self.assertIn('ruleGuard.renderJobs', g.no_jobs())
         older = {k: v for k, v in self.g.SETTINGS.items() if not k.startswith('render')}
         with mock.patch.object(self.g, 'SETTINGS', older):
             for g in (g, self.g, G):

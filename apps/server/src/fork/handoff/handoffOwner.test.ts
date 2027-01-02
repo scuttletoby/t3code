@@ -51,7 +51,7 @@ const projectId = projection({ usedTokens: 0 }).thread.projectId;
 
 interface State {
   data: OrchestrationV2ThreadProjection;
-  /** The server's handoff settings, over the defaults (off). */
+  /** The server's handoff settings, over an off baseline. */
   server: Partial<HandoffSettings>;
   /** The thread's project override: absent, or its handoff settings over the defaults. */
   project?: Partial<HandoffSettings>;
@@ -76,7 +76,7 @@ const settingsOf = (state: State): ServerSettingsValue => ({
   // Upstream's idle compaction on, for the thread's built-in Claude instance.
   idleCompaction: "beforeCacheExpires",
   providerInstances: state.providerInstances ?? {},
-  handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.server },
+  handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const, ...state.server },
   projectSettingsOverrides: (state.oldProjectOverride === true ||
   state.project !== undefined ||
   state.projectProviderInstances !== undefined
@@ -84,7 +84,7 @@ const settingsOf = (state: State): ServerSettingsValue => ({
         [projectId]: {
           ...(state.project === undefined
             ? {}
-            : { handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.project } }),
+            : { handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const, ...state.project } }),
           ...(state.projectProviderInstances === undefined
             ? {}
             : { providerInstances: state.projectProviderInstances }),
@@ -195,12 +195,22 @@ const compaction = (state: State, completions = 1) =>
 const longThread = (expiresInMs = 2 * MINUTE_MS) =>
   projection({ usedTokens: 250_000, cacheExpiresInMs: expiresInMs });
 
+/** The same thread with Claude's compact point known, 10K above its size. */
+const nearlyFull = () => {
+  const data = longThread();
+  const turns = data.providerTurns.map((turn) => ({
+    ...turn,
+    tokenUsage: { ...turn.tokenUsage!, autoCompactThreshold: 260_000 },
+  }));
+  return { ...data, providerTurns: turns };
+};
+
 const compactions = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
   sent.filter((command) => command.type === "message.dispatch" && command.idleCompaction);
 
 describe("one owner per thread: idle compaction and handoff", () => {
   it.effect.each([
-    { name: "handoff off (the default)", server: {}, compacts: 1 },
+    { name: "handoff off", server: {}, compacts: 1 },
     { name: "handoff mode compact", server: { mode: "compact" }, compacts: 1 },
     { name: "handoff on for the server", server: { mode: "handoff" }, compacts: 0 },
     {
@@ -243,6 +253,19 @@ describe("one owner per thread: idle compaction and handoff", () => {
       // Nothing else is sent on the thread's behalf.
       expect(sent).toHaveLength(compacts);
     }),
+  );
+
+  it.effect.each([
+    { name: "mode off", server: {}, compacts: 0 },
+    { name: "mode compact", server: { mode: "compact" }, compacts: 1 },
+  ] as ReadonlyArray<{ name: string; server: Partial<HandoffSettings>; compacts: number }>)(
+    "almost full, $name: the handoff owns the thread or not (compacts $compacts)",
+    ({ server, compacts }) =>
+      Effect.gen(function* () {
+        const { sent, done } = yield* compaction({ data: nearlyFull(), server });
+        yield* done;
+        expect(compactions(sent)).toHaveLength(compacts);
+      }),
   );
 
   it.effect("handoff switched on while compaction waits: decided at the send, so none", () =>

@@ -15,7 +15,7 @@
                                   than AGE (seconds, 30m, 2h, 1d), each with its owner and age; needs no settings
   heavy docker-label [--value]    the owner label for a container a test starts, so heavy (when its command ends)
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
-  heavy [--first | --next | --restartable] [--hold] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
+  heavy [--first | --next | --restartable] [--hold [--containers LABEL=VALUE]] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   wait in the memory queue until the job's memory fits and
                                   the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds
                                   when given, or after --stall seconds without progress in position or room, with the
@@ -30,6 +30,9 @@
                                   of CI. It counts for exact kinds in heavy.queue.nextKinds (default none); any other
                                   kind waits as an ordinary job, and heavy says so.
                                   --hold reserves --mb for work elsewhere until the command exits, without learning
+                                  --containers LABEL=VALUE (only with --hold) names the containers that work runs in
+                                  (Compose: com.docker.compose.project=NAME): what those started since use comes off
+                                  the hold, so it is not counted twice. heavy never removes them (#2467)
                                   --restartable lets a listed disposable job give way to --first and run again
                                   from the beginning (heavy.queue.restartableKinds, default none).
   heavy --measure <kind> [--] <command> [args...]
@@ -91,7 +94,7 @@ HEAVY_SLICE and HEAVY_GRACE override single values (HEAVY_SYSTEMCTL: another sys
 folder for the memory queue's state, HEAVY_STATE_DIR: another folder for the measured history, HEAVY_DOCKER:
 another docker; all for tests). Standard library only; Linux with systemd and cgroup v2.
 """
-import hashlib, json, math, os, pwd, re, secrets, select, shutil, signal, stat, subprocess, sys, time
+import hashlib, json, math, os, pwd, re, secrets, select, shutil, signal, socket, stat, subprocess, sys, time
 
 CONFIG = '/etc/heavy/config.json'
 INSTALLED = '/etc/heavy/installed.tsv'
@@ -99,6 +102,7 @@ DEFAULTS = {'slice': 'heavy.slice', 'grace_seconds': 30}
 SLICE_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,200}\.slice\Z')
 CGROUP_ROOTS = ('/sys/fs/cgroup', '/sys/fs/cgroup/unified')
 SCOPE_START_SECONDS = 5  # a job without --kind keeps the queue lock at most this long, until its scope can be counted
+# After a TERM sent once the grace time is over, a scope has this long until the KILL too.
 SETTLE = 1               # seconds stop_scope still looks after a step that sent nothing (processes ending anyway)
 WATCH = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)   # stop the scope after the grace time
 FORWARD = (signal.SIGUSR1, signal.SIGUSR2)                               # only passed on to the command
@@ -124,6 +128,7 @@ RUNTIME_ROOT = '/run/user'      # <root>/<uid>/heavy/labelled: the scopes `heavy
 STATE_ROOT = ''                 # <root>/heavy/labelled: the same, where /run/user is out of reach ('' = ~/.local/state)
 DOCKER_TIMEOUT = 20
 CONTAINER_SECONDS = 10          # how often a running job that labelled a container looks its containers up (#2698)
+CONTAINERS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}=[A-Za-z0-9._:/@+-]{1,200}\Z')   # --containers (#2467)
 CONTAINER_TIMEOUT = 5           # each docker call of that look: a slow daemon delays heavy's next look, not the job
 PROC = '/proc'
 MAX_NAMES = 5
@@ -359,23 +364,28 @@ def pin_pnpm_store(env, cwd=None, mountinfo=MOUNTINFO):
             env[b'pnpm_config_package_import_method'] = b'clone-or-copy'
 
 
-def cgroup_pids(cg):
-    """Every pid in the cgroup and below it, or None when the cgroup cannot be read."""
+def cgroup_pids(cg, partial=False):
+    """Only a complete walk proves emptiness. For signalling, salvage every readable pid."""
+    failed = False
+
+    def error(_):
+        nonlocal failed
+        failed = True
+
     if not cg:
         return None
     for root in CGROUP_ROOTS:
         top = root + cg
-        if not os.path.isfile(os.path.join(top, 'cgroup.procs')):
+        if not os.path.isdir(top):
             continue
         pids = []
-        for folder, _dirs, files in os.walk(top):
-            if 'cgroup.procs' in files:
-                try:
-                    with open(os.path.join(folder, 'cgroup.procs'), encoding='ascii') as f:
-                        pids += [int(x) for x in f.read().split()]
-                except (OSError, ValueError):
-                    pass
-        return pids
+        for folder, _dirs, _files in os.walk(top, onerror=error):
+            try:
+                with open(os.path.join(folder, 'cgroup.procs'), encoding='ascii') as f:
+                    pids.extend(int(x) for x in f.read().split())
+            except (OSError, ValueError):
+                failed = True       # a child disappearing must not hide its siblings
+        return pids if partial or not failed else None
     return None
 
 
@@ -402,15 +412,26 @@ def scope_state(systemctl, unit):
     """(cgroup path, pids) of the scope; ('', []) once it is gone."""
     if isinstance(systemctl, delegation.Service):
         cg = systemctl.group + '/' + unit
-        return cg, cgroup_pids(cg)
+        pids = cgroup_pids(cg)
+        if pids is None:
+            try:
+                (systemctl.folder / unit).stat()
+            except FileNotFoundError:
+                return '', []
+            except OSError:
+                pass
+        return cg, pids
     for attempt in range(3):
         try:
             p = show(systemctl, unit, ['ActiveState', 'ControlGroup'])
         except (Refused, subprocess.SubprocessError, OSError):
             return '', None
-        if p.get('ActiveState') not in ('active', 'activating', 'deactivating') or not p.get('ControlGroup'):
-            return '', []
-        pids = cgroup_pids(p['ControlGroup'])
+        if not p.get('ControlGroup'):
+            return '', [] if p.get('ActiveState') in ('inactive', 'failed') else None
+        cg = p['ControlGroup']
+        if not cg.startswith('/') or '..' in cg.split('/') or cg.rpartition('/')[2] != unit:
+            return '', None
+        pids = cgroup_pids(cg)
         if pids is not None or attempt == 2:
             return p['ControlGroup'], pids
         time.sleep(0.1)     # systemd removes an empty scope's cgroup a moment before it marks the scope inactive
@@ -463,34 +484,57 @@ def kill_cgroup(cg):
     return False
 
 
-def stop_scope(systemctl, unit, cg, grace):
+def stop_scope(systemctl, unit, cg, grace, deadline=None):
     """Stop the scope (systemd sends TERM, then KILL after TimeoutStopSec = the grace time). If systemd cannot do
     it, stop what is left by hand: TERM to each process still in the scope, then after the grace time KILL to the
     whole cgroup (cgroup.kill; each process by hand only without it). After a step that sent nothing (no pidfds,
     or none of the pids still in the scope) only a short settle (SETTLE seconds), not the grace time: nothing heavy
     did would end them sooner, but systemd's own failed stop may already have signalled them, and those are not
-    named as still running while they end. Returns the pids still alive afterwards (empty when all are gone)."""
-    if not isinstance(systemctl, delegation.Service):
+    named as still running while they end. Returns the remaining pids, or None if the last read failed.
+    deadline: the end of a grace time that already runs (a handoff). What is still there after it gets one TERM and
+    SETTLE seconds before the KILL: only the launcher, which guard_wait has killed by then, was signalled before."""
+    # A handoff already started its grace. A blocking manager stop would grant it a second one.
+    if deadline is None and not isinstance(systemctl, delegation.Service):
         try:
             subprocess.run([systemctl, '--user', 'stop', unit], stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=grace * 2 + 30)
         except (subprocess.SubprocessError, OSError):
             pass
-    left = cgroup_pids(cg) or []
-    if left:
-        for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
-            if sig == signal.SIGKILL and kill_cgroup(cg):
-                sent = True
-            else:
-                sent = signal_in(left, cg, sig) > 0
-            end = time.monotonic() + (wait if sent else SETTLE)
-            while True:
-                left = cgroup_pids(cg) or []
-                if not left or time.monotonic() >= end:
-                    break
-                time.sleep(0.05)
-            if not left:
+
+    def remaining():
+        left = cgroup_pids(cg)
+        if left is not None:
+            return left
+        for root in CGROUP_ROOTS:
+            try:
+                os.stat(root + cg)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            return None
+        # A partial read is not a disappearance. Confirm a missing top with its owner.
+        return scope_state(systemctl, unit)[1]
+
+    left = remaining()
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
+        if left == []:
+            break
+        if sig == signal.SIGTERM and deadline is not None and time.monotonic() >= deadline:
+            wait, deadline = SETTLE, None
+        if sig == signal.SIGKILL and kill_cgroup(cg):
+            sent = True
+        else:
+            targets = left if left is not None else cgroup_pids(cg, partial=True)
+            sent = bool(targets) and signal_in(targets, cg, sig) > 0
+        end = time.monotonic() + (wait if sent else SETTLE)
+        if sig == signal.SIGTERM and deadline is not None:
+            end = min(end, deadline)
+        while True:
+            left = remaining()
+            if left == [] or time.monotonic() >= end:
                 break
+            time.sleep(0.05)
     if isinstance(systemctl, delegation.Service):
         systemctl.remove(unit)
     return left
@@ -663,7 +707,16 @@ def give_marks(env, marks):
 
 def labelled(marks, unit):
     """True when the scope labelled a container (a note in one of the folders), or when heavy cannot tell (none)."""
-    return not marks or any(os.path.exists(os.path.join(m, unit)) for m in marks)
+    for folder in marks:
+        try:
+            os.stat(os.path.join(folder, unit))
+            return True
+        except FileNotFoundError:
+            if not os.path.isdir(folder):
+                return True
+        except OSError:
+            return True
+    return not marks
 
 
 def forget(marks, unit):
@@ -675,11 +728,23 @@ def forget(marks, unit):
                 pass
 
 
-def clean_containers(docker, unit, marks):
-    """remove_containers, when the scope labelled a container (or heavy cannot tell); the note goes too."""
-    result = remove_containers(docker, unit) if labelled(marks, unit) else ([], '')
-    forget(marks, unit)
-    return result
+def clean_containers(docker, unit, marks, verify=False, scope_empty=True):
+    """Before a restart (verify), confirm that even a partial inspect or removal left no labelled containers. A
+    missing note proves nothing then (`heavy docker-label` prints the label even when it could not write one)."""
+    check = bool(verify and docker) or labelled(marks, unit)
+    removed, problem = remove_containers(docker, unit) if check else ([], '')
+    if check and not docker and (verify or marks):
+        problem = 'no Docker client to check labelled containers'
+    if verify and check and docker and not problem:
+        try:
+            answer = list_containers(docker, owner_value(unit))
+            if answer.returncode or answer.stdout.strip():
+                problem = 'cannot confirm that all labelled containers are gone'
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            problem = f'docker: {e}'
+    if scope_empty and not problem:       # keep the note for a second cleanup while either is uncertain
+        forget(marks, unit)
+    return removed, problem
 
 
 def owner_value(unit):
@@ -806,6 +871,11 @@ def short_name(name):
     return name if len(name) <= 40 else name[:37] + '...'
 
 
+def list_containers(docker, value):
+    return subprocess.run([docker, 'ps', '-a', '-q', '--no-trunc', '--filter', f'label={LABEL}={value}'],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+
+
 def remove_containers(docker, unit):
     """Remove (with their anonymous volumes) the containers labelled as started in this scope, by full id. Returns
     (names removed, problem text or ''). Only an exact label match is touched: never another scope's, another user's
@@ -814,8 +884,7 @@ def remove_containers(docker, unit):
         return [], ''
     value = owner_value(unit)
     try:
-        r = subprocess.run([docker, 'ps', '-a', '-q', '--no-trunc', '--filter', f'label={LABEL}={value}'],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+        r = list_containers(docker, value)
         if r.returncode != 0:
             return [], (r.stderr.strip() or f'docker ps: exit {r.returncode}').splitlines()[-1]
         ids = [i for i in r.stdout.split() if re.fullmatch(r'[0-9a-f]{64}', i)]
@@ -876,12 +945,8 @@ def pid_owner_in(value, scope_cg):
         return False
 
 
-def container_cgroups(docker, unit, slice_cg):
-    """#2698: cgroup to owner label for this scope, or None without a Docker answer. Only the sampler accepts a
-    process owner. Cleanup still requires the exact scope label."""
-    value = owner_value(unit)
-    scope_cg = slice_cg + '/' + unit if slice_cg else ''
-    label = LABEL if scope_cg else f'{LABEL}={value}'
+def running_containers(docker, label):
+    """`docker inspect` of the running containers with this label (KEY or KEY=VALUE), or None without an answer."""
     try:
         r = subprocess.run([docker, 'ps', '-q', '--no-trunc', '--filter', f'label={label}'],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
@@ -889,17 +954,57 @@ def container_cgroups(docker, unit, slice_cg):
             return None
         ids = [i for i in r.stdout.split() if re.fullmatch(r'[0-9a-f]{64}', i)]
         if not ids:
-            return {}
+            return []
         r = subprocess.run([docker, 'inspect', '--type', 'container', *ids], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
         found = json.loads(r.stdout or '[]')      # one gone since `ps` is left out (exit 1, the rest printed)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    return [c for c in found if isinstance(c, dict) and c.get('Id') in ids] if isinstance(found, list) else []
+
+
+def boot_ticks():
+    """Now, on the clock of /proc/<pid>/stat's start time (a changed wall clock does not move it)."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+
+
+def named_cgroups(docker, label, since):
+    """#2467: the cgroups of the running containers with LABEL=VALUE whose first process started after `since`
+    (boot_ticks), or None without a Docker answer. One that ran before the hold is not what the hold is for: its memory
+    was gone already when the amount was asked, so crediting it would promise room the rest still needs."""
+    found = running_containers(docker, label)
+    if found is None:
+        return None
+    key, _, value = label.partition('=')
+    out = set()
+    for c in found:
+        try:
+            pid = (c.get('State') or {}).get('Pid')
+            if ((c.get('Config') or {}).get('Labels') or {}).get(key) != value or type(pid) is not int or pid <= 0:
+                continue
+            with open(f'{PROC}/{pid}/stat', 'rb') as f:
+                started = int(f.read().rsplit(b')', 1)[1].split()[19])
+            path = container_cgroup(pid, c['Id']) if started > since else None
+        except (AttributeError, KeyError, TypeError, OSError, ValueError, IndexError):
+            continue
+        if path:
+            out.add(path)
+    return out
+
+
+def container_cgroups(docker, unit, slice_cg):
+    """#2698: cgroup to owner label for this scope, or None without a Docker answer. Only the sampler accepts a
+    process owner. Cleanup still requires the exact scope label."""
+    value = owner_value(unit)
+    scope_cg = slice_cg + '/' + unit if slice_cg else ''
+    found = running_containers(docker, LABEL if scope_cg else f'{LABEL}={value}')
+    if found is None:
+        return None
     out = {}
-    for c in found if isinstance(found, list) else []:
+    for c in found:
         try:
             owner = ((c.get('Config') or {}).get('Labels') or {}).get(LABEL)
-            if c['Id'] not in ids or (owner != value and not pid_owner_in(owner, scope_cg)):
+            if (owner != value and not pid_owner_in(owner, scope_cg)):
                 continue
             pid = (c.get('State') or {}).get('Pid')
             path = container_cgroup(pid, c['Id']) if type(pid) is int and pid > 0 else None
@@ -937,11 +1042,15 @@ class ContainerWatch:
     scope's and notes them beside the queue's tickets (lib/heavy_queue.py note_containers); the queue, the capacity
     rule and the job's peak count their memory as the job's use. Without a Docker answer only scope labels keep
     their credit. A process could have ended or left. The note goes when the job ends (done).
+    A hold's containers are found by the label its caller named instead (named, #2467); no owner note is needed.
     It calls the inner sampler (the queue's, the Measurer) after its own look, so a peak includes a new container.
     It never raises: a look that fails is no reason to fail the job."""
 
-    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic):
+    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic, own=False,
+                 named=None):
+        self.named, self.since = named, boot_ticks() if named else None     # made before the command starts
         self.hq, self.box, self.docker, self.unit, self.marks = hq, box, docker, unit, marks
+        self.own = own  # heavy labelled the command itself: look even without a note or a folder for one
         self.inner, self.monotonic = inner, monotonic
         self.due, self.noted, self._status = 0.0, [], None
         self.scope_paths = []
@@ -976,11 +1085,16 @@ class ContainerWatch:
 
     def look(self):
         try:
-            if not self.marks:
+            if self.named:      # no answer: the last note stands (a container's cgroup ends with it, its id is unique)
+                found = named_cgroups(self.docker, self.named, self.since)
+                if found is not None:       # written each time: that also drops the note of another hold that is gone
+                    self.hq.note_containers(self.box, self.unit, found, hold=True)
                 return
-            by_pid = labelled(self.marks, self.unit + '.pid')
+            if not self.marks and not self.own:
+                return
+            by_pid = bool(self.marks) and labelled(self.marks, self.unit + '.pid')
             found = None
-            if by_pid or labelled(self.marks, self.unit):
+            if by_pid or self.own or labelled(self.marks, self.unit):
                 if by_pid:
                     self.box.refresh()
                 found = container_cgroups(self.docker, self.unit, self.box.slice_cg if by_pid else '')
@@ -1034,10 +1148,11 @@ class ScopeGuard:
 
     def start(self, systemd_run=None, env=None):
         try:
-            r, w = os.pipe()                # heavy -> guard: "d", or end of file when heavy is gone
+            reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
             alive_r, alive_w = os.pipe()    # guard -> heavy: "r" once in its own unit; end of file once it ended
         except OSError:
             return              # no guard: heavy still cleans up after itself; the sweep is the fallback
+        r, w = reader.detach(), writer.detach()    # commands and the launcher's pidfd
         try:
             pid = os.fork()
         except OSError:
@@ -1112,17 +1227,11 @@ class ScopeGuard:
         self.start()
 
     @staticmethod
-    def clean(systemctl, docker, unit, grace, marks=()):
-        cg, pids = scope_state(systemctl, unit)
-        text = describe(pids) if pids else ''
-        left = stop_scope(systemctl, unit, cg, grace) if cg else []
-        removed, problem = clean_containers(docker, unit, marks)
-        why = 'heavy was killed: '
-        if text:
-            say(f'{why}stopped {text}')
-        if left:
-            say(f'{why}{len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
-        say_containers(why, unit, removed, problem)
+    def clean(systemctl, docker, unit, grace, marks=(), deadline=None, retry=False):
+        why = 'guard: ' if retry or deadline is not None else 'heavy was killed: '
+        clean_scope(systemctl, docker, unit, grace, marks, why, verify=retry, deadline=deadline)
+        if isinstance(systemctl, delegation.Service):
+            systemctl.remove(unit)      # even an already empty scope lost its owner
 
     def done(self):
         """heavy has cleaned up: the guard ends without doing anything. Returns once it has ended (it holds heavy's
@@ -1141,6 +1250,35 @@ class ScopeGuard:
             pass
         os.close(self.alive)
         self.alive = None
+
+    def handoff(self, deadline=None):
+        """Retry cleanup, or let an already signalled command finish its grace period. False when
+        the guard cannot be told (it is gone): the job is still heavy's. The socket then stays open,
+        because closing it would tell a guard that does live to kill the command at once."""
+        if self.w is None:
+            return False
+        try:
+            os.write(self.w, b'c' if deadline is None else f'h{deadline}'.encode())
+        except OSError:
+            return False
+        self.abandon()
+        return True
+
+    def pin_launcher(self):
+        """In the launcher, while still protected by the kernel. Pass a handle to this
+        exact process, never a numeric pid. Only a confirmed independent guard can take over."""
+        if not self.own_unit or not hasattr(socket, 'send_fds') or not hasattr(signal, 'pidfd_send_signal'):
+            return False
+        try:
+            fd = os.pidfd_open(os.getpid())
+            try:
+                with socket.socket(fileno=os.dup(self.w)) as channel:
+                    socket.send_fds(channel, [b'p'], [fd])
+                    return bool(select.select([channel], [], [], 1)[0]) and channel.recv(1) == b'p'
+            finally:
+                os.close(fd)
+        except (AttributeError, OSError, ValueError):
+            return False
 
     def abandon(self):
         """heavy cleaned up nothing (an error on the way), or hands the stop to the guard: the end of file has the
@@ -1177,25 +1315,51 @@ def guard_exec(systemd_run, env, r, alive_w, args):
 
 
 def guard_wait(r, alive_w, args, ready=False):
-    """The guard's wait: for "d" from heavy (nothing to do), else (end of file: heavy is gone, or handed the stop
-    over) stop the scope. ready: say "r" first (it runs in its own unit)."""
+    """A crash kills the pinned launcher immediately. On handoff its one shutdown
+    signal has already arrived, so wait only for the remainder of its original grace. Its
+    children may not have had one: the cleanup warns them (stop_scope), after the launcher is gone."""
     prctl = load_prctl()
     if prctl is not None:
         prctl(PR_SET_NAME, GUARD_NAME, 0, 0, 0)
-    if ready:
+    word, deadline, fds = b'', None, []
+    with socket.socket(fileno=r) as channel:
+        if ready:
+            try:
+                os.write(alive_w, b'r')
+            except OSError:
+                pass
         try:
-            os.write(alive_w, b'r')
+            if ready and hasattr(socket, 'recv_fds'):
+                word, fds, _, _ = socket.recv_fds(channel, 64, 1)
+            else:
+                word, fds = channel.recv(64), []
+            if word == b'p':
+                if fds:
+                    try:
+                        signal.pidfd_send_signal(fds[0], 0)    # prove the guard can signal before taking over
+                    except OSError:
+                        os.close(fds.pop())
+                channel.send(b'p' if fds else b'n')
+                word = channel.recv(64)
         except OSError:
-            pass
-    word = b''
-    while True:
-        try:
-            word = os.read(r, 1)
-            break
-        except InterruptedError:
-            continue
+            word = b''
+        if word.startswith(b'h'):
+            deadline = float(word[1:])
+        if fds:
+            fd = fds[0]
+            try:
+                if deadline is not None:
+                    select.select([fd], [], [], max(0, deadline - time.monotonic()))
+                if word != b'd':
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    if deadline is not None:
+                        select.select([fd], [], [], SETTLE)  # gone before the scope is read: no second TERM
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
     if word != b'd':
-        ScopeGuard.clean(*args)
+        ScopeGuard.clean(*args, deadline=deadline, retry=word == b'c')
 
 
 def guard_main(argv):
@@ -1340,7 +1504,7 @@ def same_group(pid):
         return False
 
 
-def child_setup(restore_ignored, mask, membership=None):
+def child_setup(restore_ignored, mask, membership=None, guard=None):
     prctl = load_prctl()
     parent = os.getpid()
 
@@ -1357,6 +1521,12 @@ def child_setup(restore_ignored, mask, membership=None):
             prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
             if os.getppid() != parent:      # heavy died before that took hold: never start the command alone
                 os._exit(127)
+            if guard is not None and guard.pin_launcher():
+                # On a crash the guard now kills this exact launcher on EOF, including
+                # before systemd has created its scope. Kept and fallback jobs keep SIGKILL.
+                prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0)
+                if os.getppid() != parent:
+                    os._exit(127)
     return setup
 
 
@@ -1464,6 +1634,25 @@ def capacity_check(slice_name=None):
         memory = d.get('memory') if isinstance(d, dict) else None
         return (verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d), budget,
                 memory if isinstance(memory, dict) else {}, refusal_of(verdict, d))
+
+    def price(kind, mb, step, timeout):
+        # A kind-only facts query prices the learned step without recording a start,
+        # setting a shared NOT OK hold, or writing a decision for somebody else's job.
+        verdict, _, answer = hf.ask(fake or hf.installed_heavy(), kind, step=step, timeout=timeout)
+        if verdict not in ('free', 'busy') or not isinstance(answer, dict):
+            return None
+        rule = hf.cr.shipped_rule()
+        key = hf.ask_kind(rule, kind)
+        if answer.get('kind') != key:
+            return None
+        cost = (answer.get('memory') or {}).get('costMb')
+        if type(cost) is not int or cost <= 0:
+            return None
+        if rule['kinds'][key].get('plusDeclared'):
+            return hf.cr.cost_of(rule, key, {}, mb)['mb']
+        return max(cost, mb)
+
+    check.price = price
     return check
 
 
@@ -1613,7 +1802,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
     grace = cfg['grace_seconds']
     unit = unit_name(argv[0], keep)
     env[b'HEAVY_SCOPE'] = unit.encode()
-    queue = ticket = sampler = child_mask = admission = None
+    queue = ticket = sampler = child_mask = admission = starting = None
     if not nested and not (job is not None and job['kind']):
         # #866: a job without --kind waits for the machine's capacity rule too (a queued one asks it in the queue)
         hq = queue_module()
@@ -1631,7 +1820,9 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             try:
                 hq.capacity_wait(lambda: check(None, None)[:2], (job or {}).get('wait', DEFAULT_WAIT),
                                  settings['pollSeconds'], lock=admission)
+                starting = hq.Starting(admission.box.queue_dir, unit)
             except OSError as e:
+                admission.drop()
                 say(f'memory queue: {e}; not running {argv[0]}')
                 return 1
             except hq.GaveUp as e:
@@ -1666,7 +1857,11 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             queue.row = {'id': call, **({'attempt': attempt} if attempt else {})}
             # the job's step (its own learned peak; a new step gets the kind's value): --step, else the script it runs
             if hold:    # the holder's own memory says nothing about the work in another scope
-                step, mb, how = None, job['mb'], 'held'
+                step, mb, how, hold_key = None, job['mb'], 'held', None
+                if job.get('containers'):   # what its containers used in earlier starts does (#3427)
+                    mb, how, hold_key = queue.hold_reservation(job['kind'], mb, job['containers'])
+                    if how != 'held':
+                        say(f'--hold reserves {mb} MB: {how}')
             else:
                 step = hq.check_step(job['step']) if job.get('step') is not None else hq.hist.script_step(argv)
                 mb, how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
@@ -1679,8 +1874,13 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
                                  step=step, stall_s=job.get('stall'), origin=origin,
-                                 restart=restart, hold=hold)
+                                 restart=restart, hold=hold, containers=job.get('containers'))
             hq.stopped_already()
+            note = hq.hold_note(ticket.data)
+            if note:
+                say(note)
+            elif hold and not docker_tool():
+                say(f'--containers {job["containers"]}: this user cannot reach Docker, so nothing comes off the hold')
         except OSError as e:
             say(f'memory queue: {e}; not running {argv[0]}')
             return 1
@@ -1700,6 +1900,8 @@ def run_once(argv, cfg, job, attempt=0, call=None):
         if not hold:
             sampler = hq.Sampler(queue, ticket)
             sampler.old_step = None if job.get('step') is not None else hq.old_step_key(argv)
+        elif hold_key is not None:
+            sampler = hq.HoldSampler(queue, ticket, hold_key)
         # The command inherits the ticket's flock: a heavy killed with -9 keeps the job's reservation until the
         # processes it started are gone (a normal end deletes the ticket, so a process that lives on holds nothing).
         os.set_inheritable(ticket.fd, True)
@@ -1735,22 +1937,24 @@ def run_once(argv, cfg, job, attempt=0, call=None):
     if admission is not None:
         def started(child):
             try:
-                scope_counted(admission.box, unit, child)
+                if scope_counted(admission.box, unit, child):
+                    starting.end()      # else it stays until the job ends: heavy facts counts the job once either way
             finally:
                 admission.drop()
     try:
         return run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask, started,
-                         properties=properties, watch_box=watch_box, hq=hq if watch_box is not None else None,
+                         properties=properties, named=(job or {}).get('containers'), watch_box=watch_box, hq=hq if watch_box is not None else None,
                          queued=(queue, ticket) if ticket and not keep and settings.get('restartableKinds') else None)
     finally:
         if admission is not None:
+            starting.end()
             admission.drop()
         if ticket is not None:
             hq.release(queue, ticket)
 
 
 def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None,
-              watch_box=None, hq=None, queued=None, properties=()):
+              watch_box=None, hq=None, queued=None, properties=(), named=None):
     signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
@@ -1760,7 +1964,11 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, watch + forward + [signal.SIGCHLD])
     restore = ignored + ([signal.SIGCHLD] if chld_ignored else [])
     docker = docker_tool()
-    marks = marks_dirs()    # also without Docker: a note `heavy docker-label` leaves is forgotten at the end
+    # A restartable foreground container always needs its owner label and a final
+    # Docker check. Use the existing no-note path even if a note could be lost.
+    # For the cleanup, no marks means "always ask". The watch is told separately.
+    must_label = queued and queued[1].data.get('restartable') is True and docker_run_label_at(argv) is not None
+    marks = () if must_label else marks_dirs()
     give_marks(env, marks)
     if docker and not keep:     # a `docker run --rm` of its own: the job's container, counted and removed (#2707)
         argv = own_label(argv, owner_value(unit), lambda: note_own(marks, unit))
@@ -1769,13 +1977,16 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
         '-p', f'TimeoutStopSec={grace:g}s', *properties, '--', *argv]
     containers = None
     if docker and watch_box is not None:
-        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler)
+        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler, own=bool(must_label),
+                                              named=named)
     # a kept scope outlives heavy on purpose: no guard for it (the command still dies with heavy)
     guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks, systemd_run, env)
     probe = GroupProbe(list(WATCH + FORWARD))
     try:
         membership = systemctl.start(unit) if systemd_run is None else None
-        setup = child_setup(restore, old_mask if child_mask is None else child_mask, membership)
+        if guard is not None:
+            guard.confirm()
+        setup = child_setup(restore, old_mask if child_mask is None else child_mask, membership, guard)
         child = subprocess.Popen(cmd, close_fds=False, env=env, preexec_fn=setup)
     except (OSError, subprocess.SubprocessError) as e:
         probe.close()
@@ -1791,8 +2002,6 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     try:
         if started is not None:     # the command runs: heavy's admission ends once its scope can be counted
             started(child)
-        if guard is not None:       # while the command starts: the guard says it runs in its own unit
-            guard.confirm()
         return wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, sampler, docker, guard,
                               marks, queued)
     finally:
@@ -1805,9 +2014,25 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
             guard.abandon()
 
 
-def unchecked(why, unit):
-    say(f'{why}could not check {unit} for leftovers (the systemd user manager did not answer); '
-        f'look with: systemctl --user status {unit}')
+def clean_scope(systemctl, docker, unit, grace, marks, why, verify=False, stopped=None, deadline=None):
+    """Take a fresh reading after the launcher exits. Only dismiss the guard on proven cleanup."""
+    cg, left = scope_state(systemctl, unit)
+    previous, text = stopped or (None, '')
+    if cg and cg != previous and left != []:
+        text = describe(left) if left else unit
+        left = stop_scope(systemctl, unit, cg, grace, deadline)
+        if verify or left is None:
+            left = scope_state(systemctl, unit)[1]
+    if left is None:
+        say(f'{why}could not check {unit} for leftovers (scope state unavailable)')
+    elif left:
+        count = '1 process is' if len(left) == 1 else f'{len(left)} processes are'
+        say(f'{why}{count} still running in {unit}: {", ".join(map(str, left[:10]))}')
+    elif text:
+        say(f'{why}stopped {text}')
+    removed, problem = clean_containers(docker, unit, marks, verify=verify, scope_empty=left == [])
+    say_containers(why, unit, removed, problem)
+    return left == [] and not problem
 
 
 def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, sampler=None, docker=None, guard=None,
@@ -1815,14 +2040,6 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
     queue, ticket = queued or (None, None)
     may_restart = ticket is not None and ticket.data.get('restartable') is True
     restarting = False
-
-    def result():
-        if not restarting:
-            return finish(status, got)
-        if pids is None or left or problem:
-            say(f'cannot confirm cleanup of {unit}, refusing to restart')
-            return 1
-        return REQUEUE
 
     # The first INT/TERM/HUP/QUIT reaches the command (heavy passes it on when it was sent to heavy alone); heavy
     # gives the command the grace time to end, then stops the whole scope. A second one stops the scope at once.
@@ -1890,13 +2107,13 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             except OSError:
                 pass
         deadline = time.monotonic() + grace
-        if guard is not None and guard.own_unit and caller_stopping():
+        if guard is not None and guard.own_unit and caller_stopping() and guard.handoff(deadline):
             # #2605: heavy's own unit is being stopped and would be killed before the grace time is over; the guard,
-            # in a unit of its own, stops the scope after it (TERM now, KILL after the grace time), and heavy ends now
+            # in a unit of its own, stops the scope after it (TERM now, KILL after the grace time), and heavy ends now.
+            # A guard that is gone takes nothing over: heavy goes on with the grace time and the cleanup itself
             if sampler is not None:
                 sampler.record_soon()
             say(f'{signal.Signals(got).name}: its caller is stopping; the guard stops {unit} (grace {grace:g}s)')
-            guard.abandon()
             return finish(got, got)
 
     if queued:
@@ -1909,61 +2126,40 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             sampler.status = status     # the exit code goes into the measured record
             sampler.record() if got is None else sampler.record_soon()
 
-    if status is None:                              # a signal to heavy, and the command is still running
+    stopped = None
+    if status is None:                # grace expired while the launcher was still alive
         cg, pids = scope_state(systemctl, unit)
-        if pids is None and not cg:
-            unchecked(f'{signal.Signals(got).name}: ', unit)
-        text = describe(pids) if pids else ''       # names now: the processes are gone after the stop
-        if sampler is not None:         # stop now: the peak of the last look before the scope stop, so a heavy killed
-            sampler.record_soon()       # during the stop still leaves it (no status yet; a stopped run only raises)
-        left = stop_scope(systemctl, unit, cg, grace) if cg else []
+        if sampler is not None:
+            sampler.record_soon()
+        if cg:
+            stopped = cg, describe(pids) if pids else ''
+            stop_scope(systemctl, unit, cg, grace)
         try:
-            os.kill(child.pid, signal.SIGKILL)      # whatever happened to the scope, never leave the command behind
+            os.kill(child.pid, signal.SIGKILL)
         except OSError:
             pass
         _, status = os.waitpid(child.pid, 0)
-        name = signal.Signals(got).name
-        if text:
-            say(f'{name}: stopped {text}')
-        if left:
-            say(f'{name}: {len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
-        removed, problem = clean_containers(docker, unit, marks)
-        say_containers(f'{name}: ', unit, removed, problem)
-        if guard is not None:
-            guard.done()
-        return result()
 
-    why = f'{signal.Signals(got).name}: ' if got is not None else ''   # the command ended after a signal to heavy
-    stop = (f'echo 1 > {systemctl.folder / unit}/cgroup.kill' if isinstance(systemctl, delegation.Service)
-            else f'systemctl --user stop {unit}')
-
-    left, problem = [], ''
-    cg, pids = scope_state(systemctl, unit)
-    if pids is None and not cg:                      # systemctl failed or timed out
-        unchecked(why, unit)
-    elif pids is None:                               # the scope is still there, but its cgroup cannot be read
-        if keep and got is None:
-            say(f'kept {unit} (HEAVY_KEEP=1; its processes cannot be read); stop it with: {stop}')
-        else:
-            left = stop_scope(systemctl, unit, cg, grace)
-            say(f'{why}stopped {unit} (its processes cannot be read)' + (f'; {len(left)} still running' if left else ''))
-    elif pids:
-        if keep and got is None:
-            say(f'kept {describe(pids)} in {unit} (HEAVY_KEEP=1); stop them with: {stop}')
-        else:
-            text = describe(pids)
-            left = stop_scope(systemctl, unit, cg, grace)
-            say(f'{why}stopped {text}')
-            if left:
-                say(f'{len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
-    if not (keep and got is None):      # what the command left in Docker: kept with the scope, else removed
-        removed, problem = clean_containers(docker, unit, marks)
-        say_containers(why, unit, removed, problem)
-    else:
+    if keep and got is None:
+        _, pids = scope_state(systemctl, unit)
+        if pids != []:
+            stop = (f'echo 1 > {systemctl.folder / unit}/cgroup.kill' if isinstance(systemctl, delegation.Service)
+                    else f'systemctl --user stop {unit}')
+            text = describe(pids) if pids else 'unreadable processes'
+            say(f'kept {text} in {unit} (HEAVY_KEEP=1); stop them with: {stop}')
         forget(marks, unit)
-    if guard is not None:
-        guard.done()
-    return result()
+    else:
+        why = f'{signal.Signals(got).name}: ' if got is not None else ''
+        if clean_scope(systemctl, docker, unit, grace, marks, why, restarting, stopped):
+            if guard is not None:
+                guard.done()
+        else:
+            if guard is not None:
+                guard.handoff()
+            if restarting:
+                say(f'cannot confirm cleanup of {unit}, refusing to restart')
+                return 1
+    return REQUEUE if restarting else finish(status, got)
 
 
 def sha256_file(path):
@@ -2055,7 +2251,7 @@ def job_options(argv):
     --wait alone is how long a job without --kind waits for capacity."""
     opts, rest = {}, list(argv)
     flags = ('--first', '--next', '--restartable', '--hold')
-    options = flags + ('--kind', '--mb', '--wait', '--stall', '--measure', '--step')
+    options = flags + ('--kind', '--mb', '--wait', '--stall', '--measure', '--step', '--containers')
     while rest and rest[0].split('=', 1)[0] in options:
         key, eq, value = rest.pop(0).partition('=')
         if key in flags:
@@ -2086,9 +2282,13 @@ def job_options(argv):
         return 'usage', argv
     if '--hold' in opts and (mb is None or {'--restartable', '--measure', '--step'} & opts.keys()):
         return 'usage', argv
+    if '--containers' in opts and ('--hold' not in opts or not CONTAINERS_RE.match(opts['--containers'])):
+        return 'usage', argv
     for flag in flags:
         if flag in opts:
             job[flag[2:]] = True
+    if '--containers' in opts:
+        job['containers'] = opts['--containers']
     if stall is not None:
         job['stall'] = stall
     if '--measure' in opts:
@@ -2228,7 +2428,7 @@ def main(argv):
         return hm.capacity_main(argv[1:])
     job, argv = job_options(argv)
     if job == 'usage':
-        print('usage: heavy --kind <name> [--first | --next | --restartable] [--hold] [--mb N] [--wait SECONDS] [--stall SECONDS] '
+        print('usage: heavy --kind <name> [--first | --next | --restartable] [--hold [--containers LABEL=VALUE]] [--mb N] [--wait SECONDS] [--stall SECONDS] '
               '[--measure <kind>] [--step KEY] [--] <command> [args...]\n'
               '       heavy --measure <kind> [--] <command> [args...]', file=sys.stderr)
         return 2

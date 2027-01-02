@@ -547,7 +547,17 @@ describe("__fork-report on old, newer and empty state", () => {
       expect(report.home.exists).toBe(false);
       expect(report.database.state).toBe("missing");
       expect(report.settings.state).toBe("missing");
-      expect(report.fork.featuresOn).toEqual(["agentSlots", "waitFor", "usagePacingGate"]);
+      expect(report.fork.featuresOn).toEqual([
+        "agentSlots",
+        "waitFor",
+        "usagePacingGate",
+        "automaticUpdates",
+        "handoff",
+        "modelPolicy",
+        "stopFinishedChildren",
+        "childPullRequestWatch",
+        "limitReportOnce",
+      ]);
       expect(report.problems.map((problem: { code: string }) => problem.code)).toEqual([
         "home-missing",
       ]);
@@ -734,16 +744,17 @@ describe("__fork-report on old, newer and empty state", () => {
       waitFor: "on",
       usagePacingGate: "advise",
       accountOrder: "off",
-      automaticUpdates: "off",
+      automaticUpdates: "on",
       reviewRules: "off",
-      handoff: "off",
+      handoff: "on",
       playtest: "off",
-      modelPolicy: "off",
+      modelPolicy: "advise",
       activityProbe: "off",
-      stopFinishedChildren: "off",
-      childPullRequestWatch: "off",
+      stopFinishedChildren: "on",
+      childPullRequestWatch: "on",
+      checkoutCleanupCommand: "off",
       armedSweep: "off",
-      limitReportOnce: "off",
+      limitReportOnce: "on",
     });
     expect(report.ok).toBe(true);
   });
@@ -1216,6 +1227,7 @@ describe("__fork-report settings", () => {
     usagePacing: "numbers per account; only usagePacingGate (counted) acts on them",
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
     usagePacingExempt: "which starts usagePacingGate (counted) lets through while ahead of pace",
+    proactiveDelegation: "changes the instructions for a requested turn, starts no work itself",
     waitChecks: "named commands; only waitFor (counted) runs them",
     reviewRulesRepo:
       "names the repo the lens tools of reviewRules (counted) act on; switches nothing",
@@ -1225,6 +1237,7 @@ describe("__fork-report settings", () => {
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     limitResumeChildMaxAge:
       "on by default in every fork build; only holds old resumes for the parent",
+    limitResumesPerAccount: "on by default in every fork build; only spaces resumes out",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",
     mcpProfile: "MCP profiles: nothing applies a profile yet",
     mcpSubagentProfile: "MCP profiles: nothing applies a profile yet",
@@ -1238,6 +1251,8 @@ describe("__fork-report settings", () => {
     assistant:
       "makes and keeps one idle thread (threadRoles.assistant); no turn runs until the person writes to it",
     lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
+    accountFailover:
+      "moves work automatically when a second account of the same provider exists; does nothing alone",
     accountThreadRules:
       "rules per thread; only narrows accountOrder (counted): a pinned or paused thread is not moved",
     hostTools: "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
@@ -1283,6 +1298,7 @@ describe("__fork-report settings", () => {
       activityProbe: false,
       stopFinishedChildren: { enabled: false },
       childPullRequestWatch: false,
+      checkoutCleanupCommand: [],
       armedSweep: { mode: "off" },
       limitReportOnce: false,
     };
@@ -1391,12 +1407,22 @@ describe("__fork-report settings", () => {
     expect(report.settings.parseWarning).toBeNull();
   });
 
+  it("previews an older writer's sparse save on an upgraded home without editing it", () => {
+    const home = makeHome({ settings: "{}" });
+    NodeFS.writeFileSync(settingsPathOf(home) + ".defaults-3249", "upgraded\n");
+    const before = snapshot(home);
+    const report = readForkReport(home);
+    expect(report.fork.features.automaticUpdates).toBe("off");
+    expect(report.fork.features.modelPolicy).toBe("off");
+    expect(snapshot(home)).toEqual(before);
+  });
+
   it("warns when a load would ignore the file, and reports what the load would use", () => {
     const report = settingsReport({ agentSlots: { enabled: "yes" } });
 
     expect(report.settings.parseWarning).not.toBeNull();
     expect(report.problems.map((problem) => problem.code)).toEqual(["settings-unreadable"]);
-    expect(report.fork.featuresOn).toEqual(["agentSlots", "waitFor", "usagePacingGate"]);
+    expect(report.fork.featuresOn).toEqual(["agentSlots", "usagePacingGate"]);
     expect(report.settings.providerInstances).toEqual([]);
 
     // Every interval is then at its default anyway, so none is named, whether the decode or the
@@ -1441,13 +1467,9 @@ describe("__fork-report settings", () => {
 
       expect(report.settings.parseWarning).not.toBeNull();
       expect(report.problems.map((problem) => problem.code)).toEqual(["settings-unreadable"]);
-      // As the load's fallback: a file that does not parse may hold a policy, so it fails closed.
-      expect(report.fork.featuresOn).toEqual([
-        "agentSlots",
-        "waitFor",
-        "usagePacingGate",
-        "modelPolicy",
-      ]);
+      // As the load's fallback: a file that does not parse may hold a policy, so it fails closed,
+      // and automaticUpdates stays off.
+      expect(report.fork.featuresOn).toEqual(["agentSlots", "usagePacingGate", "modelPolicy"]);
       expect(report.ok).toBe(false);
     }
   });
@@ -1482,7 +1504,7 @@ describe("__fork-report settings", () => {
 });
 
 // The report must warn exactly when the server's own load ignores settings.json. A load that ignores
-// the file turns `continueThreadsAfterServerUpdate` (default on) off; no case below sets that key.
+// the file turns `enableAgentBrowserAccess` (default on) off; no case below sets that key.
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
   "__fork-report settings warning matches the server's load",
   (it) => {
@@ -1554,7 +1576,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
         const report = readForkReport(home);
         const loaded = yield* loadedSettings(home);
 
-        const loadIgnoredFile = !loaded.continueThreadsAfterServerUpdate;
+        const loadIgnoredFile = !loaded.enableAgentBrowserAccess;
         expect(report.settings.parseWarning !== null).toBe(loadIgnoredFile);
         expect(report.fork.features.waitFor).toBe(loaded.waitFor.enabled ? "on" : "off");
         expect(report.fork.features.agentSlots).toBe(loaded.agentSlots.enabled ? "on" : "off");
@@ -1588,6 +1610,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
             usagePacingGate: "off",
             reviewRules: { preset: "off" },
             activityProbe: false,
+            automaticUpdates: false,
+            modelPolicy: { mode: "off", allow: [] },
+            stopFinishedChildren: { enabled: false },
+            childPullRequestWatch: false,
+            limitReportOnce: false,
           }),
         );
         const managed = managedOf(document.settings);
@@ -1617,6 +1644,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
             usagePacingGate: "off",
             reviewRules: { preset: "off" },
             activityProbe: false,
+            automaticUpdates: false,
+            modelPolicy: { mode: "off", allow: [] },
+            stopFinishedChildren: { enabled: false },
+            childPullRequestWatch: false,
+            limitReportOnce: false,
           }),
         );
         const viaCli = yield* reportThroughCli(home, policyPath);
@@ -1736,6 +1768,7 @@ describe("__fork-report contract", () => {
       "agentSlots",
       "armedSweep",
       "automaticUpdates",
+      "checkoutCleanupCommand",
       "childPullRequestWatch",
       "handoff",
       "limitReportOnce",

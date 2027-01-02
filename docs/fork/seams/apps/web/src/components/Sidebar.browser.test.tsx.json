@@ -1,0 +1,13 @@
+{
+  "added": [
+    "// Fork: check the global action first, then the current-project shortcut.",
+    "if (!scenario.picker && !scenario.shift) {",
+    "expect(openCommandPalette).toHaveBeenCalledWith({ open: \"new-thread-in\" });",
+    "expect(startThread).toHaveBeenCalledTimes(0);",
+    "vi.mocked(openCommandPalette).mockClear(); // Check Shift-click independently.",
+    "const button = screen.getByRole(\"button\", { name: \"New thread\", exact: true });",
+    "await userEvent.click(button, { modifiers: [\"Shift\"] });",
+    "} // End the global action check."
+  ],
+  "why": "Covers the global project picker and project-local quick creation."
+}

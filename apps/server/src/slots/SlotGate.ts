@@ -76,10 +76,13 @@ import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
+import * as SpentAccountHold from "../fork/spentAccountHold.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
 import * as AgentPeaksFile from "./AgentPeaksFile.ts";
+import type { KitBooking } from "./kitBookings.ts";
 import * as KitFacts from "./KitFacts.ts";
 import { type EnforceAnswer, type EnforceAsk, makeSlotObserver } from "./SlotObserver.ts";
 
@@ -135,7 +138,9 @@ export type SlotRefusal =
       readonly batch?: { readonly needed: number; readonly free: number } | undefined;
     }
   /** The running agents could not be counted. */
-  | { readonly type: "unread"; readonly problem: CountReadProblem };
+  | { readonly type: "unread"; readonly problem: CountReadProblem }
+  /** Its account is out of usage, or its turn after the reset has not come (`layer` only). */
+  | SpentAccountHold.AccountWait;
 
 /** Slots held by delivered slot waits, as the wait store keeps them (`reservedUntil`). */
 export interface StoredReservations {
@@ -212,6 +217,10 @@ export interface SlotPlace {
   readonly holdFor?: Duration.Input | undefined;
   /** A longer offer only after a retry shows this caller comes back for its slot. */
   readonly retryHoldFor?: Duration.Input | undefined;
+  /** A refused external wake needs a writer until the sender retries or its place lapses. */
+  readonly reserveMemory?: boolean | undefined;
+  /** The asker moves off a spent account itself: it is not held for usage (fork/spentAccountHold.ts). */
+  readonly ownAccountRule?: boolean | undefined;
   /** When it became due (a scheduled run's due time, a stored delivery's): its age; else now. */
   readonly sinceMs?: number | undefined;
 }
@@ -244,7 +253,7 @@ export const KIT_RETRY_AFTER = Duration.seconds(30);
 /**
  * How long a kit `busy` answer may be reused in `acquire` for an ask at least as large, so a
  * burst of starts while the kit is busy does not spawn `heavy facts --fresh` once per caller under
- * the gate's lock. Never used to allow, never used by `grant()`. It starts when the answer is in: a
+ * the gate's lock. Never used to allow or on the first ask of a sweep. It starts when the answer is in: a
  * slow kit on a loaded machine is when the burst needs it most.
  */
 export const KIT_BUSY_HOLD = Duration.seconds(1);
@@ -277,9 +286,11 @@ export interface SlotAcquireInput {
    * Unread, it refuses only where a count limit applies.
    */
   readonly intoThreadId?: ThreadId | undefined;
+  /** The model the start runs on, when it is not the one of `intoThreadId` (a new thread's). */
+  readonly model?: string | undefined;
   /**
-   * The caller is the woken thread itself (a wait's message): its held slots are not counted
-   * against it and are not used up, so the agent it wakes up for still has its slot.
+   * A wake keeps the caller's hold. It counts against memory alongside the wake,
+   * without charging a second fixed slot for the caller.
    */
   readonly keepsHeld?: boolean | undefined;
   /**
@@ -425,6 +436,7 @@ interface LineEntry {
   awake: boolean;
   /** When the host kit last refused this waiter (`null`: not refused by the kit). */
   kitRefusedAtMs: number | null;
+  memoryReserved: boolean;
 }
 
 /** Whether a slot wait is idle and will start its own wake-up run beside the agent it starts. */
@@ -459,6 +471,21 @@ const withExtraCapacityWriters = (
     capacity: (ask) => ownCapacity({ ...ask, starting: [...ask.starting, ...extras] }),
   };
 };
+
+/**
+ * A promised start was let through once and counted against every start since, so free memory that
+ * only moved a little between two readings does not refuse it. `spareMb`: free with all but this
+ * start paid; below zero something that did not ask took more, and it waits.
+ */
+const keepsPromise = (spareMb: number | null | undefined) =>
+  spareMb !== null && spareMb !== undefined && spareMb >= 0;
+
+/** How long a started wake-up stays booked: its processes show in the kit's reading within it. */
+const WAKE_SEEN_AFTER = Duration.seconds(15);
+
+const encodeBookings = (bookings: ReadonlyArray<KitBooking>) =>
+  bookings.map(({ holder, mb, untilMs }) => `${mb} ${untilMs} ${holder}`).join("\n");
+const NO_BOOKINGS = encodeBookings([]);
 
 const kindOf = (input: SlotAcquireInput) => (input.kind === undefined ? {} : { kind: input.kind });
 
@@ -573,6 +600,7 @@ const make = Effect.gen(function* () {
       offeredAtMs: null,
       awake: entry.awake === true,
       kitRefusedAtMs: null,
+      memoryReserved: false,
     };
     line.set(entry.key, joined);
     return joined;
@@ -626,7 +654,13 @@ const make = Effect.gen(function* () {
     const taken: Array<StartingEntry> = [];
     let extraWakes = 0;
     for (const entry of input.ahead) {
-      if (counted.has(entry.threadId) || input.visible.has(entry.threadId)) continue;
+      // A handoff can run between retries. Neither it nor a new job under this receiver
+      // delivers the external message. Keep just its writer in both memory checks.
+      const reserved = entry.memoryReserved && input.limits.enforce === true;
+      if (counted.has(entry.threadId) || input.visible.has(entry.threadId)) {
+        if (reserved) extraWakes += 1;
+        continue;
+      }
       // A slot wait is granted only when the held slots read whole: until then it takes none.
       if (entry.kind === "slotWait" && !input.held.whole) continue;
       const idleWait =
@@ -637,13 +671,15 @@ const make = Effect.gen(function* () {
       // asks neither reset an active hold nor revive an expired one.
       if (
         input.limits.enforce === true &&
+        !reserved &&
         entry.kitRefusedAtMs !== null &&
         input.askMb < startsMb(entry.askKind, idleWait ? 1 : 0, input.nowMs)
       ) {
         continue;
       }
       // A slot kept for it that it did not come back for: the next waiter goes (till it asks).
-      if (entry.offeredAtMs !== null && input.nowMs - entry.offeredAtMs > entry.holdMs) continue;
+      if (!reserved && entry.offeredAtMs !== null && input.nowMs - entry.offeredAtMs > entry.holdMs)
+        continue;
       counted.add(entry.threadId);
       const others = onePerThread(
         input.held.held.filter((reservation) => reservation.threadId !== entry.threadId),
@@ -680,6 +716,8 @@ const make = Effect.gen(function* () {
         if (idleWait && input.limits.capacity !== undefined) extraWakes += 1;
         entry.offeredAtMs ??= input.nowMs;
       } else {
+        if (reserved && (decision.rule === "capacity" || decision.rule === "memory"))
+          extraWakes += 1;
         entry.offeredAtMs = null;
       }
     }
@@ -1005,7 +1043,7 @@ const make = Effect.gen(function* () {
   /** What the kit measured all agents to grow together, and when; null: its last answer had none. */
   let kitGrowth: {
     readonly atMs: number;
-    readonly points: NonNullable<KitFacts.KitReading["agentGrowth"]>;
+    readonly points: Pick<KitFacts.KitReading, "agentGrowth" | "startGrowth">;
   } | null = null;
   /** When a read last counted as an answer (asked again after `KIT_COSTS_FRESH`); null: ask at once. */
   let kitReadAtMs: number | null = null;
@@ -1033,14 +1071,17 @@ const make = Effect.gen(function* () {
       ? kitTier.tier
       : UNREAD_KIT.tier;
   /** It, for the gate's own rule, as long as a learned cost holds; none: today's rule. */
-  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth"> =>
-    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? { agentGrowth: kitGrowth.points } : {};
+  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth" | "startGrowth"> =>
+    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? kitGrowth.points : {};
   const keepKitReading = (reading: KitFacts.KitReading, nowMs: number) => {
     kitMissed = reading.tier === UNREAD_KIT.tier;
     if (!kitMissed) kitTier = { atMs: nowMs, tier: reading.tier };
     // Any answer without it ends it (the mode was set back); a failed read leaves it.
-    if (reading.agentGrowth !== undefined) kitGrowth = { atMs: nowMs, points: reading.agentGrowth };
-    else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
+    if (reading.agentGrowth !== undefined) {
+      const { agentGrowth, startGrowth } = reading;
+      const points = { agentGrowth, ...(startGrowth === undefined ? {} : { startGrowth }) };
+      kitGrowth = { atMs: nowMs, points };
+    } else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
     kitCostsGiven = {
       // `none` is an answer: the kit is gone, and its costs with it.
       ...(reading.tier === "none" ? {} : kitCostsGiven),
@@ -1073,6 +1114,60 @@ const make = Effect.gen(function* () {
       Effect.forkScoped,
     );
   }
+
+  /**
+   * Held slots as the host has them: memory the kit keeps from every other start, so heavy's
+   * queue cannot take what a slot wait promised. By thread, until when; `wakeUntilMs`: its wake-up's
+   * too. A hold not in it is known to this gate alone and goes to the kit as a pending start.
+   */
+  let booked: ReadonlyMap<string, { readonly untilMs: number; readonly wakeUntilMs: number }> =
+    new Map();
+  /** The bookings last written (`null`: none yet, or the last write failed). */
+  let bookedText: string | null = null;
+  /**
+   * The wake-up a hold was granted with, by thread: `null` until it starts, then until when it is
+   * booked, for the seconds before the kit sees its processes.
+   */
+  const bookedWakes = new Map<string, number | null>();
+  const isBooked = (threadId: string, nowMs: number) =>
+    (booked.get(threadId)?.untilMs ?? 0) > nowMs;
+  const isWakeBooked = (threadId: string | undefined, nowMs: number) =>
+    threadId !== undefined && (booked.get(threadId)?.wakeUntilMs ?? 0) > nowMs;
+
+  /**
+   * Makes the host's bookings those of `holds` (none outside `enforce`): a writer each until the
+   * hold ends, and one for a wake-up still to come. Whether they are there now. Writes only a
+   * change. Under the semaphore.
+   */
+  const syncBookings = Effect.fn("SlotGate.syncBookings")(function* (
+    holds: ReadonlyArray<SlotReservation>,
+    nowMs: number,
+  ) {
+    const live = onePerThread(holds).filter((hold) => hold.untilMs > nowMs);
+    const next = new Map(
+      live.map((hold) => {
+        const wake = bookedWakes.get(hold.threadId);
+        const wakeUntilMs =
+          wake === undefined ? 0 : wake === null ? hold.untilMs : Math.min(wake, hold.untilMs);
+        return [hold.threadId as string, { untilMs: hold.untilMs, wakeUntilMs }] as const;
+      }),
+    );
+    for (const threadId of bookedWakes.keys()) {
+      if (!next.has(threadId)) bookedWakes.delete(threadId);
+    }
+    if (kit?.book === undefined) return false;
+    const mb = startMb(WRITER_KIND, nowMs);
+    const bookings = [...next].flatMap(([holder, { untilMs, wakeUntilMs }]): Array<KitBooking> => [
+      { holder, mb, untilMs },
+      ...(wakeUntilMs > nowMs ? [{ holder, mb, untilMs: wakeUntilMs }] : []),
+    ]);
+    const text = encodeBookings(bookings);
+    if (text === bookedText) return true;
+    const written = yield* kit.book(bookings);
+    booked = written ? next : new Map();
+    bookedText = written ? text : null;
+    return written;
+  });
 
   /**
    * The kit's learned agent costs for a decision at `nowMs`, never waiting for the kit: each kind's
@@ -1247,7 +1342,7 @@ const make = Effect.gen(function* () {
     const kitCosts = yield* kitCostsAt(nowMs);
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
     const capacity =
-      (record: boolean) =>
+      (record: boolean, promised = false) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
         // `enforce` counts every running agent on this machine (including the caller), matching
         // `SlotObserver`, because a running caller still occupies memory and a slot while acting.
@@ -1281,19 +1376,24 @@ const make = Effect.gen(function* () {
           ...kitGrowthHeld(nowMs),
         });
         const counted = running.length + starting.length;
+        const kept =
+          promised &&
+          decision.reason === "budget" &&
+          decision.level === "ok" &&
+          keepsPromise(decision.freeMb);
         if (record) {
           enforced = {
             decided: enforced.decided + 1,
             last: slotRuleObservation({
               at,
-              today: decision.admit ? "allow" : "refuse",
+              today: decision.admit || kept ? "allow" : "refuse",
               decision,
               pieces: counted,
               readings: facts === null ? "failed" : "ok",
             }),
           };
         }
-        if (decision.admit) return null;
+        if (decision.admit || kept) return null;
         switch (decision.reason) {
           case "budget":
             return {
@@ -1328,12 +1428,60 @@ const make = Effect.gen(function* () {
       };
     return {
       recorded: { ...limits, capacity: capacity(true) },
+      /** For a start that was promised its memory (`keepsPromise`). */
+      promised: { ...limits, capacity: capacity(true, true) },
       modelled: { ...limits, capacity: capacity(false) },
-      readMs,
-      /** Its scope was read: it is in the kit's own (fresh) reading, never pending too. */
-      kitSees: (entry: StartingEntry) =>
-        entry.childThreadId !== undefined &&
-        (facts?.demand.get(entry.childThreadId) ?? null) !== null,
+      // Ask for the same starts the local rule just priced. The kit already sees scopes
+      // on its fresh read. Its per-kind "fits" projection does not include pending work.
+      hostRefusal: Effect.fn("SlotGate.hostRefusal")(function* (
+        input: Pick<SlotAcquireInput, "targetInstanceId" | "kind">,
+        starting: ReadonlyArray<StartingEntry>,
+        writers: number,
+        reuseBusy: boolean,
+        /** `holder`: whose booking is this start's own; `promised`: it was let through already. */
+        own: { readonly holder?: string | null; readonly promised?: boolean } = {},
+      ) {
+        if (kit === undefined) return null;
+        const bookedFor =
+          typeof own.holder === "string" && isBooked(own.holder, nowMs) ? own.holder : undefined;
+        // A wake-up booked on the host is charged there; the holder's own ask leaves that out.
+        const unbooked = (threadId: string | undefined) =>
+          threadId === bookedFor || !isWakeBooked(threadId, nowMs);
+        const { refused } = yield* kitRoom(
+          kit,
+          input,
+          [
+            ...starting.filter(
+              (entry) =>
+                entry.childThreadId === undefined ||
+                ((facts?.demand.get(entry.childThreadId) ?? null) === null &&
+                  unbooked(entry.childThreadId)),
+            ),
+            ...pendingRunningForKit(
+              read.running.filter((agent) => unbooked(agent.threadId)),
+              readMs,
+              nowMs,
+            ),
+          ],
+          writers,
+          // A busy answer to another start counted this one's booking against it.
+          { reuseBusy: reuseBusy && bookedFor === undefined, recordBusy: true, bookedFor },
+        );
+        if (refused && own.promised === true && keepsPromise(refused.spareMb)) return null;
+        if (refused && enforced.last) {
+          enforced = {
+            ...enforced,
+            last: {
+              ...enforced.last,
+              today: "refuse",
+              rule: "refuse",
+              reason: "kit",
+              kit: refused.said,
+            },
+          };
+        }
+        return refused?.refusal ?? null;
+      }),
     };
   });
 
@@ -1585,6 +1733,24 @@ const make = Effect.gen(function* () {
   /** A decision and the caller's held slots it used up (typed whole, for `observeBeside`). */
   const asDecided = (outcome: SlotAcquire, used: ReadonlyArray<string>) => ({ outcome, used });
 
+  /** Held slots the host does not keep itself: they go to the kit as pending writers. */
+  const unbookedHolds = (holds: ReadonlyArray<SlotReservation>, nowMs: number) =>
+    holds.filter((hold) => !isBooked(hold.threadId, nowMs)).length;
+  /** `pendingWakes` the host does not keep either. */
+  const unbookedWakes = (
+    holds: ReadonlyArray<SlotReservation>,
+    visible: ReadonlySet<string>,
+    kept: ReadonlyArray<StartingEntry>,
+    woken: ReadonlySet<string>,
+    nowMs: number,
+  ) =>
+    pendingWakes(
+      holds.filter((hold) => !isWakeBooked(hold.threadId, nowMs)),
+      visible,
+      kept,
+      woken,
+    );
+
   /** The kind a start counts as: its own when the rule knows it, else a writer. */
   const knownKind = (kind: string | undefined) =>
     kind !== undefined && Object.hasOwn(CAPACITY_RULE.kinds, kind) ? kind : WRITER_KIND;
@@ -1607,20 +1773,22 @@ const make = Effect.gen(function* () {
   /**
    * The kit's refusal of a start the gate's own rule allowed, or null. The ask names by kind what
    * the kit cannot see yet (starts with no run, held slots, the rest of a batch: `KitFacts.askKit`).
-   * `room`: how many such starts fit now, this one included (a kit that does not say: this one).
    * No answer: no limit (the gate's own rule decided), warned once, not asked for `KIT_RETRY_AFTER`.
    */
   const kitRoom = Effect.fn("SlotGate.kitRoom")(function* (
     kitFacts: KitFacts.KitFacts["Service"],
     input: Pick<SlotAcquireInput, "kind" | "targetInstanceId">,
     starting: ReadonlyArray<Pick<StartingEntry, "kind">>,
-    held: number,
-    batch: number,
-    options?: { readonly reuseBusy?: boolean; readonly recordBusy?: boolean },
+    writers: number,
+    options?: {
+      readonly reuseBusy?: boolean;
+      readonly recordBusy?: boolean;
+      readonly bookedFor?: string | undefined;
+    },
   ) {
     const kind = knownKind(input.kind);
     const nowMs = yield* Clock.currentTimeMillis;
-    const noLimit = { room: Number.POSITIVE_INFINITY, refused: null };
+    const noLimit = { refused: null };
     if (kitUnavailable && nowMs < kitRetryAtMs) {
       kitBusy = null;
       return noLimit;
@@ -1632,7 +1800,7 @@ const make = Effect.gen(function* () {
     for (const entry of starting) {
       counts.set(knownKind(entry.kind), (counts.get(knownKind(entry.kind)) ?? 0) + 1);
     }
-    if (batch + held > 0) counts.set(WRITER_KIND, (counts.get(WRITER_KIND) ?? 0) + batch + held);
+    if (writers > 0) counts.set(WRITER_KIND, (counts.get(WRITER_KIND) ?? 0) + writers);
     const pending = [...counts].map(([of, count]) => ({ kind: of, count, mb: costMb(of) }));
     const mb = pending.reduce((sum, entry) => sum + entry.count * entry.mb, costMb(kind));
     const askMonoMs = yield* monotonicMs;
@@ -1641,15 +1809,21 @@ const make = Effect.gen(function* () {
         kitBusy = null;
       } else if (mb >= kitBusy.mb) {
         return {
-          room: 0,
           refused: {
             refusal: kitRefusalOf(input.targetInstanceId, mb, kitBusy.detail),
             said: kitBusy.said,
+            spareMb: undefined,
           },
         };
       }
     }
-    const answer = yield* kitFacts.ask({ kind, mb: costMb(kind), pending });
+    const bookedFor = options?.bookedFor;
+    const answer = yield* kitFacts.ask({
+      kind,
+      mb: costMb(kind),
+      pending,
+      ...(bookedFor === undefined ? {} : { bookedFor }),
+    });
     if (answer.type === "unavailable") {
       kitBusy = null;
       kitRetryAtMs = (yield* Clock.currentTimeMillis) + Duration.toMillis(KIT_RETRY_AFTER);
@@ -1666,24 +1840,19 @@ const make = Effect.gen(function* () {
       kitUnavailable = false;
       yield* Effect.logInfo("agent slots: the host kit's heavy facts answers again");
     }
-    if (answer.type === "absent") {
+    if (answer.type === "absent" || answer.type === "free") {
       kitBusy = null;
       return noLimit;
-    }
-    if (answer.type === "free") {
-      kitBusy = null;
-      const waiting = pending.reduce((sum, entry) => sum + entry.count, 0);
-      return { room: Math.max(1, (answer.fits ?? 1) - waiting), refused: null };
     }
     const said = answer.said ?? { detail: answer.reason };
     if (options?.recordBusy === true) {
       kitBusy = { atMonoMs: yield* monotonicMs, mb, detail: answer.reason, said };
     }
     return {
-      room: 0,
       refused: {
         refusal: kitRefusalOf(input.targetInstanceId, mb, answer.reason),
         said,
+        spareMb: answer.spareMb,
       },
     };
   });
@@ -1765,7 +1934,6 @@ const make = Effect.gen(function* () {
                       ...ask.starting.map((entry) => (entry === undefined ? {} : { kind: entry })),
                       ...pendingRunning,
                     ],
-                    0,
                     ask.today.length - 1,
                   )).refused?.said ?? null)
                 : null;
@@ -1852,7 +2020,12 @@ const make = Effect.gen(function* () {
       const ruledBoth =
         limits.enforce === true && read !== undefined
           ? yield* withCapacity(limits, read, nowMs)
-          : { recorded: limits, modelled: limits, readMs: 0, kitSees: () => false };
+          : {
+              recorded: limits,
+              promised: limits,
+              modelled: limits,
+              hostRefusal: () => Effect.succeed(null),
+            };
       const ruled = ruledBoth.recorded;
       // Sending into another idle thread (`t3_thread_send`) leaves the running caller active beside
       // the woken target, so the caller counts; delegation / self-wake still leaves itself out.
@@ -1869,10 +2042,18 @@ const make = Effect.gen(function* () {
       // A live hold for this caller honors its 1 start past fixed count limits (e.g. if an ungated
       // user message pushed running agents over maxPerMachine), while still enforcing the memory
       // floor, enforce capacity rule, host kit, and any account limit the hold does not cover.
-      const ownHolds =
-        input.keepsHeld === true || input.callerThreadId === null
-          ? []
-          : reservations.filter((reservation) => reservation.threadId === input.callerThreadId);
+      const callerHolds = reservations.filter(
+        (reservation) => reservation.threadId === input.callerThreadId,
+      );
+      const ownHolds = input.keepsHeld === true ? [] : callerHolds;
+      const keptWriter = input.keepsHeld === true && callerHolds.length > 0 ? 1 : 0;
+      // The grant let through the holder's wake-up and its start together: each is judged as
+      // promised once, never again from nothing.
+      const promisedWake =
+        input.keepsHeld === true &&
+        callerHolds.length > 0 &&
+        input.callerThreadId !== null &&
+        bookedWakes.get(input.callerThreadId) === null;
       const ownHeldAccounts = new Set(
         ownHolds.flatMap((reservation) =>
           reservation.account === undefined ? [] : [reservation.account],
@@ -1880,9 +2061,11 @@ const make = Effect.gen(function* () {
       );
       const heldRules: SlotLimits =
         ownHolds.length === 0
-          ? ruled
+          ? promisedWake
+            ? ruledBoth.promised
+            : ruled
           : {
-              ...ruled,
+              ...ruledBoth.promised,
               machine: null,
               account: (instanceId) =>
                 ownHeldAccounts.has(instanceId) ? null : ruled.account(instanceId),
@@ -1921,7 +2104,7 @@ const make = Effect.gen(function* () {
       ) =>
         slotDecision({
           // Read only when a count limit applies (`counted`), so no count means none to check.
-          limits: withExtraCapacityWriters(rules, extraWakes, nowMs),
+          limits: withExtraCapacityWriters(rules, extraWakes + keptWriter, nowMs),
           running: running ?? [],
           starting,
           reservations: others,
@@ -1935,9 +2118,10 @@ const make = Effect.gen(function* () {
       const skipAhead = ownHolds.length > 0 && heldRules.account(input.targetInstanceId) === null;
       const firstAhead = skipAhead ? [] : ahead.taken;
       const firstAheadWakes = skipAhead ? 0 : ahead.extraWakes;
+      const firstStarting = [...kept, ...wakes, ...firstAhead];
       const decision = decisionWith(
         input.targetInstanceId,
-        [...kept, ...wakes, ...firstAhead],
+        firstStarting,
         input.kind,
         heldRules,
         firstAheadWakes,
@@ -1947,6 +2131,13 @@ const make = Effect.gen(function* () {
         refused: Extract<SlotDecision, { readonly type: "refuse" }>,
         free: number,
       ): SlotAcquire => {
+        if (
+          own &&
+          place?.reserveMemory &&
+          (refused.rule === "capacity" || refused.rule === "memory")
+        ) {
+          own.memoryReserved = true;
+        }
         const decision = withLine(refused, alsoNeeds.length === 0 ? firstAhead : ahead.taken);
         return {
           type: "refuse",
@@ -1978,30 +2169,26 @@ const make = Effect.gen(function* () {
         if (next.type === "refuse") return asDecided(full(next, index + 1), []);
         starting.push({ token: -2 - index, instanceId, atMs: nowMs });
       }
-      // The host kit last, on a start the gate's own rule lets through (`enforce` only).
-      if (kit !== undefined && limits.enforce === true) {
-        const pendingRunning =
-          read === undefined ? [] : pendingRunningForKit(read.running, ruledBoth.readMs, nowMs);
-        const { refused } = yield* kitRoom(
-          kit,
-          input,
-          [
-            ...kept.filter((entry) => !ruledBoth.kitSees(entry)),
-            ...pendingRunning,
-            ...wakes,
-            ...(alsoNeeds.length === 0 ? firstAhead : ahead.taken),
-          ],
-          others.length,
-          alsoNeeds.length + (alsoNeeds.length === 0 ? firstAheadWakes : ahead.extraWakes),
-          { reuseBusy: true, recordBusy: true },
-        );
-        if (refused !== null) {
-          if (own !== undefined) {
-            own.kitRefusedAtMs = nowMs;
-            own.offeredAtMs = null;
-          }
-          return asDecided(full(refused.refusal, 0), []);
+      const wakesForKit = unbookedWakes(others, visible, kept, heldRead.woken, nowMs);
+      const refused = yield* ruledBoth.hostRefusal(
+        input,
+        [...kept, ...wakesForKit, ...(alsoNeeds.length === 0 ? firstAhead : ahead.taken)],
+        unbookedHolds(others, nowMs) +
+          keptWriter +
+          alsoNeeds.length +
+          (alsoNeeds.length === 0 ? firstAheadWakes : ahead.extraWakes),
+        true,
+        {
+          holder: callerHolds.length > 0 ? input.callerThreadId : null,
+          promised: ownHolds.length > 0 || promisedWake,
+        },
+      );
+      if (refused !== null) {
+        if (own !== undefined) {
+          own.kitRefusedAtMs = nowMs;
+          own.offeredAtMs = null;
         }
+        return asDecided(full(refused, 0), []);
       }
       const token = yield* Ref.getAndUpdate(nextToken, (value) => value + 1);
       const startMono = yield* monotonicMs;
@@ -2027,6 +2214,16 @@ const make = Effect.gen(function* () {
       const caller = input.keepsHeld === true ? null : input.callerThreadId;
       const used = caller === null ? [] : yield* useUp(reservations, caller);
       if (!heldRead.whole && caller !== null) unreadStarts.add(caller);
+      if (promisedWake && input.callerThreadId !== null) {
+        bookedWakes.set(input.callerThreadId, nowMs + Duration.toMillis(WAKE_SEEN_AFTER));
+      }
+      // A store that cannot be read says nothing of its holds: their bookings end by themselves.
+      if (limits.enforce === true && heldRead.whole) {
+        yield* syncBookings(
+          caller === null ? reservations : reservations.filter((hold) => hold.threadId !== caller),
+          nowMs,
+        );
+      }
       return allowed({ type: "allow", token }, used);
     },
     (decided, input) =>
@@ -2075,7 +2272,12 @@ const make = Effect.gen(function* () {
       const ruledBoth =
         limits.enforce === true && read !== undefined
           ? yield* withCapacity(limits, read, nowMs)
-          : { recorded: limits, modelled: limits, readMs: 0, kitSees: () => false };
+          : {
+              recorded: limits,
+              promised: limits,
+              modelled: limits,
+              hostRefusal: () => Effect.succeed(null),
+            };
       const ruled = ruledBoth.recorded;
       /** A wait without an account waits for the machine limit and the memory floor only. */
       const limitsFor = (request: SlotRequest): SlotLimits =>
@@ -2088,6 +2290,7 @@ const make = Effect.gen(function* () {
       const reserveMs = settings.value.agentSlots.reserveSeconds * 1000;
       const heldRead = yield* liveHeld(settings.value.waitFor.enabled, nowMs);
       let reservations = heldRead.held;
+      const woken = new Set(heldRead.woken);
       const grants: Array<SlotGrant> = [];
       const grantedThreads = new Set<string>();
       // Every slot wait is in the line at its own age; one the sweep stopped asking for leaves it.
@@ -2107,21 +2310,8 @@ const make = Effect.gen(function* () {
           holdMs,
         }),
       );
-      const askKitInGrant = kit !== undefined && limits.enforce === true && read !== undefined;
-      /**
-       * The kit's one answer for this whole call (asked at the first wait the gate's rule lets
-       * through, under the gate's lock): the writers that still fit beside `held` and `ahead`, the
-       * threads it already counted.
-       */
-      let kitSaid:
-        | {
-            room: number;
-            readonly refused: string | null;
-            readonly held: Set<string>;
-            readonly ahead: Set<string | undefined>;
-            aheadWakes: number;
-          }
-        | undefined;
+      // Start each sweep fresh. Only a refusal may be shared by later, equal or larger asks.
+      let askedHost = false;
       const commitGrant = Effect.fn("SlotGate.commitGrant")(function* (
         request: SlotRequest,
         reservation: SlotReservation,
@@ -2130,7 +2320,10 @@ const make = Effect.gen(function* () {
         if (olds.length > 0) replacing.set(request.key, olds);
         // A slot held for 0 s is not held after this call; the wait is still woken.
         if (reserveMs > 0) yield* Ref.update(held, (current) => [...current, reservation]);
-        if (request.awake === true) awakeKeys.set(request.key, reservation.untilMs);
+        if (request.awake === true) {
+          awakeKeys.set(request.key, reservation.untilMs);
+          woken.add(request.key);
+        }
         line.delete(request.key);
       });
       // `enforce`: by their place in line, whatever order they came in.
@@ -2184,7 +2377,7 @@ const make = Effect.gen(function* () {
                 running: read.running,
                 visible,
                 kept,
-                held: { ...heldRead, held: reservations },
+                held: { ...heldRead, held: reservations, woken },
                 accountOnly: (threadId) =>
                   hiddenHeld(settings.value.waitFor.enabled, nowMs, threadId),
                 freeMemoryBytes: memoryBytes,
@@ -2192,22 +2385,16 @@ const make = Effect.gen(function* () {
               });
         // In `enforce` mode, waking an idle waiter starts its own run beside the agent it will
         // start: only grant when the capacity rule fits both (without inflating fixed `maxPerMachine`).
-        const grantLimits = withExtraCapacityWriters(
-          own,
-          ahead.extraWakes + (idleWait ? 1 : 0),
-          nowMs,
-        );
+        const extraWriters = ahead.extraWakes + (idleWait ? 1 : 0);
+        const grantLimits = withExtraCapacityWriters(own, extraWriters, nowMs);
+        const starting = [...kept, ...pendingWakes(others, visible, kept, woken), ...ahead.taken];
         const decision = slotDecision({
           limits: grantLimits,
           running: (read?.running ?? []).filter((agent) => agent.threadId !== request.threadId),
           // Every other held thread not woken yet needs a slot for its wake-up as well as its
           // agent, the ones granted earlier in this call too. Its own wake-up is
           // not counted against fixed count limits, and is included in `grantLimits.capacity` above.
-          starting: [
-            ...kept,
-            ...pendingWakes(others, visible, kept, heldRead.woken),
-            ...ahead.taken,
-          ],
+          starting,
           // Its own held slot is not counted: a grant moves it here, so the thread keeps one.
           reservations: others,
           // Read again for each request: a grant earlier in this call may have hidden holds.
@@ -2220,66 +2407,24 @@ const make = Effect.gen(function* () {
           grants[index] = { type: "full", decision: withLine(decision, ahead.taken) };
           continue;
         }
-        if (askKitInGrant) {
-          const wakes = idleWait ? 1 : 0;
-          if (kitSaid === undefined) {
-            const { room, refused } = yield* kitRoom(
-              kit,
-              {
-                kind: WRITER_KIND,
-                targetInstanceId: (request.account ?? "") as ProviderInstanceId,
-              },
-              [
-                ...kept.filter((entry) => !ruledBoth.kitSees(entry)),
-                ...pendingRunningForKit(read.running, ruledBoth.readMs, nowMs),
-                ...pendingWakes(others, visible, kept, heldRead.woken),
-                ...ahead.taken,
-              ],
-              others.length,
-              ahead.extraWakes,
-              { reuseBusy: false, recordBusy: true },
-            );
-            kitSaid = {
-              room,
-              refused: refused?.refusal.detail ?? null,
-              held: new Set(others.map((reservation) => reservation.threadId)),
-              ahead: new Set(ahead.taken.map((entry) => entry.childThreadId)),
-              aheadWakes: ahead.extraWakes,
-            };
-          }
-          const said = kitSaid;
-          const aheadNow = ahead.taken.filter((entry) => !said.ahead.has(entry.childThreadId));
-          const aheadWakes = Math.max(0, ahead.extraWakes - said.aheadWakes);
-          // A thread whose held slot the kit was told of needs nothing more.
-          const needed =
-            (said.held.has(request.threadId) ? 0 : 1 + wakes) + aheadNow.length + aheadWakes;
-          if (said.refused !== null || needed > said.room) {
-            place.kitRefusedAtMs = nowMs;
-            place.offeredAtMs = null;
-            const detail = said.refused ?? `room for ${said.room} more, this needs ${needed}`;
-            // A refused re-ask keeps its live hold; if the kit was not told of it, count it once
-            // against the remaining room so no younger waiter in this sweep takes its slot.
-            if (!said.held.has(request.threadId)) {
-              const ownOlds = onePerThread(
-                reservations.filter((reservation) => reservation.threadId === request.threadId),
-              );
-              if (ownOlds.length > 0) {
-                const ownOldWakes = pendingWakes(ownOlds, visible, kept, heldRead.woken).length;
-                said.room = Math.max(0, said.room - (ownOlds.length + ownOldWakes));
-                said.held.add(request.threadId);
-              }
-            }
-            const refusal = kitRefusalOf(
-              (request.account ?? "") as ProviderInstanceId,
-              startsMb(undefined, wakes, nowMs),
-              detail,
-            );
-            grants[index] = { type: "full", decision: withLine(refusal, ahead.taken) };
-            continue;
-          }
-          said.room -= needed;
-          said.aheadWakes += aheadWakes;
-          for (const entry of aheadNow) said.ahead.add(entry.childThreadId);
+        const askHost = (reuseBusy: boolean) =>
+          ruledBoth.hostRefusal(
+            { targetInstanceId: (request.account ?? "") as ProviderInstanceId },
+            [...kept, ...unbookedWakes(others, visible, kept, woken, nowMs), ...ahead.taken],
+            unbookedHolds(others, nowMs) + extraWriters,
+            reuseBusy,
+            { holder: request.threadId },
+          );
+        const refusedByHost = (refused: Extract<SlotDecision, { readonly type: "refuse" }>) => {
+          place.kitRefusedAtMs = nowMs;
+          place.offeredAtMs = null;
+          grants[index] = { type: "full", decision: withLine(refused, ahead.taken) };
+        };
+        const refused = yield* askHost(askedHost);
+        askedHost = true;
+        if (refused !== null) {
+          refusedByHost(refused);
+          continue;
         }
         // Asking again moves its hold but never extends it: a thread that keeps asking without
         // starting an agent loses the slot at the old end, so an older waiter gets it (R17).
@@ -2304,6 +2449,28 @@ const make = Effect.gen(function* () {
           ...reservations.filter((entry) => entry.threadId !== request.threadId),
           reservation,
         ];
+        const bookedBefore = isBooked(request.threadId, nowMs);
+        const wakeBefore = bookedWakes.get(request.threadId);
+        if (idleWait) bookedWakes.set(request.threadId, null);
+        else if (request.awake === true) bookedWakes.delete(request.threadId);
+        // Booked on the host, then asked once more: a job that started between the answer and the
+        // booking took the room first, and the wait goes on.
+        if (
+          limits.enforce === true &&
+          reserveMs > 0 &&
+          (yield* syncBookings(reservations, nowMs)) &&
+          !bookedBefore
+        ) {
+          const taken = yield* askHost(false);
+          if (taken !== null) {
+            reservations = prevReservations;
+            if (wakeBefore === undefined) bookedWakes.delete(request.threadId);
+            else bookedWakes.set(request.threadId, wakeBefore);
+            yield* syncBookings(reservations, nowMs);
+            refusedByHost(taken);
+            continue;
+          }
+        }
         grantedThreads.add(request.threadId);
         // The slot it held before (memory or store) is replaced by this one once it is kept; until
         // then it is hidden, so a cancelled or unwritten re-ask gives it back.
@@ -2314,6 +2481,8 @@ const make = Effect.gen(function* () {
         yield* commitGrant(request, reservation, olds);
         grants[index] = { type: "granted", untilMs };
       }
+      // A hold dropped or ended since the last sweep leaves the host too.
+      if (limits.enforce === true && heldRead.whole) yield* syncBookings(reservations, nowMs);
       return grants;
     },
     // Only real answers: "off" has nothing to wait for, "sameThread" asks again next time.
@@ -2412,7 +2581,15 @@ const make = Effect.gen(function* () {
   const sample = Effect.gen(function* () {
     const settings = yield* readSettings;
     const mode = Option.isNone(settings) ? "fixed" : agentSlotsMode(settings.value.agentSlots);
-    if (mode !== "enforce") kitBusy = null;
+    if (mode !== "enforce") {
+      kitBusy = null;
+      // Only the capacity rule promises memory.
+      if (bookedText !== NO_BOOKINGS) {
+        yield* Effect.flatMap(Clock.currentTimeMillis, (nowMs) => syncBookings([], nowMs)).pipe(
+          semaphore.withPermits(1),
+        );
+      }
+    }
     if (mode === "fixed") {
       // Nothing reads what was noted of the starts, and no decision drops it: ended ones go here.
       if (kinds.size + tokenStartMono.size + pendingStartMono.size < NOTED_STARTS_MAX) return;
@@ -2445,6 +2622,12 @@ const make = Effect.gen(function* () {
       if (running !== undefined) yield* endFinishedRuns(running.visible);
       // A write that failed is tried again (nothing is written when the peaks are on disk).
       if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
+      // After a restart: the stored holds are booked again and what the last server left goes.
+      // Before the wait store is attached its holds are not known, so nothing is taken down.
+      if (stored !== null && Option.isSome(settings)) {
+        const heldRead = yield* liveHeld(settings.value.waitFor.enabled, nowMs);
+        if (heldRead.whole) yield* syncBookings(heldRead.held, nowMs);
+      }
     }).pipe(semaphore.withPermits(1));
   }).pipe(
     // A failure or a crash (a defect) of one reading only waits for the next: the timer never ends.
@@ -2595,12 +2778,29 @@ const make = Effect.gen(function* () {
  */
 export const layerOver = Layer.effect(SlotGate, make);
 
-/**
- * The server's gate, reading the running agents through `ActiveRunShells` and keeping the learned
- * agent costs in the state folder (`AgentPeaksFile`, a requirement here so a server wired without
- * it is a type error, not a gate that forgets on every restart). One constant, so runtimeLayer.ts
- * and server.ts share one gate (layers memoize by reference).
- */
-export const layer = layerOver.pipe(
-  Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer, KitFacts.layer)),
+/** A gate whose starts with a place in line wait for their account first (fork/spentAccountHold.ts). */
+export const layerAccounts = Layer.effect(
+  SlotGate,
+  Effect.gen(function* () {
+    const hold = yield* SpentAccountHold.SpentAccountHold;
+    return hold.over(yield* SlotGate);
+  }),
 );
+
+/**
+ * The server's one gate (layers memoize by reference). `AgentPeaksFile` is a requirement, so a server
+ * wired without it is a type error, not a gate that forgets its learned costs. A host with no provider
+ * list (upstream's test wirings) has no usage to ask about; fork/forkLayers.ts requires one.
+ */
+export const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const registry = yield* Effect.serviceOption(ProviderRegistry);
+    if (Option.isNone(registry)) return layerOver;
+    return layerAccounts.pipe(
+      Layer.provide(layerOver),
+      Layer.provide(
+        SpentAccountHold.layer.pipe(Layer.provide(Layer.succeed(ProviderRegistry, registry.value))),
+      ),
+    );
+  }),
+).pipe(Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer, KitFacts.layer)));

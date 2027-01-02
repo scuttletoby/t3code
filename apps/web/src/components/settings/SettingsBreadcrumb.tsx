@@ -1,3 +1,4 @@
+import { SubjectTitle, useSubject } from "./fork/subjects/navigation";
 import { msg, useGT, useMessages } from "gt-react";
 
 import {
@@ -24,6 +25,8 @@ export function SettingsBreadcrumb({ pathname }: { pathname: string }) {
   const gt = useGT();
   const m = useMessages();
   const sectionLabel = settingsBreadcrumbLabel(pathname);
+  const subject = useSubject(pathname);
+  if (subject) return <SubjectTitle subject={subject} />;
 
   return (
     <WorkspaceBreadcrumb ariaLabel={gt`Settings breadcrumb`}>

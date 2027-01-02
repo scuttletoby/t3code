@@ -18,12 +18,15 @@ class Install(unittest.TestCase):
     def setUp(self):
         self.home = os.path.join(os.path.realpath(tempfile.mkdtemp(prefix='fork-checkout-install-')), "my 100% home")
         self.addCleanup(shutil.rmtree, os.path.dirname(self.home), True)
-        self.calls, self.dry = [], 0
+        self.calls, self.code = [], 0
         self.copy = os.path.join(self.home, *tool.HOME_DIR)
 
     def run_command(self, argv, **_):
         self.calls.append(argv)
-        return subprocess.CompletedProcess(argv, self.dry if '--dry-run' in argv else 0, '', 'bad settings')
+        if 'check' in argv:             # asked of the new copy, whole, before it is switched in
+            self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(argv[3]), '..', 'common', 'git_objects.py')))
+            self.assertNotEqual(argv[3], os.path.join(self.copy, 'bin', 'checkout-cleanup'))
+        return subprocess.CompletedProcess(argv, self.code if 'check' in argv else 0, '', 'bad settings')
 
     def install(self, platform):
         out = io.StringIO()
@@ -62,16 +65,48 @@ class Install(unittest.TestCase):
                 self.calls.clear()
                 self.install(platform)      # again: nothing left to stop, the same copy
                 if platform != 'win32':
-                    self.assertEqual(len(self.calls), 1, self.calls)    # the dry run only
+                    self.assertEqual(len(self.calls), 1, self.calls)    # the check only
                 with contextlib.redirect_stdout(io.StringIO()):
                     tool.uninstall(self.home, platform, self.run_command)
                 self.assertFalse(os.path.exists(self.copy))
 
     def test_settings_the_tool_refuses_install_nothing(self):
-        self.dry = 2
+        self.code = 2
         with self.assertRaisesRegex(tool.Refused, 'bad settings'):
             self.install('linux')
         self.assertFalse(os.path.exists(self.home))
+
+    def test_an_error_or_a_stop_leaves_one_whole_copy(self):
+        def version():
+            with open(os.path.join(self.copy, 'version')) as f:
+                return f.read()
+
+        def update(text, end=None):
+            with tool.user_kit.Install(self.copy) as kit:
+                kit.stage({'version': text})
+                kit.switch()
+                if end:
+                    raise end
+        for in_one_step in (True, False):       # Linux, and a system that cannot swap two folders at once
+            with self.subTest(in_one_step=in_one_step), contextlib.ExitStack() as stack:
+                if not in_one_step:
+                    stack.enter_context(mock.patch.object(tool.user_kit, 'exchange', return_value=False))
+                with self.assertRaises(KeyboardInterrupt):
+                    update(b'first', KeyboardInterrupt())
+                self.assertFalse(os.path.exists(self.home))
+                update(b'old')
+                with self.assertRaises(OSError):
+                    update(b'new', OSError('disk full'))
+                self.assertEqual(version(), 'old')
+                os.rename(self.copy, self.copy + '.old')       # stopped between the two renames
+                os.makedirs(self.copy + '.new')
+                with self.assertRaises(OSError):
+                    update(b'new', OSError('disk full'))
+                self.assertEqual(version(), 'old')
+                update(b'new')
+                self.assertEqual(version(), 'new')
+                self.assertEqual(os.listdir(os.path.dirname(self.copy)), ['checkout-cleanup'])
+                shutil.rmtree(self.home)
 
     def test_tilde_config_and_darwin_job_without_getuid(self):
         with mock.patch.dict(os.environ, {'HOME': self.home}), contextlib.redirect_stdout(io.StringIO()):

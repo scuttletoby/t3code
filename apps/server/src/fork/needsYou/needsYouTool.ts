@@ -14,12 +14,14 @@ import { callingThread } from "../../mcp/toolkits/waits/callingThread.ts";
 import { makeNeedsYouStore } from "./needsYouStore.ts";
 import { ownStep, recordStep, settleStep, type StepRecord } from "./needsYouSteps.ts";
 
-/** Bounds a huge payload before it is read; what is stored is folded to one shorter line. */
+/** Bound each input before validating the title, reason, link and code. */
 const INPUT_MAX = 4_000;
 const BoundedText = Schema.String.check(Schema.isMaxLength(INPUT_MAX));
 
 export const NeedsYouStepToolInput = Schema.Struct({
-  step: Schema.optionalKey(BoundedText.annotate({ description: "The exact step to take." })),
+  step: Schema.optionalKey(BoundedText),
+  link: Schema.optionalKey(BoundedText),
+  code: Schema.optionalKey(BoundedText),
   why: Schema.optionalKey(BoundedText.annotate({ description: "Why it is needed." })),
   id: Schema.optionalKey(BoundedText),
   withdraw: Schema.optionalKey(Schema.Boolean),
@@ -35,13 +37,13 @@ export const NeedsYouStepToolResult = Schema.Struct({
 export type NeedsYouStepToolResult = typeof NeedsYouStepToolResult.Type;
 
 const AFTER_RECORD =
-  "The owner sees it on Waiting on you, and as a card in the orchestrator thread your chain leads to, as needing them at this machine. Do not wait for it: go on with other work, or end the turn, and check later with `id`.";
+  "It is on Waiting on you and in this chat. Do not wait for it: go on with other work, or end the turn, and check later with `id`.";
 
 const refused = (reason: string, id: string | null = null): NeedsYouStepToolResult => ({
   state: "refused",
   id,
   refused: reason,
-  next: `Nothing was recorded: ${reason}. Do not retry the same call; tell the person in your reply instead.`,
+  next: `Nothing was recorded: ${reason}. Run what you can yourself. Use a short title, link and code for the remaining action.`,
 });
 
 /** An id read that could not read the steps: it changed nothing, and a later read may work. */
@@ -133,6 +135,8 @@ export const needsYouStepCall = Effect.fn("needsYouStep.call")(function* (
       const result = recordStep(records, {
         threadId,
         step,
+        ...(input.link === undefined ? {} : { link: input.link }),
+        ...(input.code === undefined ? {} : { code: input.code }),
         why: input.why ?? "",
         now,
         newId: id,

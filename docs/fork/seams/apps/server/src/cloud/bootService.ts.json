@@ -1,0 +1,28 @@
+{
+  "why": "Keep one per-user Windows task. Preserve password logon through repairs, restarts and version changes.",
+  "added": [
+    "import * as Windows from \"./forkWindowsService.ts\";",
+    "readonly alwaysOn?: boolean;",
+    "readonly alwaysOn?: boolean;",
+    "readonly alwaysOn?: boolean;",
+    "readonly alwaysOn?: boolean;",
+    "if (plan.alwaysOn) return Windows.renderBootTask(plan, options, renderBootServiceTask);",
+    "const taskPrompt = yield* Windows.taskPrompt;",
+    "if (platform === \"win32\" && Windows.passwordTask(unit)) return Windows.bootPlan(plan, path);",
+    "if (command === schtasks && args[0] === \"/Create\" && args[2] === unitPath)",
+    "if (yield* Windows.isBootUnit(readUnit())) args = [\"/Change\", ...windowsTask, \"/ENABLE\"];",
+    "const drifted = yield* Windows.taskDrifted(task, unit, windowsSession, runner);",
+    "if (drifted && !problems.length) problems.push(\"service-disabled\");",
+    "const windows = { windowsSession, taskPrompt, runningInsideService, runner, isThisHome, path };",
+    "const boot = yield* Windows.prepare(windows, manager, plan, options, readUnit());",
+    "if (boot) manager = boot.manager;",
+    "if (!installed && start && boot?.hasTask) yield* stopForRestart(manager.stop);",
+    "if (boot) yield* boot.publish(runtimePaths.entryPath, input.cliVersion);",
+    "if (boot) return yield* boot.register;",
+    "if (manager.kind === \"schtasks\" && (yield* Windows.isBootUnit(readUnit())))",
+    "yield* Windows.removeLauncher(input.baseDir, fs);",
+    "...(Windows.passwordTask(unit) ? { alwaysOn: true } : {}),",
+    "(!Windows.passwordTask(unit) ||",
+    "(yield* fs.exists(Windows.launcherPath(input.baseDir, path)))) &&"
+  ]
+}

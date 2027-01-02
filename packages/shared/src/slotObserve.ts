@@ -938,11 +938,13 @@ export interface EnforceInput {
   readonly kitCosts?: KitAgentCosts;
   /** What the kit measured all agents to grow together, in its mode `real` (`CapacityRule`). */
   readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
+  /** The same, by how many of them were `starting`. */
+  readonly startGrowth?: ReadonlyArray<AgentGrowthPoint>;
 }
 
 /**
  * The rule's answer for one more agent of kind `ask`. A `starting` agent owes its cost less
- * its use outside what all agents share (unread: all of it); an older unread one counts as using a
+ * its use outside what all agents share (unread: all of it), or joins them by `startGrowth`; an older unread one counts as using a
  * light start. After `UNREADABLE_FIXED_MS` unreadable, fixed ceilings count alone.
  */
 export function enforceDecision(rule: CapacityRule, input: EnforceInput): CapacityDecision {
@@ -974,6 +976,7 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
         ...levelRule(rule, input.strictBefore ?? input.settledBefore),
         ceilings,
         ...(input.agentGrowth === undefined ? {} : { agentGrowth: input.agentGrowth }),
+        ...(input.startGrowth === undefined ? {} : { startGrowth: input.startGrowth }),
       },
       {
         facts: facts === null ? NO_FACTS : { ...facts, pieces },

@@ -240,6 +240,21 @@ All report only, and none needs root. Options as in each script's header.
   next good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
   failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
   names each unit and how to read its log. Never fixes (no start, stop or reset).
+- **waiting-list** (report only, even with `fix`): add `{"name":"waiting-list"}` to the project's checks. Reads
+  open issues with `label` (default `status:needs-owner-decision`). Set `decisionPrefix` to match the project's
+  owner-question rule when renamed. Reports reversible technical choices for the orchestrator. Marks “Check again”
+  for later decisions or closures on linked same-repository `#N` issues and default-branch changes to backticked
+  file paths. Uses the latest question or recommendation from a trusted commenter, otherwise the issue. More than
+  16 references triggers manual review. These are hints. Only the [issue event action](../../fork-ci/actions/owner-questions/README.md)
+  changes labels.
+  To include local machine steps and link cards, set both `stateDir` (the server's state directory) and
+  `projectId` (its local T3 project ID) in the check's `options` on that machine. Reads open steps and waiting
+  link cards on active threads. After seven days, reports those whose ID no run message in that thread named in
+  the past seven days. The local report identifies the thread and card. Public reports only count them. A missing
+  step file means no steps. An unreadable database or unknown step format fails the check.
+  With `stateDir` set, the “Check again” marks of the project's `repo` are also saved in
+  `<stateDir>/question-checks/`, where that server's “Waiting on you” page reads them. A dry run saves nothing. A
+  failed GitHub read keeps the last run's marks.
 - **label-hygiene**: open issues of `repos` (default the project's `repo`) that still carry `status:needs-labels`
   (the [label check](../labels/README.md#status) flagged a missing required group and nobody fixed it:
   `label-hygiene.needs-labels`, warn) or no label at all (the issue-labels workflow did not run for them:
@@ -311,8 +326,10 @@ All report only, and none needs root. Options as in each script's header.
   runs. Never fixes.
 - **efficiency-done**: efficiency work (issues with one of `labels`, required) closed in the last `days` (30) is done
   only when it is merged, runs on this machine and is enforced. Owner questions are excluded from the checks and
-  counts if labelled `status:needs-owner-decision` or titled “Approve #123 …?” for a numbered pull request.
-  Each one closed as completed needs: the event that
+  counts, by the rule of the [owner-questions action](../../fork-ci/actions/owner-questions/README.md#the-rule)
+  (its own code, copied into the install as `owner-questions/`; the project's `.t3code/issues.json` may rename it).
+  That action takes its label off an answered or closed question, so every label the issue was ever given counts.
+  A question that a merge closed became work, and is checked. Each one closed as completed needs: the event that
   closed it a merged pull request's or a commit's (else `efficiency-done.not-merged`, error); a line `Enforced by:
   <path>` in the issue, a comment or the closing pull request's description, naming a file on the project's
   origin/HEAD (else `efficiency-done.not-enforced`, error); and every kit the merge changed (`fork-kit/<kit>/`,
@@ -350,7 +367,8 @@ All report only, and none needs root. Options as in each script's header.
   values); a missing command or config is a warning. Per-user installers (nightly-audit, gh-cache, caretaker) keep
   no record: with `userCopies` (`{"~/.local/share/fork-kit/nightly-audit/bin/nightly-audit":
   "fork-kit/nightly-audit/bin/nightly-audit"}`) each copy is compared with its source on the project's origin/HEAD,
-  and a copy that is not that file is a warning (`install-drift.user-copy`): run that kit's user installer again.
+  and a copy that is not that file is a warning (`install-drift.user-copy`): list the kit in fork-align's `userKits`,
+  or run its user installer again.
 - **machine-tools**: the tools the machine needs and the ones it runs without a source. Each of `tools`
   (`{path, source}`, a path absolute or `~/...`) that is not there is an error (`machine-tools.missing`) that names
   where it comes from. A machine that is set up again or moved is told what it still lacks. Each entry of the
@@ -372,7 +390,10 @@ All report only, and none needs root. Options as in each script's header.
   it reads `installed.tsv` at the project root if present. An empty list adds no sources. Each whitespace-separated
   row names a host, installed path and source (for example `example /usr/local/bin/queue file:tools/job.py`).
   `installHost` defaults to the short hostname. For that host, `file:` and `link:` entries are compared with the
-  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. Generated files
+  named file at HEAD in the list's repository, even for renamed copies. A difference is `drift`. A `link:` target
+  that starts with `/` or `~/` is a path on the machine, not in the repository (`link:/opt/kit/current/bin/tool`): the
+  installed path must be a link with exactly that target. Another target or a plain file is `drift`, nothing there is
+  `missing`, a target that is gone is `broken-link`; these rows are checked outside the `scan` folders too. Generated files
   and trees declare a source only. Comments, `ignore` and `none:` rows add no sources. An unreadable or malformed
   list or a missing explicitly configured list raises an `install-list` warning.
 
@@ -703,6 +724,17 @@ or the release changed.
   secret of its own. Once per release; the next ticks only look at that pull request. One **closed without
   merging** is reported (`align.bump-closed`), never reopened: close it only with a hold. A failed bump is tried
   again after `retryMinutes`.
+  The same tick then brings each kit in `userKits` to the latest release, as this user: it runs the release's own
+  `fork-kit/<dir>/bin/<dir>-user-install`, from a tree of the exact protected `ci-release` tip in the private
+  `stateDir` (the branch is read with the user's `gh` login, once per release). Those installers refuse root, and root
+  never runs code from that tree. Each one tries the new copy with the kit's settings beside the installed one and
+  switches only when that works, so a failed install keeps the old version running. A release that changes nothing in
+  the kit's folder or `common/` (tests and docs aside) runs no installer: the kit only counts as on that release. It
+  does run when the last install failed or stopped, when `args` or the Python changed, or when the installed copy is
+  not as the last install left it. A failure is reported once: that
+  tick exits 2, and the `align` check has one finding for the kit (`align.user-kit-failed`) until it is fixed. It is
+  not tried again until there is a newer release or the entry's `args` change. An update leaves the kit's own timer on
+  or off, as it was.
 - Both `fork-align kits` (preview) and `fork-align kits --apply` require root. On a host without full sudo, leave
   configured upgrades to the root timer. Agents must not run either command or a kit installer with sudo.
 - `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root) compares the latest tag with
@@ -726,6 +758,8 @@ or the release changed.
   newer release. A first install has no previous copy.
   Without `--apply` it lists what it would do and writes nothing.
 - `fork-align check` reads and reports only; `fork-align report` prints the last report.
+- On Windows (a PC or a server) every command refuses, says so and changes nothing: kits there are updated by running
+  their installers again.
 
 **Holds.** A repository stays on an older pin only with a hold that ends: `forkCi.hold {"until": "YYYY-MM-DD",
 "why": "..."}` in its project index, or the machine file's `holds` (`"what"`: `OWNER/NAME` or `kit:FOLDER`). A
@@ -751,6 +785,11 @@ Config: the machine file's `"fork-align"` section (placeholder names):
     { "dir": "heavy", "bootstrap": "fork-kit/heavy/bootstrap.sh", "selfCheck": ["heavy-install", "self-check"] },
     { "dir": "gh-apps", "bootstrap": "fork-kit/gh-apps/bootstrap.sh", "args": ["--agent-user", "AGENT_USER"],
       "selfCheck": ["gh-apps-admin", "self-check"] }
+  ],
+  "userKits": [
+    { "dir": "checkout-cleanup" },
+    { "dir": "slot-filler" },
+    { "dir": "nightly-audit", "args": ["--config", "~/.config/nightly-audit/config.json"] }
   ]
 }
 ```
@@ -766,6 +805,7 @@ Config: the machine file's `"fork-align"` section (placeholder names):
 | `libexec`      | `/usr/local/libexec`            | kit folders (`<dir>/current` -> `versions/<sha>`); every one there is reported |
 | `kits`         | `[]`                            | kits `kits --apply` upgrades (below)                                           |
 | `kitsState`    | `/var/lib/fork-align/kits.json` | the kit upgrade record root writes and every user reads                        |
+| `userKits`     | `[]`                            | kits `tick` installs for the user it runs as (below); empty: none              |
 | `t3Home`       | `~/.t3`                         | the T3 home whose `runtime/service-state.json` names the build in use          |
 | `retryMinutes` | `60`                            | wait after a failed bump                                                       |
 
@@ -775,6 +815,17 @@ and `selfCheck` (a command run after the install, and after a rollback is judged
 self-check). A kit installed by hand is reported behind until it has an entry; set it up with the options it was
 installed with (the installers keep their settings, so `args` holds only what must be given every run).
 
+A `userKits` entry: `dir` (a kit with a `bin/<dir>-user-install`: `checkout-cleanup`, `nightly-audit`, `gh-cache`,
+`caretaker`, `log-archive`, `slot-filler`) and `args` (what its installer is given every time, a path absolute or `~/...`: the same
+options it was installed with by hand). A kit that is listed and not there is installed. Take a kit off the list before you
+uninstall it. A hold works as for the other kits (`"what": "kit:checkout-cleanup"`).
+
+A kit that needs another kit of the same release says so in its `user-kit.json` (`{"needs": ["slot-filler"]}` in
+nightly-audit). Whatever the order in `userKits`, it is installed after the kits it needs. While one of them is not
+on that release (its install failed, it has a hold, or it is not in `userKits`), the kit keeps its installed copy and
+is reported as `waiting` with the reason (exit 2 once per release, `align.user-kit-waits`). The first tick after the
+reason is gone installs it. A release that changes nothing in the kit needs no such order.
+
 Enable: as the user (with a `gh` login that can push branches and open pull requests in each repository)
 `systemctl --user daemon-reload && systemctl --user enable --now fork-align.timer`, and as root
 `systemctl daemon-reload && systemctl enable --now fork-align-kits.timer`. Add `{"name": "align"}` to a gardener
@@ -782,7 +833,8 @@ project's checks for the daily report.
 
 State: every file is written whole (a temporary file, then a rename), so a stop half-way keeps the last whole
 version; a missing, broken or other-version `cache.json` or kit record is read as empty (everything is read again;
-a bump already open is found again by its branch). One run at a time, per lock (`<stateDir>/lock` for `check` and
+a bump already open is found again by its branch; each user kit is installed once more). A user kit's install that
+was stopped half-way leaves one whole copy, and the next tick does it again. One run at a time, per lock (`<stateDir>/lock` for `check` and
 `tick`, `kits.lock` beside `kitsState` for `kits --apply`): the holder names itself in `<lock>.holder` (pid, command,
 release, and by when its current step ends: each git, gh, installer or self-check call moves that on by its own
 timeout). A second run that would do the same (same command, same release) prints `skipped, run in progress` and

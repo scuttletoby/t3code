@@ -1,3 +1,5 @@
+import { AddAgent, RegistryAccount } from "../fork/firstStart/AgentAccount";
+import { LocalModelOffer, localDriver, localSlot } from "../settings/fork/LocalModel";
 import { useAuth } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
 import type {
@@ -414,6 +416,7 @@ function WelcomeHeadline({
   readonly action: ReactNode;
 }) {
   const gt = useGT();
+  if (readyCount === 0) action = null;
   const [bright, muted] =
     readyCount > 0
       ? [
@@ -698,6 +701,10 @@ function AgentsSection({
     onCancel: closeTerminalFor,
   });
   const canSetUp = canManageProviders && serverConfig !== null;
+  const offerLocal =
+    canSetUp &&
+    isManagedDriverAllowed(managedPolicy, localDriver) &&
+    !settings?.providerInstances[localSlot.instanceId];
   const toSetUp = firstClass.filter((provider) => stepOf(provider) !== "done");
   const needsWork = (instanceId: ProviderInstanceId) =>
     toSetUp.some((provider) => provider.instanceId === instanceId);
@@ -734,6 +741,8 @@ function AgentsSection({
   const actionFor = (provider: ServerProvider) => {
     const state = stateOf(provider);
     const name = agentName(provider);
+    if (state === "disabled" && !provider.installed)
+      return <AddAgent name={name} disabled={!canSetUp} add={() => void turnOn(provider, false)} />;
     if (state === "disabled") {
       return (
         <Button
@@ -832,6 +841,7 @@ function AgentsSection({
               settingsLink={(actionLabel) => settingsAction(provider, actionLabel)}
             />
           ))}
+          {offerLocal && <LocalModelOffer key={environmentId} environmentId={environmentId} />}
           {found.map((provider) => (
             <AgentRow
               key={provider.instanceId}
@@ -887,6 +897,7 @@ function AgentsSection({
                   </RowIcon>
                   <span className="min-w-0 flex-1 text-sm text-muted-foreground">
                     <T>More agents in the ACP Registry</T>
+                    <RegistryAccount />
                   </span>
                   <Button
                     size="xs"

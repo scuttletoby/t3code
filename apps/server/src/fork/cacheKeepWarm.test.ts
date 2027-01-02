@@ -283,7 +283,7 @@ describe("cache keep-warm worker", () => {
         );
         const layerRuntime = Layer.mergeAll(
           layerBase,
-          ServerSettings.layerTest({}),
+          ServerSettings.layerTest({ waitFor: { enabled: true } }),
           // The real orchestrator; the worker's events come from the test, one at a time.
           Layer.effect(
             Orchestrator.OrchestratorV2,

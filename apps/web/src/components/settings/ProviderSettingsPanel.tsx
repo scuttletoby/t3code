@@ -1,3 +1,4 @@
+import * as Local from "./fork/LocalModel";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -789,6 +790,7 @@ export function EnvironmentProviderSettings({
       !isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork
       (driver === "codex" ||
         driver === "claudeAgent" ||
+        driver === "antigravity" ||
         isDirty ||
         resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
         defaultInstanceId === targetInstanceId)
@@ -822,6 +824,12 @@ export function EnvironmentProviderSettings({
       });
     }
   }
+
+  const localInstance = settings.providerInstances?.[Local.localSlot.instanceId];
+  const allowed = managedPolicy?.limits?.providers?.allowedDrivers;
+  const offerLocal =
+    canAddProvider && canManageProviders && (!allowed || allowed.includes(Local.localDriver));
+  if (!localInstance && offerLocal) rows.push(Local.localSlot);
 
   const targetInstanceMissing =
     targetInstanceId !== undefined &&
@@ -1002,6 +1010,18 @@ export function EnvironmentProviderSettings({
 
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
+    if (Local.isLocalRow(row.instanceId, localInstance))
+      return Local.renderLocalRow({
+        view: mode,
+        selected: selectedRow === row,
+        select: () => setSelectedInstanceId(row.instanceId),
+        target: environmentId,
+        instance: localInstance,
+        providers: serverProviders,
+        readOnly: !offerLocal,
+        save: (next) =>
+          updateInstance(row.instanceId, localInstance ?? { driver: Local.localDriver }, next),
+      }); // Fork (local model)
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
     return (

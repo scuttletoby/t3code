@@ -46,7 +46,12 @@ export const MirrorEntry = Schema.Struct({
   /** A secret's or pairing card's label, an approval's kind, a step's whole text; never a value. */
   label: Schema.NullOr(Schema.String),
   /** A step's reason, in the agent's words; absent when it gave none, and from older builds. */
+  link: Schema.optionalKey(Schema.String),
+  code: Schema.optionalKey(Schema.String),
   why: Schema.optionalKey(Schema.String),
+  /** The asking thread's project title, and when it asked (ms); absent from older builds. */
+  project: Schema.optionalKey(Schema.String),
+  since: Schema.optionalKey(Schema.Number),
   /** `offline`: open when its machine last answered; it cannot be answered until it is back. */
   status: Schema.Literals(["open", "unknown", "offline"]),
   reason: Schema.NullOr(MirrorUnknownReason),
@@ -56,6 +61,13 @@ export type MirrorEntry = typeof MirrorEntry.Type;
 export const PromptMirror = Schema.Struct({
   threadId: ThreadId,
   entries: Schema.Array(MirrorEntry),
+  /**
+   * The account that messages from T3 or an agent to this thread wait for: out of usage until
+   * `resetsAt`, or back (`null`) with other threads first. Absent: none waits (and older builds).
+   */
+  accountWait: Schema.optionalKey(
+    Schema.Struct({ name: Schema.String, resetsAt: Schema.NullOr(Schema.String) }),
+  ),
 });
 export type PromptMirror = typeof PromptMirror.Type;
 
@@ -71,6 +83,7 @@ export const PromptIndexReading = Schema.NullOr(
 export type PromptIndexReading = typeof PromptIndexReading.Type;
 
 export const PromptIndex = Schema.Struct({
+  unavailable: Schema.optionalKey(Schema.Boolean),
   entries: Schema.Array(Schema.Struct({ entry: MirrorEntry, reading: PromptIndexReading })),
 });
 export type PromptIndex = typeof PromptIndex.Type;

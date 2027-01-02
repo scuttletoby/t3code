@@ -359,6 +359,24 @@ class Ledger(Case):
             json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container]}, f)
         self.assertEqual(self.facts('--kind', build, '--fresh')[1]['memory']['owedMb'], self.cost(build) - 1011)
 
+    def test_a_hold_without_named_containers_says_so_and_named_ones_come_off_it(self):
+        """#2467: 9100 MB held for a server start whose servers already used 4600 MB of it."""
+        ticket = {'v': 1, 'kind': 'server.wake', 'mb': 9100, 'pid': os.getpid(), 'seq': 1, 'state': 'admitted',
+                  'scope': 'run-j1.scope', 'hold': True}
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('server.wake', 9100, demand_mb=0, raw=json.dumps(ticket))
+        before = self.facts('--kind', build)[1]
+        self.assertEqual(len([n for n in before['notes'] if 'server.wake' in n and '--containers' in n]), 1)
+        with open(os.path.join(self.m.queue, 'heavy.slice', f't-1-{os.getpid()}.json'), 'w') as f:
+            json.dump(dict(ticket, containers='net=a'), f)
+        container = '/docker/' + 'c' * 64
+        self.m.write('/sys/fs/cgroup' + container + '/memory.stat', f'anon {4600 * MB}\nshmem 0\n')
+        with open(os.path.join(self.m.queue, 'heavy.slice', 'c-run-j1.scope.json'), 'w') as f:
+            json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container], 'hold': True}, f)
+        after = self.facts('--kind', build, '--fresh')[1]
+        self.assertEqual(before['memory']['owedMb'] - after['memory']['owedMb'], 4600)
+        self.assertFalse([n for n in after['notes'] if '--containers' in n])
+
     def test_a_heavy_scope_whose_heavy_is_gone_is_no_job_and_the_first_job_still_starts(self):
         """#2624: a cancelled CI job left a plain heavy scope whose heavy (and guard) were gone: counted as a running
         job owing unknownKinds.job's whole cost, it took the first-job floor and ~3 GB from every job of its slice for
@@ -1244,6 +1262,76 @@ class Reservations(Case):
         self.assertEqual(got, [('a', 450, agent * 3 // 4 + job * 3 // 4), ('a2', 0, 0)])
         self.assertEqual(d['memory']['holdMb'] + sum(r['owedMb'] for r in d['reservations']) + 450, 8192)
 
+    def test_cached_folder_shares_follow_the_charge_and_the_caller(self):
+        total, used, (agent, job) = self.spanning()
+        self.facts('--mb', '0')
+        data = read_json(self.m.cache)
+        data['facts']['pieces'][0]['owesMb'] = hq.still_owes([(300, 200)], 1201, 200)
+        zero = [{'agents': 1, 'mb': 0}]
+        room = hf.answer(RULE, data, need_mb=0)[1]['memory']['budgetMb'] - (total - used)
+        for mode in ('real', 'shadow', 'reserve'):
+            with self.subTest(mode=mode):
+                code, out = hf.answer(RULE, data, need_mb=room + 1, mode=mode, points=zero, shadow=[])
+                owed = 0 if mode == 'real' else agent + job
+                self.assertEqual((code, out['memory']['freeMb']), (hf.EXIT_BUSY, room))
+                self.assertEqual(out['memory']['holdMb'], total - used - owed)
+                self.assertEqual(sum(r['owedMb'] for r in out['reservations']), owed)
+                if mode != 'reserve':
+                    for name in ('realAdmit', 'reserveAdmit'):
+                        self.assertFalse(out['agentGrowth'][name])
+                    fits = hf.answer(RULE, data, need_mb=room, mode=mode, points=zero, shadow=[])[1]
+                    self.assertTrue(fits['agentGrowth']['realAdmit'] and fits['agentGrowth']['reserveAdmit'])
+        # Only the agent's share remains when the caller's job is excluded. Its folder is still protected
+        # for a caller working elsewhere. Inside a, only the other two holds apply.
+        for cwds, holds in (((), total - used - agent), ((os.path.join(self.tmp, 'a'),), 3072 - 150 - agent // 4)):
+            out = hf.answer(RULE, data, need_mb=0, job='run-j1.scope', cwds=cwds)[1]
+            self.assertEqual(out['memory']['holdMb'], holds)
+            self.assertEqual([r['owedMb'] for r in out['reservations']], [agent * 3 // 4, 0, agent // 4])
+        data['facts']['pieces'][0]['owesMb'] = 40
+        out = hf.answer(RULE, data, need_mb=room, mode='real', points=zero)[1]
+        self.assertEqual([r['owedMb'] for r in out['reservations']], [30, 10, 0])
+        self.assertTrue(out['free'])
+
+    def test_only_charged_agents_release_folder_room(self):
+        for i in range(5):
+            folder = os.path.join(self.tmp, str(i))
+            self.reserve(str(i), (1024, folder))
+            self.m.process(4100 + i, folder, 100)
+            self.m.agent(str(i), 100, pids=(4100 + i,))
+        self.facts('--mb', '0')
+        data = read_json(self.m.cache)
+        pieces = data['facts']['pieces']
+        pieces[3]['starting'] = True
+        pieces[4]['demandMb'] = None
+        # A pending writer, like an unreserved job, has no folder credit to give.
+        for amount in (0, 300, 5000):
+            out = hf.answer(RULE, data, kind=WRITER, mode='real', pending=((WRITER, 1),),
+                            points=[{'agents': 6, 'mb': amount}])[1]
+            credits = [r['owedMb'] for r in out['reservations']]
+            self.assertEqual(credits[3:], [self.cost(WRITER) - 100, self.cost(WRITER)])
+            self.assertEqual(sum(credits[:3]), min(amount, 3 * (self.cost(WRITER) - 100)))
+            self.assertEqual(out['memory']['owedMb'], sum(credits) + self.cost(WRITER))
+            self.assertEqual(out['memory']['holdMb'], 5 * 924 - sum(credits))
+        # Measured with one starting, the starting agent shares the amount: its folder is credited its share only.
+        out = hf.answer(RULE, data, kind=WRITER, mode='real', points=[{'agents': 6, 'mb': 300}],
+                        starts=[{'agents': 1, 'mb': 400}])[1]
+        self.assertEqual([r['owedMb'] for r in out['reservations']], [100] * 4 + [self.cost(WRITER)])
+        # A depleted agent has no claim on the pool. Without a matching folder the other agent's
+        # share stays charged in addition to the holds, even if an old credit lingers in the cache.
+        pieces[0]['demandMb'] = self.cost(WRITER)
+        pieces[1].pop('folderShares', None)
+        data['reservations'][0]['owedMb'] = 999
+        out = hf.answer(RULE, data, need_mb=0, mode='real', points=[{'agents': 5, 'mb': 300}])[1]
+        self.assertEqual([r['owedMb'] for r in out['reservations'][:3]], [0, 0, 150])
+        self.assertEqual(out['memory']['reservedMb'], 5 * 924 + 150)
+        # Reserve keeps only the largest growths, clipped further by the optional trial cap.
+        data = read_json(self.m.cache)
+        for blocks in (False, True):
+            rule = dict(RULE, growthBlocks=blocks, growthRoom=dict(RULE['growthRoom'], trialCapMb=50))
+            out = hf.answer(rule, data, need_mb=0)[1]
+            self.assertEqual(out['memory']['reservedMb'], 5 * 924)
+            self.assertEqual(sum(r['owedMb'] for r in out['reservations']), out['memory']['owedMb'])
+
     def test_never_looser_than_main_beyond_counting_each_debt_once(self):
         # main held each reservation's MB less every matching process's use, and counted every debt again on top.
         # For the same facts the answer here may only be looser by the debts of the pieces working in reserved
@@ -1692,7 +1780,8 @@ class Holds(Case):
         self.assertEqual(self.held()[2], {'ci-light': (1024, 500)})
         with self.closed(f'user.slice/user-{UID}.slice/user@{UID}.service/ci.slice'):
             code, d, held = self.held()
-        self.assertEqual((code, held), (0, {'ci-light': (6144, 0)}), d['notes'])
+        self.assertEqual((code, d['tier'], held), (hf.EXIT_BUSY, 'basic', {'ci-light': (6144, 0)}),
+                         d['notes'])
         self.assertTrue(any(n.startswith('hold ci-light: ') and 'whole budget 6144 MB' in n for n in d['notes']),
                         d['notes'])
 
@@ -1739,7 +1828,8 @@ class Holds(Case):
         self.assertEqual(self.held()[2], {'ci': (1024, 500)})
         with self.closed(cgroup + '/sub.slice', 0):
             code, d, held = self.held()
-        self.assertEqual((code, held), (0, {'ci': (6144, 0)}), d['notes'])
+        self.assertEqual((code, d['tier'], held), (hf.EXIT_BUSY, 'basic', {'ci': (6144, 0)}),
+                         d['notes'])
         self.assertTrue(any(n.startswith('hold ci: ') and 'cannot be listed' in n and 'whole budget 6144 MB' in n
                             for n in d['notes']), d['notes'])
 
@@ -3076,8 +3166,71 @@ class AgentCosts(Case):
         )
         for name, rows, want in cases:
             with self.subTest(name):
-                got = hf.growth_amounts(RULE, rows, NOW_S)[0]
+                got, starts, _seen = hf.growth_amounts(RULE, rows, NOW_S)
                 self.assertEqual(got and [(p['agents'], p['mb']) for p in got], want)
+                self.assertIsNone(starts, 'no line says how many agents started')
+
+    def test_what_all_agents_grow_while_some_start_is_measured_from_the_same_lines(self):
+        # 25 h of lines: calm agents grow 300, with one starting (hours 2 and 3) 900, with three (hours 6 to 8) 2000.
+        def hour(i):
+            return i // 60
+
+        def began(i):
+            return 1 if 2 <= hour(i) < 4 else 3 if 6 <= hour(i) < 9 else 0
+
+        def step(i):
+            return {0: 300, 1: 900, 3: 2000}[began(i)] if i % 20 == 15 else 0
+        day = self.growth_log(25, step)
+        told = [dict(row, starting=began(i)) for i, row in enumerate(day)]
+        # The same starts from the runs still on file, for the lines of a kit before `starting`: one that ends a minute
+        # after its start is new for that minute only, the others for 10 minutes, then the next ones start.
+        at = [row['atS'] for row in day]
+        runs = [(at[i], at[i] + 7200) for i in range(0, 25 * 60, 10) for _ in range(began(i))]
+        runs += [(at[i], at[i] + 60) for i in range(360, 540, 10)]
+        cases = (
+            ('told by the lines', told, (), [(1, 2000), (3, 2000)]),
+            ('from the runs of a kit before', day, runs, [(1, 2000), (3, 2000)]),
+            ('the lines win over the runs', [dict(row, starting=0) for row in day], runs, None),
+            ('no run known', day, (), None),
+            ('one hour of starts is too little', [dict(r, starting=int(i < 60)) for i, r in enumerate(day)], (), None),
+            ('broken counts', [dict(r, starting='3') for r in told], (), None),
+            ('less than a day of lines', told[:720], (), None),
+        )
+        for name, rows, known, want in cases:
+            with self.subTest(name):
+                points, starts, _ = hf.growth_amounts(RULE, rows, NOW_S, known)
+                if want is None:
+                    self.assertIsNone(starts)
+                    continue
+                self.assertEqual(points, [{'agents': 2, 'mb': 2000}])
+                self.assertEqual(starts, [{'agents': want[-1][0], 'mb': want[-1][1]}], 'the most that three were seen for')
+        # Three starting hold more than one: 21 hours with one starting grow 900, then 2 hours with three grow 2000 once.
+        rows = [dict(row, starting=1 if i < 1260 else 3 if i < 1380 else 0) for i, row in enumerate(
+            self.growth_log(25, lambda i: 2000 if i == 1320 else 900 if i % 20 == 15 and i < 1260 else 0))]
+        self.assertEqual(hf.growth_amounts(RULE, rows, NOW_S)[1], [{'agents': 1, 'mb': 900}, {'agents': 3, 'mb': 2000}])
+
+    def test_growth_uses_dated_pieces_once_and_caches_the_result(self):
+        path = os.path.join(self.tmp, hf.AGENT_GROWTH_FILE)
+        rows = self.growth_log(25, lambda i: (900 if i < 500 else 100) if i % 100 == 50 else 0)
+        # Force two rotations at known sample times. The oldest piece alone contains the larger rises.
+        for i, row in enumerate(rows):
+            hq.hist.append(path, row)
+            if i in (499, 999):
+                os.utime(path, (row['atS'], row['atS']))
+                with mock.patch.dict(hq.hist.KEEP, {hf.AGENT_GROWTH_FILE: (30, 1, 1 << 20)}):
+                    hq.hist.rotate(path, now=NOW_S)
+        self.assertEqual(len(hq.hist.dated(path)), 2)
+        with mock.patch.object(hf, 'writable_state_home', return_value=True):
+            points, starts, seen = hf.agent_growth(hq, RULE, self.tmp, NOW_S)
+            self.assertEqual((points, starts, seen), ([{'agents': 2, 'mb': 900}], None, 25 * 3600))
+            for i in range(2):
+                self.m.agent(str(i), 100)
+            self.facts('--mb', '0')
+            out = hf.answer(RULE, read_json(self.m.cache), need_mb=0, mode='real', points=points)[1]
+            self.assertEqual(out['memory']['owedMb'], 900)
+            with mock.patch.object(hq.hist, 'rows', side_effect=AssertionError('rescanned fresh history')):
+                self.assertEqual(hf.agent_growth(hq, RULE, self.tmp, NOW_S + 1), (points, None, seen))
+            self.assertEqual(hf.agent_growth(hq, RULE, self.tmp, NOW_S + 8 * 86400), (None, None, 0))
 
     def shadow_machine(self):
         """The reading of test_growth_blocks: today's rule owes 6112 (free 1444), with 900 MB for both agents 368 + 900
@@ -3110,11 +3263,11 @@ class AgentCosts(Case):
         state = self.shadow_machine()
         log, kept = os.path.join(state, 'agent-growth.jsonl'), os.path.join(state, hf.AGENT_AMOUNT_FILE)
         os.rename(log, log + '.away')
-        none = {'mb': None, 'byAgents': None}
+        none = {'mb': None, 'byAgents': None, 'byStarting': None}
         self.assertEqual(self.ask_mode('real'), (75, 6112, dict(none, mode='real')), 'no log yet: today\'s rule')
         os.unlink(kept)
         os.rename(log + '.away', log)
-        both = {'mb': 900, 'byAgents': [{'agents': 2, 'mb': 900}], 'heldMb': 0, 'reserveAdmit': False,
+        both = {'mb': 900, 'byAgents': [{'agents': 2, 'mb': 900}], 'byStarting': None, 'heldMb': 0, 'reserveAdmit': False,
                 'reserveOwedMb': 6112, 'realAdmit': True, 'realOwedMb': 1268}
         for mode, want in ((None, (75, 6112, dict(none, mode='reserve'))),
                            ('shadow', (75, 6112, dict(both, mode='shadow'))),
@@ -3137,6 +3290,57 @@ class AgentCosts(Case):
         self.assertEqual(self.ask_mode('real', job=2, mb=7100, zeroAgentGrowth=True)[:2], (0, 368))
         self.assertEqual(self.ask_mode('real', zeroAgentGrowth='true')[1], 6112)
         self.assertEqual(self.ask_mode('reserve', zeroAgentGrowth=True)[1], 6112)
+
+    def test_mode_real_holds_what_starting_agents_were_measured_to_grow(self):
+        # #2523: two agents that just started owe their whole debts (the 6112 of the reading, as in mode reserve) until
+        # two starting ones were measured. Then all agents hold the 900 measured while two started, beside the job.
+        state = self.shadow_machine()
+        log, kept = os.path.join(state, 'agent-growth.jsonl'), os.path.join(state, hf.AGENT_AMOUNT_FILE)
+        for i in range(2):
+            os.utime(self.m.root + f'{AGENTS}/{self.unit(i)}', (NOW_S, NOW_S))
+        whole = self.ask_mode('reserve')[1]
+        self.assertEqual(self.ask_mode('real')[1], whole, 'not measured: the whole debts')
+        os.unlink(log)                          # the recorder's line of these readings is no part of the day below
+        with open(log, 'w') as f:
+            f.writelines(json.dumps(dict(r, starting=2)) + '\n'
+                         for r in self.growth_log(25, lambda i: 900 if i % 100 == 50 else 0))
+        with open(kept) as f:                   # the amount a kit before `byStarting` kept is worked out again
+            old = json.load(f)
+        del old['byStarting']
+        with open(kept, 'w') as f:
+            json.dump(old, f)
+        code, owed, growth = self.ask_mode('real')
+        self.assertEqual((code, owed, growth['byStarting']), (0, 1268, [{'agents': 2, 'mb': 900}]))
+        self.assertEqual(self.ask_mode('reserve')[1], whole)
+        self.assertEqual(self.ask_mode('shadow')[2]['realOwedMb'], 1268)
+        self.assertEqual(self.ask_mode('real', zeroAgentGrowth=True)[1], whole, 'zero is for settled agents only')
+        # Memory really short: the same starting agents, and nothing starts.
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 2900))
+        self.assertEqual(self.ask_mode('real', after_s=60)[0], 75)
+
+    def test_the_parts_of_what_is_held_back_add_up(self):
+        # #3427: a start waited 14 minutes and nothing said for what. Five new agents where two were measured: the 900
+        # in proportion (2250), not 900 and three whole costs; with the margin, the job and free that is all there is.
+        state = self.shadow_machine()
+        for i in range(5):
+            self.m.agent(None, 200, unit=self.unit(i))
+            os.utime(self.m.root + f'{AGENTS}/{self.unit(i)}', (NOW_S, NOW_S))
+        with open(os.path.join(state, 'agent-growth.jsonl'), 'w') as f:
+            f.writelines(json.dumps(dict(r, starting=2)) + '\n'
+                         for r in self.growth_log(25, lambda i: 900 if i % 100 == 50 else 0))
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'mode': 'real'}}})
+        memory = self.facts('--kind', 'test', '--mb', '1600')[1]['memory']
+        self.assertEqual(memory['owedParts'], {
+            'agentsMb': 2250, 'newAgents': 5, 'unreadAgentsMb': 0, 'jobsMb': 368,
+            'jobs': [{'kind': 'job-test', 'mb': 368, 'useMb': 400}]})
+        self.assertEqual(memory['availableMb'],
+                         memory['marginMb'] + 2250 + 368 + memory['holdMb'] + memory['freeMb'])
+        out = self.cli([T3CAP, '--long', '--kind', 'test', '1600'])[1]
+        available, free = (int(re.search(rf' {k}=(-?\d+)MB', ' ' + out).group(1)) for k in ('available', 'free'))
+        parts = re.search(r'\nheld back: margin (\d+)MB, agents (\d+)MB \(\d+ new\), jobs (\d+)MB \(job-test:368\), '
+                          r'reservations (\d+)MB\n', out)
+        self.assertIsNotNone(parts, out)
+        self.assertEqual(available - free, sum(map(int, parts.groups())), out)
 
     def test_mode_real_charges_a_running_job_only_what_it_can_still_grow(self):
         """#2850: a build charged 4992 that uses 1000; its kind has 5 runs that peaked at 2000 MB by 300 s."""
@@ -3213,6 +3417,7 @@ class AgentCosts(Case):
         self.m.agent(None, usual + 200, unit='t3code-claude-0000000a.scope')     # untagged (an orchestrator): #1816
         box = MANAGER + '/app.slice/app-t3code.slice'                   # T3's whole agents slice: its demand
         self.m.write(box + '/memory.stat', f'anon {(3 * usual + 440) * MB}\nfile 999999999\nshmem 0\n')
+        os.utime(self.m.root + f'{AGENTS}/{self.unit(2)}', (NOW_S, NOW_S))      # one of them just started
         path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
         for at in (NOW, NOW + datetime.timedelta(seconds=10), NOW + datetime.timedelta(seconds=16)):
             self.facts('--kind', WRITER, '--fresh', now=at)
@@ -3224,12 +3429,39 @@ class AgentCosts(Case):
                           for x in lines],
                          [{'atS': NOW_S + d, 'agents': 4, 'tagged': 3, 'growMb': [500, 40], 'untagged': 1,
                            'otherGrowMb': [200]} for d in (0, 16)])
+        self.assertEqual([x['starting'] for x in lines], [1, 1])
         for x in lines:
             self.assertEqual((x['level'], x['waiting']), ('ok', 0))
             self.assertEqual(x['agentsMb'], 3 * usual + 440)
             # #2850: each counted up to its charge, the start cost here: usual + 500 is above it
             self.assertEqual(x['usedMb'], self.cost(WRITER) + 3 * usual + 140)
             self.assertIsInstance(x['availableMb'], int)
+
+    def test_overshoot_shows_only_the_largest_processes_in_each_over_budget_agent(self):
+        cost = self.cost(WRITER)
+        self.m.agent(None, cost, pids=(10,), unit=self.unit(1))
+        self.m.agent(None, cost + 100, pids=(20, 21, 22, 23, 24), unit=self.unit(2))
+        self.m.agent(None, cost + 200, pids=(30,), unit='t3code-codex-00000003.scope')
+        other = AGENTS.replace(MANAGER, OTHER) + '/' + self.unit(4)
+        self.m.write(other + '/memory.stat', f'anon {(cost + 300) * MB}\nshmem 0\n')
+        self.m.write(other + '/cgroup.procs', '40\n')
+        # 24 and 30 exited before the process read. A file-backed mapping should not win.
+        for pid, parent, name, anon, swap in ((10, 1, 'at-cost', cost, 0), (40, 1, 'private', cost + 300, 0),
+                                              (20, 1, 'provider', 80, 0), (21, 20, 'shell', 1, 0),
+                                              (22, 21, 'compiler', cost - 10, 20), (23, 21, 'worker', 9, 0)):
+            self.m.write(f'/proc/{pid}/status', f'Name:\t{name}\nPPid:\t{parent}\nRssAnon:\t{anon * 1024} kB\n'
+                         f'VmSwap:\t{swap * 1024} kB\nRssFile:\t9999999 kB\n')
+        self.facts('--kind', WRITER, '--fresh')
+        row = read_json(os.path.join(os.path.dirname(self.state()), hf.AGENT_GROWTH_FILE))
+        self.assertEqual(row['usedMb'], 4 * cost)
+        self.assertEqual(row['overshoots'], [
+            {'tagged': False, 'demandMb': cost + 200, 'chargeMb': cost, 'top': []},
+            {'tagged': True, 'demandMb': cost + 100, 'chargeMb': cost, 'top': [
+                {'name': 'compiler', 'mb': cost + 10, 'child': True},
+                {'name': 'provider', 'mb': 80, 'child': False},
+                {'name': 'worker', 'mb': 9, 'child': True},
+            ]},
+        ])
 
     def test_growth_sees_the_same_other_users_agents_as_capacity_without_learning_their_costs(self):
         folder = AGENTS.replace(MANAGER, OTHER)
@@ -3258,18 +3490,35 @@ class AgentCosts(Case):
                      f'anon {100 * MB}\nshmem 0\n')
         scandir = os.scandir
 
-        def denied(folder):
+        self.m.agent('own', 100)
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'ceilings': {'agent': 2}}}})
+        for manager in (OTHER, MANAGER):
+            def denied(folder, manager=manager):
+                if folder == self.m.root + manager + '/app.slice':
+                    raise PermissionError(13, 'Permission denied', folder)
+                return scandir(folder)
+
+            with self.subTest(manager=manager), mock.patch('os.scandir', denied):
+                code, d = self.facts('--kind', WRITER, '--fresh')
+                self.assertTrue(any('cannot list all agent scopes' in note for note in d['notes']))
+                row = read_json(path)
+                self.assertIn('cannot', row['agentError'])
+                for key in ('agents', 'tagged', 'untagged', 'agentsMb', 'usedMb'):
+                    self.assertIsNone(row[key])
+                self.assertEqual((code, d['tier'], d['fits'][WRITER]), (hf.EXIT_BUSY, 'basic', 0))
+            os.unlink(path)
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual((code, d['tier'], d['queue']['agents']), (hf.EXIT_BUSY, 'full', 2))
+        self.assertEqual(read_json(path)['agents'], 2)
+
+        def gone(folder):
             if folder == self.m.root + OTHER + '/app.slice':
-                raise PermissionError(13, 'Permission denied', folder)
+                raise FileNotFoundError(2, 'Gone', folder)
             return scandir(folder)
 
-        with mock.patch('os.scandir', denied):
-            d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertTrue(any('cannot list all agent scopes' in note for note in d['notes']))
-        row = read_json(path)
-        self.assertIn('cannot', row['agentError'])
-        for key in ('agents', 'tagged', 'untagged', 'agentsMb', 'usedMb'):
-            self.assertIsNone(row[key])
+        with mock.patch('os.scandir', gone):
+            code, d = self.facts('--kind', WRITER, '--fresh')
+            self.assertEqual((code, d['tier'], d['queue']['agents']), (hf.EXIT_FREE, 'full', 1))
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
@@ -3515,10 +3764,9 @@ class FirstJob(Case):
                          [hf.EXIT_FREE, hf.EXIT_BUSY])
 
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
-        """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold (196 held). The agents owe their
-        usual use (3 x 116 + 2 x 184) and two growths of 1024 (#882 S7): 2764. The only job may start down to the
-        severe line (the floor: 7703 - 2764 - 4344 = 595); the room the first job keeps (7703 - 1190 - (2500 - 804) -
-        2 x 1208 = 2401, the reservation left whole) is smaller here (vectors hold that case)."""
+        """Three agents work in the folder. They owe their usual use and both of the kept growths
+        (equal rests, first two in scope order). Only the other agents' usual use falls outside the hold.
+        The first job may still start down to the severe line (7703 - 2764 - 4344 = 595)."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
@@ -3526,14 +3774,16 @@ class FirstJob(Case):
             json.dump({'v': 3, 'runs': {WRITER: timed([1200] * 2)}, 'live': {}}, f)    # x 1.15: 1408 MB
         app = os.path.join(self.tmp, 'app')
         with open(os.path.join(self.m.reserve, 'app.conf'), 'w') as f:
-            f.write(f'2500 {app}/\n')
+            f.write(f'3500 {app}/\n')
         for i in range(5):
             folder, use = (app, 268) if i < 3 else (os.path.join(self.tmp, 'elsewhere'), 200)
             self.m.process(4001 + i, f'{folder}/{i}', use)
             self.m.agent(None, use, pids=(4001 + i,), unit=f't3code-claude-writer-{i:08x}.scope')
         code, d = self.facts('--kind', 'test', '--mb', '4344', '--fresh')
+        credit = 3 * 116 + 2 * 1024
+        self.assertEqual(d['reservations'][0]['owedMb'], credit)
         self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['holdMb']),
-                         (hf.EXIT_FREE, 1190, 3 * 116 + 2 * 184 + 2 * 1024, 196))
+                         (hf.EXIT_FREE, 1190, credit + 2 * 184, 3500 - 804 - credit))
         self.assertEqual(self.facts('--kind', 'test', '--mb', '4345', '--fresh')[0], hf.EXIT_BUSY)
 
     def test_once_no_job_runs_the_head_of_the_queue_goes_before_a_later_job(self):
@@ -4889,6 +5139,39 @@ class Kinds(Case):
         self.assertEqual(d['queue'], {'running': 6, 'waiting': 0, 'agents': 0})
         self.assertEqual(d['memory']['owedMb'], 5 * (self.cost(self.JOB) - 10) + self.cost('job-test') - 10)
 
+    def test_an_admitted_plain_job_counts_once_before_during_and_after_its_scope_is_made(self):
+        # #3367: until systemd has made its scope, only the note its heavy holds says a plain job runs
+        hq = hf.kit_load.load('heavy_queue', 'lib/heavy_queue.py', hf.__file__)
+        queue, scope = os.path.join(self.m.queue, 'heavy.slice'), 'heavy-sh-0a1b2c3d.scope'
+        folder = f'{MANAGER}/heavy.slice/{scope}'
+
+        def ask():
+            d = self.facts('--mb', '64', '--fresh')[1]
+            return d['queue']['running'], d['memory']['owedMb']
+        whole = (1, self.cost(self.JOB))
+        self.assertEqual(ask(), (0, 0))
+        note = hq.Starting(queue, scope)
+        self.assertEqual(ask(), whole, 'no scope yet')
+        os.makedirs(self.m.root + folder)
+        self.assertEqual(ask(), whole, 'the scope has no memory.stat yet')
+        self.m.write(folder + '/memory.stat', f'anon {10 * MB}\nshmem 0\n')
+        self.assertEqual(ask(), (1, self.cost(self.JOB) - 10), 'the scope and the note: one job')
+        note.end()
+        note.end()
+        self.assertEqual(ask(), (1, self.cost(self.JOB) - 10))
+        self.assertEqual(os.listdir(queue), [])
+
+    def test_the_note_of_a_killed_heavy_counts_for_nothing_and_the_next_job_deletes_it(self):
+        hq = hf.kit_load.load('heavy_queue', 'lib/heavy_queue.py', hf.__file__)
+        queue = os.path.join(self.m.queue, 'heavy.slice')
+        for name in ('s-heavy-dead-0a1b2c3d.scope', 's-heavy-half-0a1b2c3d.scope.new'):     # killed while starting
+            open(os.path.join(queue, name), 'w').close()
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['queue']['running'], 0)
+        one, two = (hq.Starting(queue, f'heavy-{n}-0a1b2c3d.scope') for n in ('one', 'two'))
+        self.assertEqual(sorted(os.listdir(queue)), ['s-heavy-one-0a1b2c3d.scope', 's-heavy-two-0a1b2c3d.scope'])
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['queue']['running'], 2)
+        one.end(), two.end()
+
     def test_with_a_kind_the_rule_alone_decides_even_for_a_declared_size(self):
         # the queue asks `heavy facts --kind K --mb N`: free is exactly the rule's admit, with no stricter check of
         # its own. Free here is 12288 - 1639 = 10649; a build declaring 10700 does not fit it, but it is the first
@@ -5069,8 +5352,8 @@ class MacOS(Case):
           f"  106 {UID} 3000 grep -o T3CODE_THREAD_ID=[^ ]*\n"                  # names it only: not an agent
           '  garbled line\n')
 
-    def mac(self, **answers):
-        """In-process heavy facts on a fake Mac whose tools give `answers` (None: no answer)."""
+    def mac(self, load=(1.5, 1.0, 0.5), cores=8, **answers):
+        """In-process heavy facts on a fake Mac (no /proc, no /sys) whose tools give `answers` (None: no answer)."""
         tools = dict({'/usr/bin/vm_stat': self.VM_STAT, '/usr/sbin/sysctl': '1\n', hf.PS: self.PS}, **answers)
 
         class Mac(hf.rd.RealHost):
@@ -5078,12 +5361,23 @@ class MacOS(Case):
                 super().__init__(root)
                 self.platform = 'darwin'
 
+            def read_file(self, path, limit=1 << 20):
+                if path.startswith(('/proc/', '/sys/')):
+                    return {'error': 'missing'}
+                return super().read_file(path, limit)
+
             def run(self, file, args):
                 return tools[file]
 
             @staticmethod
             def total_mem_bytes():
                 return 16 << 30
+
+            def cpu_count(self):
+                return cores
+
+            def load_avg(self):
+                return load
         with mock.patch.object(hf.rd, 'RealHost', Mac):
             return self.facts('--kind', WRITER, '--fresh')
 
@@ -5093,7 +5387,17 @@ class MacOS(Case):
         self.assertEqual(d['memory']['availableMb'], 310000 * 16384 // MB)
         self.assertEqual(d['queue']['agents'], 2)                   # one per thread, this user's only
         self.assertEqual(d['memory']['owedMb'], self.owed(300, 50))
+        self.assertEqual((d['cpu']['cores'], d['cpu']['load1']), (8, 1.5))
         self.assertIn(hf.MACOS_WHY, d['notes'])
+        code, d = self.mac(load=(0.0, 0.0, 0.0))                    # real zero load is calm, not missing
+        self.assertEqual((code, d['free'], d['cpu']['load1']), (0, True, 0.0), d)
+        brake = 8 * RULE['cpu']['loadPerCorePercent'] / 100
+        code, d = self.mac(load=(brake - 0.5, 1.0, 0.5))
+        self.assertEqual((code, d['free'], d['cpu']['load1']), (0, True, brake - 0.5), d)
+        code, d = self.mac(load=(brake, 1.0, 0.5))                  # CPU brake fires on macOS (#2661)
+        self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())), (75, False, 'macos', {0}), d)
+        self.assertEqual(d['cpu']['load1'], brake)
+        self.assertIn(f'cpu load {brake:g} on 8 cores', d['reason'])
         code, d = self.mac(**{'/usr/sbin/sysctl': '4\n'})           # the OS says critical
         self.assertEqual((code, d['tier'], d['level']), (75, 'macos', 'severe'))
 
@@ -5103,6 +5407,47 @@ class MacOS(Case):
             code, d = self.mac(**{tool: answer})
             self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())), (75, False, 'basic', {0}),
                              f'{tool}: {answer!r}')
+        for bad_load in (None, (), (float('nan'), 0.0, 0.0), (float('inf'), 0.0, 0.0), (-1.0, 0.0, 0.0),
+                         (True, 0.0, 0.0), ('1.5', 0.0, 0.0)):
+            code, d = self.mac(load=bad_load)
+            self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values()), d['cpu']['load1']),
+                             (75, False, 'basic', {0}, None), f'load: {bad_load!r}')
+        for bad_cores in (None, 0, -4, True):
+            code, d = self.mac(cores=bad_cores)
+            self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())),
+                             (75, False, 'basic', {0}), f'cores: {bad_cores!r}')
+
+    def test_without_proc_loadavg_uses_os_getloadavg_and_host_cores(self):
+        # #2661: a machine without /proc/loadavg or /sys/devices/system/cpu/online reads os.getloadavg() and
+        # host.cpu_count(); unreadable or broken /proc/loadavg never falls back and failed os.getloadavg() is None.
+        host = hf.rd.RealHost('')
+        host.read_file = lambda path, limit=1 << 20: {'error': 'missing'}
+        host.cpu_count = lambda: 6
+        with mock.patch.object(os, 'getloadavg', return_value=(3.25, 2.0, 1.0)) as mocked:
+            self.assertEqual(hf.load1(host), 3.25)
+            self.assertEqual(hf.cpu_reading(host), {'pressureSome10': None, 'pressureSome60': None, 'hostCores': 6})
+            self.assertEqual(mocked.call_count, 1)
+        with mock.patch.object(os, 'getloadavg', side_effect=OSError('unavailable')):
+            self.assertIsNone(hf.load1(host))
+        host.platform = 'linux'
+        for bad in ({'error': 'unreadable'}, {'text': 'broken\n'}, {'text': 'nan 1.0 0.5\n'}, {'text': '-1.0 1.0 0.5\n'}):
+            host.read_file = lambda path, limit=1 << 20, b=bad: b
+            with mock.patch.object(os, 'getloadavg', return_value=(0.5, 0.5, 0.5)) as mocked:
+                self.assertIsNone(hf.load1(host), bad)
+                self.assertEqual(mocked.call_count, 0, bad)
+        # Old kit cache (v-1, macOS with load1=None, hostCores=None) is never reused as fresh and carries elevated.
+        code, d = self.mac(load=(2.0, 1.0, 0.5))
+        self.assertEqual(code, 0)
+        old_cache = os.path.join(os.path.dirname(self.m.cache), f'heavy-facts-v{hf.CACHE_VERSION - 1}-0123456789abcdef.json')
+        for f in os.listdir(os.path.dirname(self.m.cache)):
+            os.unlink(os.path.join(os.path.dirname(self.m.cache), f))
+        with open(old_cache, 'w') as f:
+            json.dump({'v': hf.CACHE_VERSION - 1, 'tier': 'macos', 'load1': None,
+                       'cpu': {'pressureSome10': None, 'pressureSome60': None, 'hostCores': None},
+                       'atMs': int(NOW.timestamp() * 1000)}, f)
+        os.chmod(old_cache, 0o600)
+        code, d = self.mac(load=(12.0, 1.0, 0.5))
+        self.assertEqual((code, d['free'], d['level'], d['cpu']['load1']), (75, False, 'elevated', 12.0), d)
 
     def test_heavy_facts_starts_on_a_c_library_without_sigtimedwait(self):
         # #2656: heavy_signals bound libc sigtimedwait at load, and macOS has none: every heavy command died there
@@ -5414,10 +5759,10 @@ class RedCheck(Case):
 
     def test_without_the_923_and_844_fixes_their_tests_fail(self):
         for line, instead, cls, name in (
-                ("                r['owedMb'] += debts[i] * (kb / total if total else 1 / len(pids))\n",
+                ("                shares[key] = shares.get(key, 0) + (kb / total if total else 1 / len(pids))\n",
                  "                pass\n", Reservations, 'test_an_agent_or_job_working_in_the_folder_is_counted_once'),
-                ("    res = [{'mb': r['mb'], 'useMb': r['useMb'], 'owedMb': r['owedMb']}",
-                 "    res = [{'mb': r['mb'], 'useMb': r['useMb']}", Reservations,
+                ("                res[int(index)]['owedMb'] += charge * share",
+                 "                pass", Reservations,
                  'test_an_agent_or_job_working_in_the_folder_is_counted_once'),
                 ("    return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'\n",
                  "    return 'basic'\n", Ledger,
@@ -5432,6 +5777,8 @@ class RedCheck(Case):
                  'test_its_own_tools_answer_in_the_macos_tier'),
                 ("    return 'macos' if whole else 'basic'\n", "    return 'macos'\n", MacOS,
                  'test_a_tool_without_an_answer_is_never_free'),
+                ("    if tier == 'macos' and (load is None or cpu.get('hostCores') is None):\n", "    if False:\n",
+                 MacOS, 'test_a_tool_without_an_answer_is_never_free'),
                 ("    if private and (st.st_uid != os.getuid() or st.st_mode & 0o077):\n", "    if False:\n", State,
                  'test_without_run_user_the_cache_is_a_private_temporary_folder'),
                 ("    else:\n        whys = []\n", "    else:\n        return None, 'no cache'\n", State,
@@ -5443,8 +5790,8 @@ class RedCheck(Case):
     def test_without_each_945_fix_its_test_fails(self):
         for line, instead, cls, name in (
                 # the whole debt to each reservation one of its processes works in (the PR's first version)
-                ("                r['owedMb'] += debts[i] * (kb / total if total else 1 / len(pids))\n",
-                 "                r['owedMb'] += debts[i] * len(pids) / len(pids)\n", Reservations,
+                ("                shares[key] = shares.get(key, 0) + (kb / total if total else 1 / len(pids))\n",
+                 "                shares[key] = shares.get(key, 0) + 1\n", Reservations,
                  'test_two_folders_nested_folders_and_work_across_them_count_each_debt_once'),
                 # every reservation that holds a process's folder (main), not the deepest one
                 ("        r = best(res, uid, cwd) if cwd else None\n        if r:\n            r['useMb'] += kb / 1024\n",

@@ -211,7 +211,7 @@ describe("work held for an automatic update", () => {
         }),
       );
       const layer = ProviderRuntimeRecovery.layer.pipe(
-        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({

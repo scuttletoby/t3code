@@ -8,12 +8,15 @@ import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as TestConsole from "effect/testing/TestConsole";
 
+import * as ForkLinkCards from "../fork/linkCards.ts";
+import * as ServerConfig from "../config.ts";
 import { runCliWith } from "../binCli.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 
@@ -82,7 +85,13 @@ it.effect("links a file of environments, reports each line, and fails when one d
         detail: "--from takes its addresses and pairing codes from the file.",
       });
 
+      const changed = yield* Deferred.make<void>();
+      const { dbPath, stateDir } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const notified = Deferred.succeed(changed, undefined).pipe(Effect.asVoid);
+      yield* ForkLinkCards.watchCli(dbPath, notified);
       const failed = yield* link(file).pipe(Effect.flip);
+      yield* Deferred.await(changed);
       expect(failed).toMatchObject({ _tag: "EnvironmentLinkBatchError", failed: 1, total: 3 });
       const report = (yield* reports).at(-1) ?? "";
       expect(report).toContain(`${one.url}: linked VM 1 (environment-vm-1) with auto access`);

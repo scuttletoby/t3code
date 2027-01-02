@@ -70,21 +70,50 @@ export function isOwnerQuestion(issue: OwnerQuestionIssue, rule: OwnerQuestionRu
 // The day a decision may carry after its prefix (`Owner decision 2026-11-14: ...`).
 const DECISION_DATE = /^ \d{4}-\d{2}-\d{2}/;
 
-/**
- * True when the comment answers an owner question: the prefix, then an optional ISO date, then `:`
- * or ` (`. Markdown bold around the prefix (and its date) is allowed. A status note (`Owner decision
- * needed ...`) is not an answer.
- */
-export function isOwnerDecision(body: string, rule: OwnerQuestionRule): boolean {
+/** Preserve a typed decision prefix even when its text still needs clarification. */
+export function ownerDecisionText(body: string, rule: OwnerQuestionRule): string | null {
   const text = body.trimStart().replace(/^\*\*|^__/, "");
   const prefix = rule.decisionPrefix;
-  if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return false;
+  if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null;
   const rest = text
     .slice(prefix.length)
     .replace(/^\*\*|^__/, "")
     .replace(DECISION_DATE, "")
     .replace(/^\*\*|^__/, "");
-  return rest.startsWith(":") || rest.startsWith(" (");
+  return (
+    /^(?: \([^)\n]+\))?:(?:\*\*|__)?\s*(.*)/s
+      .exec(rest)?.[1]
+      ?.trim()
+      .replace(/^[*_]+|[*_]+$/g, "")
+      .trim() ?? null
+  );
+}
+
+/**
+ * Does this record settle the waiting row? A trusted no-question record can also retire a
+ * title-based row without attributing an answer to the owner. A pause needs a return event.
+ */
+export function isOwnerDecision(body: string, rule: OwnerQuestionRule): boolean {
+  const text = body.trimStart().replace(/^\*\*|^__/, "");
+  if (
+    /^waiting list: no open question[.\s]*$/i.test(text) ||
+    /^waiting list: no open question\.\s+orchestrator decision:\s*\w/i.test(text)
+  )
+    return true;
+  const value = ownerDecisionText(body, rule);
+  if (!value) return false;
+  // A later question does not retract a decision. A clear "yes, …" or "no, …" can also introduce a follow-up.
+  const first = value.split(/[.!](?=\s|$)|[\r\n]/, 1)[0] ?? "";
+  if (
+    !/[\p{L}\p{N}_]/u.test(value) ||
+    (first.includes("?") && !/^(?:yes|no)\s*,\s+/i.test(first)) ||
+    /^(?:pending|undecided|unknown|not (?:yet|decided|sure)|no decision|needed|tbd)\b/i.test(value)
+  )
+    return false;
+  return (
+    !/^(?:later|parked)\b/i.test(value) ||
+    /\b(?:when|after|until|on|ask again:)\s+#?\w/i.test(value)
+  );
 }
 
 /**
@@ -178,4 +207,81 @@ export function ownerQuestionStatus(
   return isOwnerQuestionAnswered(hasRuleLabel(issue, rule), comments, labelEvents, rule)
     ? "answered"
     : "waiting";
+}
+
+/** What a question's text says, by the template's labelled parts (docs/fork/owner-questions.md). */
+export interface OwnerQuestionParts {
+  readonly question: string | null;
+  readonly recommendation: string | null;
+  readonly ifNoAnswer: string | null;
+  /** The issue says a yes is enough, and has a recommendation to say yes to. */
+  readonly quickYes: boolean;
+}
+
+// `Recommendation: x`, `**Recommendation: x**`, `**Recommendation:** x`, `## Recommendation: x`, `## Recommendation`.
+const PART =
+  /^ {0,3}(#{1,6}[ \t]+)?(?:\*\*|__)?(Question|Recommendation|Options|If no answer|Not checked|Quick yes)(?:\*\*|__)?[ \t]*(:)?(?:\*\*|__)?[ \t]*(.*)$/i;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+// `yes, it can be undone` says so; a copied `yes or no` does not.
+const SAYS_YES = /^yes\b(?!\s*(?:\/|or\b))/i;
+
+/** Each part is its first line of text, on the label's own line or below it. Code blocks are not read. */
+export function ownerQuestionParts(body: string): OwnerQuestionParts {
+  const found = new Map<string, string>();
+  let current: string | null = null;
+  let fence: string | null = null;
+  for (const line of body.split(/\r\n|\n|\r/)) {
+    const mark = FENCE.exec(line)?.[1];
+    if (fence !== null) {
+      if (mark?.startsWith(fence)) fence = null;
+      continue;
+    }
+    if (mark !== undefined) {
+      fence = mark;
+      current = null;
+      continue;
+    }
+    const part = PART.exec(line);
+    const rest = part?.[4]?.replace(/[*_\s]+$/, "") ?? "";
+    if (part && (part[3] !== undefined || (part[1] !== undefined && rest === ""))) {
+      const name = part[2]!.toLowerCase();
+      // The first one counts, as a later quote or example cannot change the question.
+      current = found.has(name) ? null : name;
+      if (current !== null && rest !== "") {
+        found.set(current, rest);
+        current = null;
+      }
+      continue;
+    }
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) current = null;
+    else if (current !== null && line.trim() !== "") {
+      found.set(current, line.trim().replace(/^[-*+][ \t]+/, ""));
+      current = null;
+    }
+  }
+  const recommendation = found.get("recommendation") ?? null;
+  return {
+    question: found.get("question") ?? null,
+    recommendation,
+    ifNoAnswer: found.get("if no answer") ?? null,
+    quickYes: recommendation !== null && SAYS_YES.test(found.get("quick yes") ?? ""),
+  };
+}
+
+/** Since when the question waits (ms): a person's last labelling asks again, else when it was made. */
+export function ownerQuestionAskedAt(
+  createdAt: string,
+  labelEvents: ReadonlyArray<OwnerQuestionLabelEvent>,
+  rule: OwnerQuestionRule,
+): number | null {
+  const label = rule.label.toLowerCase();
+  const asked = [
+    createdAt,
+    ...labelEvents
+      .filter((event) => !event.byBot && (event.label ?? "").toLowerCase() === label)
+      .map((event) => event.createdAt),
+  ]
+    .map((at) => Date.parse(at))
+    .filter((at) => !Number.isNaN(at));
+  return asked.length === 0 ? null : Math.max(...asked);
 }

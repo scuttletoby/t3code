@@ -154,12 +154,9 @@ function threadRolePointerProblem(
   if (pointer.role === "orchestrator" && target.projectId !== pointer.projectId) {
     return `${where} names thread ${pointer.threadId}, which belongs to project ${target.projectId}: a project's orchestrator must be one of its own threads.`;
   }
-  if (
-    (pointer.role === "subOrchestrator" || pointer.role === "gardener") &&
-    target.projectId !== pointer.projectId
-  ) {
-    const name = pointer.role === "gardener" ? "a gardener" : "a sub-orchestrator";
-    return `${where} names thread ${pointer.threadId}, which belongs to project ${target.projectId}: ${name} must be a thread of its orchestrator's project.`;
+  // A sub-orchestrator may work under another project's orchestrator (fork issue 3308).
+  if (pointer.role === "gardener" && target.projectId !== pointer.projectId) {
+    return `${where} names thread ${pointer.threadId}, which belongs to project ${target.projectId}: a gardener must be a thread of its orchestrator's project.`;
   }
   return undefined;
 }

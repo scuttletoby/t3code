@@ -378,3 +378,11 @@ class RealHost:
                 n += int(hi or lo) - int(lo) + 1
             return n
         return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
+
+    def load_avg(self):
+        if self.root:                               # tests: never leak the real host's load into a fake tree
+            return None
+        try:
+            return os.getloadavg() if hasattr(os, 'getloadavg') else None
+        except OSError:
+            return None

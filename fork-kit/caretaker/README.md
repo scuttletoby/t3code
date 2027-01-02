@@ -486,7 +486,8 @@ caretaker run [--config FILE] [--dry-run]    one cycle (the timer runs this); --
 caretaker status [--config FILE]             the last cycle's numbers
 caretaker prune [--repo NAME] [--write] [--max N]
                                              branch and tag pruning; without --write a dry run that prints the list
-caretaker-user-install [--config FILE]       copy to ~/.local/share/fork-kit/caretaker and start the 5-minute timer
+caretaker-user-install [--config FILE]       copy to ~/.local/share/fork-kit/caretaker; the first install starts the
+                                             5-minute timer, an update leaves it on or off as it was
 caretaker-user-install --uninstall           stop it; config, state and journal stay
 ```
 

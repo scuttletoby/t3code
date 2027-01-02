@@ -1,0 +1,30 @@
+{
+  "why": "#3296: Let fork/linkCards.ts reconcile waiting cards and withdraw a card under the existing locks. Protect unproven matches from older-card cancellation.",
+  "added": [
+    "import * as ForkLinkCards from \"../fork/linkCards.ts\";",
+    "protectedIds?: ReadonlyArray<TurnItemId>,",
+    "...ForkLinkCards.protect(answeringTurnItemIds, protectedIds),",
+    "const links = peerLinks.disabled === undefined ? peerLinks.linkCards : undefined;",
+    "const cards = yield* ForkLinkCards.makeRequests(",
+    "links,",
+    "lifecycleLocks,",
+    "answerLocks,",
+    "threadManagement,",
+    "record,",
+    "linkedOutcome,",
+    "); // Fork: observe saved links under the same locks as answers.",
+    "if (!links || (yield* links.find(card))?.environmentId !== linked.environmentId) return;",
+    "yield* cards.protectedIds(card, linkedOutcome(linked)),",
+    "const ownId = (key: string) => cardId(threadId, scope.requestNamespace, key);",
+    "const handled = yield* cards.handle(threadId, input, ownId, resultOf, unreadable);",
+    "if (handled) return handled;",
+    "Effect.map(Option.filter((link) => ForkLinkCards.covers(link, input))),",
+    "// A link may have committed between the first lookup and recording the card.",
+    "const raced = yield* cards.reconcile(threadId, turnItemId).pipe(Effect.mapError(unreadable));",
+    "if (raced) return ForkLinkCards.linkedResult(raced);",
+    "const protectedIds = yield* cards.protectedIds(card, outcome, input.answer);",
+    "protectedIds,",
+    "if (outcome.linkStatus === \"linked\") yield* cards.sweep;",
+    "Effect.provideService(ForkLinkCards.answeringCard, true),"
+  ]
+}

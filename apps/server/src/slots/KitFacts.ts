@@ -16,8 +16,15 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { FREE_MAX_BYTES, judgeFree } from "./freeAnswer.ts";
+import {
+  bookingFolder,
+  type KitBooking,
+  type KitBookingPlaces,
+  writeBookings,
+} from "./kitBookings.ts";
 
 /** Where the kit's installer keeps the release in use (fork-kit/heavy/README.md, "Files"). */
 const KIT_HEAVY_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
@@ -34,6 +41,8 @@ const kitHeavyPath = (platform: string, home: string): string | null =>
       : null;
 /** heavy's own callers give `heavy facts` this long (fork-kit/heavy/README.md, "Facts"). */
 const KIT_FACTS_TIMEOUT = Duration.seconds(5);
+/** A home that hangs holds no decision of the gate for longer. */
+const KIT_BOOK_TIMEOUT = Duration.seconds(2);
 
 export type KitAnswer =
   /** No kit here: the gate's own rule alone decides, as before. */
@@ -41,7 +50,16 @@ export type KitAnswer =
   /** `fits`: how many more of the asked kind the kit admits, the pending ones not taken off. */
   | { readonly type: "free"; readonly fits?: number }
   /** `said`: the reason and the kit's own numbers, for the observe log. */
-  | { readonly type: "busy"; readonly reason: string; readonly said?: SlotKitObservation }
+  | {
+      readonly type: "busy";
+      readonly reason: string;
+      readonly said?: SlotKitObservation;
+      /**
+       * Only when the budget alone refused, at level ok: the MB free once everything but the asked
+       * start is paid (the pending ones too). Negative: what is counted already does not fit.
+       */
+      readonly spareMb?: number;
+    }
   /** A kit that gave no answer (unsafe path, timeout, a broken answer): the gate's rule decides. */
   | { readonly type: "unavailable"; readonly reason: string };
 
@@ -60,6 +78,8 @@ export interface KitAsk {
   readonly mb: number;
   /** The gate's starts before it that the kit cannot see yet (none: absent or empty). */
   readonly pending?: ReadonlyArray<KitPending>;
+  /** The thread whose own booking (`book`) is not held back from this ask. */
+  readonly bookedFor?: string;
 }
 
 /**
@@ -96,6 +116,8 @@ export interface KitReading {
    * by it (`heavy.capacity.mode` `real`); absent: an older kit, another mode, or none measured yet.
    */
   readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
+  /** The same, by how many of them were starting (`agentGrowth.byStarting`); never without `agentGrowth`. */
+  readonly startGrowth?: ReadonlyArray<AgentGrowthPoint>;
 }
 
 const NO_KIT: KitReading = { costs: {}, tier: "none" };
@@ -111,6 +133,12 @@ export class KitFacts extends Context.Service<
     readonly ask: (input: KitAsk) => Effect.Effect<KitAnswer>;
     /** Each kind's learned cost per start and the kit's tier (`readKit`). */
     readonly reading: (kinds: ReadonlyArray<string>) => Effect.Effect<KitReading>;
+    /**
+     * Makes this server's bookings on the host exactly these (`kitBookings.ts`), so heavy's queue
+     * and every other start leave that memory alone. False: not booked. Absent where the gate is
+     * the only one that starts work by the rule: no kit, or macOS (no heavy queue there).
+     */
+    readonly book?: (bookings: ReadonlyArray<KitBooking>) => Effect.Effect<boolean>;
   }
 >()("t3/slots/KitFacts") {}
 
@@ -189,6 +217,8 @@ const resolveTrusted = async (command: string, uid: number): Promise<Resolved> =
   }
 };
 
+/** The kit's reason when its memory budget refused (`<kind>: budget (...)`), not the level or a ceiling. */
+const BUDGET_REASON = /^[^:\s]+: budget \(/u;
 /** Whole MB for `--mb`, never above the rule's largest machine (a larger one reads as a unit slip). */
 const wholeAskMb = (mb: number) =>
   Math.min(CAPACITY_RULE.readingBounds.maxTotalMb, Math.max(0, Math.ceil(mb)));
@@ -204,6 +234,8 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
   uid: number,
   input: KitAsk,
   form: KitForm = { pending: false },
+  /** The folder it is asked from (`bookingFolder` for a start whose memory is booked). */
+  cwd = "/",
 ) {
   const resolved = yield* Effect.promise(() => resolveTrusted(heavyPath, uid));
   if (resolved.type === "missing") return { type: "absent" } satisfies KitAnswer;
@@ -241,13 +273,17 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
           "--fresh",
         ]
       : null;
-  const run = (args: ReadonlyArray<string>) =>
-    runner
+  /** The pending starts' part of the ask when it goes as one sum: inside its cost, not owed. */
+  let pendingInCostMb = 0;
+  const run = (args: ReadonlyArray<string>) => {
+    pendingInCostMb =
+      args === summed ? pending.reduce((sum, entry) => sum + entry.count * entry.mb, 0) : 0;
+    return runner
       .run({
         // The file it leads to, judged above, so a link changed since is not followed.
         command: resolved.path,
         args: [...args],
-        cwd: "/",
+        cwd,
         timeout: KIT_FACTS_TIMEOUT,
         timeoutBehavior: "timedOutResult",
         // One byte past the limit, so a cut answer is one that was too long.
@@ -255,6 +291,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
         outputMode: "truncate",
       })
       .pipe(Effect.result);
+  };
   let result = yield* run(form.pending && byKind !== null ? byKind : summed);
   if (
     form.pending &&
@@ -296,12 +333,17 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
       const fits = count(objectAt(judged.facts, "fits")?.[input.kind]);
       return { type: "free", ...(fits === null ? {} : { fits }) } satisfies KitAnswer;
     }
-    case "busy":
+    case "busy": {
+      const said = kitSaid(judged.reason, judged.facts);
+      const budgetOnly = BUDGET_REASON.test(judged.reason) && said.level === "ok";
+      const freeMb = said.freeMb ?? null;
       return {
         type: "busy",
         reason: judged.reason,
-        said: kitSaid(judged.reason, judged.facts),
+        said,
+        ...(budgetOnly && freeMb !== null ? { spareMb: Math.floor(freeMb - pendingInCostMb) } : {}),
       } satisfies KitAnswer;
+    }
     default: {
       const said = stderr.trim().split(/\r?\n/u)[0]?.slice(0, 200);
       return {
@@ -356,7 +398,7 @@ interface KindFacts {
   readonly tier?: string;
   /** Whether the answer says it accepts `--pending` (absent: no answer object). */
   readonly accepts?: boolean;
-  readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
+  readonly growth?: Pick<KitReading, "agentGrowth" | "startGrowth">;
 }
 
 /** The kit's measured points when each is whole and both numbers rise; else null (today's rule). */
@@ -389,6 +431,7 @@ const factsOf = (stdout: string, kind: string): KindFacts => {
       : {};
   const said = objectAt(answer, "agentGrowth");
   const growth = said?.mode === "real" ? growthPoints(said.byAgents) : null;
+  const starts = growth === null ? null : growthPoints(said?.byStarting);
   const memory = objectAt(answer, "memory");
   const mb = memory?.costMb;
   const costLearned = memory?.costLearned;
@@ -407,7 +450,9 @@ const factsOf = (stdout: string, kind: string): KindFacts => {
       ? { tier: answer.tier }
       : {}),
     ...(typeof answer.v === "number" ? { accepts: acceptsPending(answer) } : {}),
-    ...(growth === null ? {} : { agentGrowth: growth }),
+    ...(growth === null
+      ? {}
+      : { growth: { agentGrowth: growth, ...(starts === null ? {} : { startGrowth: starts }) } }),
   };
 };
 
@@ -452,29 +497,70 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
   const said = answers.flatMap(([, { accepts }]) => (accepts === undefined ? [] : [accepts]));
   if (said.length > 0) form.pending = said.every(Boolean);
   // Every kind's answer names the same measurement; one without it (the setting just changed): none.
-  const growth = answers.every(([, facts]) => facts.tier === undefined || facts.agentGrowth)
-    ? answers.find(([, facts]) => facts.agentGrowth)?.[1].agentGrowth
+  const growth = answers.every(([, facts]) => facts.tier === undefined || facts.growth)
+    ? answers.find(([, facts]) => facts.growth)?.[1].growth
     : undefined;
   return {
     costs: Object.fromEntries(
       answers.flatMap(([kind, { cost }]) => (cost === undefined ? [] : [[kind, cost] as const])),
     ),
     tier: answers.find(([, { tier }]) => tier !== undefined)?.[1].tier ?? "unknown",
-    ...(growth === undefined ? {} : { agentGrowth: growth }),
+    ...growth,
   } satisfies KitReading;
 });
 
-/** The kit at `heavyPath` (tests give their own); `uid`: the user this server runs as. */
-const layerAt = (heavyPath: string, uid: number) =>
+/**
+ * The kit at `heavyPath` (tests give their own); `uid`: the user this server runs as; `places`:
+ * where its bookings go, `null` where none are made.
+ */
+export const layerAt = (heavyPath: string, uid: number, places: KitBookingPlaces | null) =>
   Layer.effect(
     KitFacts,
     Effect.gen(function* () {
       const runner = yield* ProcessRunner.ProcessRunner;
       /** One kit path, one form: learned from every answer it gives here (ask or reading). */
       const form: KitForm = { pending: false };
+      /** The folder an ask is made from; one that is not there (nothing booked) would fail the ask. */
+      const askedFrom = async (holder: string | undefined) => {
+        if (holder === undefined || places === null) return "/";
+        const folder = bookingFolder(places, holder);
+        return (await NodeFSP.stat(folder).catch(() => null))?.isDirectory() === true
+          ? folder
+          : "/";
+      };
+      const book =
+        places === null
+          ? {}
+          : {
+              book: Effect.fn("KitFacts.book")(function* (bookings: ReadonlyArray<KitBooking>) {
+                const problem = yield* Effect.promise(async () => {
+                  // No kit: nobody reads them, so a host without one gets no file.
+                  const found = await resolveTrusted(heavyPath, uid);
+                  if (found.type !== "file" && bookings.length > 0) return "no kit";
+                  return writeBookings(places, bookings).then(
+                    (written) => (written ? null : "a space in the state folder's path"),
+                    (error: unknown) => String(error),
+                  );
+                }).pipe(
+                  Effect.timeoutOrElse({
+                    duration: KIT_BOOK_TIMEOUT,
+                    orElse: () => Effect.succeed("no answer in time"),
+                  }),
+                );
+                if (problem !== null && problem !== "no kit") {
+                  yield* Effect.logWarning(
+                    "agent slots: a held slot could not be booked on this host; other jobs may take its memory",
+                    { problem },
+                  );
+                }
+                return problem === null;
+              }),
+            };
       return KitFacts.of({
+        ...book,
         ask: Effect.fn("KitFacts.ask")(function* (input: KitAsk) {
-          return yield* askKit(heavyPath, uid, input, form).pipe(
+          const cwd = yield* Effect.promise(() => askedFrom(input.bookedFor));
+          return yield* askKit(heavyPath, uid, input, form, cwd).pipe(
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),
@@ -492,9 +578,23 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
     const uid = yield* HostProcess.UserId;
-    const heavyPath = kitHeavyPath(platform, yield* HostProcess.HomeDirectory);
+    const home = yield* HostProcess.HomeDirectory;
+    const heavyPath = kitHeavyPath(platform, home);
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    // `heavy_facts.reserve_dir`: the kit reads its caller's.
+    const named = (yield* HostProcess.Environment).T3_CAPACITY_RESERVE_DIR;
+    const places =
+      platform === "linux"
+        ? {
+            reserveDir:
+              named !== undefined && named !== ""
+                ? named
+                : NodePath.join(home, ".config", "t3-capacity", "reserve.d"),
+            stateDir,
+          }
+        : null;
     return heavyPath !== null && uid !== undefined
-      ? layerAt(heavyPath, uid).pipe(Layer.provide(ProcessRunner.layer))
+      ? layerAt(heavyPath, uid, places).pipe(Layer.provide(ProcessRunner.layer))
       : Layer.succeed(
           KitFacts,
           KitFacts.of({

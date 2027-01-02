@@ -1,0 +1,5 @@
+- Change: A pull request watch stays quiet when a bot saves the same comment again and nothing else changed: same text, head, review decision and GitHub Actions attempts. The last told comment is kept with the watch, so a restart does not repeat it. A changed text, a fresh attempt, a review, a push, anyone else's comment beside it, or a check whose attempts cannot be told apart wakes as before.
+- Why: Every save has a new edit time, and the watch took that time as news, so agents were woken again for a comment they had already handled.
+- Setting: none
+- Default: on
+- PR: [#3161](https://github.com/scuttletoby/t3code/issues/3161)

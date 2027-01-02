@@ -171,6 +171,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as DelegateChecks from "../fork/delegateChecks.ts";
+import * as HeldMessages from "../fork/heldMessages.ts"; // Fork: agent slots
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -4294,6 +4295,7 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "thread-send",
       });
+      yield* HeldMessages.holdRefused(scope, input, target.thread, key, messageId); // Fork: agent slots
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,

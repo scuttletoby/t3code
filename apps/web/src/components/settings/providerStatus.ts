@@ -51,8 +51,12 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   );
 }
 
+export const needsInstallation = (provider: ServerProvider | undefined) =>
+  provider?.setup?.canInstall === true && welcomeAgentState(provider, null) === "install";
+
 export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
   if (provider && !provider.enabled) return "disabled";
+  if (needsInstallation(provider)) return "neutral";
   if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
   return provider?.status ?? "warning";
 }
@@ -83,6 +87,8 @@ export function getProviderSummary(
       detail: provider.message ?? null,
     };
   }
+  if (needsInstallation(provider))
+    return { headline: resolve(msg("Not installed yet")), detail: null };
   if (!provider.installed) {
     return {
       headline: resolve(msg({ context: "provider status, CLI is missing" })`Not found`),

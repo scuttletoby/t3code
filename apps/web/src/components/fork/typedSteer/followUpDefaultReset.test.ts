@@ -9,6 +9,8 @@ import {
 } from "~/hooks/useSettings";
 import { FOLLOW_UP_RESET_KEY } from "./followUpDefaultReset";
 
+import { CLIENT_DEFAULTS_3249_KEY } from "./browserDefaults";
+
 const SETTINGS_KEY = "t3code:client-settings:v1";
 const store = new Map<string, string>();
 let refusesSettings = false;
@@ -80,14 +82,55 @@ it("repeats a reset that stopped half-way, but not over a pick made in between",
   expect(saved()).toBe("queue");
 });
 
-it("only writes the marker on a new install and changes nothing it cannot read", async () => {
+it("only writes the markers on a new install and changes nothing it cannot read", async () => {
   store.clear();
   await start();
-  expect([...store]).toEqual([[FOLLOW_UP_RESET_KEY, "done"]]);
+  expect([...store].toSorted()).toEqual([
+    [CLIENT_DEFAULTS_3249_KEY, "done"],
+    [FOLLOW_UP_RESET_KEY, "done"],
+  ]);
+  expect(getClientSettings()).toMatchObject({
+    notificationMode: "notifications",
+    inAppNotificationsEnabled: true,
+    notificationsOnlyWhenNeeded: true,
+    calmSidebarEnabled: true,
+    desktopUpdatesOncePerDay: false,
+  });
 
   store.clear();
   store.set(SETTINGS_KEY, '{"followUpBehavior":"queue","wordWrap":"invalid"}');
   const before = [...store];
   await start();
   expect([...store]).toEqual(before);
+});
+
+it("preserves pre-#3249 client defaults on an existing browser install with sparse saved settings", async () => {
+  store.clear();
+  store.set(SETTINGS_KEY, JSON.stringify({ wordWrap: false }));
+  await start();
+  // One check proves every single ClientSettings key matches its exact previous value.
+  expect(getClientSettings()).toEqual({
+    ...DEFAULT_CLIENT_SETTINGS,
+    wordWrap: false,
+    notificationMode: "off",
+    inAppNotificationsEnabled: false,
+    notificationsOnlyWhenNeeded: false,
+    calmSidebarEnabled: false,
+    desktopUpdatesOncePerDay: true,
+  });
+  expect(store.get(CLIENT_DEFAULTS_3249_KEY)).toBe("done");
+
+  // Changing back to the new default sticks across restarts.
+  await persistClientSettingsPatch({ calmSidebarEnabled: true });
+  await start();
+  expect(getClientSettings().calmSidebarEnabled).toBe(true);
+});
+
+it("keeps a previous browser with only its startup marker on the old defaults", async () => {
+  store.clear();
+  store.set(FOLLOW_UP_RESET_KEY, "done");
+  await start();
+  expect(getClientSettings().calmSidebarEnabled).toBe(false);
+  expect(getClientSettings().notificationMode).toBe("off");
+  expect(getClientSettings().desktopUpdatesOncePerDay).toBe(true);
 });

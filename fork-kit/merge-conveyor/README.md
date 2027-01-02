@@ -1,7 +1,15 @@
 # merge-conveyor: the merge conveyor's fast lane, which merges every green ready pull request at once
 
 `merge-fast.sh` is the fast lane of the merge conveyor. Each run merges every green pull request that has the ready
-label. A red one is re-run once, and it merges with the owner bypass when every failure is unrelated to the change.
+label. The conveyor judges the first red result immediately, once per head and set of failed runs. It never reruns
+failed jobs. Related or unexplained failures stay red for the writer. With the bypass enabled, a full run can
+merge when every failure is unrelated or reserved for the nightly audit. The conveyor records the evidence in a
+pull request comment and files a follow-up issue for each check.
+
+A failed setup step, cancellation, timeout or startup failure can explain an infrastructure failure in a non-test
+job. A missing failed step alone proves nothing. A test that did not run stays red. A pull request that has only
+run the cheap tier still needs its one head run.
+
 A ready one that can merge only after main's newest commits (GitHub refused it as behind, or its head run cannot run
 on its old workflow file) gets GitHub's update branch, a clean merge of main, and no label; one that can merge as it is
 is never updated.
@@ -18,7 +26,7 @@ fork's own: [`.github/merge-conveyor.json`](../../.github/merge-conveyor.json)):
 | `ownerOnly`, `owners`                                           | In a public repository (`true`), only authors that match the `owners` regex take the lane.                               |
 | `labels.ready` / `first` / `hold`                               | The merge switch, the label that merges first, and the labels that keep a pull request out.                              |
 | `labels.deferred` / `bypassed`                                  | Put on after a merge (review deferred to the nightly audit) and after an owner bypass.                                   |
-| `labels.followUp` / `followUpExtra`                             | The label of the follow-up issues for unrelated or flaky failures (found by it), plus any other labels those issues get. |
+| `labels.followUp` / `followUpExtra`                             | The label used to find follow-up issues for bypassed checks, plus any other labels those issues get.                     |
 | `workflows.pullRequest`                                         | The pull request workflow. Its head run (inputs `ref` and `head`) posts `checks.fullResult`.                             |
 | `workflows.baseNightly`                                         | The base branch's full run, compared with when a check is red.                                                           |
 | `workflows.movesBase`                                           | The workflow that moves the base branch. Merges wait while it runs.                                                      |
@@ -37,7 +45,8 @@ release commit. It sets two variables:
 - `MF_CONFIG`: a copy of the project's `.github/merge-conveyor.json` from its default branch. Replace this copy when
   the file changes.
 - `MF_DIR`: the conveyor's state folder (`conveyor.log`, `review-deferred.jsonl`, and the per-pull-request records).
-  Keep the folder it already uses: the nightly audit reads `review-deferred.jsonl` there.
+  Keep the folder it already uses. The nightly audit reads `review-deferred.jsonl` there. The conveyor still
+  reads verdicts from `merge-fast-reruns` and ignores old `rerun` entries. No migration is required.
 
 Optional: `MF_MAX`, `MF_HEAD_RUNS`, `MF_SLEEP`, `MF_CU_BIN` and `MF_CU_CONFIG` (the header of `merge-fast.sh` says
 what each does). A thin adapter at the path the conveyor runs is enough:

@@ -1,0 +1,9 @@
+{
+  "why": "Drop stale user-action marks on helper commands in projected and linked work while preserving their wait and wake. (#3268)",
+  "added": [
+    "import { clearHelperWaitMarks } from \"./fork/backgroundWait.ts\";",
+    "export { normalizeHelperWaits } from \"./fork/backgroundWait.ts\";",
+    "readonly backgroundOwner?: Pick<OrchestrationV2ThreadShell, \"lineage\" | \"delegatedFrom\">;",
+    "if (input.backgroundOwner) clearHelperWaitMarks(input.backgroundOwner, byTaskId);"
+  ]
+}

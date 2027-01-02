@@ -1,5 +1,5 @@
 {
-  "why": "#532: a remote delegate_task carries its parent's MCP profile in delegatedFrom, so the upstream test of what the launch there names as its parent expects it (all, as that test's parent has no profile). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. For #2955, each box here is an upgraded machine that kept Full access as its saved default, as these tests expect; new installs start Supervised. #3193: Show the linked machine’s provider icon and account badge on remote tasks.",
+  "why": "#532: a remote delegate_task carries its parent's MCP profile in delegatedFrom, so the upstream test of what the launch there names as its parent expects it (all, as that test's parent has no profile). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. For #2955, each box here is an upgraded machine that kept Full access as its saved default, as these tests expect; new installs start Supervised. #3193: Show the linked machine’s provider icon and account badge on remote tasks. #3249: Exercise the peer default branch with placement off as preserved on upgrade.",
   "added": [
     "mcpProfile: { name: \"all\", servers: \"all\", t3Tools: \"all\" }, // Fork: the parent's MCP profile",
     "Effect.tap((peer) => peer.settings.updateSettings({ defaultRuntimeMode: \"full-access\" })), // Fork: an upgraded box",
@@ -14,6 +14,9 @@
     "expect(account?.displayName).toBe(\"C1\");",
     "expect(account?.accentColor).toBe(\"#336699\");",
     "expect(account?.driver).toBe(boxClaude.driver);",
-    "expect(providers).toContainEqual(account);"
+    "expect(providers).toContainEqual(account);",
+    "settings: Context.get(linking, ServerSettings.ServerSettingsService),",
+    "// Fork: with placement off after upgrade, worktrees start from the peer's default branch.",
+    "yield* a.settings.updateSettings({ placement: { mode: \"off\" } });"
   ]
 }

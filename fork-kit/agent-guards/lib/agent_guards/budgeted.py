@@ -194,7 +194,7 @@ def write(path, text, expect=False, mode=None, sync=True):
 class Lock:
     """The file's lock in the state folder (flock): `wait` seconds at most; `held` False when another run has it."""
 
-    def __init__(self, state_dir, name, wait=0.0):
+    def __init__(self, state_dir, name, wait=0.0, retry=0.1):
         os.makedirs(state_dir, exist_ok=True)
         self.f = open(os.path.join(state_dir, name + '.lock'), 'a')
         end = time.monotonic() + wait
@@ -207,7 +207,7 @@ class Lock:
                 if time.monotonic() >= end:
                     self.held = False
                     return
-                time.sleep(0.1)
+                time.sleep(retry)
 
     def __enter__(self):
         return self

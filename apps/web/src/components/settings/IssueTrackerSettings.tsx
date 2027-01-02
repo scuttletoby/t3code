@@ -24,6 +24,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
 import { useProjects, useServerConfigs } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { GitHubIssueRepositories } from "./fork/GitHubIssueRepository";
 import { JiraIcon, LinearIcon } from "../Icons";
 import { cn } from "~/lib/utils";
 
@@ -90,6 +91,7 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
   if (trackers.length === 0) return null;
   return (
     <SettingsSection id={searchableSetting("issue-trackers").id} title={title}>
+      <GitHubIssueRepositories environmentId={environmentId} query={query} />
       {trackers.flatMap((tracker) => {
         const added = accounts.filter((account) => account.tracker === tracker.tracker);
         // Another account is added from the first one's row, which stays while any is connected.

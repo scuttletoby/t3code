@@ -118,7 +118,10 @@ export function threadRoleRows(
     const thread = threads.get(pointer.threadId) ?? null;
     const leaderless = pointer.role === "subOrchestrator" && pointer.projectId === null;
     const problem =
-      leaderless && thread !== null ? "moved" : threadRoleProblem(thread, pointer.projectId);
+      leaderless && thread !== null
+        ? "moved"
+        : // A sub-orchestrator may be a thread of another project than its orchestrator leads.
+          threadRoleProblem(thread, pointer.role === "subOrchestrator" ? null : pointer.projectId);
     return {
       role: pointer.role,
       projectId: pointer.projectId,

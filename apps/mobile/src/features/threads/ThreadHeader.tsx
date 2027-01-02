@@ -40,6 +40,7 @@ import {
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
 import { useForkHeaderFace } from "../../fork/assistantFace/forkThreadHeader"; // Fork (assistant)
+import { useForkRoleTitleItems } from "../../fork/calmSidebar/forkThreadRoleMenu"; // Fork (thread roles)
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -124,6 +125,7 @@ export function ThreadHeader(props: {
           : { title: gt({ context: "verb, thread action" })`Settle`, icon: "checkmark" };
     titleMenu.push({ id, ...action, onPress: () => void triage[id](thread) });
   }
+  titleMenu.push(...useForkRoleTitleItems(props.draft ? undefined : props.thread)); // Fork (thread roles)
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;

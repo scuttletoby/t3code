@@ -4,6 +4,7 @@
  * screen; agents cannot change it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import { useGT } from "gt-react";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 
 import { Switch } from "../../ui/switch";
@@ -19,6 +20,7 @@ import { defaultIs } from "./forkDefaultText.logic";
 const MIXED = "The selected environments have different values. Select one environment to edit it.";
 
 export function AutomaticUpdatesRow() {
+  const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();
@@ -33,7 +35,7 @@ export function AutomaticUpdatesRow() {
       description={
         automaticMixed
           ? MIXED
-          : `For T3 run as a background service (t3 up), not the desktop app. On: installs newer releases; working agents pause for the restart, then go on. Off: use Update or t3 update yourself. ${defaultIs("automaticUpdates")}`
+          : gt`Update the background service only when agents and terminals are idle. Setting an update program disables automatic updates.`
       }
       resetAction={
         !automaticMixed && automatic !== DEFAULT_SERVER_SETTINGS.automaticUpdates ? (
@@ -99,7 +101,8 @@ export function AutomaticUpdatesQuietCommandRow() {
   );
 }
 
-function UpdateCommandRow() {
+export function UpdateCommandRow() {
+  const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();
@@ -114,7 +117,7 @@ function UpdateCommandRow() {
       description={
         mixed
           ? MIXED
-          : `A program (full path) that installs every update instead of T3: Update, clients and automatic updates. Its refusal is shown. Empty: T3 installs them. ${defaultIs("updateCommand")}`
+          : gt`Enter the full path of a program to handle manual updates and disable automatic updates.`
       }
       resetAction={
         !mixed && command !== "" ? (

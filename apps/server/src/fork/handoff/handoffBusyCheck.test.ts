@@ -32,6 +32,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -55,6 +56,7 @@ import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { dispatchHandoff, type HandoffDispatchCommand } from "./handoffDispatch.ts";
 import {
   HANDOFF_LOUD_SUFFIX,
+  HANDOFF_TURN_SUFFIX,
   handoffWriteIds,
   isHandoffSend,
   parseHandoffMessageId,
@@ -1036,11 +1038,7 @@ const claudeAdapter = (
   } as ProviderAdapter.ProviderAdapter["Service"];
 };
 
-/**
- * A Claude thread whose first run completed beside the old session's background work, and its
- * handoff, which the orchestrator already refused once for that work.
- */
-const refusedBesideWork = Effect.gen(function* () {
+const claudeSource = Effect.gen(function* () {
   const { work, selection, cwd } = yield* ClaudeThread;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -1079,6 +1077,13 @@ const refusedBesideWork = Effect.gen(function* () {
   });
   const old = before.providerSessions[0]!.id;
   const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
+  return { orchestrator, worker, sessions, threadId, first, old, handoff, work };
+});
+
+/** The same thread after a handoff refused for background work. */
+const refusedBesideWork = Effect.gen(function* () {
+  const source = yield* claudeSource;
+  const { handoff, sessions, old } = source;
   const refused = yield* dispatchHandoff(handoff);
   assert.deepInclude(refused, { type: "refused", endedWork: false });
   assert.include(
@@ -1086,7 +1091,7 @@ const refusedBesideWork = Effect.gen(function* () {
     "still running background agents or commands",
   );
   assert.isTrue(yield* sessions.isLive(old));
-  return { orchestrator, worker, sessions, threadId, first, old, handoff, work };
+  return source;
 });
 
 /** The Claude provider under {@link refusedBesideWork}, with its work still running. */
@@ -1229,6 +1234,147 @@ it.effect("two sends at once after a refusal make one handoff, with no false not
   }).pipe(Effect.provide(layerClaudeThread)),
 );
 
+const markRunning = (active: OrchestrationV2Run) =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const threadId = active.threadId;
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`event:${active.id}:running`),
+          type: "run.updated",
+          threadId,
+          runId: active.id,
+          occurredAt: now,
+          payload: { ...active, status: "running", startedAt: now },
+        },
+        {
+          id: EventId.make(`event:${active.id}:turn-running`),
+          type: "provider-turn.updated",
+          threadId,
+          runId: active.id,
+          occurredAt: now,
+          payload: {
+            id: ProviderTurnId.make(`provider-turn:${active.id}`),
+            providerThreadId: active.providerThreadId!,
+            nodeId: active.rootNodeId!,
+            runAttemptId: active.activeAttemptId!,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+      ],
+    });
+  });
+
+it.effect.each([false, true])(
+  "typed during handoff notes, gap and startup reach the fresh turn once (Send now %s)",
+  (press) =>
+    Effect.gen(function* () {
+      const { orchestrator, worker, threadId, first, handoff, work } = yield* claudeSource;
+      work.running = false;
+      const gate = yield* ThreadQueueGate.ThreadQueueGate;
+      yield* gate.setOwner({ decide: () => Effect.undefined, passes: isHandoffSend });
+      yield* gate.hold(threadId, first.id);
+      yield* writeTurn(threadId, first.id);
+      yield* worker.drain();
+      const write = (yield* runs(threadId)).at(-1)!;
+      yield* markRunning(write);
+      yield* gate.park(threadId, handoff.messageId);
+      yield* orchestrator.dispatch({ ...handoff, dispatchMode: { type: "queue_after_active" } });
+      const fresh = handoffRuns(yield* runs(threadId))[0]!;
+      const type = (phase: string, target?: OrchestrationV2Run) =>
+        Effect.gen(function* () {
+          const messageId = MessageId.make("typed:" + phase);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(phase),
+            threadId,
+            messageId,
+            text: phase,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            deliveryIntent: "steer",
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const typed = (yield* runs(threadId)).find((r) => r.userMessageId === messageId)!;
+          assert.equal(typed.status, "queued");
+          if (press) {
+            const commandId = CommandId.make("send-now:" + phase);
+            const command =
+              target === undefined
+                ? { type: "queued-run.start" as const, threadId, commandId, runId: typed.id }
+                : {
+                    type: "queued-message.promote-to-steer" as const,
+                    commandId,
+                    threadId,
+                    queuedRunId: typed.id,
+                    targetRunId: target.id,
+                  };
+            const refused = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+            assert.equal(
+              refused._tag === "OrchestratorDispatchError" && refused.cause,
+              "Starting a fresh session. Your message stays in the queue.",
+            );
+            assert.isTrue(
+              (yield* orchestrator.dispatch(command).pipe(Effect.exit))._tag === "Failure",
+            );
+          }
+          assert.equal((yield* runs(threadId)).find((r) => r.id === typed.id)?.status, "queued");
+        });
+      yield* type("notes", write);
+      yield* endRun(write);
+      yield* type("gap");
+      yield* gate.unpark(threadId);
+      yield* until(threadId, (all) => handoffRuns(all)[0]?.status !== "queued");
+      const started = handoffRuns(yield* runs(threadId))[0]!;
+      yield* type("starting", started);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("wait"),
+        threadId,
+        messageId: MessageId.make("wait"),
+        text: "Wait until done",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        explicitQueue: true,
+        createdBy: "user",
+        creationSource: "mobile",
+      });
+      yield* worker.drain();
+      yield* markRunning(started);
+      yield* until(threadId, (all) =>
+        all.some((run) => run.userMessageId === "typed:starting" && run.status === "cancelled"),
+      );
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        after.turnItems.flatMap((item) =>
+          item.type === "user_message" && item.messageId.startsWith("typed:")
+            ? [[item.runId, item.text]]
+            : [],
+        ),
+        [
+          [fresh.id, "notes"],
+          [fresh.id, "gap"],
+          [fresh.id, "starting"],
+        ],
+      );
+      assert.deepEqual(
+        after.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
+        ["wait"],
+      );
+      assert.lengthOf(
+        after.messages.filter((message) => message.id.startsWith("typed:")),
+        3,
+      );
+    }).pipe(Effect.provide(layerClaudeThread)),
+);
+
 it.effect(
   "automated deliveries and scheduled sends never steer into a running handoff-write or handoff run",
   () =>
@@ -1237,7 +1383,6 @@ it.effect(
       work.running = false;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const sink = yield* EventSink.EventSinkV2;
       const gate = yield* ThreadQueueGate.ThreadQueueGate;
       yield* gate.setOwner({
         decide: () => Effect.undefined,
@@ -1280,37 +1425,7 @@ it.effect(
           yield* worker.drain();
           const proj = yield* orchestrator.getThreadProjection(threadId);
           const active = proj.runs[0]!;
-          const now = yield* DateTime.now;
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make(`event:${active.id}:running`),
-                type: "run.updated",
-                threadId,
-                runId: active.id,
-                occurredAt: now,
-                payload: { ...active, status: "running", startedAt: now },
-              },
-              {
-                id: EventId.make(`event:${active.id}:turn-running`),
-                type: "provider-turn.updated",
-                threadId,
-                runId: active.id,
-                occurredAt: now,
-                payload: {
-                  id: ProviderTurnId.make(`provider-turn:${active.id}`),
-                  providerThreadId: active.providerThreadId!,
-                  nodeId: active.rootNodeId!,
-                  runAttemptId: active.activeAttemptId!,
-                  nativeTurnRef: null,
-                  ordinal: 1,
-                  status: "running",
-                  startedAt: now,
-                  completedAt: null,
-                },
-              },
-            ],
-          });
+          yield* markRunning(active);
           return active;
         });
 
@@ -1966,4 +2081,174 @@ it.effect(
       assert.equal(handoffRun.providerInstanceId, openSelection.instanceId);
       assert.equal(wakeRun.status, "queued");
     }).pipe(Effect.provide(layerTwoClaudeAccounts)),
+);
+
+it.effect.each([
+  ["moved, its first task", "moved", "task"],
+  ["moved, a later task", "moved", "follow-up"],
+  ["the move taken out of the queue", "taken out", "task"],
+] as const)("a parent gets one result of a child's long turn: %s", ([, then, which]) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const parentId = ThreadId.make(`thread:long-turn-parent-${then[0]}-${which}`);
+    const parent = orchestrator.getThreadProjection(parentId);
+    // As the handoff service owns the gate: the move waits for its notes.
+    const gate = yield* ThreadQueueGate.ThreadQueueGate;
+    yield* gate.setOwner({
+      decide: (_, runId) => Effect.succeed(runId),
+      passes: isHandoffSend,
+    });
+    yield* quietThread(parentId, (running) =>
+      orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`delegate:${parentId}`),
+        parentThreadId: parentId,
+        parentRunId: running.id,
+        parentNodeId: running.rootNodeId!,
+        task: "Ship X",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        createdBy: "agent",
+        creationSource: "mcp",
+      }),
+    );
+    const childId = (yield* parent).subagents[0]!.childThreadId!;
+    /** The reply and the end of a turn, as a provider writes them. */
+    const answer = (run: OrchestrationV2Run, text: string) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const messageId = MessageId.make(`message:${run.id}:reply`);
+        const of = { threadId: childId, runId: run.id, nodeId: run.rootNodeId };
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make(`event:${run.id}:reply`),
+              type: "message.updated",
+              threadId: childId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...of,
+                id: messageId,
+                role: "assistant",
+                text,
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "provider",
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make(`event:${run.id}:reply-item`),
+              type: "turn-item.updated",
+              threadId: childId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...of,
+                id: TurnItemId.make(`turn-item:${run.id}:reply`),
+                type: "assistant_message",
+                messageId,
+                text,
+                streaming: false,
+                providerThreadId: run.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 5,
+                status: "completed",
+                title: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        yield* endRun(run);
+      });
+    if (which === "follow-up") {
+      yield* answer((yield* runs(childId))[0]!, "X is shipped.");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`next:${childId}`),
+        threadId: childId,
+        messageId: MessageId.make(`message:next:${childId}`),
+        text: "Now ship Y",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: parentId,
+      });
+    }
+    const earlier = (yield* parent).subagents.length - 1;
+    const long = (yield* runs(childId)).at(-1)!;
+    yield* markRunning(long);
+    const working = (yield* runs(childId)).find((run) => run.id === long.id)!;
+    const command = handoffCommand(childId, long.id);
+    const moveId = MessageId.make(`${command.messageId}${HANDOFF_TURN_SUFFIX}:loud`);
+    yield* gate.park(childId, moveId);
+    assert.equal(
+      yield* dispatchHandoff(
+        {
+          ...command,
+          messageId: moveId,
+          senderThreadId: childId,
+        },
+        undefined,
+        undefined,
+        "behindWrite",
+      ),
+      "sent",
+    );
+    const task = () => Effect.map(parent, ({ subagents }) => subagents[earlier]!);
+    /** The task once the parent has its result: that lands a moment after the child's run ends. */
+    const reported = Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const afterSequence = yield* sink.latestSequence({ threadId: parentId });
+      const now = (yield* task()).result;
+      if (now !== null) return now;
+      const first = yield* sink.stream({ threadId: parentId, afterSequence }).pipe(
+        Stream.mapEffect(task),
+        Stream.filter(({ result }) => result !== null),
+        Stream.runHead,
+      );
+      return Option.getOrThrow(first).result ?? "";
+    });
+    const tasks = (yield* parent).subagents.length;
+    const moved = handoffRuns(yield* runs(childId))[0]!;
+    assert.equal(moved.status, "queued");
+    assert.equal(moved.delegatedTaskId, long.delegatedTaskId);
+    if (then === "taken out") {
+      yield* answer(working, "X is shipped after all.");
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`cancel:${moved.id}`),
+        threadId: childId,
+        runId: moved.id,
+      });
+      assert.include(yield* reported, "X is shipped after all.");
+      return;
+    }
+    // The turn ends with its notes: they are no result.
+    yield* answer(working, "[T3 handoff notes]\nNext: run the tests.");
+    assert.equal(handoffRuns(yield* runs(childId))[0]!.status, "queued");
+    yield* gate.unpark(childId);
+    yield* until(childId, (all) => handoffRuns(all)[0]?.status !== "queued");
+    const fresh = handoffRuns(yield* runs(childId))[0]!;
+    assert.isNull((yield* task()).result);
+    assert.notEqual(fresh.providerThreadId, long.providerThreadId);
+    yield* markRunning(fresh);
+    yield* answer(handoffRuns(yield* runs(childId))[0]!, "All of it is shipped, with tests.");
+    const result = yield* reported;
+    assert.include(result, "All of it is shipped, with tests.");
+    assert.notInclude(result, "[T3 handoff notes]");
+    // The move is no task of its own, which would be a second result.
+    assert.lengthOf((yield* parent).subagents, tasks);
+  }).pipe(Effect.provide(Layer.mergeAll(ThreadQueueGate.layer, layerTest))),
 );

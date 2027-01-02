@@ -12,9 +12,11 @@
                                              prints the line that pins its key to `caretaker receive NAME` there
   caretaker-user-install --report-uninstall  stop and remove that reporter
 
-Copies bin/caretaker, lib/caretaker/*.py and common/{t3_api,filler_work}.py to ~/.local/share/fork-kit/caretaker
-(a new copy beside the old, swapped in one rename), writes the systemd user units, and enables the timer. It loads
-the config with the new copy and installs nothing when the caretaker refuses it. Safe to run again. No root.
+Copies bin/caretaker, lib/caretaker/*.py and common/{t3_api,filler_work}.py to ~/.local/share/fork-kit/caretaker (a
+new copy beside the old, switched in one step) and writes the systemd user units from systemd/. It first loads the
+config with the new copy and installs nothing when the caretaker refuses it; a later error puts the old copy and units
+back. Only the first install starts a systemd timer: run again, it updates and leaves the timer on or off as it was.
+No root.
 --report is done only when the scheduler's own first run of the reporter succeeded (its exit status): a reporter that
 cannot read or send from where the scheduler runs it is an error now, not a silent minute job.
 On a pc-agents machine (fork-kit/pc-agents) it writes nothing: user units there fail its walls and stop T3, and its
@@ -25,6 +27,9 @@ import argparse, glob, json, os, re, shutil, subprocess, sys, time
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 COMMON = os.path.join(os.path.dirname(KIT), 'common')
+sys.path.insert(0, COMMON)
+import user_kit  # noqa: E402
+
 HOME = os.path.expanduser('~')
 DEST = os.path.join(HOME, '.local', 'share', 'fork-kit', 'caretaker')
 UNITS = os.path.join(HOME, '.config', 'systemd', 'user')
@@ -54,11 +59,11 @@ def refuse_on_pc_agents():
 
 
 def files():
-    out = [('bin/caretaker', os.path.join(KIT, 'bin', 'caretaker')),
-           ('common/t3_api.py', os.path.join(COMMON, 't3_api.py')),
-           ('common/filler_work.py', os.path.join(COMMON, 'filler_work.py'))]
+    out = {'bin/caretaker': os.path.join(KIT, 'bin', 'caretaker'),
+           'common/t3_api.py': os.path.join(COMMON, 't3_api.py'),
+           'common/filler_work.py': os.path.join(COMMON, 'filler_work.py')}
     for p in sorted(glob.glob(os.path.join(KIT, 'lib', 'caretaker', '*.py'))):
-        out.append((f'lib/caretaker/{os.path.basename(p)}', p))
+        out[f'lib/caretaker/{os.path.basename(p)}'] = p
     return out
 
 
@@ -69,56 +74,36 @@ def call(argv, must=True):
     return p
 
 
-def copy_kit(check):
-    """The kit copied beside the old one and swapped in by renames; check(new copy) may refuse it (exits)."""
-    new = DEST + '.new'
-    if os.path.isdir(new):
-        shutil.rmtree(new)          # a copy left by a stop half-way: made again
-    for rel, src in files():
-        dst = os.path.join(new, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(src, dst)
-    os.chmod(os.path.join(new, 'bin', 'caretaker'), 0o755)
-    check(new)
-    old = DEST + '.old'
-    if os.path.isdir(old):
-        shutil.rmtree(old)
-    if os.path.isdir(DEST):
-        os.rename(DEST, old)
-    os.rename(new, DEST)
-    if os.path.isdir(old):
-        shutil.rmtree(old)
+def systemctl(*args, must=True):
+    return call(['systemctl', '--user', *args], must=must)
 
 
 def install(config):
     refuse_on_pc_agents()
-
-    def check(new):
-        p = call([sys.executable, '-I', '-B', os.path.join(new, 'bin', 'caretaker'), 'status', '--config', config],
-                 must=False)
-        if p.returncode != 0:
-            shutil.rmtree(new)
-            sys.exit(f'caretaker-user-install: the caretaker refuses {config}: {p.stderr.strip()[-400:]}; '
-                     'nothing changed')
-    copy_kit(check)
-    os.makedirs(UNITS, exist_ok=True)
+    texts = {}
     for n in NAMES:
         with open(os.path.join(KIT, 'systemd', n)) as f:
             text = f.read()
         if config != os.path.join(HOME, '.config', 'caretaker', 'config.json'):
             text = text.replace('%h/.config/caretaker/config.json', config)
-        part = os.path.join(UNITS, n + '.part')
-        with open(part, 'w') as f:
-            f.write(text)
-        os.replace(part, os.path.join(UNITS, n))
-    call(['systemctl', '--user', 'daemon-reload'])
-    call(['systemctl', '--user', 'enable', '--now', 'caretaker.timer'])
-    print(f'caretaker installed in {DEST}; timer on (every 5 min). Mode is the config\'s "mode".')
+        texts[os.path.join(UNITS, n)] = text
+    with user_kit.Install(DEST) as kit:
+        new = kit.stage(files())
+        p = call([sys.executable, '-I', '-B', os.path.join(new, 'bin', 'caretaker'), 'status', '--config', config],
+                 must=False)
+        if p.returncode != 0:
+            sys.exit(f'caretaker-user-install: the caretaker refuses {config}: {p.stderr.strip()[-400:]}; '
+                     'nothing changed')
+        kit.switch()
+        on = kit.timer(NAMES[1], texts, systemctl)
+    print(f'caretaker installed in {DEST}; ' + ('timer on (every 5 min).' if on else
+          f'the timer is off, as it was (systemctl --user enable --now {NAMES[1]} turns it on).')
+          + ' Mode is the config\'s "mode".')
 
 
 def uninstall():
     call(['systemctl', '--user', 'disable', '--now', 'caretaker.timer'], must=False)
-    for n in NAMES:
+    for n in (*NAMES, NAMES[1] + user_kit.FIRST):
         try:
             os.remove(os.path.join(UNITS, n))
         except FileNotFoundError:
@@ -254,13 +239,29 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
         call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'caretaker-report:{name}', '-f', KEY])
     with open(KEY + '.pub') as f:
         pub = ' '.join(f.read().split()[:2])
-    copy_kit(lambda new: None)
     rc = {'name': name, 'ssh': ssh, 'globs': globs}
     if pins or pin_names:
         rc.update(pins=list(pins), pinNames=list(pin_names))
-    _write(REPORT_CONFIG, json.dumps(rc, indent=1) + '\n')
     py = sys.executable
     entry = os.path.join(DEST, 'bin', 'caretaker')
+    with user_kit.Install(DEST) as kit:
+        kit.stage(files())
+        kit.switch()
+        kit.write(REPORT_CONFIG, json.dumps(rc, indent=1) + '\n')
+        on = sys.platform == 'darwin' or os.name == 'nt' or kit.timer(REPORT_UNITS[1], {
+            os.path.join(UNITS, REPORT_UNITS[0]):
+            '# caretaker reporter (fork-kit/caretaker): written by caretaker-user-install --report.\n'
+            '[Unit]\nDescription=caretaker: send this machine\'s worktree list to the caretaker\n\n'
+            f'[Service]\nType=oneshot\nExecStart={py} -I -B {entry} report\nNice=10\nUMask=0077\n',
+            os.path.join(UNITS, REPORT_UNITS[1]):
+            '# caretaker reporter (fork-kit/caretaker): written by caretaker-user-install --report.\n'
+            '[Unit]\nDescription=caretaker reporter every 3 minutes\n\n'
+            '[Timer]\nOnBootSec=30s\nOnUnitInactiveSec=3min\nAccuracySec=5s\n\n'
+            '[Install]\nWantedBy=timers.target\n'}, systemctl)
+    if not on:
+        print(f'caretaker reporter {name} updated; its timer is off, as it was: nothing is sent '
+              f'(systemctl --user enable --now {REPORT_UNITS[1]} turns it on).')
+        return
     print('Pin this key on the caretaker\'s machine (one line in ~/.ssh/authorized_keys there):')
     print(f'  command="<caretaker bin> receive {name} --config <its config>",restrict {pub} caretaker-report:{name}')
     print('Waiting for the scheduler\'s first run of the reporter to finish ...', flush=True)
@@ -284,18 +285,6 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
               '/TR', subprocess.list2cmdline([pyw if os.path.exists(pyw) else py, '-I', '-B', entry, 'report'])])
         where, (code, why) = f'scheduled task "{TASK}"', first_run_task()
     else:
-        os.makedirs(UNITS, exist_ok=True)
-        _write(os.path.join(UNITS, REPORT_UNITS[0]),
-               '# caretaker reporter (fork-kit/caretaker): written by caretaker-user-install --report.\n'
-               '[Unit]\nDescription=caretaker: send this machine\'s worktree list to the caretaker\n\n'
-               f'[Service]\nType=oneshot\nExecStart={py} -I -B {entry} report\nNice=10\nUMask=0077\n')
-        _write(os.path.join(UNITS, REPORT_UNITS[1]),
-               '# caretaker reporter (fork-kit/caretaker): written by caretaker-user-install --report.\n'
-               '[Unit]\nDescription=caretaker reporter every 3 minutes\n\n'
-               '[Timer]\nOnBootSec=30s\nOnUnitInactiveSec=3min\nAccuracySec=5s\n\n'
-               '[Install]\nWantedBy=timers.target\n')
-        call(['systemctl', '--user', 'daemon-reload'])
-        call(['systemctl', '--user', 'enable', '--now', REPORT_UNITS[1]])
         where, (code, why) = 'systemd user timer caretaker-report.timer', first_run_systemd()
     if why or code:
         sys.exit(f'caretaker-user-install: reporter {name} is scheduled ({where}) but its first scheduled run '
@@ -314,7 +303,7 @@ def report_uninstall():
         paths = []
     else:
         call(['systemctl', '--user', 'disable', '--now', REPORT_UNITS[1]], must=False)
-        paths = [os.path.join(UNITS, n) for n in REPORT_UNITS]
+        paths = [os.path.join(UNITS, n) for n in (*REPORT_UNITS, REPORT_UNITS[1] + user_kit.FIRST)]
     for path in paths + [REPORT_CONFIG]:
         try:
             os.remove(path)
@@ -324,6 +313,8 @@ def report_uninstall():
 
 
 def main():
+    if os.name != 'nt' and os.geteuid() == 0:
+        sys.exit('caretaker-user-install: run it as the user whose caretaker this is, not as root')
     ap = argparse.ArgumentParser(prog='caretaker-user-install')
     ap.add_argument('--config', default=os.path.join(HOME, '.config', 'caretaker', 'config.json'))
     ap.add_argument('--uninstall', action='store_true')

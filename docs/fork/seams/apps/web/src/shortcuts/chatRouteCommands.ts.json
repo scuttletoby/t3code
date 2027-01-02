@@ -1,0 +1,4 @@
+{
+  "added": ["settings.boringSidebarEnabled ? 0 : scopeKeys.length, // Fork: global New thread"],
+  "why": "Global New thread opens Sources and existing projects, even with zero or one project. Explicit project actions still create directly."
+}
