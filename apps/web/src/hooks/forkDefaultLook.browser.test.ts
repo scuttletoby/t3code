@@ -3,6 +3,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import indexHtml from "../../index.html?raw";
+import { invalidateCustomThemes } from "../themePalette";
 import * as theme from "./useTheme";
 
 const bootScript = /<script>([\s\S]*?)<\/script>/.exec(indexHtml)![1]!;
@@ -20,7 +21,9 @@ function start(stored: Record<string, string>) {
     })) as unknown as typeof window.matchMedia;
   new Function(bootScript)();
   const painted = root.classList.contains("dark") ? "dark" : "light";
-  theme.refreshTheme(); // the read and paint of a start; the module itself loads once per file
+  // The modules load once per file, so drop what the last start cached, then read and paint as a start does.
+  invalidateCustomThemes();
+  theme.refreshTheme();
   return {
     painted,
     [Symbol.dispose]: () => {
