@@ -66,7 +66,7 @@ if "refuse" in parts:
     code, out = vin("mkdir -p /usr/local/lib/t3code /home/p/x && cp /root/lab/guard.py /usr/local/lib/t3code/ && (adduser -D p || useradd p) 2>/dev/null; chown -R p /home/p; cat /etc/passwd > /tmp/b; %s setup --person p /home/p/x; echo; cmp /etc/passwd /tmp/b && ls -d /etc/t3code /var/lib/t3code-free 2>&1" % G)
     print(out); sys.exit(0 if '"ok": false' in out and "t3free" not in vin("cat /etc/passwd")[1] else 1)
 for part in parts:
-    if part == "boot":
+    if part in ("boot", "again"):
         continue
     print("# %s" % part, flush=True)
     if vin("cd /root/lab && %s -u %s.py" % (PY, part), 1500, show=True)[0]:
@@ -127,5 +127,20 @@ if "boot" in parts:
         power_cut(); boot(); c = json.loads(vin(G + "check")[1].split("\n")[-1]); r = json.loads(vin(G + "undo")[1].split("\n")[-1])
         rightly("power cut in undo at '%s': not called protected, run again" % step, not c["ok"] and r["ok"] and vin("ls -d /etc/t3code /var/lib/t3code-* /etc/systemd/system/t3code*; id t3free")[1].count("No such file") >= 2, [c["why"][:1], r])
         vin(G + SETUP)
+if "again" in parts:
+    vin(PY + " -c \"import sys;sys.path.insert(0,'/root/lab');import lab;lab.person();print(lab.setup())\"")
+    vin("printf 'sleep 9999' > /var/lib/t3code-free/start; chown t3free /var/lib/t3code-free/start; loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config; sync" % PY)
+    good = 0
+    for n in range(10):
+        vin("reboot", 20); time.sleep(8); up(); began = time.time(); live = False
+        while time.time() - began < 45 and not live:
+            live = vin("systemctl is-active t3code-free")[1] == "active"; time.sleep(1)
+        good += live
+        print("| restart %d | %s | %d s after the answer |" % (n + 1, "started" if live else "**NOT STARTED**", time.time() - began), flush=True)
+        if not live:
+            print(vin("ls -l /var/lib/systemd/linger; u=$(id -u lab-person); systemctl status user@$u user-runtime-dir@$u systemd-logind --no-pager -n 15; journalctl -b --no-pager -o cat -p warning | tail -25; journalctl -b --no-pager -o cat -u t3code-free -u t3code-gate -u 't3code-guard*' | tail; ausearch -m avc -ts boot | tail -8")[1][-5000:], flush=True)
+    print("## started after %d of 10 restarts" % good)
+    if good < 10:
+        failed.append("again")
 power_cut()
 print("## not as wanted: %s" % failed); sys.exit(1 if failed else 0)

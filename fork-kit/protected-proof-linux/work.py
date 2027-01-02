@@ -49,7 +49,7 @@ if "browser" in sys.argv:
     for f in ("free-work.sh",):
         put(FREE + "/" + f, open(lab.HERE + "/" + f).read(), who="t3free")
     look = """export PATH=$HOME/tools/node/bin:$PATH; cd $HOME/work
-    [ -d $HOME/.cache/ms-playwright ] || npx -y playwright@1.56.1 install chromium-headless-shell > $HOME/pw.log 2>&1
+    [ -d $HOME/.cache/ms-playwright ] || npx -y playwright@1.66.1 install chromium-headless-shell > $HOME/pw.log 2>&1 || tail -c 400 $HOME/pw.log > $HOME/look.err
     b=$(find $HOME/.cache/ms-playwright -type f -name 'headless_shell' -o -type f -name 'chrome-headless-shell' | head -1)
     echo '<title>x</title><p>free-page</p>' > p.html
     timeout 40 $b --disable-gpu --dump-dom file://$HOME/work/p.html > $HOME/look.out 2> $HOME/look.err"""
