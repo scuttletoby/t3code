@@ -515,7 +515,11 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
 
 it.effect("refuses a cleanup command that Windows would run through a shell, and says so", () => {
   const warnings: Array<string> = [];
-  const logger = Logger.make(({ message }) => void warnings.push(JSON.stringify(message)));
+  const warned = Deferred.makeUnsafe<void>();
+  const logger = Logger.make(({ message }) => {
+    warnings.push(JSON.stringify(message));
+    Deferred.doneUnsafe(warned, Effect.void);
+  });
   return Effect.gen(function* () {
     const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
     yield* Layer.build(
@@ -536,6 +540,8 @@ it.effect("refuses a cleanup command that Windows would run through a shell, and
       payload: {},
     } as OrchestrationV2DomainEvent);
     yield* TestClock.adjust("1 second");
+    // A .cmd launcher is read from disk first, which the test clock does not wait for.
+    yield* Deferred.await(warned);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("through a shell");
   }).pipe(
