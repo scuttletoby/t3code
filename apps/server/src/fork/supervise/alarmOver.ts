@@ -63,7 +63,7 @@ export const makeAlarmOver = (input: {
           id: task.id,
           parent,
           child: task.childThreadId,
-          ...(task.remoteChild === undefined ? {} : { remote: task.remoteChild }),
+          remote: task.remoteChild,
         }),
     );
   });
@@ -131,27 +131,25 @@ export const makeAlarmOver = (input: {
     );
   });
 
-  const over = (entry: LedgerEntry) => {
+  const over = Effect.fnUntraced(function* (entry: LedgerEntry) {
     // The last tick read every source and no longer gave it.
-    if (entry.state === "cleared" || entry.state === "done") return Effect.succeed(true);
+    if (entry.state === "cleared" || entry.state === "done") return true;
     switch (entry.kind) {
       case "report_undelivered":
       case "ended_no_report":
-        return reportOver(entry);
+        return yield* reportOver(entry);
       case "child_dead":
       case "child_silent":
-        return childMovedOn(entry);
+        return yield* childMovedOn(entry);
       case "checks_cancelled":
       case "task_looping":
-        return pullRequestOver(entry);
+        return yield* pullRequestOver(entry);
       default:
-        return entry.subject.startsWith("wait:")
-          ? waitClosed(entry)
-          : entry.subject.startsWith("watch:")
-            ? pullRequestOver(entry)
-            : Effect.succeed(false);
+        if (entry.subject.startsWith("wait:")) return yield* waitClosed(entry);
+        if (entry.subject.startsWith("watch:")) return yield* pullRequestOver(entry);
+        return false;
     }
-  };
+  });
 
   /** Every task a result reminder (fork/delegatedResults) names was taken. */
   const reminderOver = Effect.fnUntraced(function* (parent: ThreadId, messageId: string) {

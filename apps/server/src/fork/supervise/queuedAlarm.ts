@@ -23,28 +23,27 @@ export class QueuedAlarm extends Context.Service<
     /** Set by the supervisor at its start. */
     readonly setJudge: (judge: Judge) => Effect.Effect<void>;
   }
->()("t3/fork/supervise/QueuedAlarm") {}
+>()("t3/fork/supervise/queuedAlarm") {}
 
 export const layer = Layer.sync(QueuedAlarm, () => {
   let judge: Judge | undefined;
   return {
-    over: (threadId, messageId) =>
-      judge === undefined
-        ? Effect.succeed(false)
-        : judge(threadId, messageId).pipe(
-            Effect.timeoutOrElse({
-              duration: ANSWER_LIMIT,
-              orElse: () => Effect.succeed(false),
-            }),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("supervisor: a queued alarm could not be checked", {
-                threadId,
-                messageId,
-                cause,
-              }).pipe(Effect.as(false)),
-            ),
-          ),
-    setJudge: (next) => Effect.sync(() => void (judge = next)),
+    over: Effect.fn("QueuedAlarm.over")(function* (threadId, messageId) {
+      if (judge === undefined) return false;
+      return yield* judge(threadId, messageId).pipe(
+        Effect.timeoutOrElse({ duration: ANSWER_LIMIT, orElse: () => Effect.succeed(false) }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("supervisor: a queued alarm could not be checked", {
+            threadId,
+            messageId,
+            cause,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+    }),
+    setJudge: Effect.fn("QueuedAlarm.setJudge")(function* (next) {
+      yield* Effect.sync(() => void (judge = next));
+    }),
   };
 });
 

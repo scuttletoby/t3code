@@ -697,9 +697,14 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
     },
   );
 
-  for (const linked of [false, true]) {
-    const where = linked ? "a linked child" : "a child here";
-    it.effect(`${where}: a result in line for an agent slot is on its way, not lost`, () => {
+  const children = [
+    { where: "a child here", linked: false },
+    { where: "a linked child", linked: true },
+  ];
+
+  it.effect.each(children)(
+    "$where: a result in line for an agent slot is on its way, not lost",
+    ({ linked }) => {
       const state = threadsState();
       state.linked = linked;
       state.slotsFull = true;
@@ -730,43 +735,46 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         assert.strictEqual(state.sent.length, 1);
         assert.strictEqual(state.sent[0]!.text.includes("environmentId mac"), linked);
       }).pipe(Effect.provide(world(new Set(), undefined, state)));
-    });
+    },
+  );
 
-    it.effect(
-      `${where}: an alarm that waited for a slot never goes into the turn that reads the result`,
-      () => {
-        const state = threadsState();
-        state.linked = linked;
-        state.slotsFull = true;
-        return Effect.gen(function* () {
-          const { read, ledger, fs } = yield* files;
-          const supervisor = yield* Supervisor.make();
-          const states = Effect.map(fs.readFileString(ledger), (text) =>
-            JSON.parse(text).entries.map((entry: { state: string }) => entry.state),
-          );
-          yield* supervisor.tick();
-          yield* supervisor.tick();
-          assert.deepStrictEqual(yield* states, ["sending"]);
-          // The result's own message starts the parent's turn. A running thread needs no slot.
-          state.slotsFull = false;
-          state.runs.set(P, ["p-r2"]);
-          state.runStatus.set(P, "running");
-          yield* supervisor.tick();
-          assert.deepStrictEqual(state.sent, []);
-          state.delivered = true;
-          state.runStatus.delete(P);
-          yield* supervisor.tick();
-          assert.deepStrictEqual(rows(yield* read), []);
-          assert.deepStrictEqual(state.sent, []);
-          // That turn dropped it unread: nobody was told before, so now it is, once.
-          state.delivered = false;
-          for (let i = 0; i < 3; i += 1) yield* supervisor.tick();
-          assert.strictEqual(state.sent.length, 1);
-        }).pipe(Effect.provide(world(new Set(), undefined, state)));
-      },
-    );
+  it.effect.each(children)(
+    "$where: an alarm that waited for a slot never goes into the turn that reads the result",
+    ({ linked }) => {
+      const state = threadsState();
+      state.linked = linked;
+      state.slotsFull = true;
+      return Effect.gen(function* () {
+        const { read, ledger, fs } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        const states = Effect.map(fs.readFileString(ledger), (text) =>
+          JSON.parse(text).entries.map((entry: { state: string }) => entry.state),
+        );
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* states, ["sending"]);
+        // The result's own message starts the parent's turn. A running thread needs no slot.
+        state.slotsFull = false;
+        state.runs.set(P, ["p-r2"]);
+        state.runStatus.set(P, "running");
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.sent, []);
+        state.delivered = true;
+        state.runStatus.delete(P);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(rows(yield* read), []);
+        assert.deepStrictEqual(state.sent, []);
+        // That turn dropped it unread: nobody was told before, so now it is, once.
+        state.delivered = false;
+        for (let i = 0; i < 3; i += 1) yield* supervisor.tick();
+        assert.strictEqual(state.sent.length, 1);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
 
-    it.effect(`${where}: an alarm in the queue is over once its result was taken`, () => {
+  it.effect.each(children)(
+    "$where: an alarm in the queue is over once its result was taken",
+    ({ linked }) => {
       const state = threadsState();
       state.linked = linked;
       return Effect.gen(function* () {
@@ -785,8 +793,8 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         state.delivered = true;
         assert.isTrue(yield* supervisor.queuedOver(P, id));
       }).pipe(Effect.provide(world(new Set(), undefined, state)));
-    });
-  }
+    },
+  );
 
   it.effect(
     "alarms due for one thread at once are one message, found again after a restart",

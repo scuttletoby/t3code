@@ -67,7 +67,9 @@ export interface SourceRead {
 /** Whether `read` is the parent's read of this task's child. */
 export const isReadOf = (
   read: SourceRead,
-  task: Pick<SourceTask, "id" | "parent" | "child" | "remote">,
+  task: Pick<SourceTask, "id" | "parent" | "child"> & {
+    readonly remote?: { readonly threadId: string } | undefined;
+  },
 ) =>
   read.reader === task.parent &&
   (read.task === task.id ||
