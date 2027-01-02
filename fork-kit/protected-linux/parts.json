@@ -1,4 +1,13 @@
 [
+ {"name": "smoke ubuntu-22.04", "os": "ubuntu-22.04", "run": "host smoke"},
+ {"name": "smoke ubuntu-24.04", "os": "ubuntu-24.04", "run": "host smoke"},
+ {"name": "smoke ubuntu-26.04", "os": "ubuntu-26.04", "run": "host smoke"},
+ {"name": "smoke debian-12", "os": "ubuntu-24.04", "run": "vm https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2 smoke"},
+ {"name": "smoke debian-13", "os": "ubuntu-24.04", "run": "vm https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2 smoke"},
+ {"name": "smoke fedora-44", "os": "ubuntu-24.04", "run": "vm https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 smoke"},
+ {"name": "smoke opensuse-tumbleweed", "os": "ubuntu-24.04", "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 smoke"},
+ {"name": "smoke arch", "os": "ubuntu-24.04", "run": "vm https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 smoke"},
+ {"name": "smoke almalinux-9", "os": "ubuntu-24.04", "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 smoke"},
  {"name": "firewalls ubuntu-24.04", "os": "ubuntu-24.04", "run": "host wall firewalld"},
  {"name": "work ubuntu-22.04", "os": "ubuntu-22.04", "run": "host work browser"},
  {"name": "work ubuntu-24.04", "os": "ubuntu-24.04", "run": "host work browser"},

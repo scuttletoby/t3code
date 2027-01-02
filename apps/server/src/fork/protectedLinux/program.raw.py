@@ -1232,11 +1232,14 @@ def repair(record):
 
 
 def start():
-    remove(STOPPED)
+    remove(STOPPED); remove(RUN + "/refused")
     sh("systemctl", "reset-failed", FREE)
     code, out = sh("systemctl", "start", FREE)  # its test and its look take the lock themselves
     with alone():
         answer = check()
+    refused = text_of(RUN + "/refused")
+    if code and refused:
+        return json.loads(refused)
     if code:
         raise Impossible("Free time did not start: " + (sh("journalctl", "-u", FREE, "-n", "3", "--no-pager", "-o", "cat")[1][-300:] or out))
     return answer
@@ -1286,10 +1289,19 @@ def gate():
 
 def seen(main):
     """Right after the start: the running unit itself, and the rule with its new number."""
+    try:
+        return looked_at(main)
+    except (Refuse, Impossible) as e:  # systemd only says that a program of the unit failed
+        os.makedirs(RUN, 0o755, exist_ok=True); write(RUN + "/refused", json.dumps(e.answer), 0o600)
+        raise
+
+
+def looked_at(main):
     with alone():  # a test that runs beside this one has a program of the account outside the unit for a moment
         record = read_record()
         assert_running(record, main)
         sys.stderr.write("localhost: %s\n" % (put_wall(record) or "closed"))
+    remove(RUN + "/refused")
     return {"closed": True}
 
 
@@ -1545,7 +1557,8 @@ def answer_to(word, rest, by_socket=False):
     try:
         if word not in actions:
             raise Impossible("Unknown word. Say setup, check, repair, stop, allow or undo.")
-        return 0, actions[word]()
+        answer = actions[word]()
+        return 1 if answer.get("closed") is False else 0, answer
     except (Refuse, Impossible, Questions) as e:
         return 1, e.answer
     except Exception as e:  # whatever went wrong: not closed

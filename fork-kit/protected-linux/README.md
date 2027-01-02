@@ -6,6 +6,7 @@ there), because they make accounts, units, mounts and firewall rules.
 
 | Part       | What it does                                                                                                    |
 | ---------- | --------------------------------------------------------------------------------------------------------------- |
+| `smoke`    | the ordinary way once, in about a minute, with the journal when something is wrong                               |
 | `doors`    | every way in: as the person, as the second account alone, with closed folders, and in the real unit             |
 | `life`     | `way`, `cuts` (setup and undo ended at every step), `states` (everything broken once), `cost` (up to 100,000 files) |
 | `race`     | the person's programs swap a folder for a link while the program works: first a plain one, which is fooled      |
