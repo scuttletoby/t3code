@@ -28,7 +28,8 @@ except (OSError, ValueError, KeyError, TypeError):
     emit('align.no-result', 'warn', f'fork-align has no readable result at {path}', where=path, fix=FIX_RUN)
     sys.exit(0)
 
-age = (datetime.datetime.now(datetime.timezone.utc) - at).total_seconds() / 60
+now = datetime.datetime.now(datetime.timezone.utc)
+age = (now - at).total_seconds() / 60
 if age > stale:
     emit('align.stale', 'warn', f'fork-align last ran {int(age)} minutes ago', where=path, fix=FIX_RUN)
 if r.get('note'):
@@ -59,7 +60,9 @@ for x in r.get('repos') or []:
             emit('align.pin-behind', 'warn', text + (f' (bump failed: {pr["error"]})' if pr.get('error') else ''),
                  where=repo, fix='fork-align tick opens the pin pull request', key=repo)
 for k in r.get('kits') or []:
-    if k.get('status') == 'behind':
+    # waitUntil: the kits timer has not had its turn since the release (align.kits_wait); past it, the kit is behind
+    if k.get('status') == 'behind' and not (k.get('waitUntil') and
+                                            now <= datetime.datetime.fromisoformat(k['waitUntil'])):
         emit('align.kit-behind', 'warn', f'kit {k["kit"]} runs {k.get("sha", "")[:12]}, not {latest}'
              + ('' if k.get('managed') else ' (no automatic upgrade configured)'), where=k['kit'], key=k['kit'],
              fix='fork-align kits --apply (root), or the kit\'s bootstrap' if k.get('managed') else
