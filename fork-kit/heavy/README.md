@@ -1195,7 +1195,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
-  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb", "starting"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
   user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
@@ -1210,7 +1210,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
-  their growth together from it. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
+  their growth together from it. `starting` is how many of the agents were younger than 10 minutes. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
   process (the agent; T3 starts it in its thread's folder), a git worktree counted as its main checkout. A project with at least 10 runs in
   the window costs what its own runs give (the same rule); any other project, an agent whose folder cannot be read
@@ -1590,6 +1590,13 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   the count: were each further agent to grow like the measured ones, all at once, that is what they would need.
   Proportion is the safe side (growth that is not all at once adds up to less), and it ends by itself once the
   machine has run that many agents for 2 hours.
+- **While agents start** (`byStarting` in the answer and in the kept file, #2523): the p99 of the same growth over the
+  readings of the last 7 days with at least that many agents younger than 10 minutes, for each number with 2 hours of
+  such readings. New agents then share the one amount, which is at least that much. New agents beyond the highest
+  measured number, and those not read yet, owe their whole cost less their use, as all new ones do before there is a
+  measurement. Lines of a kit before `starting` take the number from the runs still on file (`ranS`); a run no longer
+  there makes it too low, which only raises the amount of fewer. So an update counts at once. Linux only, like the
+  recorder: on macOS and Windows nothing is measured and new agents owe their whole cost.
 - **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents
   (#2841), or agents that never grew. Each user reads their own log. `heavy facts`
   and `t3-capacity --long` say so in a note.

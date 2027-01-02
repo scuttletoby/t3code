@@ -280,6 +280,64 @@
       "expect": { "owedMb": 8544, "freeMb": 3884, "admit": true, "reason": "fits" }
     },
     {
+      "name": "Starting agents join the one amount once it was measured with as many starting",
+      "why": "All four owe 11688 alone; with two or more starting all agents grew 4000 together. Free 14000 - 1572 - 4000; the 2700 of calm agents would be too little.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 2, "mb": 4000 }],
+      "expect": { "owedMb": 4000, "freeMb": 8428, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "More starting agents than were measured: those beyond owe their whole debt",
+      "why": "Measured up to two: 4000 for them and the settled one, 2922 each for the other two and for the one not read yet 3072. Free 14000 - 1572 - 12916 is under zero.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": null, "starting": true }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 2, "mb": 4000 }],
+      "expect": { "owedMb": 12916, "freeMb": -488, "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "A measured start amount never owes more than the starting agents' debts",
+      "why": "One starting agent that uses 2900 can still grow 172: 2700 + 172, not the 4000 measured with one starting. Free 14000 - 1572 - 2872.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 2900, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 1, "mb": 4000 }],
+      "expect": { "owedMb": 2872, "freeMb": 9556, "admit": true, "reason": "fits" }
+    },
+    {
       "name": "Starting agents owe their whole debt under today's rule",
       "why": "Three starting: 3 x 2922 = 8766; the settled one 234 and its growth of 2688. Free 14000 - 1572 - 11688 = 740.",
       "facts": "idle-agents-16gb",
