@@ -41,10 +41,10 @@ RULES = {
         ("'protected' is written last", [('    make_units(record); step("units")', '    make_units(record); record["state"] = "protected"; save_record(record); step("units")'), ('check(record, "setting up")', "check(record)")], "life cuts", "setup cut off at 'rights'"),
         ("stopped stays stopped", [("        if os.path.exists(STOPPED):\n            raise", "        if False:\n            raise")], "life way", "stopped stays stopped until it is allowed"),
         ("the test comes before the start", [("Requires={gate}\n", ""), ('    if GATE not in got.get("Requires", "").split():', "    if False:")], "life states", "  Free time does not start with it"),
-        ("the unit has a root folder of its own", [("RootDirectory={root}\n", ""), ('"RootDirectory": ROOT, "RootDirectoryStartOnly": "yes", ', ""), ("RootDirectoryStartOnly=yes\nExecStartPost=+/usr/bin/nsenter --target 1 --mount -- {look}\n", "")], "doors", "nothing but what is told is open in the unit"),
+        ("the unit has a root folder of its own", [("RootDirectory={root}\n", ""), ('"RootDirectory": ROOT, "RootDirectoryStartOnly": "yes", ', ""), ("RootDirectoryStartOnly=yes\nExecStartPost=+/usr/bin/nsenter --target 1 --mount -- {look}\n", ""), ("    processes = running(record[\"uid\"])\n", "    return\n")], "doors", "nothing but what is told is open in the unit"),
     ],
 }
-SCRUB = """kill $(cat /run/lab-thief); systemctl disable --now t3code-watch t3code-test.timer t3code-protect.socket; systemctl stop t3code-free t3code-gate t3code-test; pkill -KILL -u t3-free-time
+SCRUB = """kill $(cat /run/lab-thief); kill $(cat /run/lab-2375); systemctl disable --now t3code-watch t3code-test.timer t3code-protect.socket; systemctl stop t3code-free t3code-gate t3code-test; pkill -KILL -u t3-free-time
 for n in 1 2; do for m in $(awk '$5 ~ "^/(srv|mnt)/|^/home/lab-person/" {print $5}' /proc/self/mountinfo | sort -r); do umount -l $m; done; done
 pkill -KILL -u lab-person; pkill -KILL Xvfb; loginctl disable-linger lab-person; sleep 1; systemctl unmask user@$(id -u t3-free-time); nft delete table inet t3code_free; nft delete table inet persons_own; ufw --force disable
 userdel -f t3-free-time; groupdel t3-free-time; userdel -rf lab-person; groupdel lab-person; userdel lab-thief; apparmor_parser -R /etc/apparmor.d/t3code-free

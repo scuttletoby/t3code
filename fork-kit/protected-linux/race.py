@@ -15,7 +15,7 @@ put("/srv/swap.py", SWAP)
 
 def fill():
     """The same names on both sides: in the project they have to be closed, or belong to Free time; the victim's are the administrator's.
-    Half of those have a second name too: a program that follows the link would close them."""
+    Half of those are the person's, with a second name: a program that follows the link would close them."""
     for _ in range(50):  # the watcher is at work too: a copy it makes at that moment keeps the folder from going
         sh("rm -rf %s %s/swap %s/swap-link /srv/open/second /srv/victim-second" % (VICTIM, P2, P2))
         if not any(map(os.path.lexists, (VICTIM, P2 + "/swap", P2 + "/swap-link"))):
@@ -30,7 +30,7 @@ def fill():
                 o.write("the administrator's" if base == VICTIM else "x")
             os.chmod(f, 0o644)
             if base == VICTIM and i % 2:
-                os.link(f, "/srv/victim-second/%d" % i)
+                os.link(f, "/srv/victim-second/%d" % i); os.chown(f, pwd.getpwnam(PERSON).pw_uid, -1)
             if base != VICTIM:
                 if i % 2:
                     os.link(f, "/srv/open/second/%d" % i); u = pwd.getpwnam(PERSON).pw_uid

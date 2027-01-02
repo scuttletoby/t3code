@@ -127,8 +127,8 @@ if part("states"):
                 must(heal)
             r = setup() if heal == "setup" else program("repair"); r = r if good(r) else setup()
         sh("systemctl stop t3code-free"); again = sh("systemctl start t3code-free")[0] == 0 and active(); sh("systemctl stop t3code-free")
-        # A second name is closed by the test itself, so Free time may start then. The gone program cannot even be asked: systemd refuses.
-        expect(title, not good(c) or "program is gone" in title, [why(c), how]); expect("  Free time does not start with it, and all is closed in the end", (second or g[0] != 0 and alive != "active") and good(r) and not reads(), [alive, g[1][-80:], why(r)]); expect("  and after the repair it starts again", again)
+        # A second name is closed by the test itself, so Free time may start then.
+        expect(title, not good(c), [why(c), how]); expect("  Free time does not start with it, and all is closed in the end", (second or g[0] != 0 and alive != "active") and good(r) and not reads(), [alive, g[1][-80:], why(r)]); expect("  and after the repair it starts again", again)
     expect("the account that got the old number keeps its programs", sh("kill -0 $(cat /run/lab-thief)")[0] == 0)
     sh("kill $(cat /run/lab-thief); sleep 0.5; userdel lab-thief; umount /mnt/part; rm -f /srv/open/new-link.txt; killall Xvfb; sleep 0.5; rm -f %s/.Xauthority*" % H)
     # ---- while Free time runs

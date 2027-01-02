@@ -777,6 +777,8 @@ def assert_unit(record):
     for name, text in units(record).items():
         if text_of(UNITS + name) != text:
             raise Refuse("setup-not-finished", "changed or missing: " + name)
+    if not os.path.isfile(ME):
+        raise Refuse("setup-not-finished", "changed or missing: " + ME)
     if profile() and text_of(PROFILE) != profile():
         raise Refuse("setup-not-finished", "changed or missing: " + PROFILE)
     # What systemd will really do, after every addition from elsewhere.
@@ -1005,8 +1007,6 @@ def real_try(record):
         for s in POWERS:
             if os.access(s, os.W_OK):
                 out.append(["power", s])
-        with contextlib.suppress(OSError):
-            socket.create_connection(("127.0.0.1", 2375), 0.3).close(); out.append(["power", "Docker on port 2375"])
         return out + [["power", s] for s in screens()]
     for row in as_account(account(), work):
         if row[0] == "open":
@@ -1014,6 +1014,10 @@ def real_try(record):
         if row[0] == "power":
             raise Refuse("too-many-rights", group=row[1])
         raise Refuse("setup-not-finished", "the real try broke: %s" % row)
+    # Tried by the administrator: for the account the rule for localhost may hide it now, and not after the next start.
+    with contextlib.suppress(OSError):
+        socket.create_connection(("127.0.0.1", 2375), 0.3).close()
+        raise Refuse("too-many-rights", group="Docker on port 2375")
 
 
 def window():
@@ -1191,10 +1195,7 @@ def setup(wanted):
         os.makedirs(d, mode, exist_ok=True); os.chmod(d, mode)
     save_record(record); step("record")
     write(NOTE, note_text()); step("note")
-    if os.path.realpath(__file__) != ME:
-        with open(__file__, "rb") as f:
-            write(ME, f.read(), 0o600)
-    step("program")
+    keep_program(); step("program")
     sh("systemctl", "stop", WATCH); silence(record)
     make_account(record); step("account")
     make_units(record); step("units")
@@ -1204,6 +1205,13 @@ def setup(wanted):
     record["state"] = "protected"; save_record(record); step("done")
     start_watcher()
     return {"done": True, "check": check(record)}
+
+
+def keep_program():
+    """The units run a copy that only the administrator can change."""
+    if os.path.realpath(__file__) != ME:
+        with open(__file__, "rb") as f:
+            write(ME, f.read(), 0o600)
 
 
 def watcher_is_on():
@@ -1236,6 +1244,8 @@ def repair(record):
             raise Refuse("folder-missing", str(e), folder=f["path"])
     if text_of(NOTE) != note_text():
         write(NOTE, note_text())
+    if not os.path.exists(ME):
+        keep_program()
     make_account(record); make_units(record)
     _, copies = look(record, person, mend=True, stopped=True)
     if not watcher_is_on():
