@@ -3318,6 +3318,30 @@ class AgentCosts(Case):
         self.m.write('/proc/meminfo', self.m.meminfo(15720, 2900))
         self.assertEqual(self.ask_mode('real', after_s=60)[0], 75)
 
+    def test_the_parts_of_what_is_held_back_add_up(self):
+        # #3427: a start waited 14 minutes and nothing said for what. Five new agents where two were measured: the 900
+        # in proportion (2250), not 900 and three whole costs; with the margin, the job and free that is all there is.
+        state = self.shadow_machine()
+        for i in range(5):
+            self.m.agent(None, 200, unit=self.unit(i))
+            os.utime(self.m.root + f'{AGENTS}/{self.unit(i)}', (NOW_S, NOW_S))
+        with open(os.path.join(state, 'agent-growth.jsonl'), 'w') as f:
+            f.writelines(json.dumps(dict(r, starting=2)) + '\n'
+                         for r in self.growth_log(25, lambda i: 900 if i % 100 == 50 else 0))
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'mode': 'real'}}})
+        memory = self.facts('--kind', 'test', '--mb', '1600')[1]['memory']
+        self.assertEqual(memory['owedParts'], {
+            'agentsMb': 2250, 'newAgents': 5, 'unreadAgentsMb': 0, 'jobsMb': 368,
+            'jobs': [{'kind': 'job-test', 'mb': 368, 'useMb': 400}]})
+        self.assertEqual(memory['availableMb'],
+                         memory['marginMb'] + 2250 + 368 + memory['holdMb'] + memory['freeMb'])
+        out = self.cli([T3CAP, '--long', '--kind', 'test', '1600'])[1]
+        available, free = (int(re.search(rf' {k}=(-?\d+)MB', ' ' + out).group(1)) for k in ('available', 'free'))
+        parts = re.search(r'\nheld back: margin (\d+)MB, agents (\d+)MB \(\d+ new\), jobs (\d+)MB \(job-test:368\), '
+                          r'reservations (\d+)MB\n', out)
+        self.assertIsNotNone(parts, out)
+        self.assertEqual(available - free, sum(map(int, parts.groups())), out)
+
     def test_mode_real_charges_a_running_job_only_what_it_can_still_grow(self):
         """#2850: a build charged 4992 that uses 1000; its kind has 5 runs that peaked at 2000 MB by 300 s."""
         self.m.write('/proc/meminfo', self.m.meminfo(15720, 9128))

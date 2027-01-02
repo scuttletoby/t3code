@@ -839,6 +839,29 @@ class Heavy(unittest.TestCase):
                 self.assertEqual(got, {'v': 1, 'inHeavy': True, 'scope': scope, 'kind': 'heavy-test',
                                        'reservedMb': 256, 'why': None})
 
+    def test_a_hold_books_and_records_what_its_named_containers_used(self):
+        # #3427: five earlier starts that used 200 MB at most, so 256 and not the 400 asked. This one's container (a real
+        # cgroup, started after the hold) is a sixth; the 12 s are one more look at Docker.
+        key, cid = self.queue_module().hold_step(400, 'net=a'), secrets.token_hex(32)
+        peaks = os.path.join(self.dir, '.local', 'state', 'heavy', 'peaks.json')
+        os.makedirs(os.path.dirname(peaks), mode=0o700)
+        with open(peaks, 'w') as f:
+            json.dump({'v': 1, 'kinds': {}, 'steps': {'server.wake': {key: {'runs': [[200, 1]] * 5, 'at': 1}}}}, f)
+        row = json.dumps({'containers': [{'Id': cid, 'State': {'Running': True, 'Pid': 'PID'},
+                                          'Config': {'Labels': {'net': 'a'}}}]}).replace('"PID"', "'$!'")
+        grow = shlex.join(self.grow(150, 15))
+        r = self.heavy('--hold', '--containers', 'net=a', '--kind', 'server.wake', '--mb', '400', '--', 'sh', '-c',
+                       f'systemd-run --user --scope --quiet --collect --unit=docker-{cid} {grow} >/dev/null 2>&1 & '
+                       f"printf %s '{row}' > {self.docker_state}; \"$0\" reservation --json; sleep 12; kill $!", HEAVY)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)['reservedMb'], 256, r.stderr)
+        self.assertIn('--hold reserves 256 MB: learned', r.stderr)
+        with open(peaks) as f:
+            kept = json.load(f)
+        runs = kept['steps']['server.wake'][key]['runs']
+        self.assertEqual((len(runs), runs[-1][1], kept['kinds']), (6, 1, {}), r.stderr)
+        self.assertGreaterEqual(runs[-1][0], 150)
+
     def test_a_command_in_a_plain_heavy_job_has_no_reservation(self):
         scope, got = self.reservation()
         self.assertTrue(got.pop('why'))

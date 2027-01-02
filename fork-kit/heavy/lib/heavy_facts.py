@@ -1717,6 +1717,7 @@ SHADOW_REPEAT_SECONDS = 600                     # a job both rules refuse has a 
 SHADOW_KEEP_SECONDS = 3600                      # an entry is kept this long after its last line or its run time
 SHADOW_MAX_JOBS = 512                           # entries kept; held ones always
 USUAL_SECONDS = 3600                            # the run time of a kind nobody has measured (long: the safe side)
+OWED_JOBS = 8                                   # the jobs `memory.owedParts` names, the largest charges first
 AGENT_GROWTH_TOP = 8                            # the largest growths a line keeps
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
@@ -3057,6 +3058,23 @@ def without_owes(readings):
     return dict(readings, facts=dict(readings['facts'], pieces=pieces))
 
 
+def owed_parts(rule, pieces, charges):
+    """#3427: what `owedMb` is made of, from the charges the decision used: the agents' (with how many are new, and how
+    much those not read yet hold) and each job's, the largest first."""
+    agents, new, unread, jobs = 0, 0, 0, []
+    for p, mb in zip(pieces, charges):
+        kind = cr.capacity_kind(rule, p.get('kind'))
+        read = cr.is_num(p.get('demandMb'))
+        if rule['kinds'][kind]['group'] == 'agent':
+            agents += mb
+            new += p.get('starting') is True
+            unread += 0 if read else mb
+        else:
+            jobs.append({'kind': kind, 'mb': mb, 'useMb': math.floor(p['demandMb']) if read else None})
+    return {'agentsMb': agents, 'newAgents': new, 'unreadAgentsMb': unread, 'jobsMb': sum(j['mb'] for j in jobs),
+            'jobs': sorted(jobs, key=lambda j: -j['mb'])[:OWED_JOBS]}
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=(),
            mode='reserve', points=None, starts=None, shadow=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
@@ -3112,11 +3130,15 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                 res[int(index)]['owedMb'] += charge * share
         return [r for r in res if not own(r, cwds)]
 
+    parts = {}
+
     def evaluate(by_rule, facts, source, show=False):
         def holds(pieces, charges):
-            return reservations_for(pieces, charges, show)
+            if show:
+                parts.update(owed_parts(rule, pieces, charges))
+            return reservations_for(pieces, charges, show) if folders else facts.get('reservations') or []
         result = read_only_gate(facts, cr.decision(by_rule, facts, ask, costs, carry.get(group), now_ms,
-                                                  reservations_for=holds if folders else None))
+                                                  reservations_for=holds if folders or show else None))
         held = room = None
         if mine is not None:
             # Include just this job again, under the same projection, to find what it still holds.
@@ -3194,6 +3216,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                       'budgetMb': None if d['marginMb'] is None or avail is None else avail - d['marginMb'],
                       'reservedMb': None if d['owedMb'] is None else d['owedMb'] + d['reservedMb'],
                       'freeMb': free_mb, 'marginMb': d['marginMb'], 'owedMb': d['owedMb'],
+                      'owedParts': parts or None,
                       'holdMb': d['reservedMb'], 'costMb': d['costMb'], 'costLearned': cost_learned,
                       'swapFreeMb': math.floor(swap['freeMb']) if swap else 0,
                       'swapUsedPercent': round(100 - 100 * swap['freeMb'] / swap['totalMb'], 1) if swap else None,
