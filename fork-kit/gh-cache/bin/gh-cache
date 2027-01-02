@@ -47,6 +47,7 @@ DEFAULTS = {
 }
 PRUNE_AGE = 86400
 FULL_BUDGET = 5000  # core requests an hour of a usual account; `bulk_reserve` is meant for this budget
+CLOCK_SKEW = 60  # seconds that two machines' clocks, or this one's and GitHub's, may differ
 STATS_MAX = 20 * 1024 * 1024
 
 
@@ -416,7 +417,7 @@ def note_quota(root, headers, who, info):
                     valid_counters(old)
                     and old.get('login') == who
                     and old.get('resource') == resource
-                    and old['at'] <= doc['at'] < old['reset'] <= old['at'] + 3600
+                    and old['at'] <= doc['at'] < old['reset'] <= old['at'] + 3600 + CLOCK_SKEW
                     and old['reset'] == doc['reset']
                     and old['used'] > doc['used']
                 ):
@@ -508,7 +509,7 @@ def bulk_hold(root, conf, argv, kind, env):
             and q['login'] == who
             and q['resource'] == 'core'
             and 0 <= now - q['at'] <= 3600
-            and now < q['reset'] <= q['at'] + 3600
+            and now < q['reset'] <= q['at'] + 3600 + CLOCK_SKEW
             and q['remaining'] <= reserve_of(conf, q['limit'])
         ):
             if not explicit:
@@ -1157,6 +1158,7 @@ def emit(code, out, err):
 
 def records(stream, since, spans, traces=False, journal=False):
     for line in stream:
+        latest = time.time() + CLOCK_SKEW
         if traces and b'"github.kind"' not in line:
             continue
         try:
@@ -1169,7 +1171,7 @@ def records(stream, since, spans, traces=False, journal=False):
                 continue
             if row.get('k') == 'rest-304-summary':
                 t = row.get('t')
-                if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not since <= t <= time.time():
+                if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not since <= t <= latest:
                     continue
                 entries = row.get('entries')
                 if not isinstance(entries, list):
@@ -1218,7 +1220,7 @@ def records(stream, since, spans, traces=False, journal=False):
                         if 'github.ratelimit.' + k in a
                     },
                 }
-            if not isinstance(row, dict) or not since <= row['t'] <= time.time():
+            if not isinstance(row, dict) or not since <= row['t'] <= latest:
                 continue
             if row.get('k') not in ('rest', 'read', 'write', 'watch'):
                 continue
@@ -1374,7 +1376,7 @@ def show_callers(root, args):
 
         try:
             with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
-                received = add(host, records(noted(proc.stdout), since, set()))
+                received = add(host, records(noted(proc.stdout), since - CLOCK_SKEW, set()))
             # No line at all is a host with nothing to report. Lines without one usable record are a broken answer.
             if not proc.returncode and (received or not lines):
                 continue
