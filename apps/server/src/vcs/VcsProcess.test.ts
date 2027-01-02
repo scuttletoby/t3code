@@ -18,6 +18,8 @@ import { ChildProcessSpawner } from "effect/process";
 
 import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts";
 import * as ProcessRunner from "../processRunner.ts";
+// Fork
+import { noProgramNames, readsProgramNames, withoutOwnGitArgs } from "../testUtils/forkOwnGit.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
 const encodeExitError = Schema.encodeEffect(Schema.fromJsonString(VcsProcessExitError));
@@ -180,13 +182,16 @@ describe("VcsProcess.run", () => {
   it.effect("reads Git failures in English when Git would follow the system language", () =>
     Effect.gen(function* () {
       let attempts = 0;
+      const firstAttempt = yield* Deferred.make<void>(); // Fork
       const service = yield* VcsProcess.make.pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
           ProcessRunner.ProcessRunner.of({
             run: (input) =>
               Effect.sync(() => {
+                if (readsProgramNames(input.args)) return noProgramNames; // Fork
                 attempts += 1;
+                Deferred.doneUnsafe(firstAttempt, Effect.void); // Fork
                 return {
                   stdout: "",
                   stderr:
@@ -214,6 +219,7 @@ describe("VcsProcess.run", () => {
           args: ["add", "--all"],
         })
         .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(firstAttempt); // Fork: the guard looks at the folder on disk before it
       yield* TestClock.adjust("1 second");
       expect(Exit.isSuccess(yield* Fiber.join(capture))).toBe(true);
       expect(attempts).toBe(2);
@@ -278,6 +284,8 @@ describe("VcsProcess.run", () => {
           Effect.provideService(ProcessRunner.ProcessRunner, {
             run: (input) =>
               Effect.sync(() => {
+                if (readsProgramNames(input.args)) return noProgramNames; // Fork
+                input = { ...input, args: withoutOwnGitArgs(input.args) }; // Fork
                 seen.push(input.args);
                 const failed =
                   input.args.includes(`core.fsyncMethod=${fsyncMethods[0]}`) ||

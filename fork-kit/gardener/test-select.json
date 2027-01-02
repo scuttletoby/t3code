@@ -8,7 +8,8 @@
     "fork-kit/gardener/tests/queue_wait.test.py",
     "fork-kit/gardener/tests/repairs.test.py",
     "fork-kit/gardener/tests/report.test.py",
-    "fork-kit/gardener/tests/run.test.py"
+    "fork-kit/gardener/tests/run.test.py",
+    "fork-kit/gardener/tests/user_install.test.py"
   ],
   "inputs": [
     {
@@ -42,9 +43,15 @@
         "fork-kit/gh-apps/**",
         "fork-kit/labels/**",
         "fork-kit/nightly-audit/user-kit.json",
-        "fork-kit/toolfit/**"
+        "fork-kit/toolfit/**",
+        "packages/shared/src/capacity/**"
       ],
-      "why": "fork-align runs the release's fork-kit/adopt folder and kit bootstraps, and a test installs checkout-cleanup from a release with its real user installer; the trace follows the paths those name"
+      "why": "fork-align runs the release's fork-kit/adopt folder and kit bootstraps, and tests install checkout-cleanup and heavy (with its capacity rule) from a release with their real user installers; the trace follows the paths those name"
+    },
+    {
+      "test": "fork-kit/gardener/tests/user_install.test.py",
+      "reads": ["fork-kit/*/sbin/*-install", "fork-kit/adopt/**", "fork-kit/common/**"],
+      "why": "the installer and the copy it makes load user_kit.py, kit_install.py and machine_file.py, and the trace follows the installers those name"
     }
   ]
 }

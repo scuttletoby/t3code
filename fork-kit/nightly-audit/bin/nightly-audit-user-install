@@ -102,6 +102,8 @@ def main(argv):
     parser.add_argument('--uninstall', action='store_true')
     args = parser.parse_args(argv)
     try:
+        if os.name == 'nt' or sys.platform == 'darwin':
+            raise Refused('the nightly audit needs systemd (Linux, WSL). Nothing was installed.')
         if os.geteuid() == 0:
             raise Refused('run it as the user whose GitHub login and slot filler it uses, not as root')
         home = os.path.expanduser('~')

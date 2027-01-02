@@ -66,7 +66,7 @@ change; else the hook input's `cwd`) must be one of `paths` or below it; T3 star
 checkout, worktree or project root, so a project's children stay exempt however deep the tree. A `t3_thread_launch`
 that names `projectId` runs in that project (one of `projectIds`), a `scratch` one in none. `repos` is the slot
 filler's (a parent thread's repository). Keep the real paths and ids in the machine's guard config, not here. Optional
-`maxUsedPercent` (a percent `(0-100]` or `{account: percent}` map) on an `exemptProjects` entry overrides the global
+`maxUsedPercent` (a percent `[0-100]` or `{account: percent}` map) on an `exemptProjects` entry overrides the global
 hard stop (`maxUsedPercent` / `maxUsedPercentByAccount`) for starts matched to that project; when omitted, the global
 hard stop still holds, and unmatched starts always keep the global limit. A missing or empty list, an unknown folder or
 project: the reserve and global hard stop apply as before; a list or `maxUsedPercent` value that does not validate fails
@@ -79,6 +79,17 @@ read-only subagent type, or an MCP start with `interactionMode: "plan"` (leaving
 `t3_thread_send` is not gated, so a plan thread told to implement would write). `outsideInput: true` is not read-only:
 it limits only T3 host tools and the thread keeps Edit, Write and Bash. `create_threads` starts only when every thread is important. Each decision in reserve mode
 is one JSON line in `log`, so marked starts can be audited afterwards.
+
+### Closing an account for agents
+
+A limit of `0` means closed, not full: `"maxUsedPercentByAccount": {"<account>": 0}` (Claude, Codex, Antigravity and any
+other provider alike). Every start on it is refused, the native `Agent` tool and important work included, at any usage
+(also at 0% right after a reset) and with a stale or missing reading. No `exemptProjects` limit opens it, no hint names
+it, and the owner is not asked. A `0` in an `exemptProjects` entry's `maxUsedPercent` closes the account for that project
+only, and a top-level `maxUsedPercent` of `0` closes every account without its own limit. A start that names only a driver
+is refused while any listed account of that driver is closed, as T3 picks the instance: name `providerInstanceId`.
+The slot filler and the Codex reader ask the same function (`closed_problem` in
+[`t3_codex_usage.py`](../common/t3_codex_usage.py)) before they read any usage.
 
 ### When the owner is asked
 

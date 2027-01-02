@@ -970,15 +970,15 @@ def reserve_dir_spec(required):
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...], 'reserveDirs': [...],
-    'ceilings': {group: n}, 'growthBlocks': bool, 'zeroAgentGrowth': bool, 'mode': one of MODES}. Trials require
-    literal true. An unknown mode means "reserve" (#2850: a typo cannot keep the new rule on). A broken safety
+    'ceilings': {group: n}, 'growthBlocks': bool, 'zeroAgentGrowth': bool, 'mode': one of MODES,
+    'booking': heavy.queue.booking ('recent' or 'highest')}. Trials require literal true. An unknown mode means "reserve" (#2850: a typo cannot keep the new rule on). A broken safety
     setting raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
     machine's safety stop for a broken reading (#882 S7), in place of the rule's; memory and pressure still decide."""
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
         return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False,
-                'zeroAgentGrowth': False, 'mode': 'reserve'}
+                'zeroAgentGrowth': False, 'mode': 'reserve', 'booking': 'recent'}
     section = mf.fields(section, section_spec, f'{where}: heavy')
     # A bad opt-in value cannot turn the trial on. Keep strict validation of every other setting.
     raw = dict(section.get('capacity') or {})
@@ -986,6 +986,9 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     zero = raw.pop('zeroAgentGrowth', False) is True
     mode = raw.pop('mode', 'reserve')
     mode = mode if isinstance(mode, str) and mode in MODES else 'reserve'
+    # heavy.queue.booking (heavy_queue.booked_peak): the queue checks it; here only its one other value counts
+    queue = section.get('queue')
+    booking = 'highest' if isinstance(queue, dict) and queue.get('booking') == 'highest' else 'recent'
     cap = mf.fields(raw, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
                           'ceilings': (dict, {}, None)},
                     f'{where}: heavy.capacity')
@@ -1018,7 +1021,7 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
             raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
         dirs.append(d)
     return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks,
-            'zeroAgentGrowth': zero, 'mode': mode}
+            'zeroAgentGrowth': zero, 'mode': mode, 'booking': booking}
 
 
 MODES = ('reserve', 'shadow', 'real')   # heavy.capacity.mode (#2850): agents hold room one by one; the same, with both
@@ -1243,15 +1246,16 @@ def heavy_gone(folder, manager):
     return bool(inside)
 
 
-def _learned_mb(hq, runs, start_mb, max_percent):
-    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
+def _learned_mb(hq, runs, start_mb, max_percent, booking):
+    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap
+    (booked_peak, the same rule and the same setting).
     Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
     limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
     valid = [r for r in (runs or ()) if type(r) is int and 0 < r <= limit]
     if not valid:
         return start_mb
     try:
-        mb = hq._learned(max(valid))
+        mb = hq._learned(hq.booked_peak(valid, booking)[0])
     except (OverflowError, ValueError, TypeError):
         return start_mb
     return start_mb if mb <= start_mb else min(max(start_mb, start_mb * max_percent // 100), mb)
@@ -1288,10 +1292,10 @@ def kind_learned(rule, learned, raw_kind, rule_kind):
     return {rule_kind: own} if isinstance(own, dict) else {}
 
 
-def step_costs(hq, rule, steps):
+def step_costs(hq, rule, steps, booking):
     """{raw kind: {step: MB}}: what a job of a step that has learned its peak is charged (#2650), for every such step
     in peaks.json (steps: heavy_queue.read_steps). Whether a step counts is the queue's own rule (heavy_queue.step_runs,
-    the one its reservation uses); its MB is its own highest peak x 1.15 the way a kind's is (_learned_mb): the rule
+    the one its reservation uses); its MB is its own booked peak x 1.15 the way a kind's is (_learned_mb): the rule
     kind's start value its floor, learnedBounds.maxPercent of it its cap. A step that has not learned, a kind the rule
     charges by its declared size (plusDeclared), a history that cannot be read, or an older queue module without
     step_runs: no entry, so the job is charged its kind's value as before (the safe side)."""
@@ -1306,7 +1310,8 @@ def step_costs(hq, rule, steps):
         for step in mine:
             runs = hq.step_runs(steps, kind, step)
             if runs:
-                out.setdefault(kind, {})[step] = _learned_mb(hq, runs, spec['startMb'], top)
+                which = 'highest' if step.startswith('hold:') else booking     # a hold's, as hold_reservation
+                out.setdefault(kind, {})[step] = _learned_mb(hq, runs, spec['startMb'], top, which)
     return out
 
 
@@ -3860,17 +3865,17 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                 if spec['group'] == 'job' and not spec.get('plusDeclared'):
                     q = k[4:] if k.startswith('job-') else k
                     runs = kinds.get(q, [])
-                    out[k] = {'mb': _learned_mb(hq, runs, spec['startMb'], top), 'learned': has_runs(runs)}
+                    out[k] = {'mb': _learned_mb(hq, runs, spec['startMb'], top, booking), 'learned': has_runs(runs)}
             for q, runs in kinds.items():
                 if '.' not in q or not runs or q in out:
                     continue
                 rk = ticket_kind(rule, q)
                 spec = rule['kinds'][rk]
                 if not spec.get('plusDeclared'):
-                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top), 'learned': has_runs(runs)}
+                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top, booking), 'learned': has_runs(runs)}
             return out
         def step_cost_map(notes):
-            return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append))
+            return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append), booking)
         where = {'slice': slice_name, 'learned': learned, 'stepCosts': step_cost_map,
                  'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE), 'stateDir': state_dir,
                  'jobOwes': getattr(hq, 'job_owes', None),
@@ -3885,6 +3890,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
                                      os.getuid() if ROOT else 0)
         where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
+        booking = settings['booking']       # learned() and step_cost_map() run later, in read_machine
         rule = dict(rule, ceilings=dict(rule['ceilings'], **settings['ceilings']),
                     growthBlocks=settings['growthBlocks'])
         where['user'] = user_name()

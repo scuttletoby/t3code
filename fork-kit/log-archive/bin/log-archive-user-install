@@ -40,19 +40,6 @@ def call(argv, run, must=True):
     return done
 
 
-def put(kit, path, data):
-    """On disk before the next step: a power cut must not leave a job that names an empty file."""
-    if path.is_file() and path.read_bytes() == data:
-        return
-    kit.write(str(path), data)
-    for name in (path, path.parent):
-        fd = os.open(name, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
 class Systemd:
     def __init__(self, home, command, run):
         self.run = run
@@ -115,7 +102,7 @@ class Systemd:
         on = [self.systemctl(ask, '--quiet', TIMER, must=False).returncode == 0 for ask in ('is-active', 'is-enabled')]
         kit.systemctl = self.systemctl
         for path, data in self.files.items():
-            put(kit, path, data)
+            kit.put(str(path), data)
         self.systemctl('daemon-reload')
         if first:
             if not any(on):
@@ -167,7 +154,7 @@ class Launchd:
         if not any(p.stem.startswith(RECEIPTS) for p in self.before):
             kit.write(mark, '')
         on = os.path.lexists(mark) or any(self.loaded(p.stem) for p in self.before)
-        put(kit, self.agent, self.data)
+        kit.put(str(self.agent), self.data)
         if on and not self.loaded(self.label):
             try:
                 call(['launchctl', 'bootstrap', self.domain, self.agent], self.run)
@@ -209,7 +196,7 @@ def install(home, logs, platform=sys.platform, run=subprocess.run, dry_run=False
     command = [python, '-IB', str(dest), 'collect', '--logs', str(logs)]
     job = (Systemd if platform == 'linux' else Launchd)(home, command, run)
     with user_kit.Install(str(home / HOME_DIR)) as kit:
-        put(kit, dest, data)
+        kit.put(str(dest), data)
         call([python, '-IB', dest, 'provision', '--logs', logs], run)
         on = job.switch(kit)
     job.finish()
@@ -218,6 +205,8 @@ def install(home, logs, platform=sys.platform, run=subprocess.run, dry_run=False
         print('Keeping the old collector until both writers report. It also runs during outages.')
     else:
         print('No old collector. Nothing is archived until the writer runs.')
+    if user_kit.follows(home, platform):
+        print(user_kit.follows(home, platform))
 
 
 def main(argv):

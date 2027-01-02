@@ -6707,27 +6707,43 @@ class Filler:
                                'unknown': st['why'], 'started': True, 'kind': got[0], 'reason': got[1][:300],
                                'title': str(it.get('title') or '')[:120], 'item': it['id']}, self.w.now())
 
+    def closed_account(self, u, env, account, provider, it=None):
+        """Why `account` is closed for agents (t3_codex_usage.closed_problem, the usage guard's rule), else None. `it`:
+        the item that would start, whose parent thread's project can have a limit of its own."""
+        meter = ((u.get('remoteAccounts') or {}).get(env) or {}).get(account) or account
+        entry = (usage_reserve.exempt_entry(usage_reserve.config(u)[0], repo=self.parent_repo(self.parent_of(it)))
+                 if it else None)
+        # A Codex limit is kept by instance id on every machine; the other providers use the mapped meter.
+        for name in ((account, meter) if provider == 'codex' else (meter,)):
+            why = t3_codex_usage.closed_problem(u, name, usage_reserve.entry_max_used_percent(entry, name))
+            if why:
+                return why
+        return None
+
     def usage(self, name, account, model, codex_target=None, provider=None, require_active=False, retry=None,
-              check_room=True):
-        """Check the timed hold, the shared account limit and the usage meter, in that order."""
-        hold = self.hold_file(account) or (check_room and self.account_room(account, retry))
-        if hold:
-            return hold
+              check_room=True, it=None):
+        """Check whether the account is closed, the timed hold, the shared account limit and the usage meter, in that
+        order."""
         # An item named by account only (no `provider`) reads its Codex account's meter too.
         eff_provider = provider or ('codex' if codex_target is not None
                                     or self.instance_provider(name, account) == 'codex' else None)
+        env = (codex_target.get('environmentId') if isinstance(codex_target, dict)
+               else (self.cfg['machines'].get(name) or {}).get('environmentId'))
+        u = self.usage_cfg()
+        closed = u is not None and self.closed_account(u, env, account, eff_provider, it)
+        if closed:
+            return closed
+        hold = self.hold_file(account) or (check_room and self.account_room(account, retry))
+        if hold:
+            return hold
         if eff_provider is None and not account.startswith('claude'):
             if account == 'antigravity' or account.startswith('antigravity_'):
-                u = self.usage_cfg()
                 if u is not None and self._has_antigravity_meter(u, name, account):
                     return self.antigravity_usage_problem(u, name, account, model)
             return None
-        u = self.usage_cfg()
         if u is None:
             return f'usage config {self.cfg["usage"].get("guardConfig")} unreadable'
         if eff_provider == 'codex':
-            env = (codex_target.get('environmentId') if isinstance(codex_target, dict)
-                   else self.cfg['machines'][name].get('environmentId'))
             key = (env, account)
             if key not in self.codex_usage:
                 self.codex_usage[key] = self.shared_codex_usage.problem(u, env, account, self.w.now())
@@ -6992,7 +7008,8 @@ class Filler:
             return None, f'no account of {it["id"]} runs on {name} (its "accounts" map)'
         for account in accounts:
             target = self.target(it, name, account=account) if prov == 'codex' else None
-            r = self.held(it['id'], name, account) or self.usage(name, account, model, target, provider=prov)
+            r = self.held(it['id'], name, account) or self.usage(name, account, model, target, provider=prov,
+                                                                  it=it)
             if r is None:
                 return account, '; '.join(skipped) or None
             skipped.append(r)
@@ -7423,11 +7440,15 @@ class Filler:
             hold = self.usage(machine, saved_target['providerInstanceId'], saved_model,
                               saved_target if saved_prov == 'codex' else None,
                               provider=(saved_prov if isinstance(saved_prov, str) and saved_prov in SUPPORTED_PROVIDERS else None),
-                              require_active=is_tiered, retry=it['id'])
+                              require_active=is_tiered, retry=it['id'], it=intent['item'])
         elif retry and parent == current and not hold:
-            # Account-only markers predate saved targets. They too must respect holds and the account limit.
+            # Account-only markers predate saved targets. They too must respect closed accounts, holds and the limit.
             retry_account = self.accounts(intent['item'])[0]
-            hold = self.hold_file(retry_account) or self.account_room(retry_account, it['id'])
+            u = self.usage_cfg()
+            env = (self.cfg['machines'].get(machine) or {}).get('environmentId')
+            closed = u is not None and self.closed_account(
+                u, env, retry_account, self.instance_provider(machine, retry_account), intent['item'])
+            hold = closed or self.hold_file(retry_account) or self.account_room(retry_account, it['id'])
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != current or bool(hold)
         if retry and not look_only:
@@ -8463,7 +8484,8 @@ class Filler:
                 for inst in instances:
                     tgt = self.target_for_entry(entry, name, inst, it)
                     r = self.held(it['id'], name, inst, model) or self.usage(
-                        name, inst, model, tgt if prov == 'codex' else None, provider=prov, require_active=True)
+                        name, inst, model, tgt if prov == 'codex' else None, provider=prov, require_active=True,
+                        it=it)
                     if r:
                         entry_reasons.append(r)
                         continue

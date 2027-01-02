@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""heavy-user-install: this user's own heavy on a Mac, from the release tree this file is in (fork-kit/heavy/README.md,
+"macOS, per user"). fork-align runs it for each release that changes the kit.
+
+  heavy-user-install [--sha RELEASE_SHA]     --sha: only when the tree's folder is not named NAME-<release sha>
+
+It is `heavy-install install-user`: the new copy is checked and started beside the one in use, then switched in one step.
+Linux (root installs heavy there) and Windows (heavy does not run there) are refused. Exit 0 done, 2 refused or an error.
+"""
+import argparse, os, re, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+import kit_load  # noqa: E402
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog='heavy-user-install')
+    ap.add_argument('--sha')
+    sha = ap.parse_args(argv).sha
+    if not sha:
+        named = re.search(r'-([0-9a-f]{40})\Z', os.path.basename(os.path.dirname(os.path.dirname(KIT))))
+        sha = named.group(1) if named else ''         # '': refused below, after the platform
+    installer = kit_load.load('heavy_install', 'sbin/heavy-install', __file__)
+    return 2 if installer.main(['install-user', '--source', KIT, '--sha', sha]) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -47,6 +47,20 @@ def write(path, data, mode=None):
         raise
 
 
+ALIGN_AGENT = ('Library', 'LaunchAgents', 'fork-kit.fork-align.plist')    # gardener-user-install: fork-align on a Mac
+
+
+def follows(home, platform=sys.platform):
+    """One line for the end of an install on a machine where nothing brings the kit to the next release; '' elsewhere."""
+    if platform == 'win32':
+        return ('This copy does not follow new releases: fork-align does not run on Windows yet. Run this installer '
+                'again to update it.')
+    if platform == 'darwin' and not os.path.lexists(os.path.join(home, *ALIGN_AGENT)):
+        return ('This copy does not follow new releases: fork-align is not installed on this Mac '
+                '(fork-kit/gardener/README.md, macOS). Until then run this installer again to update it.')
+    return ''
+
+
 class Install:
     def __init__(self, folder):
         self.folder, self.new, self.old = folder, folder + '.new', folder + '.old'
@@ -120,6 +134,21 @@ class Install:
         self._remember(path)
         self._folder_of(path)
         write(path, data, mode)
+
+    def put(self, path, data, mode=None):
+        """write(), on disk before the next step: a power cut must not leave a job that names an empty file. A file
+        that is right already is left alone."""
+        if os.path.isfile(path) and not os.path.islink(path):
+            with open(path, 'rb') as f:
+                if f.read() == data and mode in (None, os.stat(path).st_mode & 0o7777):
+                    return
+        self.write(path, data, mode)
+        for name in (path, os.path.dirname(path)):
+            fd = os.open(name, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def link(self, target, path):
         """In one step: a command that is a link is never missing while it is updated."""

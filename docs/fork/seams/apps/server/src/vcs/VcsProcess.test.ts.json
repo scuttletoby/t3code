@@ -1,0 +1,13 @@
+{
+  "why": "Two mocks count and compare Git commands; they leave out what vcs/forkOwnGit.ts adds (#3229).",
+  "added": [
+    "// Fork",
+    "import { noProgramNames, readsProgramNames, withoutOwnGitArgs } from \"../testUtils/forkOwnGit.ts\";",
+    "const firstAttempt = yield* Deferred.make<void>(); // Fork",
+    "if (readsProgramNames(input.args)) return noProgramNames; // Fork",
+    "Deferred.doneUnsafe(firstAttempt, Effect.void); // Fork",
+    "yield* Deferred.await(firstAttempt); // Fork: the guard looks at the folder on disk before it",
+    "if (readsProgramNames(input.args)) return noProgramNames; // Fork",
+    "input = { ...input, args: withoutOwnGitArgs(input.args) }; // Fork"
+  ]
+}

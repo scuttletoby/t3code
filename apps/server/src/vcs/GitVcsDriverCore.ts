@@ -61,6 +61,7 @@ import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { collapseBinaryFormatPatches, isBinaryFormat } from "./binaryFormatDiff.ts";
 import { gitBool } from "./checkpointCaptureIndex.ts";
+import * as ForkOwnGit from "./forkOwnGit.ts"; // Fork
 import { branchNameFromHeadRef } from "./gitRefs.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
@@ -811,6 +812,7 @@ function gitCommandContext(
     command: "git",
     cwd: input.cwd,
     argumentCount: input.args.length,
+    ...ForkOwnGit.argumentCount(input), // Fork
   } as const;
 }
 
@@ -1854,6 +1856,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
     function* (input) {
+      // Fork: Git that T3 starts on its own starts no program that the settings name.
+      const hooksPolicy = yield* GitVcsDriver.RepositoryHooks; // Fork
+      input = yield* ForkOwnGit.guardDriver(input, executeRaw, gitConfigEnv, hooksPolicy); // Fork
       const commandInput = {
         ...input,
         args: [...input.args],
@@ -1892,6 +1897,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
         const limits = yield* hookLimits(input);
+        // Fork: Git for Windows can find hooks below /dev/null.
+        if (limits?.hooksPath === "/dev/null") limits.hooksPath = yield* ForkOwnGit.noHooksPath; // Fork
         // Git reads these from the environment since 2.31, well before it had configured hooks.
         const env = { ...serverEnv };
         for (const name of limits?.off ?? []) {

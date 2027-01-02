@@ -16,7 +16,8 @@ What it does about it:
   reported, never reopened. It also runs, as this user, the release's own installer of each kit in "userKits" that is
   not on that release, unless that release changes nothing in it: from a tree of the protected release tip only, and
   a failed (kit, release) once. A kit whose user-kit.json names kits it "needs" comes after them, and waits while one
-  of them is not on that release;
+  of them is not on that release. On a Mac this is the whole job (a launchd agent, gardener-user-install): the kits
+  there belong to the user, and "gardener" in "userKits" keeps this program itself on the release;
 - `kits --apply` (root, the system timer): checks the protected release tip once, runs each kit's installer
   from that release and its self-check, and on failure restores the previous copy from disk. A failed (kit, release)
   is not tried again until a newer release.
@@ -34,6 +35,7 @@ import base64, contextlib, datetime, fcntl, glob, hashlib, json, os, re, shutil,
 import time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+PLATFORM = sys.platform   # tests only
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file.py'))
                 else os.path.join(os.path.dirname(_kit), 'common'))
@@ -835,18 +837,27 @@ def user_kit_state(cfg, kit, rec, latest, today):
         return 'behind'
     if rec.get('result') == 'failed':
         return 'failed'
-    return 'current' if rec.get('result') == 'installed' and os.path.isdir(user_kit_folder(kit)) else 'behind'
+    there = os.path.isdir(user_kit_folder(kit['dir'], rec))
+    return 'current' if rec.get('result') == 'installed' and there else 'behind'
 
 
-def user_kit_needs(top, name):
-    """The kits that must be on the release before this one: its user-kit.json there, {"needs": ["KIT"]}."""
+def user_kit_facts(top, name):
+    """What the release's user-kit.json says of the kit (none: nothing special): "needs", the kits that must be on the
+    release before this one; "reads", folders of the release its installer copies from besides its own and common/;
+    "folder", where below the home folder the copy in use is ('': the usual place, user_kit_folder)."""
     try:
         with open(os.path.join(top, 'fork-kit', name, 'user-kit.json'), encoding='utf-8') as f:
-            return [str(n) for n in json.load(f)['needs']]
+            said = json.load(f)
+        facts = {'needs': [str(n) for n in said.get('needs', [])], 'reads': [str(r) for r in said.get('reads', [])],
+                 'folder': str(said.get('folder', ''))}
     except FileNotFoundError:
-        return []
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        return {'needs': [], 'reads': [], 'folder': ''}
+    except (OSError, ValueError, TypeError, AttributeError) as e:
         raise Unreadable(f'fork-kit/{name}/user-kit.json: {e!r}') from None
+    for path in [*facts['reads'], *filter(None, [facts['folder']])]:
+        if _rel(path):
+            raise Unreadable(f'fork-kit/{name}/user-kit.json: {path!r} {_rel(path)}')
+    return facts
 
 
 def user_kit_waits(cfg, needs, records, latest, today):
@@ -869,8 +880,9 @@ def needs_first(kits, needs):
         yield k
 
 
-def user_kit_folder(kit):
-    return expand(f'~/.local/share/fork-kit/{kit["dir"]}')
+def user_kit_folder(name, rec):
+    """The folder with the copy in use: where the release said it is (the record keeps it), else the usual place."""
+    return expand('~/' + (rec.get('folder') or f'.local/share/fork-kit/{name}'))
 
 
 def files_id(*folders):
@@ -897,10 +909,10 @@ def files_id(*folders):
     return h.hexdigest()
 
 
-def user_kit_source(top, name):
-    """What an install of the kit is made from: its own folder and common/ in the release, and the Python that the
-    installers write into units and #! lines."""
-    found = files_id(*(os.path.join(top, 'fork-kit', part) for part in (name, 'common')))
+def user_kit_source(top, name, reads):
+    """What an install of the kit is made from: its own folder, common/ and what else it reads in the release, and the
+    Python that the installers write into units and #! lines."""
+    found = files_id(*(os.path.join(top, part) for part in (f'fork-kit/{name}', 'fork-kit/common', *reads)))
     return found and f'{found} {getattr(sys, "_base_executable", None) or sys.executable}'
 
 
@@ -938,14 +950,15 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
     if latest['sha'] != latest['releaseTip']:
         return                                       # the tag is there before the branch moved: the next tick
     with release_tree(env, cfg['source'], parent, latest, tags, root=False) as top:
-        needs = {k['dir']: user_kit_needs(top, k['dir']) for k in cfg['userKits']}
+        facts = {k['dir']: user_kit_facts(top, k['dir']) for k in cfg['userKits']}
+        needs = {name: f['needs'] for name, f in facts.items()}
         for k in needs_first(cfg['userKits'], needs):
             name, was = k['dir'], records.get(k['dir']) or {}
             if user_kit_state(cfg, k, was, latest, today) != 'behind':
                 continue
-            source, runs = user_kit_source(top, name), was.get('runs', '')
+            source, runs = user_kit_source(top, name, facts[name]['reads']), was.get('runs', '')
             if (source and was.get('copy') and (was.get('result'), was.get('args'), was.get('source')) == (
-                    'installed', k['args'], source) and was['copy'] == files_id(user_kit_folder(k))):
+                    'installed', k['args'], source) and was['copy'] == files_id(user_kit_folder(name, was))):
                 was.update(sha=latest['sha'], runs=latest['sha'])
                 was.pop('waits', None)
                 save()
@@ -958,6 +971,8 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
                 continue
             rec = records[name] = {'result': 'installing', 'sha': latest['sha'], 'args': k['args'], 'runs': runs,
                                    'at': now.isoformat()}
+            if facts[name]['folder']:
+                rec['folder'] = facts[name]['folder']
             save()
             tool = os.path.join(top, 'fork-kit', name, 'bin', f'{name}-user-install')
             if not os.path.isfile(tool):
@@ -966,11 +981,11 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
                 r = env.run([sys.executable, '-I', '-B', tool, *map(expand, k['args'])], cwd=top, timeout=1800)
                 if r.returncode:
                     rec.update(result='failed', error=(r.stderr or r.stdout or 'failed').strip()[-300:])
-                elif not os.path.isdir(user_kit_folder(k)):
-                    rec.update(result='failed', error=f'the installer left no {user_kit_folder(k)}')
+                elif not os.path.isdir(user_kit_folder(name, rec)):
+                    rec.update(result='failed', error=f'the installer left no {user_kit_folder(name, rec)}')
                 else:
                     rec.update(result='installed', runs=latest['sha'], source=source,
-                               copy=files_id(user_kit_folder(k)))
+                               copy=files_id(user_kit_folder(name, rec)))
             save()
 
 
@@ -1242,6 +1257,7 @@ USAGE = """fork-align: keep project repositories and this machine in line with t
                             release of each kit in "userKits" as this user (the user timer)
   fork-align kits [--apply] (root) list kit upgrades; --apply installs them (the system timer)
   fork-align report         print the last report
+  fork-align settings       read the settings, look for the programs they name, change nothing
 
 Settings: the machine file's "fork-align" section (fork-kit/gardener/README.md, fork-align)."""
 
@@ -1249,10 +1265,31 @@ KITS_HELP = kit_install.ROOT_HELP + ' Leave fork-align kits to that timer too.'
 USAGE += '\n' + KITS_HELP
 
 
+def settings_problem(cfg):
+    """Why these settings cannot work on this machine, '' when they can. No network."""
+    if PLATFORM == 'darwin':
+        if cfg['kits']:
+            return '"kits" are root\'s and need systemd: on macOS list each kit in "userKits"'
+        if 'gardener' not in [k['dir'] for k in cfg['userKits']]:
+            return '"userKits" must list "gardener": without it fork-align itself does not follow new releases'
+    for key in ('gh', 'git'):
+        if not shutil.which(cfg[key]):
+            return f'{cfg[key]} is not found on PATH ({os.environ.get("PATH", "")}): give its full path as "{key}"'
+    return ''
+
+
 def main(argv):
+    if not hasattr(tarfile, 'data_filter'):       # the safe way to unpack a release (3.12; later 3.9 to 3.11 have it)
+        print(f'fork-align: needs Python 3.12 or newer, and {sys.executable} is {sys.version.split()[0]}. Nothing was '
+              'changed.', file=sys.stderr)
+        return 1
     if not argv or argv[0] in ('-h', '--help', 'help') or argv in (['kits', '-h'], ['kits', '--help']):
         print(USAGE)
         return 0
+    if argv[0] == 'kits' and PLATFORM == 'darwin':
+        print('fork-align: root\'s kits need systemd, which macOS does not have. Nothing was changed. On a Mac each kit '
+              'belongs to the user: list it in "userKits".', file=sys.stderr)
+        return 1
     if argv[0] == 'kits' and os.geteuid() != 0:
         print('fork-align: kits runs as root. ' + KITS_HELP, file=sys.stderr)
         return 1
@@ -1267,6 +1304,11 @@ def main(argv):
             r = run(cfg, open_prs=cmd == 'tick')
             print(report(r), end='')
             return 2 if any(k.get('at') == r['at'] for k in r.get('userKits', [])) else 0    # once per failure
+        if cmd == 'settings' and len(argv) == 1:
+            problem = settings_problem(cfg)
+            print(f'fork-align: {problem}' if problem else 'fork-align: the settings work here. Kits of this user: '
+                  + (', '.join(k['dir'] for k in cfg['userKits']) or 'none'), file=sys.stderr if problem else sys.stdout)
+            return 1 if problem else 0
         if cmd == 'report' and len(argv) == 1:
             try:
                 with open(os.path.join(expand(cfg['stateDir']), 'report.md'), encoding='utf-8') as f:
