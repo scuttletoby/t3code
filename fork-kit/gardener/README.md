@@ -772,6 +772,14 @@ expired one is reported.
 behind its latest release, skills of one name with different content in two repositories, and a result older than
 `staleMinutes`). The T3 build is report only: T3 updates itself.
 
+A kit in `kits` that is behind is no finding (`align.kit-behind`) while `fork-align-kits.timer` has not had its turn
+since the release: the tick asks systemd for the timer's last and next run and writes `waitUntil` (that next run plus 30
+minutes for the run and the tick after it) on the kit. It is a finding once the timer ran after the release was first
+seen here or the kit upgrade record names the release, at once when the timer is off, failed or not there, and when
+`waitUntil` has passed. The wait starts with the first release the kit upgrade record does not know and newer
+releases do not start it again. Where systemd does not answer, the last due time it gave counts; without one the kit
+is a finding.
+
 Config: the machine file's `"fork-align"` section (placeholder names):
 
 ```json

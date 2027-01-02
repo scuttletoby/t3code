@@ -57,6 +57,8 @@ DATE_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
 DIR_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 REL_RE = re.compile(r'^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$')
 PR_RE = re.compile(r'https://github\.com/([^/\s]+/[^/\s]+)/pull/([0-9]+)')
+KITS_UNIT = 'fork-align-kits'      # the system timer and service of `kits --apply` (systemd/)
+KITS_MARGIN = datetime.timedelta(minutes=30)   # after its due time: the kits run itself, then the next tick
 SKILL_DIRS = ('.claude/skills', '.agents/skills', 'Skills', 'skills')
 
 
@@ -669,6 +671,56 @@ def check_kits(cfg, latest, today, prefix=''):
     return out
 
 
+def _when(text, form=''):
+    """A time from a state file (ISO) or, with form, from systemctl; None for none or a broken one."""
+    try:
+        t = datetime.datetime.strptime(text, form) if form else datetime.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def kits_timer(env):
+    """The kits timer as systemd sees it: {'on', 'running', 'last', 'next'}. A timer that is not installed is off.
+    None when systemd does not answer (or this machine has none)."""
+    r = env.run(['systemctl', 'show', '--property=Id,ActiveState,LastTriggerUSec,NextElapseUSecRealtime', '--',
+                 f'{KITS_UNIT}.timer', f'{KITS_UNIT}.service'], timeout=20, env={'TZ': 'UTC', 'LC_ALL': 'C'})
+    units = [dict(ln.split('=', 1) for ln in b.splitlines() if '=' in ln) for b in r.stdout.strip().split('\n\n')]
+    units = {u.get('Id'): u for u in units}
+    timer, service = units.get(f'{KITS_UNIT}.timer'), units.get(f'{KITS_UNIT}.service')
+    if r.returncode or not timer or not service:
+        return None
+    last, due = (_when(timer.get(k), '%a %Y-%m-%d %H:%M:%S %Z') for k in ('LastTriggerUSec', 'NextElapseUSecRealtime'))
+    return {'on': timer.get('ActiveState') == 'active', 'running': service.get('ActiveState') == 'activating',
+            'last': last, 'next': due}
+
+
+def kits_wait(latest, record, timer, cache, now):
+    """Until when a kit behind only waits for the kits timer (ISO), or '' when it is really behind: the timer ran after
+    the release was first seen here, or it is off, or its turn and KITS_MARGIN passed. The due time is the timer's own.
+    cache['kitsWait'] starts with the first release the kit record does not know; a newer one does not start it
+    again, so releases that follow each other cannot hide a timer that never runs."""
+    running, seen = bool(timer and timer['running']), record.get('latest', '')
+    if seen == latest['tag'] and not running:
+        cache.pop('kitsWait', None)
+        return ''
+    wait = cache.get('kitsWait')
+    if not isinstance(wait, dict) or wait.get('after') != seen or not _when(wait.get('since')):
+        wait = cache['kitsWait'] = {'after': seen, 'since': now.isoformat()}
+    since, due = _when(wait['since']), _when(wait.get('due'))
+    if timer:
+        ran = bool(timer['last'] and timer['last'] > since)
+        if not timer['on'] or (ran and not running):
+            return ''
+        if not due and timer['next'] and timer['next'] > now:
+            due = timer['next']
+            wait['due'] = due.isoformat()
+        # no due time yet: a run that began before the release still goes on (systemd bounds it), or is late
+        due = due or (now if running and not ran else since)
+    end = due and due + KITS_MARGIN
+    return end.isoformat() if end and now <= end else ''
+
+
 def check_t3(env, cfg, source, cache, now):
     """The T3 build this user runs against the fork's latest app release (read at most once an hour)."""
     try:
@@ -941,6 +993,9 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
         bumps = cache.setdefault('bumps', {})
         result = {'version': STATE_VERSION, 'at': now.isoformat(), 'source': cfg['source'], 'errors': errors}
         result['latest'] = latest
+        # before the kits are looked at: a run that ends in between has then already moved them
+        result['kitApply'] = read_state(prefix + cfg['kitsState']) if cfg['kits'] else None
+        timer = kits_timer(env) if latest and cfg['kits'] else None
         repos, tick = [], open_prs
         if latest and open_prs:
             try:
@@ -962,6 +1017,10 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
             for gone in set(repos_cache) - {r['repo'] for r in cfg['repos']}:
                 repos_cache.pop(gone, None)
             result['kits'] = check_kits(cfg, latest, today, prefix)
+            wait = kits_wait(latest, result['kitApply'], timer, cache, now) if cfg['kits'] else ''
+            for k in result['kits']:
+                if wait and k['managed'] and k['status'] == 'behind':
+                    k['waitUntil'] = wait
             records = cache.setdefault('userKits', {})
             if tick:
                 try:
@@ -974,7 +1033,6 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
             result['userKits'] = check_user_kits(cfg, latest, today, records)
         result['repos'] = repos
         result['skillCopies'] = skill_copies(repos)
-        result['kitApply'] = read_state(prefix + cfg['kitsState']) if cfg['kits'] else None
         result['t3'] = check_t3(env, cfg, cfg['source'], cache, now)
         write_json(os.path.join(state_dir, 'cache.json'), cache)
         write_json(os.path.join(state_dir, 'latest.json'), result)
@@ -1008,6 +1066,7 @@ def report(r):
         lines += ['', '| Kit on this machine | Release | State |', '| --- | --- | --- |']
         for k in kits:
             lines.append(f'| {k["kit"]} | {k["sha"][:12]} | {k["status"]}'
+                         + (f', waits for the kits timer until {k["waitUntil"][:16]}Z' if k.get('waitUntil') else '')
                          + ('' if k['managed'] else ' (no upgrade configured)') + ' |')
     for k in r.get('userKits') or []:
         lines.append(f'- user kit {k["kit"]}: {k["status"]}, runs {k["sha"][:12] or "an unknown release"}'

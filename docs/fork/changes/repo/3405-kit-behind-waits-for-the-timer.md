@@ -1,0 +1,5 @@
+- Change: gardener kit: a kit is reported behind (`align.kit-behind`) only after the hourly kits timer had its turn since the release. At once when that timer is off, failed or missing, or when its turn passed and it did not run.
+- Why: a release made in the hour before the morning run showed every kit as "regressed", and the next timer run cleared it by itself (#3405).
+- Setting: none
+- Default: on
+- PR: [#3405](https://github.com/scuttletoby/t3code/issues/3405)

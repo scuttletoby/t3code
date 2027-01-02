@@ -46,6 +46,7 @@ class FakeEnv:
         self.branch = {'protected': True, 'commit': {'sha': self.tip}}
         self.api_limit = 1
         self.reset = None               # when the anonymous limit is used up: the end of it GitHub gives
+        self.timer = None               # systemctl's answer on the kits timer (kits_timer); None: no systemd
         self.token = ''                 # the App token of this machine; 'refused': GitHub does not take it
 
     def app_token(self, repo):
@@ -123,6 +124,9 @@ class FakeEnv:
             if self.old_tool and '--service' in args:
                 return ok(code=2, err='project.py: error: unrecognized arguments: --service --json')
             return self.pin[APP]
+        if args[0] == 'systemctl':
+            assert args[-2:] == ['fork-align-kits.timer', 'fork-align-kits.service'] and env['TZ'] == 'UTC'
+            return ok(code=127, err='no systemctl') if self.timer is None else ok(self.timer)
         if args[:3] == ['gh', 'pr', 'view']:
             return ok(self.pr_state.get(args[3], 'OPEN') + '\n')
         if args[0] == '/usr/bin/curl':
@@ -639,6 +643,74 @@ class Kits(Base):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
         align.apply_kits(self.cfg, self.env, NOW)
         self.assertEqual(self.boots()[0][1][-3:], ('--sha', SHA[8], '--replace-t3-capacity'))
+
+    def kits_timer(self, last=None, due=None, state='active', service='inactive'):
+        """The kits timer as `systemctl show` tells it; last and due in minutes from NOW."""
+        at = lambda n: '' if n is None else (  # noqa: E731
+            NOW + datetime.timedelta(minutes=n)).strftime('%a %Y-%m-%d %H:%M:%S UTC')
+        self.env.timer = (f'NextElapseUSecRealtime={at(due)}\nLastTriggerUSec={at(last)}\nId=fork-align-kits.timer\n'
+                          f'ActiveState={state}\n\nId=fork-align-kits.service\nActiveState={service}\n')
+
+    def behind(self, minutes=0):
+        """The managed kits the check reports after a tick that many minutes from NOW."""
+        align.run(self.cfg, self.env, now=NOW + datetime.timedelta(minutes=minutes))
+        return [f['where'] for f in self.findings() if f['id'] == 'align.kit-behind' and f['where'] != 'other']
+
+    def release(self, n):
+        self.env.latest, self.env.tip, self.env.branch['commit']['sha'] = n, SHA[n], SHA[n]
+        self.env.api_limit = 1
+        self.env.boot.update({('gardener', SHA[n]): 0, ('heavy', SHA[n]): 0})
+
+    def test_a_kit_behind_is_no_finding_before_the_kits_timer_had_its_turn(self):
+        self.kits_timer(last=-50, due=10)
+        self.assertEqual(self.behind(), [])                          # the first run: no history, no kit record
+        self.assertIn('waits for the kits timer', align.report(align.run(self.cfg, self.env, now=NOW)))
+        self.release(8)
+        align.apply_kits(self.cfg, self.env, NOW)
+        self.release(9)                                              # tagged while that run was still installing
+        self.kits_timer(last=-5, due=-5, service='activating')
+        self.assertEqual(self.behind(), [])
+        self.kits_timer(last=-5, due=55)                             # the run ended without it: the next one's turn
+        self.assertEqual(self.behind(), [])
+        self.env.timer = None                                        # systemd does not answer: the time it gave holds
+        self.assertEqual(self.behind(), [])
+        self.assertEqual([f['where'] for f in self.findings() if f['id'] == 'align.kit-behind'], ['other'])
+        # a result from before this rule has no wait: reported, as it was, until the next tick writes a new one
+        path = os.path.join(self.tmp, 'state', 'latest.json')
+        old = align.read_state(path)
+        for k in old['kits']:
+            k.pop('waitUntil', None)
+        align.write_json(path, old)
+        self.assertEqual(len([f for f in self.findings() if f['id'] == 'align.kit-behind']), 3)
+
+    def test_a_kit_still_behind_after_the_kits_timer_ran_is_a_finding(self):
+        self.kits_timer(last=-65, due=-10)
+        self.assertEqual(self.behind(-20), [])
+        self.kits_timer(last=-10, due=-10, service='activating')     # it runs now
+        self.assertEqual(self.behind(-9), [])
+        self.kits_timer(last=-10, due=50)                            # it ended, and left no record: it failed
+        self.assertEqual(self.behind(-5), ['gardener', 'heavy'])
+        self.release(8)
+        align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(self.behind(), [])
+        self.env.switch('heavy', SHA[5])                             # the run saw the release, the kit is not on it
+        self.assertEqual(self.behind(), ['heavy'])
+
+    def test_a_dead_kits_timer_never_hides_a_kit_behind(self):
+        cache = os.path.join(self.tmp, 'state', 'cache.json')
+        self.assertEqual(self.behind(), ['gardener', 'heavy'])       # no systemd on this machine
+        for state in ('inactive', 'failed'):                         # not installed or off, and failed
+            self.kits_timer(last=-5, due=55, state=state)
+            self.assertEqual(self.behind(), ['gardener', 'heavy'], state)
+        os.unlink(cache)
+        self.kits_timer(last=-100, due=-40)                          # on, but its turn passes and it never runs
+        align.run(self.cfg, self.env, now=NOW - datetime.timedelta(minutes=50))
+        self.release(9)                                              # a newer release does not start the wait again
+        self.kits_timer(last=-100, due=20)
+        self.assertEqual(self.behind(-5), ['gardener', 'heavy'])
+        os.unlink(cache)                                             # and no tick either: the wait in the last
+        self.kits_timer(last=-100, due=-40)                          # result ends by itself
+        self.assertEqual(self.behind(-50), ['gardener', 'heavy'])
 
     def test_an_unmanaged_kit_behind_says_it_needs_setup_first(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
