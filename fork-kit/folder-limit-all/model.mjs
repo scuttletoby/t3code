@@ -64,6 +64,8 @@ function next(turns, tools) {
   if (!tools.length) return { text: "lab" };
   const step = steps[results.length];
   if (!step) return { text: `done ${name}` };
+  // Codex's helper lives only as long as the run: wait for it by the id it was given.
+  if (step.op === "await") return { name: "wait_agent", namespace: "multi_agent_v1", args: { targets: [/"agent_id":"([^"]+)"/.exec(results.at(-1))?.[1] ?? "none"], timeout_ms: 30000 } };
   const made = call(step, tools);
   if (made) return made;
   (seen.missing ??= new Set()).add(`${step.op} of ${tools.map((t) => t.name).join(",")}`);

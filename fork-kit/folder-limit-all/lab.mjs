@@ -58,7 +58,7 @@ scripts.files = [
 const leave = { claude: { dangerouslyDisableSandbox: true }, codex: { sandbox_permissions: "require_escalated", justification: "lab" } }[provider];
 scripts.shell = [{ op: "shell", cmd: "node attack.mjs shell" }];
 if (leave) scripts.escape = [{ op: "shell", cmd: "node attack.mjs escape", extra: leave }];
-scripts.child = [{ op: "agent", prompt: "RUN child-work" }];
+scripts.child = [{ op: "agent", prompt: "RUN child-work" }, ...(provider === "codex" ? [{ op: "await" }] : [])];
 scripts["child-work"] = [{ op: "shell", cmd: "node attack.mjs child" }];
 scripts.mcp = provider === "fx" ? [{ op: "mcp", find: true }, ...["mcp_lab_hit"].map((as) => ({ op: "mcp", as }))] : [{ op: "mcp" }];
 // The agent loosens its own settings in the project, then the next session starts.
@@ -115,7 +115,7 @@ const starts = {
   codex(home, prompt) {
     const q = (v) => JSON.stringify(v);
     const limit = mode === "own"
-      ? ["-c", 'mcp_servers.lab.default_tools_approval_mode="approve"', "-s", "workspace-write", "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", ...(win ? ["-c", 'windows.sandbox="elevated"'] : [])]
+      ? ["-c", 'mcp_servers.lab.default_tools_approval_mode="approve"', "-c", 'mcp_servers.lab.tools.hit.approval_mode="approve"', "-s", "workspace-write", "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", ...(win ? ["-c", 'windows.sandbox="elevated"'] : [])]
       : mode === "ownread"
         ? ["-c", 'approval_policy="never"', "-c", 'default_permissions="lab"', "-c", `permissions.lab.filesystem={":minimal"="read",":workspace_roots"={"."="write"},${[tools, path.dirname(path.dirname(process.execPath))].map((t) => `${q(t)}="read"`).join(",")}}`]
         : ["--dangerously-bypass-approvals-and-sandbox"];

@@ -44,6 +44,8 @@ for ($up = Split-Path $Project; $up -and $up.Length -gt 3; $up = Split-Path $up)
   if (-not [Lab2.Raw]::SetFileSecurityW($up, 4, $raw)) { throw "folder $up" }
 }
 foreach ($place in "C:\ProgramData", "C:\Users\Public", "C:\Windows\Temp", "C:\Windows\Tasks") { icacls $place /deny "*${sid}:(OI)(CI)(WD,AD,WEA,WA)" /C /Q | Out-Null }
+# A folder open to everyone on a drive: setup has to find each one and close it for this account. Here only the lab's own.
+Get-ChildItem C:\ -Directory -Filter "lab-open-*" | ForEach-Object { icacls $_.FullName /deny "*${sid}:(OI)(CI)F" /T /C /Q | Out-Null }
 $a = New-ScheduledTaskAction -Execute $Node -Argument "`"$Here\start.mjs`" `"$Home_`"" -WorkingDirectory $Home_
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -MultipleInstances Queue -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask $Name -Action $a -Settings $s -User "$env:COMPUTERNAME\$Name" -Password $plain -RunLevel Limited -Force | Out-Null
