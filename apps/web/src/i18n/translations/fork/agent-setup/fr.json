@@ -1,0 +1,20 @@
+{
+  "00076a37ff0bd84b": "Utilisez un abonnement Claude ou un compte Anthropic Console.",
+  "0af7f2aa07a7e954": "Configurez un agent pour envoyer un message",
+  "1260ea865206c8d2": "Utilisez vos identifiants Muse ou une clé API Meta.",
+  "3cd0100b64ca899b": "Fonctionne sur cet ordinateur sans compte.",
+  "4f86b22d88ffc4fa": "Utilisez vos identifiants ChatGPT ou une clé API OpenAI.",
+  "604e61386d0e6b9b": "L’utilisation s’affichera ici une fois que vous aurez configuré un agent.",
+  "64e3f6958eb0cef8": "Connectez-vous à fx via votre fournisseur de modèles.",
+  "6e3bf40d2282b365": "Sur cet appareil, affichez d’abord le fil principal de chaque projet et regroupez les autres sous « Autres fils ».",
+  "7bd5da90d2e2729d": "Utilisez un compte Google ou une clé API Gemini.",
+  "8647f687030ac54f": "Utilisez un compte Kiro.",
+  "887251e3e92b9c57": "Un abonnement payant Grok Build est requis.",
+  "94e44b4d8e600fd7": "Configurer le modèle local",
+  "aa78a8ca0a26b798": "Installation",
+  "c0d61b5c2d3c9d8f": "L’assistant peut lire les fils de plusieurs projets, envoyer des messages et lancer des tâches. Un nouvel assistant utilise votre mode d’autorisation par défaut. Vous pouvez le modifier dans le fil. Les réponses utilisent votre compte Claude ou Codex. Vos propres serveurs MCP sont désactivés pour ce fil. Désactivez cette option pour masquer le raccourci et pouvoir renommer, archiver ou supprimer le fil.",
+  "d0830e72c983ddbe": "Pas encore installé",
+  "d2d38ff226712364": "Ouvrez les tickets sur cet appareil pour voir les questions, les connexions et les autres étapes qui nécessitent votre attention. Désactivez cette option pour ouvrir la liste complète des tickets.",
+  "dffe3a6195e26938": "Le compte requis dépend de l’agent.",
+  "e3655766e6657b7d": "Le compte requis dépend du modèle choisi."
+}

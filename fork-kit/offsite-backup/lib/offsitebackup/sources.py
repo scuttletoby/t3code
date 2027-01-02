@@ -34,6 +34,11 @@ SECRET = re.compile(
     re.IGNORECASE,
 )
 DRIVERS = {"claudeAgent": "claude", "codex": "codex", "antigravity": "neon"}
+FOLDERS = {
+    "claude": [""],
+    "codex": ["sessions", "archived_sessions"],
+    "neon": ["conversations", "media_cas"],
+}
 ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 
 
@@ -542,6 +547,25 @@ def prompts(db, scope, accounts, archive):
     counts["runGaps"] += len(message_runs - runs)
 
 
+def real_folder(path):
+    root = Path(path).expanduser()
+    info = root.lstat()
+    if root.resolve(strict=True) != root.absolute() or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("link")
+    return root, info
+
+
+def collect_copy(scope, path, archive):
+    """Read one folder without registering it as a source."""
+    if not all(isinstance(s, str) and s for s in scope):
+        raise ValueError("scope")
+    root, _ = real_folder(path)
+    for sub in FOLDERS[scope[0]]:
+        # A copy need not hold every folder. The list of IDs proves it is complete.
+        if os.path.lexists(root / sub):
+            collect(root, sub, scope, archive)
+
+
 def scan(config, archive):
     counts = archive.counts
     roots = {}
@@ -559,13 +583,8 @@ def scan(config, archive):
             counts["unverified"] += 1
             archive.unread.add(scope)
             continue
-        root = Path(source["root"]).expanduser()
         try:
-            info = root.lstat()
-            if root.resolve(strict=True) != root.absolute() or not stat.S_ISDIR(
-                info.st_mode
-            ):
-                raise ValueError("link")
+            root, info = real_folder(source["root"])
             identity = (
                 (kind, root.absolute())
                 if os.name == "nt"
@@ -593,11 +612,7 @@ def scan(config, archive):
                 archive.provider_scopes.add(scope)
                 unverified = counts["unverified"]
                 found = 0
-                for sub in {
-                    "claude": [""],
-                    "codex": ["sessions", "archived_sessions"],
-                    "neon": ["conversations", "media_cas"],
-                }[kind]:
+                for sub in FOLDERS[kind]:
                     try:
                         found += collect(root, sub, scope, archive)
                     except ERRORS:

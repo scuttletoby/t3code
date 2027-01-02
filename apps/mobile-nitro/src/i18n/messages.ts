@@ -3,6 +3,7 @@ import { initializeGT, m as gtM, setLocale, type M } from "gt-i18n";
 import { useSyncExternalStore } from "react";
 
 import gtConfig from "../../../mobile/gt.config.json" with { type: "json" };
+import { addForkTexts } from "./forkTexts.ts";
 
 export type MessageResolver = M;
 
@@ -24,6 +25,8 @@ const CATALOGS: Readonly<Record<string, () => Promise<{ readonly default: unknow
   ru: () => import("../../../mobile/src/i18n/translations/ru.json", { with: { type: "json" } }),
   sv: () => import("../../../mobile/src/i18n/translations/sv.json", { with: { type: "json" } }),
 };
+
+addForkTexts(CATALOGS);
 
 let gtInitPromise: Promise<void> | undefined;
 
