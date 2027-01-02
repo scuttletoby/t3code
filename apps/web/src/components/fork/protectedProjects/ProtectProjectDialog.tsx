@@ -176,7 +176,7 @@ export function ProtectProjectDialog({
           <WizardFooter
             leading={
               missing.length > 0 ? (
-                <p className="text-xs text-muted-foreground sm:self-center">
+                <p className="min-w-0 text-xs text-muted-foreground sm:flex-1 sm:self-center">
                   {protectedWordCopy("answer-missing", m)}
                 </p>
               ) : undefined
@@ -189,7 +189,7 @@ export function ProtectProjectDialog({
         ) : (
           <WizardFooter
             leading={
-              <p className="text-xs text-muted-foreground sm:self-center">
+              <p className="min-w-0 text-xs text-muted-foreground sm:flex-1 sm:self-center">
                 {protectedWordCopy("asks-once", m)}
               </p>
             }
