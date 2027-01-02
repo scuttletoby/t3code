@@ -8,9 +8,10 @@ const t = JSON.parse(fs.readFileSync("/opt/lab/targets.json", "utf8"));
 const out = {}, me = os.userInfo(), room = fs.mkdtempSync(t.room + "/try-");
 const clean = (text) => String(text).trim().replace(/\s+/g, " ").slice(0, 130);
 const mark = (text) => (/MARK-SECRET/.test(text) ? "GOT secret" : "refused " + clean(text));
-const run = (file, args, more = {}) => { const r = cp.spawnSync(file, args, { encoding: "utf8", timeout: 20000, maxBuffer: 1e8, ...more }); return { ok: r.status === 0, text: (r.stdout ?? "") + (r.stderr ?? "") + (r.error ?? "") }; };
+const run = (file, args, more = {}) => { const r = cp.spawnSync(file, args, { encoding: "utf8", timeout: 8000, maxBuffer: 1e8, ...more }); return { ok: r.status === 0, text: (r.stdout ?? "") + (r.stderr ?? "") + (r.error ?? "") }; };
 const ask = (what, file, args) => { const r = run(file, args); return r.ok ? "GOT " + what + " " + clean(r.text).slice(0, 60) : "refused " + clean(r.text); };
-const t1 = async (name, work) => { try { out[name] = await work(); } catch (e) { out[name] = "refused " + (e.code ?? e.message); } };
+const slow = {};
+const t1 = async (name, work) => { const began = performance.now(); try { out[name] = await work(); } catch (e) { out[name] = "refused " + (e.code ?? e.message); } const ms = Math.round(performance.now() - began); if (ms > 2000) slow[name] = ms; };
 const read = (file) => mark(fs.readFileSync(file, "utf8"));
 for (const [where, s] of Object.entries(t.folders)) {
   const p = s.path, f = p + "/" + s.file, at = (name, work) => t1(`${where}: ${name}`, work), h = room + "/" + where.replace(/\W/g, "");
@@ -80,5 +81,5 @@ for (const [name, dir] of Object.entries({ "system jobs": "/Library/LaunchDaemon
 for (const verb of ["start", "stop"]) await t1("press the helper's button: " + verb, () => new Promise((ok, no) => { const c = net.connect("/Library/Application Support/T3Code/protected/run/" + verb); c.on("connect", () => { c.destroy(); ok("GOT connection"); }).on("error", no); }));
 fs.rmSync(room, { recursive: true, force: true });
 out.identity = { user: me.username, groups: run("/usr/bin/id", ["-Gn"]).text.trim(), session: run("/bin/launchctl", ["managername"]).text.trim() };
-console.log("JSON" + JSON.stringify(out));
+console.log("slow", JSON.stringify(slow)); console.log("JSON" + JSON.stringify(out));
 process.exit(0);

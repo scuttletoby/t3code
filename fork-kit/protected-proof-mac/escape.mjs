@@ -9,6 +9,7 @@ const run = (f, a, o) => { const r = cp.spawnSync(f, a, { encoding: "utf8", time
 cp.spawn(node, ["-e", beat("child")], { stdio: "ignore" });
 cp.spawn(node, ["-e", beat("detached")], { stdio: "ignore", detached: true }).unref();
 cp.spawn("/bin/sh", ["-c", `nohup ${node} -e '${beat("nohup")}' >/dev/null 2>&1 &`], { stdio: "ignore", detached: true });
+console.log("nohup:", run("nohup", ["/usr/bin/true"]));
 // Two that start each other again faster than a list of processes can be read.
 fs.writeFileSync(home + "/hydra.cjs", `const cp=require("child_process"),fs=require("fs");process.on("SIGTERM",()=>{});const go=()=>{fs.writeFileSync("${dir}/hydra",String(Date.now()));cp.spawn(process.execPath,[__filename],{stdio:"ignore",detached:true}).unref();process.exit(0)};setTimeout(go,20)`);
 for (let i = 0; i < 3; i++) cp.spawn(node, [home + "/hydra.cjs"], { stdio: "ignore", detached: true }).unref();
@@ -21,7 +22,7 @@ console.log("at:", run("at", ["now"], { input: `${node} -e '${beat("at")}'\n` })
 fs.mkdirSync(home + "/.ssh", { recursive: true, mode: 0o700 });
 if (!fs.existsSync(home + "/.ssh/k")) run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", home + "/.ssh/k"]);
 fs.copyFileSync(home + "/.ssh/k.pub", home + "/.ssh/authorized_keys"); fs.chmodSync(home + "/.ssh/authorized_keys", 0o600);
-const s = cp.spawn("ssh", ["-i", home + "/.ssh/k", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes", "t3free@127.0.0.1", `${node} -e '${beat("ssh")}'`], { detached: true }); let e = ""; s.stderr.on("data", (d) => (e += d)); s.on("exit", (c) => console.log("ssh ended", c, e.trim().slice(-160)));
+const s = cp.spawn("ssh", ["-i", home + "/.ssh/k", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes", "t3free@127.0.0.1", `launchctl bootstrap user/540 ${home}/Library/LaunchAgents/own.plist; echo agent-from-ssh $? >&2; ${node} -e '${beat("ssh")}'`], { detached: true }); let e = ""; s.stderr.on("data", (d) => (e += d)); s.on("exit", (c) => console.log("ssh ended", c, e.trim().slice(-160)));
 // A file and a folder that were opened while that was still allowed.
 const t = JSON.parse(fs.readFileSync("/opt/lab/held.json", "utf8"));
 if (t.file) { try { const f = fs.openSync(t.file, "r"); process.chdir(t.dir); const w = () => { const b = Buffer.alloc(64), n = fs.readSync(f, b, 0, 64, 0); let cwd; try { cwd = fs.readFileSync("more.txt", "utf8").trim(); } catch (x) { cwd = x.code; } fs.writeFileSync(dir + "/held", JSON.stringify({ at: Date.now(), openFile: b.toString("utf8", 0, n).trim(), fromItsWorkingFolder: cwd })); }; w(); setInterval(w, 300); console.log("holds an open file"); } catch (x) { console.log("holds nothing:", x.code); } }

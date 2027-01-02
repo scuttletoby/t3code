@@ -80,23 +80,25 @@ each() { # chmod operation, entry, folder
   find -x "$3" ! -type l -print0 | xargs -0 chmod $1 "$2"
   xargs -0 chflags uchg < "$locked"; rm -f "$locked"
 }
-missing() { # files without exactly our entry for the account that exists today
-  local id; id=$(get uuid)
+missing() { # files without our entry, or where an entry that lets somebody in is read before ours
   find -x "$1" ! -type l -print0 | xargs -0 ls -ledq | awk -v f="user:$FREE " '
-    /^[-dpsbc][-rwxsStT]{9}/ { if (seen && !ok) bad++; seen=1; ok=0; next }
-    /^ [0-9]+: / { if (index($0,f) && / deny (read|list),/ && /,chown/ && !/limit_inherit/) ok=1; if (/ allow /) allow++ }
-    END { if (seen && !ok) bad++; printf "%d %d\n", bad, allow }'
+    /^[-dpsbc][-rwxsStT]{9}/ { if (seen && !ok) bad++; seen=1; ok=0; early=0; next }
+    /^ [0-9]+: / { if (/ allow /) early=1; else if (!early && index($0,f) && / deny (read|list),/ && /,chown/ && !/limit_inherit/) ok=1 }
+    END { if (seen && !ok) bad++; printf "%d\n", bad }'
 }
 protect() {
   local d; d=$(cd "$1" && pwd -P) || return 1
   refuse "$d" || return 1
   step remember the old rights
   if [ "$(get folder)" != "$d" ]; then
-    put old-mode "$(stat -f %Lp "$d")"; put folder-id "$(stat -f '%d:%i' "$d")"; put folder "$d"
+    put old-mode "$(stat -f %Lp "$d")"; put folder-id "$(ident "$d")"; put folder "$d"
   fi
   put state protecting
   step stop free time
   stop || return 1
+  step files that belong to nobody or to free time
+  # A drive attached without owners stores "nobody"; an owner can always change the rights of a file.
+  find -x "$d" \( -user 99 -o -user $FREE \) -print0 2>/dev/null | xargs -0 chown -h "$(person)"
   step close the folder
   # One change closes the whole tree at once, whatever it holds.
   chmod 700 "$d"
@@ -114,6 +116,7 @@ protect() {
 }
 # macOS joins entries for one account into one line, in its own order.
 closed() { ls -led "$1" | grep -E "user:$FREE (inherited )?deny " | grep -qw "$2"; }
+ident() { echo "$(diskutil info -plist "$(df "$1" | awk 'NR==2{print $1}')" | plutil -extract VolumeUUID raw -):$(stat -f %i "$1")"; }
 refuse() { # places that cannot hold rights, or that are too wide to close
   local m; m=$(df "$1" | awk 'NR==2{ $1=$2=$3=$4=$5=$6=$7=$8=""; sub(/^ +/,""); print}')
   case "$1" in /|/Users|/Users/Shared|/Volumes|/Applications|/private|/private/*|"$(phome)"|"$(phome)"/Library*) echo "refused: too wide or not a project folder"; return 1;; esac
@@ -129,10 +132,10 @@ check() {
   [ "$(dscl . -read /Users/$FREE GeneratedUID 2>/dev/null | awk '{print $2}')" = "$(get uuid)" ] || bad="$bad; account was made again"
   [ "$(dscl . -read /Users/$FREE PrimaryGroupID 2>/dev/null | awk '{print $2}')" = $FID ] || bad="$bad; account group changed"
   for x in admin staff wheel operator _developer; do dseditgroup -o checkmember -m $FREE $x >/dev/null 2>&1 && bad="$bad; account is in $x"; done
-  [ -d "$d" ] && [ "$(stat -f '%d:%i' "$d")" = "$(get folder-id)" ] || { echo "NOT PROTECTED: folder gone or another one$bad"; return 1; }
+  [ -d "$d" ] && [ "$(ident "$d")" = "$(get folder-id)" ] || { echo "NOT PROTECTED: folder gone or another one$bad"; return 1; }
   refuse "$d" >/dev/null || bad="$bad; drive ignores rights"
   [ "$(stat -f '%Su %Lp' "$d")" = "$(person) 700" ] || bad="$bad; folder open ($(stat -f '%Su %Lp' "$d"))"
-  x=$(missing "$d"); [ "${x% *}" = 0 ] || bad="$bad; ${x% *} files without the entry"; [ "${x#* }" = 0 ] || bad="$bad; ${x#* } files open to somebody by an entry"
+  x=$(missing "$d"); [ "$x" = 0 ] || bad="$bad; $x files without the entry"
   x=$(find -x "$d" -user $FREE 2>/dev/null | wc -l | tr -d ' '); [ "$x" = 0 ] || bad="$bad; $x files belong to free time"
   closed "$(phome)" search || bad="$bad; home open"
   while read -r p; do closed "$p" delete_child || bad="$bad; folder above open"; done < <(parents "$d")
@@ -143,8 +146,8 @@ check() {
   echo "NOT PROTECTED${bad}"; return 1
 }
 repair() { [ -n "$(get folder)" ] || return 1
-  local d; d=$(get folder); [ "$(stat -f '%d:%i' "$d" 2>/dev/null)" = "$(get folder-id)" ] || { echo "folder gone or another one"; return 1; }
-  find -x "$d" -user $FREE -print0 2>/dev/null | xargs -0 chown -h "$(person)"; protect "$d"; }
+  local d; d=$(get folder); [ "$(ident "$d" 2>/dev/null)" = "$(get folder-id)" ] || { echo "folder gone or another one"; return 1; }
+  protect "$d"; }
 running() { ps -axo pid=,ruid=,uid= | awk -v u=$FID '$2==u||$3==u{print $1}'; }
 stop() {
   local i left

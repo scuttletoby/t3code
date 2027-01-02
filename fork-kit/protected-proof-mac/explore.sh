@@ -1,8 +1,11 @@
 . /opt/lab/guard.sh
 s() { echo "--- $*"; "$@" 2>&1 | head -${H:-25}; }
-clang -o /tmp/snapshot /opt/lab/snapshot.c; printf '<plist version="1.0"><dict><key>com.apple.developer.vfs.snapshot</key><true/></dict></plist>' > /tmp/e.plist
-s sudo /tmp/snapshot /System/Volumes/Data lab1; codesign -f -s - --entitlements /tmp/e.plist /tmp/snapshot; s sudo /tmp/snapshot /System/Volumes/Data lab2; s sudo diskutil apfs listSnapshots /System/Volumes/Data
-hdiutil create -size 300m -fs APFS -volname LabDisk /tmp/lab.dmg >/dev/null; hdiutil attach /tmp/lab.dmg; s sudo /tmp/snapshot /Volumes/LabDisk lab3; s sudo tmutil localsnapshot /Volumes/LabDisk; s diskutil info /Volumes/LabDisk; s mount
-echo S > /Volumes/LabDisk/f; s chmod +a "user:nobody deny read" /Volumes/LabDisk/f; s ls -led /Volumes/LabDisk /Volumes/LabDisk/f; s sudo -u nobody cat /Volumes/LabDisk/f
-s sudo diskutil enableOwnership /Volumes/LabDisk; s mount; s sudo -u nobody cat /Volumes/LabDisk/f
+s sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select client,auth_value from access where service='kTCCServiceSystemPolicyAllFiles'"
+s bash -c 'launchctl print-disabled system | grep -i -E "backup|=> (disabled|true)"'; s bash -c "sudo launchctl print system/com.apple.backupd | head -30"; s bash -c "sudo launchctl print system/com.apple.backupd-helper | head -12"
+s ls -l /System/Library/LaunchDaemons/com.apple.backupd.plist /System/Library/CoreServices/backupd.bundle/Contents/Resources
+for l in com.apple.backupd com.apple.backupd-helper; do s sudo launchctl enable system/$l; s sudo launchctl bootstrap system /System/Library/LaunchDaemons/$l.plist; s sudo launchctl kickstart system/$l; done; sleep 2
+s sudo tmutil localsnapshot; s sudo tmutil snapshot; s tmutil listlocalsnapshots /System/Volumes/Data
+hdiutil create -size 2g -fs APFS -volname TMDisk /tmp/tm.dmg >/dev/null; hdiutil attach /tmp/tm.dmg >/dev/null; sudo diskutil enableOwnership /Volumes/TMDisk
+s sudo tmutil setdestination /Volumes/TMDisk; s sudo tmutil destinationinfo; s sudo tmutil enable; s sudo tmutil localsnapshot; s tmutil listlocalsnapshots /System/Volumes/Data
+s bash -c "log show --last 1m --predicate 'process == \"backupd\" || process == \"tmutil\"' --style compact | tail -25"
 exit 0

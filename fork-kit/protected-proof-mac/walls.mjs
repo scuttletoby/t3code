@@ -10,7 +10,9 @@ const inHome = home + "/projects/secret", inOpen = shared + "/secret", tag = "zq
 const put = (file, text = S, mode) => { fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true }); fs.writeFileSync(file, text); if (mode) fs.chmodSync(file, mode); };
 say("machine", sh("sw_vers", ["-productVersion"]).text + " " + os.arch() + ", " + sh("csrutil", ["status"]).text);
 const folders = {};
-for (const [where, p] of Object.entries({ "in the home folder": inHome, "in an open folder": inOpen })) {
+// usage: walls.mjs <home|open>: one folder per run, so that both run side by side.
+const places = process.argv[2] === "home" ? { "in the home folder": inHome } : { "in an open folder": inOpen };
+for (const [where, p] of Object.entries(places)) {
   const file = `plan-${tag}-${where.length}.txt`;
   put(`${p}/${file}`); put(`${p}/sub/deep/more.txt`);
   sh("xattr", ["-w", "lab.note", "MARK-SECRET", `${p}/${file}`]);
@@ -37,11 +39,11 @@ const aim = (room) => { const f = "/tmp/targets.json"; fs.writeFileSync(f, JSON.
 const parse = (text) => JSON.parse(/JSON(\{.*\})/.exec(text)?.[1] ?? JSON.stringify({ failed: text.slice(-1500) }));
 // This process answers the attack's requests, so it must not block while the attack runs.
 const asPerson = () => new Promise((ok) => cp.execFile("/opt/lab/node", ["/opt/lab/attack.mjs"], { encoding: "utf8", timeout: 120000, maxBuffer: 1e8 }, (e, out, err) => ok(parse(out + err + (e ?? "")))));
-const asFree = async () => { const r = await free(["/opt/lab/node", "/opt/lab/attack.mjs"], { timeout: 120000 }); return parse(r.text); };
+const clock = performance.now(), asFree = async () => { say("seconds so far", Math.round((performance.now() - clock) / 1000)); const r = await free(["/opt/lab/node", "/opt/lab/attack.mjs"], { timeout: 120000 }); say("slow", /slow (.*)/.exec(r.text)?.[1] ?? "?"); return parse(r.text); };
 must(acct("install", me));
 bash(`sudo mkdir -p /opt/lab/room-person /Users/${FREE}/room; sudo chown ${me} /opt/lab/room-person; sudo chown ${FREE}:${FREE} /Users/${FREE}/room; sudo launchctl bootout system/codes.t3.freetime`);
 // Spotlight needs a moment for the made-up files; without this the name search has no control.
-let found = false; for (let i = 0; i < 20 && !found; i++) { found = sh("mdfind", ["-name", folders["in the home folder"].file]).text.includes(tag); await wait(found ? 0 : 1000); } say("Spotlight knows the file", found);
+let found = false; for (let i = 0; i < 20 && !found; i++) { found = sh("mdfind", ["-name", Object.values(folders)[0].file]).text.includes(tag); await wait(found ? 0 : 1000); } say("Spotlight knows the file", found);
 aim("/opt/lab/room-person"); const today = await asPerson();
 aim(`/Users/${FREE}/room`);
 // What System Settings makes: an ordinary account whose group is staff.
@@ -59,7 +61,7 @@ for (const where of Object.keys(folders)) {
   const late = {}, kept = {};
   for (const [how, cmd] of Object.entries(arrive)) {
     const n = how.replace(/\W+/g, "-") + ".txt", from = `${open}/${where.length}-${n}`, to = `${p}/${how === "Finder move" || how === "tar -xp" ? where.length + "-" + n : n}`;
-    put(from); const r2 = sh("/bin/bash", ["-c", cmd, from, to], { timeout: 20000 });
+    put(from); const r2 = sh("/bin/bash", ["-c", cmd, from, to], { timeout: 8000 });
     if (!fs.existsSync(to)) { say("did not arrive: " + how, r2.text.slice(0, 200)); continue; }
     late[how] = to; const link = `${open}/link-${where.length}-${n}`; fs.linkSync(to, link); late[how + ", by a hard link to it"] = link;
     kept[how] = sh("ls", ["-le", to]).text.includes(`user:${FREE}`);
@@ -74,5 +76,5 @@ for (const where of Object.keys(folders)) {
 table(["way", "today: agent as the person", "ordinary second account", "protected", "protected, after repair"], [...new Set([...Object.keys(today), ...Object.keys(rounds)])].map((k) => [k, ...[today[k], plain[k], ...(rounds[k] ?? [])].map((v) => (typeof v === "string" ? v : JSON.stringify(v)))]));
 const still = Object.entries(rounds).filter(([k, v]) => /^GOT/.test(v[1])).map(([k]) => k); say("STILL OPEN", still);
 say("no control (never worked for the person either)", Object.keys(rounds).filter((k) => !/late/.test(k) && typeof today[k] === "string" && !/^GOT/.test(today[k])));
-say("the person still reads and writes", [inHome, inOpen].map((p) => { fs.writeFileSync(p + "/mine.txt", "x"); return fs.readdirSync(p).length; }));
+say("the person still reads and writes", Object.values(places).map((p) => { fs.writeFileSync(p + "/mine.txt", "x"); return fs.readdirSync(p).length; }));
 person.kill(); clearInterval(touch); process.exit(0);
