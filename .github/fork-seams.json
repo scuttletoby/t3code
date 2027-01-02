@@ -45,7 +45,7 @@
     "packages/contracts/src/editor.ts": 40,
     "packages/provider-core/src/server/managedProvider.ts": 8,
     "packages/provider-core/src/server/snapshot.ts": 2,
-    "packages/shared/package.json": 30,
+    "packages/shared/package.json": 32,
     "packages/shared/src/cliRelease.test.ts": 38,
     "packages/shared/src/cliRelease.ts": 3,
     "vite.config.ts": 4
