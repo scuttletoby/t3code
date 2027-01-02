@@ -129,6 +129,9 @@ type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "m
 const ASK_AGAIN =
   "T3 Code was updated while you waited for an approval, so that call may or may not have run. Check that first, and make it again only if it did not: it then asks again.";
 
+const DECLINED =
+  "The user declined the approval you asked for, but T3 Code was updated before the answer reached you. That call did not run. Do not make it again unless the user asks for it:";
+
 /** The continued run's prompt when the update closed a request: `text`, and the answer or "ask again". */
 export const closedRequestsPrompt = Effect.fn("fork.updateBarrier.closedRequestsPrompt")(function* (
   text: string,
@@ -145,7 +148,9 @@ export const closedRequestsPrompt = Effect.fn("fork.updateBarrier.closedRequests
       turnItemRunId: source.id,
     },
   );
-  const closed = new Set(runtimeRequests.filter(closedForUpdate).map((request) => request.id));
+  const closed = new Map(
+    runtimeRequests.filter(closedForUpdate).map((request) => [request.id, request] as const),
+  );
   const answers = turnItems.flatMap((item) =>
     item.type === "user_input_request" &&
     closed.has(item.requestId) &&
@@ -153,20 +158,32 @@ export const closedRequestsPrompt = Effect.fn("fork.updateBarrier.closedRequests
       ? [item.questionAnswer]
       : [],
   );
-  const asked = turnItems.some(
-    (item) => item.type === "approval_request" && closed.has(item.requestId),
+  const approvals = turnItems.flatMap((item) => {
+    if (item.type !== "approval_request") return [];
+    const request = closed.get(item.requestId);
+    return request === undefined ? [] : [{ item, request }];
+  });
+  const refusals = approvals.filter(
+    ({ request }) => request.decision === "decline" || request.decision === "cancel",
   );
+  const declined = refusals.map(({ item, request }) => {
+    const call = item.prompt ?? item.reason ?? item.requestKind;
+    const feedback = request.feedback?.trim();
+    return feedback ? `${call}\n\nThe user said:\n${feedback}` : call;
+  });
+  const asked = approvals.length > refusals.length;
   const replies = answers.flatMap(({ answers: given, questionTextById }) =>
     Object.entries(given).flatMap(([id, answer]) => {
       const reply = (Array.isArray(answer) ? answer.join(", ") : String(answer)).trim();
       return reply === "" ? [] : [`${questionTextById?.[id] ?? id}\n${reply}`];
     }),
   );
-  if (!asked && replies.length === 0) return {};
+  if (approvals.length === 0 && replies.length === 0) return {};
   const prompt: Partial<Pick<MessageDispatch, "text" | "attachments">> = {
     text: [
       text,
       ...(asked ? [ASK_AGAIN] : []),
+      ...(declined.length === 0 ? [] : [DECLINED, ...declined]),
       ...(replies.length === 0
         ? []
         : [

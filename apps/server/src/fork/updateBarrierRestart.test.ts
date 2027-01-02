@@ -254,7 +254,11 @@ const askingRun = Effect.fn("test.askingRun")(function* (
           nativeRequestRef: null,
           kind,
           status: "pending",
-          responseCapability: { type: "live", providerSessionId: sessionId },
+          responseCapability: {
+            type: "live",
+            providerSessionId: sessionId,
+            supportsFeedback: true,
+          },
           createdAt: now,
           resolvedAt: null,
         },
@@ -358,6 +362,29 @@ describe("a restart behind the update barrier", () => {
       const card = after.turnItems.find((item) => item.type === "approval_request");
       assert.equal(card?.status, "cancelled");
       assert.equal(after.nodes.find((node) => node.id === card?.nodeId)?.status, "cancelled");
+    }).pipe(Effect.provide(layerServer)),
+  );
+
+  it.effect("an approval declined while the barrier is up: the run is told no, and why", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const runId = yield* askingRun("command");
+      const { store, gate } = yield* raised;
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("command:answer"),
+        threadId,
+        requestId,
+        decision: "decline",
+        feedback: "Publish on Monday",
+      });
+      yield* restart(store, gate);
+      assert.isTrue(yield* runContinuation(runId));
+      const texts = yield* continuationsOf(runId);
+      assert.lengthOf(texts, 1);
+      assert.include(texts[0], "The user declined the approval");
+      assert.include(texts[0], "npm publish\n\nThe user said:\nPublish on Monday");
+      assert.notInclude(texts[0], "make it again only if it did not");
     }).pipe(Effect.provide(layerServer)),
   );
 
