@@ -12,6 +12,8 @@
 #                           here (uploaded, same size and sha256), a published TAG, a published release that is not below
 #                           VERSION, or an upstream base that is no longer released (a nightly
 #                           withdrawn during the build), then publishes draft ID as the latest release.
+#   tidy MODE               After a publish: old builds leave the releases list (#3240; tidy_plan says which). MODE
+#                           list (or empty) only names them, delete removes them. Tags always stay.
 #   check-bundle DIR        The server bundle DIR (apps/server/dist) outside DIR/client must name
 #                           REPOSITORY as its release repository.
 #   check-archives DIR      The `t3` program of every CLI archive in DIR must name REPOSITORY.
@@ -540,6 +542,70 @@ cmd_publish() {
   } >> "$OUTPUT"
 }
 
+# tidy_plan LATEST: reads the published fork releases (JSON objects) and prints one line each, newest first:
+# "remove|keep ID TAG PUBLISHED REASON". A release stays while it is one of these:
+# - the latest, or one of the 3 newest: a step back from a bad build, and the pair fork-windows-install.yml tests;
+# - replaced less than 3 hours ago: a server that found it waits up to 2 h 10 min for a quiet moment and then
+#   downloads that very build (AUTO_UPDATE_MAX_QUIET_WAIT_MS and AUTO_UPDATE_PAUSE_WAIT_MS in autoUpdate.ts);
+# - the last build of one of the 7 newest days (UTC) with a release: a way back to before a bad day;
+# - the last build on its upstream version: refuse_older compares with it;
+# - built from the latest one's commit: fork-follow-report.sh wants a release for each tag there.
+# What can still ask for a removed one: a desktop app that has not updated since. It installs its own version on
+# a computer it reaches over SSH (archiveVersion in DesktopSshEnvironment.ts), which fails until the app updates.
+tidy_plan() {
+  jq -rs --arg latest "$1" --argjson now "${FORK_RELEASE_NOW:-$(date +%s)}" '
+    sort_by(.published_at) | reverse
+    | (map(.published_at[0:10]) | unique | reverse | .[0:7]) as $days
+    | (map(select(.tag_name == $latest))[0].target_commitish) as $commit
+    | . as $all | range(length) as $i | $all[$i]
+    | .published_at[0:10] as $day | (.tag_name | sub("[-.]fork[.][0-9]+$"; "")) as $base
+    | (if .tag_name == $latest then "the latest"
+       elif $i < 3 then "one of the 3 newest"
+       elif ($all[$i - 1].published_at | fromdateiso8601) > $now - 3 * 3600 then "replaced less than 3 hours ago"
+       elif ($days | index($day)) and $all[$i - 1].published_at[0:10] != $day then "the last of its day"
+       elif all($all[0:$i][]; .tag_name | startswith($base + ".fork.") or startswith($base + "-fork.") | not)
+         then "the last on its upstream version"
+       elif .target_commitish == $commit then "the commit of the latest"
+       else null end) as $why
+    | "\(if $why then "keep" else "remove" end) \(.id) \(.tag_name) \(.published_at) \($why // "-")"'
+}
+
+# Runs in the publish job, so under its lock: no other publish or macOS swap is at work. Each delete stands
+# alone, oldest first, so a stopped run leaves a shorter list and the next release goes on from there.
+cmd_tidy() {
+  local mode="${1:-list}" max=30 latest plan verb id tag at why kept=0 old=() done=0
+  [[ "$mode" == list || "$mode" == delete ]] || die "tidy: '$mode' is not list or delete; nothing was removed."
+  plan="$(releases ".[] | select((.draft or .prerelease) | not) | select(.tag_name | test(\"${fork_re//\\/\\\\}\"))
+    | {id, tag_name, published_at, target_commitish}")"
+  latest="$(latest_tag)"
+  plan="$(tidy_plan "$latest" <<< "$plan")" || die "tidy: could not read the list of releases; nothing was removed."
+  # Someone who made an older build the latest is going back: the way there stays whole.
+  read -r _ _ tag _ <<< "$plan"
+  if [[ "$tag" != "$latest" ]]; then
+    echo "::notice::tidy: the latest release is $latest, not the newest (${tag:-none}): nothing was removed."
+    return 0
+  fi
+  while read -r verb id tag at why; do
+    if [[ "$verb" == remove ]]; then old=("$id $tag $at" "${old[@]}"); else kept=$((kept + 1)); fi
+  done <<< "$plan"
+  {
+    echo "### Old builds in the releases list"
+    echo
+    echo "$kept stay, ${#old[@]} can go (mode: $mode, at most $max a run, oldest first; tags stay)."
+    echo
+    echo '```'
+    echo "$plan"
+    echo '```'
+  } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  [[ "$mode" == delete ]] || return 0
+  for why in "${old[@]:0:max}"; do
+    read -r id tag _ <<< "$why"
+    gh_delete "repos/$REPOSITORY/releases/$id" || die "Could not remove the release of $tag after $done; the next release goes on."
+    done=$((done + 1))
+    echo "Removed the release of $tag."
+  done
+}
+
 # Every release reaches the app's stable track and the auto-updating PC agents, so only reviewed code
 # is published: a commit on main, or fork-follow's own candidate (upstream's release plus main's
 # commits, rebased by fork-follow.yml on main). The pc-agents kit checks the same through the build
@@ -828,12 +894,18 @@ cmd_mac_state() {
 }
 
 cmd_mac_sums() {
-  local tag="${1:?tag}" dir="${2:?directory}" from=SHA256SUMS
+  local tag="${1:?tag}" dir="${2:?directory}" from=SHA256SUMS latest
   mac_temp
-  read_release "$tag"
-  [[ -n "${asset_id[SHA256SUMS]:-}" ]] || from=SHA256SUMS.new
-  [[ -n "${asset_id[$from]:-}" ]] || die "$tag has no SHA256SUMS."
-  fetch_asset "$from" "$mac_work/old"
+  latest="$(latest_tag)"
+  if [[ "$latest" == "$tag" ]]; then
+    read_release "$tag"
+    [[ -n "${asset_id[SHA256SUMS]:-}" ]] || from=SHA256SUMS.new
+    [[ -n "${asset_id[$from]:-}" ]] || die "$tag has no SHA256SUMS."
+    fetch_asset "$from" "$mac_work/old"
+  else # mac-add adds nothing then, and tidy may have removed the release
+    echo "::notice::$tag is no longer the latest release ($latest is): only the macOS files are listed."
+    : > "$mac_work/old"
+  fi
   {
     grep -vE '  T3-Code-([^ ]*-arm64\.(zip|dmg)|Mac\.dmg)$' "$mac_work/old" || true
     (cd "$dir" && sha256sum -- T3-Code-*-arm64.zip T3-Code-*-arm64.dmg | sed '/-arm64\.dmg$/ { p; s/  .*/  T3-Code-Mac.dmg/; }')
@@ -897,6 +969,7 @@ case "$command" in
   remove-drafts) cmd_remove_drafts "$@" ;;
   draft) cmd_draft "$@" ;;
   publish) cmd_publish "$@" ;;
+  tidy) cmd_tidy "$@" ;;
   check-bundle) cmd_check_bundle "$@" ;;
   check-archives) cmd_check_archives "$@" ;;
   on-main) cmd_on_main "$@" ;;

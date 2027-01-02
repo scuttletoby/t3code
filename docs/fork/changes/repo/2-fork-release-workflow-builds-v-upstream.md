@@ -1,5 +1,5 @@
-- Change: Fork releases include Linux and Windows CLI archives and desktop apps for Linux, Windows and Apple silicon. The [download page](../../download.md) offers one installer per system. Versioned releases name a change and keep the updater files, server archives and checksums together. The Linux build makes only the published AppImage.
+- Change: Fork releases include Linux and Windows CLI archives and desktop apps for Linux, Windows and Apple silicon. The [download page](../../download.md) offers one installer per system. Versioned releases name a change and keep the updater files, server archives and checksums together. The Linux build makes only the published AppImage. After each release the publish job lists the old builds that can leave the releases list. What stays: the 3 newest, builds replaced less than 3 hours ago, the last build of each of the 7 newest days and the last on each upstream version. Tags always stay.
 - Why: The fork needs its own releases to install and update from.
-- Setting: none
+- Setting: repository variable `FORK_RELEASE_TIDY`. `delete` removes the listed releases (30 a run, oldest first). Unset only lists them in the run's summary.
 - Default: runs on every push to `main` (light checks only; a push waits for a running release instead of cancelling it, and only the newest waiting push runs next, #2438), by hand, or via `fork-follow` on upstream catch-up rebases
 - PR: [#2](https://github.com/scuttletoby/t3code/pull/2), [#3240](https://github.com/scuttletoby/t3code/issues/3240)

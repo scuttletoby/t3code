@@ -38,6 +38,9 @@ name: Fork release
 # draft until every file is uploaded, and only above every published release: the server's updater
 # takes the newest-created release, so an older one published later would read as a downgrade.
 #
+# Every merge makes a release, so old ones leave the releases list again (#3240): publish's last step,
+# fork-release.sh tidy. It only lists them until the repository variable FORK_RELEASE_TIDY is `delete`.
+#
 # The guards live in .github/scripts/fork-release.sh (tests: fork-release.test.sh and
 # fork-release-workflow.test.py, both run in preflight): only released upstream code, never a
 # version that is already published or below a published one, no silent API failures. Actions are
@@ -1372,6 +1375,20 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: bash .github/scripts/fork-release.sh publish "$RELEASE_ID" "$TAG" "$VERSION"
+
+      # A release for each merge filled the releases list with near-identical builds (#3240). Lists the
+      # ones nothing asks for any more; the repository variable FORK_RELEASE_TIDY=delete removes them.
+      # The release is out already, so a failure here is a warning: the next release tries again.
+      - name: Tidy the releases list
+        if: steps.publish.outputs.published == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_RETRY_TOTAL: 240
+          TIDY: ${{ vars.FORK_RELEASE_TIDY || 'list' }}
+        run: bash .github/scripts/fork-release.sh tidy "$TIDY"
 
   # A macOS follow-up (#2699; fork-fleet.py macos-follow dispatches it): adds this run's verified macOS
   # to the release it names while that is the latest, or finishes what a stopped follow-up left

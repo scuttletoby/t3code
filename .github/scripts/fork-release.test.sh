@@ -801,6 +801,13 @@ if run "$root/work" mac-state "$new" && grep -qx macos=done "$root/out" && run "
 else
   fail "mac-add: a follow-up for a release that is no longer the latest does nothing"
 fi
+# tidy may have removed that release by the time its Mac build is done.
+rm "$root/api/rel/$new"
+if mac_follow "$new" "$root/mac/b1" && [[ ! -e "$root/api/writes" ]] && ! grep -qv -- '-arm64\.\|T3-Code-Mac\.dmg$' "$root/mac/b1/SHA256SUMS"; then
+  pass "mac-sums: a late Mac build of a release that is gone ends well and writes nothing"
+else
+  fail "mac-sums: a late Mac build of a release that is gone ends well and writes nothing"
+fi
 carried_release
 mk_build "$root/mac/b1" 0.1.9-fork.2 one
 mk_published v0.1.9-fork.3 3 0.1.9-fork.3
@@ -816,6 +823,82 @@ carried_release
 (cd "$root/work" && git commit -q --allow-empty -m "fork: later")
 expect_refused "mac-state: a follow-up must build the tag's own commit" "not $new's commit" "$root/work" mac-state "$new"
 rm -rf "$root/api/asset" "$root/api/rel" "$root/mac"
+
+# --- tidy (#3240) ------------------------------------------------------------------------------
+# Newest first: 13 builds of today (now = 12:00Z), one every half hour, then older days and an older base.
+export FORK_RELEASE_NOW; FORK_RELEASE_NOW="$(date -ud 2027-01-02T12:00:00Z +%s)"
+nb=v0.1.10-nightly.20261222.6600 ob=v0.1.9-nightly.20261219.6478
+tidy_list() { # lines "ID TAG PUBLISHED [COMMIT]" on stdin
+  reset_api
+  jq -Rn '[inputs | split(" ") | {id: (.[0] | tonumber), tag_name: .[1], published_at: .[2], draft: false,
+    prerelease: false, target_commitish: (.[3] // "c\(.[0])")}]' > "$root/api/releases.json"
+  jq -r '.[0].tag_name' "$root/api/releases.json" > "$root/api/latest"
+}
+tidy_day() {
+  local i
+  for ((i = 13; i >= 1; i--)); do
+    echo "$((100 + i)) $nb.fork.$((20 + i)) $(date -ud "@$((FORK_RELEASE_NOW - (13 - i) * 1800))" +%FT%TZ)"
+  done
+  echo "20 $nb.fork.20 2027-01-01T20:00:00Z"
+  echo "19 $nb.fork.19 2027-01-01T19:00:00Z"
+  for i in 18 17 16 15; do echo "$i $nb.fork.$i 2026-12-$((i + 7))T10:00:00Z"; done
+  echo "14 $nb.fork.14 2026-12-20T10:00:00Z"
+  echo "13 $nb.fork.13 2026-12-20T09:00:00Z"
+  echo "6 $ob.fork.2 2026-12-19T10:00:00Z"
+  echo "5 $ob.fork.1 2026-12-19T09:00:00Z"
+}
+left() { jq -r 'map(.id) | sort | join(" ")' "$root/api/releases.json"; }
+# Today: 107 (replaced at 09:30Z) is the oldest one replaced less than 3 hours ago, 106 was replaced at 09:00Z.
+# Then the last build of each of the 7 newest days (to 12-20), and 6, older but the last on its upstream version.
+keep="6 14 15 16 17 18 20 107 108 109 110 111 112 113"
+tidy_day | tidy_list
+if run "$root/work" tidy list && [[ ! -e "$root/api/writes" ]] && grep -q "14 stay, 9 can go (mode: list" "$root/out" \
+  && grep -q "^remove 106 $nb.fork.26 .* -$" "$root/out" && grep -q "^keep 107 .* replaced less than 3 hours ago$" "$root/out" \
+  && grep -q "^keep 6 .* the last on its upstream version$" "$root/out"; then
+  pass "tidy: list names the old builds and removes nothing"
+else fail "tidy: list names the old builds and removes nothing"; fi
+if run "$root/work" tidy delete && [[ "$(left)" == "$keep" && "$(head -n 1 "$root/api/writes")" == "deleted 5" ]]; then
+  pass "tidy: delete keeps the newest, the last 3 hours, each day's last and each upstream version's last, oldest first"
+else fail "tidy: delete keeps the newest, the last 3 hours, each day's last and each upstream version's last, oldest first"; fi
+if run "$root/work" tidy delete && [[ "$(left)" == "$keep" && "$(wc -l < "$root/api/writes")" == 9 ]]; then
+  pass "tidy: a second run finds nothing to do"
+else fail "tidy: a second run finds nothing to do"; fi
+
+# A stop half-way: what is gone stays gone, and the next run ends the same as a whole one.
+tidy_day | tidy_list
+printf '%s\n4\n' "DELETE repos/me/t3code/releases/*" > "$root/api/stop_at"
+if ! run "$root/work" tidy delete && grep -q "::error::Could not remove the release of .* after 4" "$root/out" \
+  && run "$root/work" tidy delete && [[ "$(left)" == "$keep" ]]; then
+  pass "tidy: a stopped run is finished by the next one"
+else fail "tidy: a stopped run is finished by the next one"; fi
+
+# Drafts (a release being made), pre-releases and tags of another form are not its business.
+tidy_day | tidy_list
+jq 'map(if .id == 5 then .draft = true elif .id == 13 then .prerelease = true elif .id == 19 then .tag_name = "tools-v1" else . end)' \
+  "$root/api/releases.json" > "$root/api/r.tmp" && mv "$root/api/r.tmp" "$root/api/releases.json"
+if run "$root/work" tidy delete && [[ "$(left)" == "5 6 13 14 15 16 17 18 19 20 107 108 109 110 111 112 113" ]]; then
+  pass "tidy: leaves drafts, pre-releases and other tags alone"
+else fail "tidy: leaves drafts, pre-releases and other tags alone"; fi
+
+# Two releases of one commit: a tag without a release there would turn fork-follow's report red.
+tidy_day | sed -e '1s/$/ same/' -e '/^102 /s/$/ same/' | tidy_list
+if run "$root/work" tidy list && grep -q "^keep 102 .* the commit of the latest$" "$root/out"; then
+  pass "tidy: keeps a build of the latest one's commit"
+else fail "tidy: keeps a build of the latest one's commit"; fi
+
+tidy_day | tidy_list
+echo "$nb.fork.20" > "$root/api/latest"
+if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]] && grep -q "::notice::.*nothing was removed" "$root/out"; then
+  pass "tidy: removes nothing while someone has made an older build the latest"
+else fail "tidy: removes nothing while someone has made an older build the latest"; fi
+tidy_day | tidy_list
+expect_refused "tidy: an unknown mode is refused" "not list or delete" "$root/work" tidy yes
+touch "$root/api/fail_list"
+expect_refused "tidy: a failed release listing removes nothing" "Could not list the releases" "$root/work" tidy delete
+[[ ! -e "$root/api/writes" ]] || fail "tidy: nothing written after a failure"
+echo '[]' > "$root/api/releases.json"; rm "$root/api/fail_list"
+if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]]; then pass "tidy: an empty list is no error"; else fail "tidy: an empty list is no error"; fi
+unset FORK_RELEASE_NOW
 
 # --- remove-drafts -----------------------------------------------------------------------------
 new_upstream
