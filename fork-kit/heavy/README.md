@@ -1804,6 +1804,12 @@ folder the next run removes, and the old release stays in use until the switch. 
 tier `none` (no writer goes there); an older kit answers `basic` (never free) or, from #2181 until #2656's fix,
 dies on load (T3 reads tier `unknown`): no writer goes there either way until this one replaces it.
 
+**Rule: the job rules stay off on a machine whose `heavy` runs no jobs.** That is a Mac (`heavy facts` only), Windows
+and a Linux host without systemd. `ruleGuard.testJobs`, `typecheckJobs` and `renderJobs` send an agent's command to
+`heavy`; here `heavy` cannot run it, so with such a rule on every test would be refused and none could run. Such a
+machine must refuse the setting with one clear sentence and never block every test. The guard does not do that yet
+where a `heavy` is on PATH (#3444): until then, do not set them there.
+
 ## One file (`sbin/t3-capacity-pack`)
 
 `t3-capacity` needs the kit's other files next to it (`bin/heavy`, `lib/`, `common/`, the capacity rule). For a

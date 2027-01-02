@@ -3,7 +3,6 @@ import gzip
 import io
 import json
 import os
-import plistlib
 import shlex
 import sqlite3
 import subprocess
@@ -12,12 +11,16 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
 import archive
-import install
+loader = SourceFileLoader('installer', str(Path(archive.__file__).with_name('log-archive-user-install')))
+installer = module_from_spec(spec_from_loader('installer', loader))
+loader.exec_module(installer)
 
 
 class Archive(unittest.TestCase):
@@ -77,10 +80,15 @@ class Archive(unittest.TestCase):
         folder.mkdir(parents=True)
         service = folder / 't3-log-archive.service'
         service.write_text('[Service]\nType=oneshot\nExecStart=/bin/cp "%h/live" "%h/old copy"\n')
-        command = [sys.executable, '-IB', archive.__file__, 'collect', '--logs', str(self.home)]
-        with patch.object(subprocess, 'run'):
-            install.linux(self.home, command)
-            install.linux(self.home, command)
+
+        def run(argv, **kwargs):
+            if argv[0] == 'systemctl':
+                return subprocess.CompletedProcess(argv, 0, 'loaded\n', '')
+            return subprocess.run(argv, **kwargs)
+
+        for _ in range(2):
+            with redirect_stdout(io.StringIO()):
+                installer.install(self.home, self.home, 'linux', run)
         dropin = folder / 't3-log-archive.service.d/90-receipts.conf'
         line = dropin.read_text().split('ExecStart=')[-1]
         return shlex.split(line.replace('%h', str(self.home)))
@@ -131,42 +139,6 @@ class Archive(unittest.TestCase):
         result = self.scheduled(command, 1)
         self.assertEqual(result['streams'], dict.fromkeys(archive.KINDS, 'outage'))
         self.assertEqual((self.home / 'old copy').read_bytes(), b'rollback')
-
-    def test_launch_agent_retries_interrupted_switch_without_losing_old_command(self):
-        folder = self.home / 'Library/LaunchAgents'
-        folder.mkdir(parents=True)
-        label = 'local.t3-log-archive'
-        original = folder / (label + '.plist')
-        legacy = ['/bin/cp', str(self.home / 'live'), str(self.home / 'old copy')]
-        original.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': legacy}))
-        kit = self.home / '.local/share/fork-kit/log-archive'
-        kit.mkdir(parents=True)
-        command = [sys.executable, '-IB', archive.__file__, 'collect', '--logs', str(self.home)]
-        loaded = {label}
-
-        def launchctl(args, **kwargs):
-            action, target = args[1:3]
-            name = target.split('/')[-1]
-            if action == 'print':
-                return subprocess.CompletedProcess(args, int(name not in loaded))
-            if action == 'bootstrap':
-                loaded.add(args[3].stem)
-                raise InterruptedErrorForTest
-            self.assertEqual(action, 'bootout')
-            loaded.remove(name)
-            self.assertTrue(loaded)
-
-        with patch.object(subprocess, 'run', side_effect=launchctl):
-            with self.assertRaises(InterruptedErrorForTest):
-                install.mac(self.home, command)
-            self.assertTrue(original.exists())
-            install.mac(self.home, command)
-            install.mac(self.home, command)
-        (agent,) = folder.glob('*.plist')
-        self.assertEqual(loaded, {agent.stem})
-        self.assertEqual(
-            plistlib.loads(agent.read_bytes())['ProgramArguments'], [*command, '--legacy', *legacy]
-        )
 
     def test_collector_provisions_once_and_recovers_interrupted_setup(self):
         source = self.queue / 'producer.sqlite'

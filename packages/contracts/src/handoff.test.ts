@@ -5,6 +5,7 @@ import {
   DEFAULT_HANDOFF_SETTINGS,
   HANDOFF_THREADS_MAX,
   HandoffSettings,
+  handoffWhen,
   OFF_HANDOFF_SETTINGS,
   holdsThreadRole,
   resolveHandoffSettings,
@@ -242,6 +243,13 @@ describe("handoff settings", () => {
     expect("handoff" in repoFile).toBe(false);
     // `command` without a command is refused, never run as an empty program.
     expect(() => decodePatch({ handoff: { ...ON, source: "command" } })).toThrow();
+  });
+
+  it("hands off early, just before full or never: a saved `off` and a bad value are never early", () => {
+    expect(handoffWhen("handoff")).toBe("early");
+    expect(handoffWhen(readFile({}).mode)).toBe("full");
+    expect(handoffWhen(readFile({ mode: "handof" }).mode)).toBe("full");
+    expect(handoffWhen("compact")).toBe("never");
   });
 });
 

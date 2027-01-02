@@ -6,8 +6,15 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the message ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
-import { ForkSupervisorEventKind, type ForkSupervisorRow } from "@t3tools/contracts";
+import {
+  ForkSupervisorEventKind,
+  type ForkSupervisorRow,
+  NodeId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+
+import { supervisorReportIds } from "../delegatedResults/delegatedResults.ts";
 
 const LadderLevel = Schema.Literals([1, 2, 3]);
 export type LadderLevel = typeof LadderLevel.Type;
@@ -50,6 +57,11 @@ const LedgerEntry = Schema.Struct({
    * reads it is a later one.
    */
   seenRun: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /**
+   * The message it goes or went out in: alarms due for one thread at the same time share one. Kept
+   * over a restart, so a send cut half-way is found again. Absent: no send of it was tried.
+   */
+  message: Schema.optionalKey(Schema.String),
   /** Legacy step retained only until it is withdrawn. */
   step: Schema.optionalKey(Schema.String),
   /** Its last change (ms). */
@@ -100,6 +112,76 @@ export function messageIds(key: string, level: LadderLevel) {
   return { messageId, commandId: `${messageId}:0` };
 }
 
+/** The ids of one message with these alarms, all for the same thread. */
+export function groupIds(entries: ReadonlyArray<LedgerEntry>) {
+  const [first] = entries;
+  const told = (entry: LedgerEntry) =>
+    entry.level === 1 && entry.task !== undefined ? [NodeId.make(entry.task)] : [];
+  const tasks = entries.flatMap(told);
+  const key =
+    entries.length === 1
+      ? first!.key
+      : entries
+          .map((entry) => `${entry.key}\n${entry.level}`)
+          .toSorted()
+          .join("\n");
+  return tasks.length > 0
+    ? supervisorReportIds(ThreadId.make(first!.told.at(-1)!), tasks, key)
+    : messageIds(key, first!.level);
+}
+
+/** At most this many alarms in one message. */
+const ALARMS_PER_MESSAGE = 10;
+
+/**
+ * Whether a waiting alarm may go out on this tick: the tick still gives it and nothing holds it. One
+ * that waited for an agent slot could else go out when its parent starts to read that very result.
+ */
+const mayGo = (entry: LedgerEntry, row: ForkSupervisorRow | undefined) =>
+  row !== undefined && (entry.level !== 1 || row.held === undefined);
+
+/**
+ * The waiting alarms that go out now, each with its message, and the messages. Those with none yet
+ * join the others for the same thread. The caller stores the entries before it sends.
+ */
+export function planSends(
+  entries: ReadonlyArray<LedgerEntry>,
+  rows: ReadonlyArray<ForkSupervisorRow>,
+): {
+  readonly entries: ReadonlyArray<LedgerEntry>;
+  readonly messages: ReadonlyArray<ReadonlyArray<LedgerEntry>>;
+} {
+  const given = new Map(rows.map((row) => [row.key, row]));
+  const going = entries.filter(
+    (entry) => entry.state === "sending" && mayGo(entry, given.get(entry.key)),
+  );
+  const fresh = new Map<string, LedgerEntry[]>();
+  for (const entry of going) {
+    if (entry.message !== undefined) continue;
+    const to = entry.told.at(-1)!;
+    fresh.set(to, [...(fresh.get(to) ?? []), entry]);
+  }
+  const messageOf = new Map<string, string>();
+  for (const waiting of fresh.values()) {
+    for (let at = 0; at < waiting.length; at += ALARMS_PER_MESSAGE) {
+      const group = waiting.slice(at, at + ALARMS_PER_MESSAGE);
+      const { messageId } = groupIds(group);
+      for (const entry of group) messageOf.set(entry.key, messageId);
+    }
+  }
+  const planned = entries.map((entry) => {
+    const message = messageOf.get(entry.key);
+    return message === undefined ? entry : { ...entry, message };
+  });
+  const sends = new Set(going.map((entry) => entry.key));
+  const messages = new Map<string, LedgerEntry[]>();
+  for (const entry of planned) {
+    if (!sends.has(entry.key)) continue;
+    messages.set(entry.message!, [...(messages.get(entry.message!) ?? []), entry]);
+  }
+  return { entries: planned, messages: [...messages.values()] };
+}
+
 /** What the told thread may do about the event. */
 const ACTIONS: Record<ForkSupervisorRow["kind"], string> = {
   report_undelivered: "Read the child's result (task_status or t3_thread_read) and act on it.",
@@ -116,8 +198,8 @@ const ACTIONS: Record<ForkSupervisorRow["kind"], string> = {
   report_mismatch: "Read the records it names yourself, and act on them, not on the report.",
 };
 
-/** The text of a level 1 or 2 message. */
-export function messageText(entry: LedgerEntry): string {
+/** What an alarm says, and what comes next if it stays. */
+function alarmText(entry: LedgerEntry) {
   const before = entry.told.slice(0, -1);
   const earlier =
     before.length === 0
@@ -129,7 +211,25 @@ export function messageText(entry: LedgerEntry): string {
       : entry.person === undefined
         ? "it stays in the supervisor's rows (wait_list with supervisor: true); nobody else is told"
         : "it goes to the alert channel";
-  return `T3 supervisor (${entry.kind}, ${entry.subject}): ${entry.evidence}${earlier} ${ACTIONS[entry.kind]} It is read again first: if it is over by then, nothing more happens. If it is still so when this turn ends, ${next}.`;
+  return {
+    says: `(${entry.kind}, ${entry.subject}): ${entry.evidence}${earlier} ${ACTIONS[entry.kind]}`,
+    next,
+  };
+}
+
+/** The text of a level 1 or 2 message with these alarms. */
+export function messageText(entries: ReadonlyArray<LedgerEntry>): string {
+  const [first, ...rest] = entries.map(alarmText);
+  if (rest.length === 0) {
+    return `T3 supervisor ${first!.says} It is read again first: if it is over by then, nothing more happens. If it is still so when this turn ends, ${first!.next}.`;
+  }
+  return [
+    `T3 supervisor: ${entries.length} alarms.`,
+    ...[first!, ...rest].map(
+      ({ says, next }) => `- ${says} If it is still so when this turn ends, ${next}.`,
+    ),
+    "Each is read again first: if it is over by then, nothing more happens.",
+  ].join("\n");
 }
 
 /**
@@ -190,6 +290,8 @@ export function stepLadder(
     }
     const row = given.get(entry.key);
     if (tick.complete && row === undefined) {
+      // Nobody was told: a key that comes back is new, so a result lost later still raises it.
+      if (entry.state === "sending" && entry.level === 1 && entry.message === undefined) continue;
       next.push({ ...entry, state: "cleared", at: tick.now });
       continue;
     }
@@ -255,11 +357,17 @@ export type SendOutcome =
   /** `seenRun`: the told thread's newest run before the send. */
   | { readonly type: "delivered"; readonly seenRun: string | null }
   | { readonly type: "refused" }
-  /** Nothing recorded (unreadable, or no agent slot): the same ids next tick. */
-  | { readonly type: "later" };
+  /** It may be recorded (unreadable): the same message next tick. */
+  | { readonly type: "later" }
+  /** Nothing was sent (no agent slot, or its thread has it in hand now): due again next tick. */
+  | { readonly type: "unsent" };
 
 export function afterSend(entry: LedgerEntry, outcome: SendOutcome, now: number): LedgerEntry {
   if (outcome.type === "later") return entry;
+  if (outcome.type === "unsent") {
+    const { message: _message, ...rest } = entry;
+    return rest;
+  }
   if (outcome.type === "refused") return { ...entry, state: "refused", at: now };
   return { ...entry, state: "sent", seenRun: outcome.seenRun, at: now };
 }

@@ -7,6 +7,8 @@
 import {
   accountThreadRuleOf,
   CommandId,
+  HANDOFF_MAX_TOKENS,
+  handoffWhen,
   holdsThreadRole,
   MessageId,
   type ModelSelection,
@@ -130,6 +132,7 @@ import {
   HANDOFF_RETRY_SUFFIX,
   type HandoffRecords,
   compactAtTokens,
+  fullLineOf,
   handoffBehindWrite,
   handoffThreadFacts,
   newestTokenUsage,
@@ -1150,6 +1153,20 @@ export const make = Effect.gen(function* () {
       : facts;
   });
 
+  /** The active session's newest size, from its one row. */
+  const activeUsage = Effect.fn("HandoffService.activeUsage")(function* (thread: {
+    readonly id: ThreadId;
+    readonly activeProviderThreadId: HandoffRecords["thread"]["activeProviderThreadId"];
+  }) {
+    const active = thread.activeProviderThreadId;
+    if (active === null) return undefined;
+    const { providerTurns } = yield* projections.getThreadRecords(thread.id, ["providerTurns"], {
+      providerTurnThreadIds: [active],
+      latestProviderTurnUsageOnly: true,
+    });
+    return newestTokenUsage(providerTurns, active);
+  });
+
   /**
    * The size guard's cheap read (issue 877), on every Claude tool call of a handoff thread: its
    * settings, its row and one size row. Null: not a handoff thread, or the size is not known.
@@ -1160,15 +1177,7 @@ export const make = Effect.gen(function* () {
     // Handoff threads only: elsewhere compaction is the plan, and a refusal would strand the turn.
     const resolved = threadHandoffSettings(current, thread.projectId, threadId);
     if (resolved.mode !== "handoff") return null;
-    const active = thread.activeProviderThreadId;
-    const { providerTurns } =
-      active === null
-        ? { providerTurns: [] }
-        : yield* projections.getThreadRecords(threadId, ["providerTurns"], {
-            providerTurnThreadIds: [active],
-            latestProviderTurnUsageOnly: true,
-          });
-    const usage = newestTokenUsage(providerTurns, active);
+    const usage = yield* activeUsage(thread);
     if (usage === undefined || !Number.isFinite(usage.usedTokens)) {
       if (!sizeUnknownLogged.has(threadId)) {
         sizeUnknownLogged.add(threadId);
@@ -1393,6 +1402,29 @@ export const make = Effect.gen(function* () {
   const blockedLogged = new Map<ThreadId, string>();
   // The setting's instance last logged as passed over for a thread's MCP profile.
   const modelSkippedLogged = new Map<ThreadId, ProviderInstanceId>();
+  /**
+   * An ordinary thread's (mode `off`) turn end that is nowhere near full: most are, so their end
+   * costs three small reads. False while a handoff of it is under way, as a press can be at any size.
+   */
+  const farFromFull = Effect.fn("HandoffService.farFromFull")(function* (threadId: ThreadId) {
+    const current = yield* serverSettings.getSettings;
+    const thread = yield* projections.getThread(threadId);
+    const { mode } = threadHandoffSettings(current, thread.projectId, threadId);
+    if (handoffWhen(mode) !== "full") return false;
+    const runs = yield* readRuns(threadId);
+    const latest = latestStartedRun(runs.filter((run) => run.status !== "queued"));
+    if (
+      runs.some(
+        (run) =>
+          (run.status === "queued" || run.id === latest?.id) && isHandoffSend(threadId, run, runs),
+      )
+    ) {
+      return false;
+    }
+    const line = fullLineOf(thread, yield* activeUsage(thread));
+    return line === undefined || line.usedTokens < line.at;
+  });
+
   const readThread = Effect.fn("HandoffService.readThread")(function* (threadId: ThreadId) {
     const current = yield* serverSettings.getSettings;
     const thread = yield* projections.getThread(threadId);
@@ -1400,8 +1432,8 @@ export const make = Effect.gen(function* () {
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
       Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
     );
-    // Off (the default) and `compact` read nothing more.
-    if (resolved.mode !== "handoff") return null;
+    const when = handoffWhen(resolved.mode);
+    if (when === "never") return null;
     const skippedKey =
       resolved.modelSkipped === null ? undefined : resolved.modelSkipped.instanceId;
     if (skippedKey === undefined) modelSkippedLogged.delete(threadId);
@@ -1438,16 +1470,29 @@ export const make = Effect.gen(function* () {
     const waiting = queuedSenders(all, queued);
     const newer =
       queued === undefined && (records === all || waiting.length === 0) ? undefined : waiting;
-    const limitHit = yield* lastRunLimitHit(threadId, records.runs);
+    // An ordinary thread never moves for its account alone: upstream's resume does that
+    // (limitResumeAccount.ts). Its fresh session still starts on an account with room.
+    const limitHit = when === "full" ? undefined : yield* lastRunLimitHit(threadId, records.runs);
     const limitHitRunId = limitHit?.runId;
-    const account = yield* accountPlan(
+    const plan = yield* accountPlan(
       current,
       thread,
       resolved.settings.modelSelection ?? thread.modelSelection,
       limitHit,
     );
+    const account = plan !== null && when === "full" ? { ...plan, due: false } : plan;
+    const full =
+      when === "full"
+        ? fullLineOf(thread, newestTokenUsage(records.providerTurns, thread.activeProviderThreadId))
+        : undefined;
     return {
       ...resolved,
+      // From here on an ordinary thread is a handoff thread whose one size is the full line.
+      mode: "handoff" as const,
+      settings:
+        when === "full"
+          ? { ...resolved.settings, sizeTokens: full?.at ?? HANDOFF_MAX_TOKENS, idleTokens: 0 }
+          : resolved.settings,
       account,
       modelPolicy: current.modelPolicy,
       records,
@@ -2430,6 +2475,8 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId,
   ) {
+    const askedFor = pressed.has(threadId) || requested.has(threadId);
+    if (!askedFor && (yield* farFromFull(threadId))) return undefined;
     const thread = yield* readThread(threadId);
     if (thread === null) return undefined;
     if (!pressed.has(threadId) && !requested.has(threadId) && (yield* sizeRefused(thread.records)))
@@ -2610,12 +2657,13 @@ export const make = Effect.gen(function* () {
         // Set before the read, so a change between the read and the wait is not missed.
         const wake = yield* Deferred.make<void>();
         wakes.set(threadId, wake);
-        const read = yield* readThread(threadId);
+        const far = trigger !== "asked" && (yield* farFromFull(threadId));
+        const read = far ? null : yield* readThread(threadId);
         // Off or blocked: a handoff queued before that must not start later, on old notes.
         // A `pause` hold from this turn still arms its wait so turning handoff off mid-turn does
         // not strand the paused thread.
         if (read === null || (trigger !== "asked" && (yield* sizeRefused(read.records)))) {
-          yield* withStores(dropBehindWrite(threadId));
+          if (!far) yield* withStores(dropBehindWrite(threadId));
           const held = cleanPauseHolds.get(threadId);
           if (held?.next === "wait" && held.turnId === TurnId.make(runId)) {
             if (queueGate !== undefined) yield* queueGate.release(threadId);
@@ -3681,8 +3729,8 @@ export const make = Effect.gen(function* () {
     const startMs = DateTime.toEpochMillis(yield* DateTime.now);
     const threads = yield* orchestrator.listActiveThreads();
     const lookbackMs = Duration.toMillis(HANDOFF_REARM_LOOKBACK);
-    // Read once: a thread with handoff off (the default) reads its queue only. `readThread` reads the
-    // settings again for each thread it reads.
+    // Read once: a thread that never hands off reads its queue only. `readThread` reads the settings
+    // again for each thread it reads.
     const current = yield* serverSettings.getSettings;
     for (const entry of threads) {
       const touchedAgoMs = startMs - DateTime.toEpochMillis(entry.updatedAt);
@@ -3690,7 +3738,7 @@ export const make = Effect.gen(function* () {
       const { mode } = threadHandoffSettings(current, entry.projectId, entry.id);
       const rearmed = Effect.gen(function* () {
         // Queued before the restart, and off or blocked since: it must not start later.
-        if (mode !== "handoff") return yield* withStores(dropBehindWrite(entry.id));
+        if (handoffWhen(mode) === "never") return yield* withStores(dropBehindWrite(entry.id));
         const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
         const unstarted = unstartedCut(entry.id, runs, startMs);
         if (
@@ -3700,16 +3748,15 @@ export const make = Effect.gen(function* () {
         ) {
           return yield* sendCutAgain(entry, unstarted, current, followUps);
         }
+        const unfinished =
+          unsentNotes(entry.id, runs, startMs) !== undefined ||
+          recoveryCancelledHandoff(entry.id, runs, startMs) !== undefined;
         if (touchedAgoMs > lookbackMs) {
           // A settled thread sends none, so one still queued goes too.
           if (entry.settledAt !== null) return yield* withStores(dropBehindWrite(entry.id));
-          if (
-            unsentNotes(entry.id, runs, startMs) === undefined &&
-            recoveryCancelledHandoff(entry.id, runs, startMs) === undefined
-          ) {
-            return yield* dropPassed(entry.id, runs);
-          }
+          if (!unfinished) return yield* dropPassed(entry.id, runs);
         }
+        if (!unfinished && (yield* farFromFull(entry.id))) return yield* dropPassed(entry.id, runs);
         const read = yield* readThread(entry.id);
         if (read === null) return yield* withStores(dropBehindWrite(entry.id));
         const notes = unsentNotes(entry.id, read.records.runs, startMs);
@@ -3753,11 +3800,13 @@ export const make = Effect.gen(function* () {
         const last = facts.lastRun;
         if (last?.kind !== "turn" && last?.kind !== "handoff") return;
         const hardLine = handoffHardLine(facts.compactAtTokens, read.settings.refuseMarginTokens);
+        // An ordinary thread has no idle handoff to fall back on: its one size decides again.
+        const line = handoffWhen(mode) === "full" ? read.settings.sizeTokens : hardLine;
         const cutShort =
           last.state === "completed" &&
-          hardLine !== undefined &&
+          line !== undefined &&
           facts.usedTokens !== undefined &&
-          facts.usedTokens >= hardLine;
+          facts.usedTokens >= line;
         // A run that failed at the usage limit before the restart: its turn end decides again
         // (another account in the order may take the thread), with the same per-run ids.
         const limitHit = last.state === "failed" && read.limitHitRunId === last.id;

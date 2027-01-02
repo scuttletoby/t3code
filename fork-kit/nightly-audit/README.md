@@ -219,7 +219,9 @@ nightly-audit status                                                    # marker
 calls of the shared rate limit, #2724). Only the first install starts the timer: an update leaves it on or off as it
 was, and keeps the PATH its service has (`--uninstall` first to take a new one). The timer runs a copy: list the kit in
 [fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it
-follows each release, or run the installer again from an up-to-date checkout. The gardener's install-drift check
+follows each release, or run the installer again from an up-to-date checkout. List `slot-filler` too: fork-align
+installs it first, and a new nightly-audit waits until the slot filler is on the same release
+([user-kit.json](user-kit.json)). The gardener's install-drift check
 reports a copy that is not main's (its `userCopies` option).
 
 Tests: `python3 -I -B fork-kit/nightly-audit/tests/audit.test.py`.

@@ -101,6 +101,7 @@ import {
   managedRuntimeModeCeilingMessage,
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { Quiescence } from "@t3tools/shared/Quiescence"; // Fork: see parentTaskSyncRetries
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
@@ -278,6 +279,7 @@ import * as Notices from "../fork/busyNotices.ts";
 import * as ResultsJoinTurn from "../fork/resultsJoinTurn.ts";
 import * as ForkRemoteParentRunRecord from "../fork/remoteParentRunRecord.ts"; // Fork: a remote task under the settled run
 import * as ForkLimitReport from "../fork/limitReportDelivery.ts"; // Fork: a usage limit stop is reported once
+import * as ForkQueuedAlarm from "../fork/supervise/queuedAlarm.ts"; // Fork: issue 3213
 import * as ForkThreadQueueGate from "../fork/threadQueueGate.ts"; // Fork: an owner's sends run first and alone
 
 const isMessageQuestionAnswer = Schema.is(
@@ -1995,6 +1997,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const forkQueueGate = Option.getOrUndefined(
     yield* Effect.serviceOption(ForkThreadQueueGate.ThreadQueueGate),
   ); // Fork: an owner's sends run first and alone
+  const forkQueuedAlarm = yield* Effect.serviceOption(ForkQueuedAlarm.QueuedAlarm); // Fork: issue 3213
   const childWakes = ResultsJoinTurn.make(projectionStore, providerSessions, providerAdapters);
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   // Usage snapshots repeat the running turn. Once the queue is empty, only parking
@@ -2982,9 +2985,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
+      // prettier-ignore
       while (
         storedQueuedRun !== undefined &&
+        ( // Fork: a supervisor alarm whose reason went while it waited starts no turn (issue 3213).
         isStalePullRequestWatchWake(projection, storedQueuedRun)
+        || (yield* ForkQueuedAlarm.isOver(forkQueuedAlarm, storedQueuedRun)))
       ) {
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
@@ -20173,6 +20179,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Waiting on a busy parent must not block the child's next reaction or steer.
   const parentUpdates = yield* KeyedLock.makeRunner<ThreadId>();
   const parentTaskSyncRetries = yield* FiberSet.make();
+  const quiescence = yield* Quiescence; // Fork: a retry counts as work, as the first try does
   const syncDelegatedParentTask = Effect.fn("Orchestrator.syncDelegatedParentTask")(function* (
     childThreadId: ThreadId,
     options: { readonly syncRunId: RunId | undefined; readonly retry: boolean },
@@ -20254,6 +20261,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }).pipe(
           Effect.andThen(
             syncDelegatedParentTask(childThreadId, { syncRunId, retry: true }).pipe(
+              quiescence.busy, // Fork: each try, not the wait between tries
               Effect.retry({ schedule: parentTaskSyncRetry }),
               Effect.delay("1 second"),
               Effect.catchCause((cause) =>

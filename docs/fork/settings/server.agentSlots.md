@@ -109,6 +109,14 @@ These routes start a new agent run and go through the same gate, with the same c
   the hold is live, the holder's next `delegate_task` or `t3_thread_send` honors that hold past
   fixed count limits (still bounded by `minFreeMemoryMb`, the `enforce` capacity rule, the host
   kit, and any account limit the hold does not cover), and consumes the hold once.
+  In `enforce` the memory of a held slot is kept for its thread from every start on the machine
+  until it is used or ends. On Linux the gate writes it as the host kit's own dated reservation
+  (`~/.config/t3-capacity/reserve.d/t3-slots-<server>.conf`), so a job in `heavy`'s queue cannot take
+  it either, and asks the kit once more before it says "free". The wait's wake-up is booked with it.
+  A start that was promised its memory is not refused because free memory moved by less than that
+  start's own cost since; pressure, ceilings, the memory floor and a budget that is overdrawn
+  without it still refuse. On macOS and Windows no job queue runs beside the gate, so there is
+  nothing to book and the gate's own count is enough.
 - The fork's delegated-result reminder and its orphan scan (a parent that is idle and still owed a
   child's result is sent one reminder) take a slot the same way. Refused, nothing is sent: the
   reminder is asked again every 5 s, however long it takes, and a refusal is not counted as a
