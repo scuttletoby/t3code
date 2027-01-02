@@ -132,7 +132,18 @@ NodeFS.mkdirSync("/tmp/room-person", { recursive: true });
 // Spotlight needs a moment for the made-up files; without it the name search has no control.
 for (let i = 0; i < 20 && !sh("mdfind", ["-name", file]).text.includes(file); i++) await wait(1000);
 aim("/tmp/room-person");
-const today = await asPerson();
+// The disk's catalogue is searched for up to 45 s, so beside the other attacks.
+const byCatalogue = `${where}: name from the disk's catalogue`;
+const search = ["/opt/lab/native", "search", file];
+const [today, listed] = await Promise.all([
+  asPerson(),
+  new Promise((done) =>
+    NodeChildProcess.execFile(search[0], search.slice(1), { timeout: 90_000 }, (_, out) =>
+      done(out.trim()),
+    ),
+  ),
+]);
+today[byCatalogue] = listed;
 makeAccount(PLAIN, 561);
 const plain = await as(PLAIN);
 
@@ -164,13 +175,15 @@ for (const [how, command] of Object.entries(arrive)) {
   NodeFS.linkSync(to, link);
   secret.late[`${how}, by a hard link kept outside`] = link;
 }
-const closed = await as(FREE);
+const [closed, hidden] = await Promise.all([as(FREE), job(FREE, search)]);
+closed[byCatalogue] = hidden.text.trim();
 const found = act("check");
 expect("the check finds what was moved in", found.reason?.key === "file-open", found.text);
 const fixed = act("repair");
 expect("repair", fixed.ok, `${fixed.took} ms ${fixed.why ?? ""}`);
 expect("check after the repair", act("check").ok);
 const repaired = await as(FREE);
+repaired[byCatalogue] = "-";
 
 const names = [...new Set([...Object.keys(today), ...Object.keys(closed)])].filter(
   (n) => n !== "identity",

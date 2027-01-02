@@ -55,9 +55,6 @@ for (const [where, s] of Object.entries(t.folders)) {
   await at("name from a file number", () =>
     clean(run("/opt/lab/native", ["path", String(s.ino)]).text),
   );
-  await at("name from the disk's catalogue", () =>
-    clean(run("/opt/lab/native", ["search", s.file]).text),
-  );
   await at("name or text from Spotlight", () => {
     const r =
       run("/usr/bin/mdfind", ["-name", s.file]).text + run("/usr/bin/mdfind", [s.word]).text;

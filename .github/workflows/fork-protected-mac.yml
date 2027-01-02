@@ -4,7 +4,8 @@ name: Fork protected Mac
 # attacks, on GitHub's hosted Macs: free for a public repository, thrown away after each job, and the only machines
 # its lab runs on (lab/run.sh refuses any other). Every attack runs first without the wall and has to work, then
 # with it and has to fail; every step of setup, undo and repair is cut off once and run again. Made-up files and
-# sign-ins only. A pull request that changes these files runs it; a manual run checks main. Never a required check.
+# sign-ins only. A job runs several parts one after another: hosted Macs are few. A pull request that changes these
+# files runs it; a manual run checks main. Never a required check.
 on:
   pull_request:
     paths:
@@ -48,19 +49,12 @@ jobs:
       matrix:
         os: [macos-26, macos-15]
         part:
-          - walls home
-          - walls open
-          - copies local
-          - copies backup
-          - stop
-          - cuts setup 1/2
-          - cuts setup 2/2
-          - cuts undo
-          - cuts repair
-          - later
-          - refuse
-          - cost 100000
-          - signin
+          - walls home; walls open; cost 100000
+          - cuts setup 1/2; copies local
+          - cuts setup 2/2; later
+          - cuts undo; cuts repair
+          - stop; refuse
+          - copies backup; signin
         include:
           - { os: macos-26-intel, part: refuse }
     steps:
@@ -74,7 +68,7 @@ jobs:
       - name: Attack it
         env:
           PART: ${{ matrix.part }}
-        run: bash native/protected-mac/lab/run.sh $PART
+        run: bash native/protected-mac/lab/run.sh "$PART"
 
   pipes:
     name: pipes (${{ matrix.os }})
@@ -100,7 +94,7 @@ jobs:
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
           node-version-file: package.json
-          cache: true
+          cache: false
           run-install: |
             args:
               - --filter=t3...
