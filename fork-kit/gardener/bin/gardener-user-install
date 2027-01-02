@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""gardener-user-install: fork-align for this user on a Mac, every 15 minutes (fork-kit/gardener/README.md, macOS).
+
+  gardener-user-install                install, or update to this release
+  gardener-user-install --uninstall    stop the job, remove the copy (the settings and ~/.local/state stay)
+
+macOS has no systemd, so nothing there ran fork-align and no kit followed a release (#3394). This copies fork-align (not
+the gardener's daily checks) to ~/.local/share/fork-kit/gardener/versions/<hash of its files>/, lets the new copy read the
+machine file with the PATH the job will have, and only then moves the link `current` to it in one step. The job is one
+launchd agent, ~/Library/LaunchAgents/fork-kit.fork-align.plist, which runs `fork-align tick` from `current`. With
+"gardener" in "userKits" a tick also runs this installer for each new release, so fork-align follows releases itself.
+
+An error puts the link and the job back. Stopped at any step: one whole copy runs, and the next run finishes the rest.
+Run again: the same result. A job somebody turned off stays off. No root. Linux (root's gardener-install writes the
+timers there) and Windows (fork-align does not run there yet) are refused. Exit 0 done, 2 refused or an error.
+"""
+import os, sys
+if os.name == 'nt':      # before the imports: the shared code needs fcntl, which Windows does not have
+    print('gardener-user-install: fork-align does not run on Windows yet. Nothing was installed. Kits on this machine do '
+          'not follow new releases by themselves: run their installers again to update them.', file=sys.stderr)
+    sys.exit(2)
+import argparse, hashlib, plistlib, shutil, subprocess, tarfile, time
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+COMMON = os.path.join(os.path.dirname(KIT), 'common')
+sys.path.insert(0, COMMON)
+import kit_install, user_kit  # noqa: E402
+
+LABEL = 'fork-kit.fork-align'
+HOME_DIR = ('.local', 'share', 'fork-kit', 'gardener')
+FILES = {'bin/fork-align': KIT, 'lib/gardener/__init__.py': KIT, 'lib/gardener/align.py': KIT,
+         'common/machine_file.py': os.path.dirname(KIT), 'common/kit_install.py': os.path.dirname(KIT)}
+IN_JOB = 'FORK_ALIGN_JOB'      # set in the job: an update that runs inside it must not stop it
+SECONDS = 900
+_sleep = time.sleep            # tests replace it
+
+
+class Refused(Exception):
+    pass
+
+
+def call(argv, run, must=True, env=None):
+    try:
+        done = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+    except OSError as ex:
+        raise Refused(f'{argv[0]}: {ex.strerror}') from None
+    if must and done.returncode:
+        said = (done.stderr or done.stdout or '').strip()[-400:]
+        raise Refused(f'{" ".join(argv[:2])} exited {done.returncode}: {said}')
+    return done
+
+
+def job_path(home):
+    """launchd gives a job /usr/bin:/bin:/usr/sbin:/sbin only. ~/.local/bin is last: its gh can be the gh-cache
+    wrapper, which a kit install must not take for the real one."""
+    return ':'.join(('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
+                     os.path.join(home, '.local', 'bin')))
+
+
+def agent(home, python):
+    tool = os.path.join(home, *HOME_DIR, 'current', 'bin', 'fork-align')
+    return plistlib.dumps({
+        'Label': LABEL, 'ProgramArguments': [python, '-I', '-B', tool, 'tick'],
+        'EnvironmentVariables': {'PATH': job_path(home), IN_JOB: '1'},
+        'StartInterval': SECONDS, 'RunAtLoad': True, 'Nice': 10, 'LowPriorityIO': True, 'Umask': 0o077,
+        # what a tick prints is in ~/.local/state/fork-align/report.md: a log of it would only grow
+        'StandardOutPath': '/dev/null', 'StandardErrorPath': os.path.join(home, 'Library', 'Logs', 'fork-align.log')})
+
+
+class Job:
+    def __init__(self, home, python, run):
+        self.run, self.domain = run, f'gui/{os.getuid()}'
+        self.path, self.data = os.path.join(home, *user_kit.ALIGN_AGENT), agent(home, python)
+        self.mark = os.path.join(home, *HOME_DIR, LABEL + user_kit.FIRST)
+
+    def launchctl(self, *args, must=True):
+        return call(['launchctl', *args], self.run, must)
+
+    def loaded(self):
+        return self.launchctl('print', f'{self.domain}/{LABEL}', must=False).returncode == 0
+
+    def stop(self):
+        """Gone when it returns: launchd ends the job later than it answers, and refuses to load one that is ending."""
+        self.launchctl('bootout', f'{self.domain}/{LABEL}', must=False)
+        for _ in range(100):
+            if not self.loaded():
+                return
+            _sleep(0.1)
+        raise Refused(f'launchd did not stop {LABEL}')
+
+    def switch(self, kit):
+        """The job's file is this release's, and the job is on or off as it was (on after a first install). Returns
+        what to tell the user."""
+        old = None
+        if os.path.lexists(self.path):
+            with open(self.path, 'rb') as f:
+                old = f.read()
+        else:
+            kit.write(self.mark, '')             # an install stopped before the start is still the first one
+        first, on = os.path.lexists(self.mark), self.loaded()
+        kit.put(self.path, self.data, 0o644)
+        if on and old != self.data and os.environ.get(IN_JOB):
+            return 'The job changed: launchd reads it at the next login.'
+        if not on and not first:
+            return 'The job is off, as it was: no kit here follows releases (' \
+                   f'launchctl bootstrap {self.domain} {self.path} turns it on).'
+        if not on or old != self.data:
+            try:
+                if on:
+                    kit.write(self.mark, '')     # stopped between the two: the next run starts it again
+                    self.stop()
+                self.launchctl('bootstrap', self.domain, self.path)
+            except BaseException:
+                self.undo(old if on else None)
+                raise
+        kit.unlink(self.mark)
+        return f'fork-align runs every {SECONDS // 60} minutes; its report: ~/.local/state/fork-align/report.md'
+
+    def undo(self, old):
+        """The new job goes; `old`: the file of the job that ran before it, which runs again."""
+        self.launchctl('bootout', f'{self.domain}/{LABEL}', must=False)
+        if old is not None:
+            user_kit.write(self.path, old, 0o644)
+            self.launchctl('bootstrap', self.domain, self.path, must=False)
+
+
+def refuse(platform):
+    if platform != 'darwin':
+        raise Refused('this is for macOS. On Linux root\'s gardener-install writes fork-align\'s timers '
+                      '(fork-kit/gardener/README.md, Install). Nothing was installed.')
+    if os.geteuid() == 0:
+        raise Refused('run it as the user whose kits these are, not as root')
+
+
+def install(home, platform=sys.platform, run=subprocess.run):
+    refuse(platform)
+    python = getattr(sys, '_base_executable', None) or sys.executable      # not a virtual environment's: that may go
+    if not hasattr(tarfile, 'data_filter'):
+        raise Refused(f'fork-align needs Python 3.12 or newer, and {python} is {sys.version.split()[0]}. Run this with '
+                      'a newer python3: the job will use the same one. Nothing was installed.')
+    data = {}
+    for name, folder in FILES.items():
+        with open(os.path.join(folder, name), 'rb') as f:
+            data[name] = f.read()
+    digest = hashlib.sha256(repr(sorted(data.items())).encode()).hexdigest()
+    base = os.path.join(home, *HOME_DIR)
+    new, current = os.path.join(base, 'versions', digest), os.path.join(base, 'current')
+    if os.path.lexists(current) and not os.path.islink(current):
+        raise Refused(f'{current} exists and is not this kit\'s link: move it away and run again')
+    job, before = Job(home, python, run), os.path.realpath(current)
+    with user_kit.Install(base) as kit:
+        for name, content in data.items():
+            kit.put(os.path.join(new, *name.split('/')), content, 0o755 if name.startswith('bin/') else 0o644)
+        call([python, '-I', '-B', os.path.join(new, 'bin', 'fork-align'), 'settings'], run,
+             env={**os.environ, 'PATH': job_path(home)})
+        kit.link(new, current)
+        said = job.switch(kit)
+    kit_install.keep_two_versions(os.path.join(base, 'versions'), new, before)
+    print(f'installed fork-align {digest[:12]} in {base}. {said}')
+
+
+def uninstall(home, platform=sys.platform, run=subprocess.run):
+    refuse(platform)
+    job = Job(home, sys.executable, run)
+    if job.loaded():
+        job.stop()
+    user_kit.remove(job.path)
+    shutil.rmtree(os.path.join(home, *HOME_DIR), ignore_errors=True)
+    print('uninstalled. Kits here do not follow releases any more; the settings and ~/.local/state/fork-align stay.')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='gardener-user-install')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        home = os.path.realpath(os.path.expanduser('~'))
+        uninstall(home) if args.uninstall else install(home)
+        return 0
+    except (Refused, OSError) as ex:
+        print(f'gardener-user-install: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

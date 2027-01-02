@@ -930,6 +930,86 @@ class UserKits(Base):
         self.assertIn('ci/v8 has no fork-kit/no-such-kit/', self.kit(self.tick())['error'])
 
 
+class MacKits(Base):
+    """userKits on a Mac: the release's real heavy-user-install, run by a tick, in a temporary home that already has a
+    heavy installed by hand."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(repos=[], userKits=align.parse({'source': SRC, 'userKits': [{'dir': 'heavy'}]},
+                                                       'test')['userKits'])
+        home = os.path.join(self.tmp, 'home')
+        for patch in (mock.patch.dict(os.environ, {'HOME': home}), mock.patch.object(align, 'PLATFORM', 'darwin')):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.base = os.path.join(home, '.local', 'libexec', 'heavy')
+        self.env.api = lambda path: self.env.branch if path.endswith('/branches/ci-release') else {'tag_name': 'v1.0.0'}
+        self.env.archive = self.archive
+        self.rule, self.installs = {}, []       # rule: release -> what ends its capacity rule's folder
+        fake = self.env.run
+
+        def run(args, **kw):
+            return self.as_mac(args[3:], kw['cwd']) if args[3:4] and args[3].endswith('-user-install') else fake(args, **kw)
+        self.env.run = run
+
+    def as_mac(self, argv, cwd):
+        self.installs.append(os.path.basename(argv[0]))
+        mac = ('import runpy, sys; sys.platform = "darwin"; sys.argv = sys.argv[1:]; '
+               'runpy.run_path(sys.argv[0], run_name="__main__")')
+        return subprocess.run([sys.executable, '-I', '-B', '-c', mac, *argv], cwd=cwd, capture_output=True, text=True)
+
+    def archive(self, repo, sha, path, mirror):
+        repository = os.path.dirname(os.path.dirname(KIT))
+        with tarfile.open(path, 'w:gz') as t:
+            for part in ('fork-kit/heavy', 'fork-kit/common', 'packages/shared/src/capacity'):
+                t.add(os.path.join(repository, part), f'fork-{sha}/{part}',
+                      filter=lambda m: None if '/tests' in m.name or '__pycache__' in m.name else m)
+            data = self.rule.get(sha, '').encode()
+            info = tarfile.TarInfo(f'fork-{sha}/packages/shared/src/capacity/note.json')
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+
+    def release(self, n):
+        self.env.latest, self.env.tip = n, SHA[n]
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[n]}}
+        result = self.tick()
+        self.assertEqual(result['errors'], [])
+        return result['userKits'][0]
+
+    def in_use(self):
+        return os.path.basename(os.readlink(os.path.join(self.base, 'current')))
+
+    def test_a_heavy_installed_by_hand_follows_releases_and_a_hold_stops_it(self):
+        repository = os.path.dirname(os.path.dirname(KIT))
+        by_hand = self.as_mac([os.path.join(repository, 'fork-kit/heavy/bin/heavy-user-install'), '--sha', SHA[1]], '/')
+        self.assertEqual((by_hand.returncode, self.in_use()), (0, SHA[1]), by_hand.stderr)
+        self.cfg['holds'] = [{'what': 'kit:heavy', 'until': day(3), 'why': 'the T3 server here is too old for it'}]
+        self.assertEqual((self.release(5)['status'], self.in_use(), len(self.installs)), ('held', SHA[1], 1))
+        self.cfg['holds'][0]['until'] = day(-1)                     # the hold ended
+        self.assertEqual((self.release(5)['status'], self.in_use()), ('current', SHA[5]))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.base, 'versions'))), [SHA[1], SHA[5]])    # the way back
+        self.assertEqual((self.release(6)['sha'], self.in_use(), len(self.installs)), (SHA[6], SHA[5], 2))   # no change
+        self.rule = {SHA[7]: 'x'}                                   # only the capacity rule, outside the kit's folder
+        self.assertEqual((self.release(7)['status'], self.in_use()), ('current', SHA[7]))
+        os.unlink(os.path.join(self.base, 'current'))               # the copy in use is gone
+        self.assertEqual((self.release(7)['status'], self.in_use()), ('current', SHA[7]))
+
+    def test_settings_that_leave_a_mac_behind_are_refused(self):
+        both = [{'dir': 'heavy'}, {'dir': 'gardener'}]
+        for more, words in (({'userKits': both[:1]}, 'must list "gardener"'),
+                            ({'userKits': both, 'kits': [{'dir': 'heavy'}]}, 'on macOS list each kit in "userKits"'),
+                            ({'userKits': both, 'gh': '/no/such/gh'}, '/no/such/gh is not found on PATH'),
+                            ({'userKits': both, 'gh': sys.executable, 'git': sys.executable}, '')):
+            with self.subTest(words=words):
+                problem = align.settings_problem(align.parse({'source': SRC, **more}, 'test'))
+                self.assertIn(words, problem)
+                self.assertEqual(bool(problem), bool(words))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(align.main(['kits', '--apply']), 1)
+        self.assertIn('list it in "userKits"', err.getvalue())
+
+
 class Mirror(unittest.TestCase):
     """The real Env.archive and Env.keep: git fetches a release into a mirror from a local stand-in for GitHub."""
 

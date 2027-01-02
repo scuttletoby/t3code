@@ -1787,11 +1787,15 @@ A job launched through the `heavy` link can keep every version until the job exi
 ## macOS, per user (`install-user`)
 
 A Mac has no systemd, so it gets `heavy facts` and `t3-capacity` only (the macos tier, Facts above), installed by
-the user who runs T3 there, without root or sudo, from a release commit's tree (`RELEASE_SHA` as above):
+the user who runs T3 there, without root or sudo. List it in fork-align's `userKits` (`{ "dir": "heavy" }`, [gardener,
+macOS](../gardener/README.md#macos-per-user-gardener-user-install)) and it is installed and follows each release. By
+hand, from a release commit's tree (`RELEASE_SHA` as above), it stays on that release:
 
 ```
-sha=RELEASE_SHA; d=$(mktemp -d) && curl -fsSL "https://codeload.github.com/FORK_OWNER/FORK/tar.gz/$sha" | tar -xz -C "$d" && python3 -I -B "$d"/*/fork-kit/heavy/sbin/heavy-install install-user --source "$d"/*/fork-kit/heavy --sha "$sha"; rm -rf "${d:?}"
+sha=RELEASE_SHA; d=$(mktemp -d) && curl -fsSL "https://codeload.github.com/FORK_OWNER/FORK/tar.gz/$sha" | tar -xz -C "$d" && python3 -I -B "$d"/*/fork-kit/heavy/bin/heavy-user-install; rm -rf "${d:?}"
 ```
+
+`bin/heavy-user-install` is `heavy-install install-user` with the release taken from the tree's folder name.
 
 It copies the release into `~/.local/libexec/heavy/versions/<sha>/` (this user's files, writable by no one else;
 the same manifest and self-test as root's install), switches `~/.local/libexec/heavy/current` to it and links
@@ -1800,7 +1804,10 @@ the kit did not make is refused: move it away first. T3 on macOS reads the kit a
 `~/.local/libexec/heavy/current/bin/heavy` (its `capacityTier`, so a slot filler elsewhere sends writers there).
 Check: `heavy-install self-check-user`. Remove: `heavy-install uninstall-user`. Runs again: the same release is
 kept as it is, a newer one is copied beside it and switched to; a run that stopped half-way leaves a `.tmp-*`
-folder the next run removes, and the old release stays in use until the switch. Old or missing: no kit there is
+folder the next run removes, and the old release stays in use until the switch. The new copy is started by its own `#!`
+line first, as T3 starts it. The release used before stays for a way back (`ln -sfn` the link `current` to its folder,
+with a hold on `kit:heavy` or the next release switches forward again), and so does one that another link beside
+`current` names; older ones are removed. Linux and Windows are refused. Old or missing: no kit there is
 tier `none` (no writer goes there); an older kit answers `basic` (never free) or, from #2181 until #2656's fix,
 dies on load (T3 reads tier `unknown`): no writer goes there either way until this one replaces it.
 

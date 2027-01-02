@@ -30,6 +30,21 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 AT_FDCWD, RENAME_EXCHANGE = -100, 2
 
 
+def keep_two_versions(folder, used, before):
+    """A user's own kit that follows each release: of the version folders in `folder` only `used` and the one in use
+    before it stay (an install that changed nothing: the newest other one), and any that another link beside `folder`
+    names: somebody kept it. What a stopped run left goes too."""
+    folder, used, before = (os.path.realpath(p) for p in (folder, used, before))
+    beside = os.path.dirname(folder)
+    links = [p for p in (os.path.join(beside, name) for name in os.listdir(beside)) if os.path.islink(p)]
+    others = [p for p in (os.path.join(folder, name) for name in os.listdir(folder)) if p != used]
+    whole = sorted((p for p in others if not os.path.basename(p).startswith('.')), key=os.path.getmtime)
+    keep = {before if before in whole else whole[-1] if whole else None, *map(os.path.realpath, links)}
+    for path in others:
+        if path not in keep:
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def _no_constant(name):
     """json: NaN and Infinity are no JSON (json.dumps would write them back as such)."""
     raise ValueError(f'{name} is not a JSON number')
