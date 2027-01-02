@@ -131,16 +131,17 @@ class GuardOverrideTests(unittest.TestCase):
             json.dump(data, f)
         os.chmod(self.machine, 0o600)
 
-    def test_pending_request_then_single_use_pass_and_audit_log(self):
+    def test_a_kept_refusal_then_single_use_pass_and_audit_log(self):
         st, note, rid = guard_override.check_or_request(
             'usage-guard', 'mcp__t3-code__delegate_task', self.tool_input,
             'account claudeAgent is at 96%', {'cwd': self.tmp.name, 'tool_use_id': 'tu_1'},
             self.env, machine_path=self.machine, owner_uid=os.getuid(),
         )
-        self.assertEqual(st, 'pending')
-        self.assertIsNotNone(rid)
-        self.assertIn('Allow this once?', note)
-        req_file = os.path.join(self.approvals_dir, 'requests', f'{rid}.json')
+        self.assertEqual(st, 'refused')
+        self.assertIn(f'`request` {rid}', note)
+        # #3377: the agent is told, the owner is not asked.
+        self.assertFalse(os.path.exists(os.path.join(self.approvals_dir, 'requests')))
+        req_file = os.path.join(self.approvals_dir, 'refused', f'{rid}.json')
         with open(req_file, encoding='utf-8') as f:
             req = json.load(f)
         self.assertEqual(req['kind'], 'override')
@@ -149,14 +150,27 @@ class GuardOverrideTests(unittest.TestCase):
         self.assertEqual(req['title'], 'Fix #2382')
         self.assertEqual(hashlib.sha256(req['command'].encode('utf-8')).hexdigest(), req['commandSha256'])
 
-        # Calling again before approval deduplicates to the same pending request.
+        # Calling again keeps the same id.
         st2, _, rid2 = guard_override.check_or_request(
             'usage-guard', 'mcp__t3-code__delegate_task', self.tool_input,
             'account claudeAgent is at 96%', {'cwd': self.tmp.name, 'tool_use_id': 'tu_2'},
             self.env, machine_path=self.machine, owner_uid=os.getuid(),
         )
-        self.assertEqual(st2, 'pending')
+        self.assertEqual(st2, 'refused')
         self.assertEqual(rid2, rid)
+
+        # Asked by the agent (T3 moves the file and adds what it said): the same call hears that it waits.
+        asked = os.path.join(self.approvals_dir, 'requests', f'{rid}.json')
+        os.makedirs(os.path.dirname(asked))
+        os.unlink(req_file)
+        for ask, want in ((None, 'refused'), ({'blocks': 'this_task'}, 'pending')):   # None: an older kit's own
+            with open(asked, 'w', encoding='utf-8') as f:
+                json.dump(dict(req, **({'ask': ask} if ask else {})), f)
+            got = guard_override.check_or_request(
+                'usage-guard', 'mcp__t3-code__delegate_task', self.tool_input, 'at 96%', {'cwd': self.tmp.name},
+                self.env, machine_path=self.machine, owner_uid=os.getuid())
+            self.assertEqual((got[0], got[2]), (want, rid))
+        os.unlink(asked)
 
         # Owner clicks Allow once in T3 UI -> single-use pass and audit log written.
         self.srv.grant('usage-guard', 'thread-1', req['commandSha256'], oid=rid, title='Fix #2382')
@@ -183,19 +197,18 @@ class GuardOverrideTests(unittest.TestCase):
             'account claudeAgent is at 96%', {'cwd': self.tmp.name, 'tool_use_id': 'tu_4'},
             self.env, machine_path=self.machine, owner_uid=os.getuid(),
         )
-        self.assertEqual(st4, 'pending')
+        self.assertEqual(st4, 'refused')
 
-    def test_not_asking_files_nothing_and_withdraw_takes_only_the_threads_own_requests(self):
-        def call(guard, thread, **kw):
+    def test_withdraw_takes_only_the_threads_own_requests(self):
+        def call(guard, thread):
             return guard_override.check_or_request(
                 guard, 'Agent', {'prompt': 'work'}, 'full', {'cwd': self.tmp.name},
-                dict(self.env, T3CODE_THREAD_ID=thread), machine_path=self.machine, owner_uid=os.getuid(), **kw)
+                dict(self.env, T3CODE_THREAD_ID=thread), machine_path=self.machine, owner_uid=os.getuid())
 
         folder = os.path.join(self.approvals_dir, 'requests')
-        self.assertEqual(call('usage-guard', 'thread-1', ask_owner=False), ('not-asked', None, None))
-        self.assertFalse(os.path.exists(folder))
         _, _, mine = call('usage-guard', 'thread-1')
         kept = {call('usage-guard', 'thread-2')[2], call('model-guard', 'thread-1')[2]}
+        os.rename(os.path.join(self.approvals_dir, 'refused'), folder)   # all asked
         broken = 'f' * 16
         with open(os.path.join(folder, f'{broken}.json'), 'w', encoding='utf-8') as f:
             json.dump({'version': 1, 'id': broken, 'kind': 'override', 'guard': 'usage-guard',
@@ -216,9 +229,10 @@ class GuardOverrideTests(unittest.TestCase):
                 owner_uid=os.getuid())[2]
 
         same, wider = ask(['do  it']), ask(['do it', 'and more'])
+        folder = os.path.join(self.approvals_dir, 'requests')
+        os.rename(os.path.join(self.approvals_dir, 'refused'), folder)   # both asked
         for passing in ({'message': ''}, 'not an object', {'task': 'do\nit'}):
             guard_override.withdraw_same_work('model-guard', passing, env=self.env)
-        folder = os.path.join(self.approvals_dir, 'requests')
         self.assertEqual({n[:-5] for n in os.listdir(folder)}, {wider})
         self.assertNotEqual(same, wider)
 
@@ -274,7 +288,7 @@ class GuardOverrideTests(unittest.TestCase):
             'usage-guard', 'mcp__t3-code__delegate_task', self.tool_input, 'at 96%',
             {'cwd': self.tmp.name}, self.env, machine_path=self.machine, owner_uid=os.getuid(),
         )
-        self.assertEqual(st, 'pending')
+        self.assertEqual(st, 'refused')
 
         # Declined override -> refused without filing a new request.
         self.srv.grant('model-guard', 'thread-1', sha, decision='declined')
@@ -368,7 +382,7 @@ except BaseException as e:
              'live, server_url_override="http://127.0.0.1:%d" % json.load(open(live["T3CODE_HOME"] + '
              '"/userdata/server-runtime.json"))["port"])'),
             ('a file in the live approvals folder',
-             'guard_override._file_request(live["T3CODE_HOME"] + "/userdata/guard-approvals", "g", "t", "x", "x", "x", '
+             'guard_override._keep_refusal(live["T3CODE_HOME"] + "/userdata/guard-approvals", "g", "t", "x", "x", "x", '
              '"x", "/", "x", 0)'),
             ('the real override log', 'guard_override._log_use(live["HOME"] + "/.local/state/guard-overrides/'
                                       'uses.jsonl", {})'),

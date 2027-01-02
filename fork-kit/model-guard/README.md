@@ -72,11 +72,11 @@ decision to turn it off. A policy whose `version` is newer than the kit knows is
 session's own permission rules (the hook never answers "allow"). A refusal names the problem, every allowed row
 with its efforts, aliases and `useFor` note, and the policy file.
 
-**Owner cards.** Inside T3, a refusal in `enforce` files a request the owner can allow once ("Allow this once?",
-`common/guard_override.py`). A call that only leaves its model or effort out (no model or `inherit`, no effort, a T3
-call without its model selection) does not: the agent adds the value and calls again, so the refusal goes to the
-agent alone, with no request file and no card (#2714). A call that names a model or effort outside the rows still
-files one, also when it leaves another value out.
+**Owner cards.** A refusal never makes a card by itself (#3377). Inside T3, a refusal in `enforce` is kept under an id
+(`common/guard_override.py`), and the agent can ask the owner to allow it once with `needs_you_step` when its work
+cannot go on without exactly this start. A call that only leaves its model or effort out (no model or `inherit`, no
+effort, a T3 call without its model selection) gets no id: the agent adds the value and calls again (#2714). A call
+that names a model or effort outside the rows gets one, also when it leaves another value out.
 
 **The owner's record.** Every refusal, and every note advise mode adds ("enforce would refuse ..."), is also written
 as one line to the system log under the name `model-guard` (`journalctl -t model-guard`, or `/var/log/syslog`),

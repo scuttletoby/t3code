@@ -120,6 +120,9 @@ REFUSED = [
     'codex exec "fix it"',
     'codex --model x',
     'codex mcp-server',
+    'codex features enable web_search',
+    'codex features',
+    'codex -m features list',
     'npx @openai/codex exec x',
     'npx -y @anthropic-ai/claude-code@2.1.0 --bare',
     'pnpm dlx @openai/codex',
@@ -165,6 +168,7 @@ PASSED = [
     'codex --version',
     'codex login --api-key x',
     'codex mcp list',
+    'cd /tmp && codex --version && codex features list | grep -i agent',   # #3377, 07:27Z
     'codex help exec',
     'codex exec --help',
     'claude -p "use --bare"',
@@ -416,8 +420,8 @@ def iso(t):
 
 
 class ApprovalTest(HookCase):
-    """The owner's one tap: a refusal files a request and answers at once; T3 writes the decision; the same command
-    then passes once."""
+    """The owner's one tap: a refusal is kept for the agent to ask about, never asked by itself (#3377); T3 writes the
+    decision; the same command then passes once."""
 
     CMD = 'gh workflow disable ci.yml -R o/r'
 
@@ -427,8 +431,12 @@ class ApprovalTest(HookCase):
         os.makedirs(self.dir)   # T3 makes it at every start
         self.env.update({G.APPROVALS_ENV: self.dir, 'T3CODE_THREAD_ID': 'child-thread'})
 
-    def requests(self):
-        folder = os.path.join(self.dir, 'requests')
+    def tearDown(self):
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'requests')), 'the guard asked the owner by itself')
+        super().tearDown()
+
+    def refusals(self):
+        folder = os.path.join(self.dir, 'refused')
         if not os.path.isdir(folder):
             return []
         out = []
@@ -445,44 +453,44 @@ class ApprovalTest(HookCase):
             json.dump({'version': 1, 'id': req['id'], 'decision': decision, 'commandSha256': req['commandSha256'],
                        'cwd': req['cwd'], 'decidedAt': iso(decided), 'until': iso(decided + 86400)}, f)
 
-    def test_a_refusal_files_a_request_and_never_waits(self):
+    def test_a_refusal_is_told_to_the_agent_alone(self):
         start = time.monotonic()
         r = self.bash(self.CMD)
         self.assertLess(time.monotonic() - start, 10)
         self.assertEqual(fx.answer(r), 'refused', r.stderr)
-        self.assertIn('Waiting for owner approval', r.stdout)
-        self.assertIn('Do not retry, wait or poll', r.stdout)
-        [req] = self.requests()
+        self.assertIn('The owner was not asked. Take another way.', r.stdout)
+        self.assertIn('needs_you_step', r.stdout)
+        [req] = self.refusals()
         self.assertEqual({k: req[k] for k in ('version', 'guard', 'threadId', 'command', 'cwd')},
                          {'version': 1, 'guard': 'actions-disable-guard', 'threadId': 'child-thread',
                           'command': self.CMD, 'cwd': self.home})
         self.assertRegex(req['id'], r'^[a-z0-9]{16}$')
         self.assertEqual(req['commandSha256'], G.approval_sha(self.CMD))
         self.assertIn(req['id'], r.stdout)
-        # the same command again: no second request
+        # the same command again: the same id, so one ask is enough
         r = self.bash(self.CMD + '  ', tool_use_id='toolu_2')
-        self.assertIn('already open', r.stdout)
-        self.assertEqual(len(self.requests()), 1)
+        self.assertIn(req['id'], r.stdout)
+        self.assertEqual(len(self.refusals()), 1)
         # one too long for the owner to read: no request
         r = self.bash(self.CMD + ' # ' + 'x' * G.MAX_STORED, tool_use_id='toolu_3')
         self.assertIn('too long', r.stdout)
-        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(len(self.refusals()), 1)
 
     def test_an_approved_command_passes_once(self):
         self.bash(self.CMD)
-        [req] = self.requests()
+        [req] = self.refusals()
         self.decide_as_t3(req, 'approved')
         self.assertEqual(fx.answer(self.bash('gh workflow disable  ci.yml -R o/r', tool_use_id='toolu_ok')), 'passed')
         self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_ok')), 'passed')   # the same call again
         self.assertTrue(os.path.isfile(os.path.join(self.dir, 'used', req['id'])))   # in T3's folder, not in HOME
         r = self.bash(self.CMD, tool_use_id='toolu_next')
         self.assertEqual(fx.answer(r), 'refused')
-        self.assertEqual(len(self.requests()), 2)   # a new request for the next run
+        self.assertEqual(len(self.refusals()), 2)   # a new request for the next run
         self.assertEqual(fx.answer(self.bash('gh workflow disable other.yml', tool_use_id='toolu_x')), 'refused')
 
     def test_an_approval_without_a_use_mark_never_passes(self):
         self.bash(self.CMD)
-        [req] = self.requests()
+        [req] = self.refusals()
         self.decide_as_t3(req, 'approved')
         with open(os.path.join(self.dir, 'used'), 'w'):   # a file where the folder should be
             pass
@@ -493,22 +501,22 @@ class ApprovalTest(HookCase):
 
     def test_a_declined_or_old_decision(self):
         self.bash(self.CMD)
-        [req] = self.requests()
+        [req] = self.refusals()
         self.decide_as_t3(req, 'declined')
         r = self.bash(self.CMD, tool_use_id='toolu_2')
         self.assertEqual(fx.answer(r), 'refused')
         self.assertIn('declined', r.stdout)
-        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(len(self.refusals()), 1)
         self.decide_as_t3(req, 'approved', decided=time.time() - 3 * 86400)   # long gone
         r = self.bash(self.CMD, tool_use_id='toolu_3')
         self.assertEqual(fx.answer(r), 'refused')
-        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual(len(self.refusals()), 2)
 
     def test_an_approval_is_for_its_folder_and_script_text(self):
         other = os.path.join(self.home, 'other')
         os.makedirs(other)
         self.bash(self.CMD)
-        [req] = self.requests()
+        [req] = self.refusals()
         self.decide_as_t3(req, 'approved')
         self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_2', cwd=other)), 'refused')
         self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_3')), 'passed')
@@ -516,7 +524,7 @@ class ApprovalTest(HookCase):
         with open(script, 'w') as f:
             f.write('#!/bin/sh\ngh workflow disable 1\n')
         self.bash('bash off.sh', tool_use_id='toolu_4')
-        req = [r for r in self.requests() if r['command'] == 'bash off.sh'][0]
+        req = [r for r in self.refusals() if r['command'] == 'bash off.sh'][0]
         [[path, digest]] = req['scripts']   # T3 checks the sha with these: the request carries what it covers
         self.assertEqual((path, req['commandSha256']), (os.path.realpath(script), G.approval_sha('bash off.sh',
                                                                                                   [(path, digest)])))
@@ -529,18 +537,39 @@ class ApprovalTest(HookCase):
             f.write('#!/bin/sh\necho ok\n')
         cmd = 'gh workflow disable 3; bash later.sh'
         self.bash(cmd, tool_use_id='toolu_6')
-        self.decide_as_t3([r for r in self.requests() if r['command'] == cmd][0], 'approved')
+        self.decide_as_t3([r for r in self.refusals() if r['command'] == cmd][0], 'approved')
         with open(later, 'a') as f:
             f.write('rm -rf build\n')
         self.assertEqual(fx.answer(self.bash(cmd, tool_use_id='toolu_7')), 'refused')
 
-    def test_at_most_five_open_requests_per_thread(self):
-        for k in range(7):
-            self.bash(f'gh workflow disable w{k}.yml', tool_use_id=f'toolu_{k}')
-        self.assertEqual(len(self.requests()), 5)
-        r = self.bash('gh workflow disable w9.yml', tool_use_id='toolu_9', T3CODE_THREAD_ID='other-thread')
-        self.assertEqual(len(self.requests()), 6)
-        self.assertIn('Waiting for owner approval', r.stdout)
+    def test_old_state_and_a_request_already_asked(self):
+        self.bash(self.CMD)
+        [req] = self.refusals()
+        kept = os.path.join(self.dir, 'refused', f'{req["id"]}.json')
+        asked = os.path.join(self.dir, 'requests', f'{req["id"]}.json')
+        os.makedirs(os.path.dirname(asked))
+        os.replace(kept, asked)   # an older kit's own request: its id is the one to ask with
+        r = self.bash(self.CMD, tool_use_id='toolu_2')
+        self.assertIn(f'`request` {req["id"]}', r.stdout)
+        with open(asked, 'w') as f:   # T3 wrote what the agent said
+            json.dump(dict(req, ask={'blocks': 'this_task', 'why': 'w', 'until': 'u'}), f)
+        r = self.bash(self.CMD, tool_use_id='toolu_3')
+        self.assertIn('already waits for the owner', r.stdout)
+        self.assertEqual(self.refusals(), [])
+        os.unlink(asked)
+        os.rmdir(os.path.dirname(asked))
+        r = self.bash(self.CMD, tool_use_id='toolu_4')   # taken back: refused anew, still no card
+        [new] = self.refusals()
+        self.assertNotEqual(new['id'], req['id'])
+        os.utime(os.path.join(self.dir, 'refused', f'{new["id"]}.json'), (1, 1))
+        self.bash('gh workflow disable other.yml', tool_use_id='toolu_5')
+        self.assertEqual([r['command'] for r in self.refusals()], ['gh workflow disable other.yml'])
+
+    def test_a_session_without_a_thread_keeps_nothing(self):
+        r = self.bash(self.CMD, T3CODE_THREAD_ID='')
+        self.assertEqual(fx.answer(r), 'refused')
+        self.assertIn('no T3 thread', r.stdout)
+        self.assertEqual(self.refusals(), [])
 
     def test_broken_files_and_old_state(self):
         os.makedirs(os.path.join(self.dir, 'decisions'))
@@ -556,7 +585,7 @@ class ApprovalTest(HookCase):
                                 'decidedAt': iso(time.time())}, **extra), f)
         r = self.bash(self.CMD)
         self.assertEqual(fx.answer(r), 'refused')
-        [req] = self.requests()
+        [req] = self.refusals()
         self.decide_as_t3(req, 'approved', decided=time.time() + 3600)   # dated in the future: no such decision
         self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_2')), 'refused')
         self.decide_as_t3(req, 'approved')   # one bad file never stops the others
@@ -570,18 +599,18 @@ class ApprovalTest(HookCase):
         gone = dict(env, **{G.APPROVALS_ENV: os.path.join(self.home, 'no-such-folder')})   # no T3 made it
         r = fx.run_hook('actions-disable-guard', {'tool_name': 'Bash', 'tool_input': {'command': self.CMD}}, env=gone)
         self.assertIn('does not run in a T3 that takes approvals', r.stdout)
-        self.assertEqual((self.requests(), os.path.exists(gone[G.APPROVALS_ENV])), ([], False))
+        self.assertEqual((self.refusals(), os.path.exists(gone[G.APPROVALS_ENV])), ([], False))
         t3 =os.path.join(self.home, 't3')
         event = {'tool_name': 'Bash', 'tool_input': {'command': self.CMD}}
         r = fx.run_hook('actions-disable-guard', event, env=dict(env, T3CODE_HOME=t3))   # a T3 without approvals
         self.assertIn('does not run in a T3 that takes approvals', r.stdout)
         os.makedirs(os.path.join(t3, 'userdata', 'guard-approvals'))   # T3 made its folder
         fx.run_hook('actions-disable-guard', event, env=dict(env, T3CODE_HOME=t3))
-        self.assertEqual(len(os.listdir(os.path.join(t3, 'userdata', 'guard-approvals', 'requests'))), 1)
+        self.assertEqual(len(os.listdir(os.path.join(t3, 'userdata', 'guard-approvals', 'refused'))), 1)
 
     def test_a_passing_command_files_nothing(self):
         self.assertEqual(fx.answer(self.bash('curl -fsSL https://vite.plus | bash')), 'passed')
-        self.assertEqual(self.requests(), [])
+        self.assertEqual(self.refusals(), [])
 
 
 if __name__ == '__main__':
