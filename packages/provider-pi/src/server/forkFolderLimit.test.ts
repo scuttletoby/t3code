@@ -45,6 +45,7 @@ import {
   noPiFolderLimit,
   PiFolderPolicyAt,
 } from "./forkFolderPolicy.ts";
+import { protectedPlaces } from "./forkProtectedPlaces.ts";
 import { mcpExtensionScript } from "./mcpBridge.testkit.ts";
 import { piMcpConfig } from "./mcpExtensionSource.ts";
 import { discoverPiCommandsForCwd } from "./status.ts";
@@ -491,6 +492,7 @@ describe("Pi folder questions", () => {
       for (const [named, path] of [
         ["tools/hooks", "tools/hooks/pre-commit"],
         ["tools/hooks/_", "tools/hooks/pre-commit"],
+        [":(optional)tools/hooks", "tools/hooks/pre-commit"],
         [NodePath.join(root, "tools", "hooks"), "Tools/hooks/lib/run.sh"],
       ] as const) {
         git("config", "core.hooksPath", named);
@@ -503,6 +505,10 @@ describe("Pi folder questions", () => {
         assert.isUndefined(await call("write", { path: "src/a" }));
         assert.isUndefined(await call("write", { path: "tools/a" }));
       }
+      // Git copies the hooks of this folder into each new repository.
+      assert.isUndefined(await call("write", { path: "template/hooks/pre-commit" }));
+      git("config", "init.templateDir", NodePath.join(root, "template"));
+      assert.isTrue((await call("write", { path: "template/hooks/pre-commit" }))?.block);
       // Git runs what is in the named folder. T3 commits with the repository's own hooks.
       if (NodePath.sep === "\\") return;
       const hooks = NodePath.join(root, "tools", "hooks");
@@ -605,6 +611,167 @@ describe("Pi folder questions", () => {
         }
       }),
   );
+
+  /** A home folder of its own: this computer's settings say nothing here. */
+  const withHome = async (home: string, use: () => Promise<void>, more: NodeJS.ProcessEnv = {}) => {
+    const own = { HOME: home, USERPROFILE: home, HOMEDRIVE: "", HOMEPATH: "", APPDATA: "" };
+    const names = { ...own, XDG_CONFIG_HOME: "", GIT_CONFIG_GLOBAL: "", ...more };
+    const before = Object.keys(names).map((name) => [name, process.env[name]] as const);
+    const set = (name: string, value: string | undefined) =>
+      value ? (process.env[name] = value) : delete process.env[name];
+    for (const [name, value] of Object.entries(names)) set(name, value);
+    try {
+      await use();
+    } finally {
+      for (const [name, value] of before) set(name, value);
+    }
+  };
+
+  it("asks before Pi makes one of Git's own settings files, in the folder that Git reads it from", () =>
+    inFolder(async (base) => {
+      type Env = (folder: string) => NodeJS.ProcessEnv;
+      const windows = NodePath.sep === "\\";
+      const cases: readonly (readonly [root: string, path: string, env?: Env])[] = [
+        [".", ".config/git/config"],
+        [".", ".gitconfig"],
+        [".config", "git/config"],
+        [
+          "dots",
+          "xdg/git/config",
+          (home) => ({ XDG_CONFIG_HOME: NodePath.join(home, "dots/xdg") }),
+        ],
+        ["dots", "my-git", (home) => ({ GIT_CONFIG_GLOBAL: NodePath.join(home, "dots/my-git") })],
+        ["dots", "system", (home) => ({ GIT_CONFIG_SYSTEM: NodePath.join(home, "dots/system") })],
+        ...(windows
+          ? ([
+              ["dots", "Git/config", (home: string) => ({ APPDATA: NodePath.join(home, "dots") })],
+            ] as const)
+          : []),
+        // Linked from the home folder, and the file is not there yet. A junction needs no rights.
+        ["linked", "config"],
+      ];
+      for (const [index, [folder, path, env]] of cases.entries()) {
+        const home = NodePath.join(base, `home-${index}`);
+        const root = NodePath.join(home, folder);
+        await NodeFSP.mkdir(root, { recursive: true });
+        if (folder === "linked") {
+          await NodeFSP.mkdir(NodePath.join(home, ".config"));
+          await NodeFSP.symlink(root, NodePath.join(home, ".config", "git"), "junction");
+        }
+        const ask = async () => {
+          const { call, prompts } = await bridge(root);
+          for (const tool of ["write", "edit"]) {
+            assert.isTrue((await call(tool, { path }))?.block, `${folder} ${path}`);
+            assert.match(prompts.at(-1)!, /Git reads its settings|Git settings often/);
+          }
+          assert.isUndefined(await call("write", { path: "src/a.ts" }), `${folder} ${path}`);
+        };
+        await withHome(home, ask, env?.(home));
+      }
+    }));
+
+  it("asks before Pi changes an agent's settings that the home folder links into the project", () =>
+    inFolder(async (home) => {
+      const root = NodePath.join(home, "dots");
+      const worktree = NodePath.join(root, "codex", "worktrees", "1", "app");
+      for (const folder of ["claude/skills", "codex", "opencode", "skill", "src"])
+        await NodeFSP.mkdir(NodePath.join(root, folder), { recursive: true });
+      await NodeFSP.mkdir(worktree, { recursive: true });
+      await NodeFSP.mkdir(NodePath.join(home, ".agents", "skills"), { recursive: true });
+      await NodeFSP.mkdir(NodePath.join(home, ".config"));
+      for (const [folder, name] of [
+        ["claude", ".claude"],
+        ["codex", ".codex"],
+        ["opencode", ".config/opencode"],
+        ["skill", ".agents/skills/mine"],
+      ] as const)
+        await NodeFSP.symlink(NodePath.join(root, folder), NodePath.join(home, name), "junction");
+      await withHome(home, async () => {
+        const { call, prompts } = await bridge(root);
+        for (const path of [
+          "claude/settings.json",
+          "codex/config.toml",
+          "opencode/plugin/a.ts",
+          "skill/SKILL.md",
+        ])
+          assert.isTrue((await call("write", { path }))?.block, path);
+        for (const prompt of prompts) assert.match(prompt, /Agents load/);
+        assert.equal(prompts.length, 4);
+        assert.isUndefined(await call("write", { path: "src/a.ts" }));
+        // A worktree that an agent keeps in its folder is an ordinary project.
+        const tree = await bridge(worktree);
+        assert.isUndefined(await tree.call("write", { path: "src/a.ts" }));
+        assert.isTrue((await tree.call("write", { path: ".claude/settings.json" }))?.block);
+      });
+    }));
+
+  const decide = (root: string, path: string, places: typeof protectedPlaces) =>
+    folderDecision(
+      { limit: "ask", roots: [root] },
+      JSON.stringify({
+        name: "write",
+        builtin: true,
+        mode: "full-access",
+        keys: ["path", "content"],
+        path,
+        absolute: NodePath.join(root, path),
+      }),
+      { fs: NodeFSP, path: NodePath, places },
+    );
+
+  it("asks when a folder is swapped for a link while Git is asked", () =>
+    inFolder(async (base, root) => {
+      await NodeFSP.mkdir(NodePath.join(root, "sub"));
+      const swap = async () => {
+        await NodeFSP.rename(NodePath.join(root, "sub"), NodePath.join(root, "old"));
+        await NodeFSP.symlink(base, NodePath.join(root, "sub"), "junction");
+        return [];
+      };
+      assert.equal(await decide(root, "sub/a", async () => []), "allow");
+      assert.match(await decide(root, "sub/a", swap), /^ask:.*another place/);
+    }));
+
+  it("counts only folders of settings, and names the one that holds too much", () =>
+    inFolder(async (_base, root) => {
+      const atMost =
+        (most: number): typeof protectedPlaces =>
+        (roots, folder) =>
+          protectedPlaces(roots, folder, most);
+      await withHome(root, async () => {
+        for (let index = 0; index < 5; index++)
+          await NodeFSP.writeFile(NodePath.join(root, `${index}.txt`), "");
+        assert.equal(await decide(root, "a.ts", atMost(3)), "allow");
+        const skills = NodePath.join(root, ".agents", "skills");
+        await NodeFSP.mkdir(skills, { recursive: true });
+        for (let index = 0; index < 3; index++)
+          await NodeFSP.writeFile(NodePath.join(skills, String(index)), "");
+        const asked = await decide(root, "a.ts", atMost(3));
+        assert.include(
+          asked,
+          `${JSON.stringify(NodePath.join(root, ".agents"))} holds more than 3`,
+        );
+        assert.equal(await decide(root, "a.ts", atMost(4)), "allow");
+      });
+    }));
+
+  it("asks when a hook folder's name is not valid text", () =>
+    inFolder(async (_base, root) => {
+      gitIn(root)("init", "-q");
+      const folder = Buffer.concat([
+        Buffer.from(NodePath.join(root, ".git", "hooks") + NodePath.sep),
+        Buffer.from([0x61, 0xff]),
+      ]);
+      const { call, prompts } = await bridge(root);
+      assert.isUndefined(await call("write", { path: "a.sh" }));
+      // Windows and macOS have no such names: nothing to ask about there.
+      const made = await NodeFSP.mkdir(folder).then(
+        async () =>
+          (await NodeFSP.readdir(NodePath.dirname(folder.toString()))).join().includes("a\uFFFD"),
+        () => false,
+      );
+      assert.equal((await call("write", { path: "a.sh" }))?.block, made ? true : undefined);
+      if (made) assert.match(prompts.at(-1)!, /cannot be read/);
+    }));
 
   it("does not ask for ordinary files in a worktree, a submodule or beside a bare repository", () =>
     inFolder(async (base, root) => {

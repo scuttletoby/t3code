@@ -1,0 +1,8 @@
+{
+  "why": "A deleted project's Pi folder limit stays in the settings, as its worktree cleanup does, for a project that is added at its folder again (fork/piLimitKept.ts). (#3229)",
+  "added": [
+    "import { keptPiLimit } from \"../fork/piLimitKept.ts\";",
+    "const kept = keptPiLimit(entry); // Fork",
+    "if (kept !== undefined) return kept; // Fork"
+  ]
+}
