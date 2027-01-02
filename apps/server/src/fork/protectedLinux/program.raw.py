@@ -690,7 +690,8 @@ Environment=HOME={home}
 # The shell is the program of the unit, so a system with SELinux does not refuse files of the home.
 ExecStart=/bin/bash -c 'exec /bin/bash "$HOME/start"'
 # What runs is looked at, not only what this file says. A bad answer ends the unit.
-ExecStartPost=+{look}
+# systemd starts even a "+" program inside RootDirectory. From in there the look would see only what the agents see.
+ExecStartPost=+/usr/bin/nsenter --target 1 --mount -- {look}
 # Only what is listed here exists for the agents: everything else has no name at all.
 RootDirectory={root}
 MountAPIVFS=yes
