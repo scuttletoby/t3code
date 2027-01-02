@@ -12,6 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import {
+  EXPIRED_LIFT_RETRY_MS,
   MACHINE_DRAIN_FILE,
   makeFileDrainStore,
   makeFileUpdateHoldStore,
@@ -588,6 +589,71 @@ describe("WorkAdmission", () => {
           }),
       );
     });
+
+    it.effect("a raise whose caller goes away while it writes still lifts itself in time", () =>
+      Effect.gen(function* () {
+        const memory = yield* memoryUpdateHoldStore;
+        const writing = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const gate = yield* makeWorkAdmissionGate({
+          marker: {
+            ...memory,
+            write: (hold) =>
+              Deferred.succeed(writing, undefined).pipe(
+                Effect.andThen(Deferred.await(finish)),
+                Effect.andThen(memory.write(hold)),
+              ),
+          },
+        });
+        yield* gate.finishHeldWork;
+        const caller = yield* Effect.forkChild(gate.raiseBarrier(raise));
+        yield* Deferred.await(writing);
+        const leaving = yield* Effect.forkChild(Fiber.interrupt(caller));
+        yield* settle;
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(leaving);
+        expect(yield* memory.current).toMatchObject({ barrier: yield* gate.barrier });
+        const ran = yield* Ref.make(false);
+        yield* Effect.forkChild(gate.admit(Ref.set(ran, true)));
+        yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS);
+        yield* settle;
+        expect(yield* Ref.get(ran)).toBe(true);
+      }),
+    );
+
+    it.effect("an expired barrier that could not be lifted is lifted by a later try", () =>
+      Effect.gen(function* () {
+        const memory = yield* memoryUpdateHoldStore;
+        const diskFull = yield* Ref.make(false);
+        const now = DateTime.formatIso(yield* DateTime.now);
+        yield* memory.set({
+          heldAt: now,
+          targetVersion: "2",
+          barrier: { ...raise, raisedAt: now },
+        });
+        const gate = yield* makeWorkAdmissionGate({
+          marker: {
+            ...memory,
+            write: (hold) =>
+              Effect.flatMap(Ref.get(diskFull), (full) =>
+                full
+                  ? Effect.fail(new UpdateHoldMarkerError({ reason: "disk full" }))
+                  : memory.write(hold),
+              ),
+          },
+        });
+        yield* gate.heldForUpdate;
+        yield* gate.recordHeldRuns(["run-held"]);
+        yield* Ref.set(diskFull, true);
+        yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS);
+        yield* settle;
+        expect(yield* gate.isHeld).toBe(true);
+        yield* Ref.set(diskFull, false);
+        yield* TestClock.adjust(EXPIRED_LIFT_RETRY_MS);
+        yield* settle;
+        expect(yield* gate.isHeld).toBe(false);
+      }),
+    );
 
     it.effect("a raise that cannot write its marker leaves the gate open", () =>
       Effect.gen(function* () {

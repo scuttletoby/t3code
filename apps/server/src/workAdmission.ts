@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Latch from "effect/Latch";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -31,6 +32,10 @@ export const HOLD_WORK_BOOT_MESSAGE =
   "Work is held (--hold-work): no agent turn, launch, scheduled task, wait, usage-limit resume, project pull, linked-environment follow-up or T3 Connect tunnel starts until this server restarts without the flag. Provider status checks still run. The server is not broken.";
 /** An older marker is left over from a hold that ended without clearing it, not this restart. */
 export const UPDATE_HOLD_MAX_AGE_MS = 2 * 60 * 60_000;
+
+/** How long an expired barrier whose lift failed (a marker that could not be written) waits before
+ * the next try. */
+export const EXPIRED_LIFT_RETRY_MS = 60_000;
 
 const BarrierRun = Schema.Struct({ threadId: Schema.String, runId: Schema.String });
 export type BarrierRun = typeof BarrierRun.Type;
@@ -588,7 +593,15 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     function* (barrier: UpdateBarrier) {
       const leftMs = barrierLeftMs(barrier, DateTime.toEpochMillis(yield* DateTime.now));
       yield* Effect.sleep(Duration.millis(Math.max(0, leftMs)));
-      const lifted = yield* liftWhere((current) => current.raisedAt === barrier.raisedAt);
+      const lifted = yield* liftWhere((current) => current.raisedAt === barrier.raisedAt).pipe(
+        Effect.tapError((error) =>
+          Effect.logError("The expired update barrier could not be lifted yet; T3 tries again.", {
+            reason: error.reason,
+          }),
+        ),
+        // oxlint-disable-next-line t3code/no-unbounded-retry -- giving up would hold new work for good; ends when the marker can be written or someone else lifts
+        Effect.retry(Schedule.spaced(Duration.millis(EXPIRED_LIFT_RETRY_MS))),
+      );
       if (lifted.lifted) {
         yield* Effect.logWarning("Nobody lifted the update barrier in time: it lifted itself.", {
           by: barrier.by,
