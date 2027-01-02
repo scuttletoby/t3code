@@ -239,6 +239,7 @@ export const PROJECT_OVERRIDE_CLASSES = {
   accountOrder: fleet(),
   reviewRulesRepo: fleet("guard"),
   pullRequestHold: fleet("guard"),
+  folderLimit: fleet("guard"),
   worktreeCleanup: fleet("risky"),
   defaultModelSelection: fleet(),
   defaultRuntimeMode: fleet("guard"),

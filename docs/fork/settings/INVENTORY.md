@@ -182,6 +182,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `projectOverride.disabledSkills`                    | fleet           | harmless | none (#2400)           |
 | `projectOverride.enableAgentBrowserAccess`          | fleet           | guard    | none (#2400)           |
 | `projectOverride.enableAgentDeviceAccess`           | fleet           | guard    | none (#2400)           |
+| `projectOverride.folderLimit`                       | fleet           | guard    | none (#2400)           |
 | `projectOverride.handoff`                           | machine-meaning | risky    | none (#2400)           |
 | `projectOverride.mcpProfile`                        | fleet           | guard    | none (#2400)           |
 | `projectOverride.mcpServers`                        | fleet           | risky    | `t3_mcp_server_update` |

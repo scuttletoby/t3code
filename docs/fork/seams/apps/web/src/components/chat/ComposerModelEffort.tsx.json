@@ -1,0 +1,7 @@
+{
+  "why": "One choice beside the access mode, saved per project: may its agents use files outside it? (fork files fork/folderSwitch and forkFolderRow, #3229). Hidden until an agent keeps the choice.",
+  "added": [
+    "folderSwitch?: ReactNode; // Fork (folder switch)",
+    "{props.folderSwitch /* Fork (folder switch) */}"
+  ]
+}

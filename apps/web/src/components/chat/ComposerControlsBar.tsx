@@ -1,4 +1,5 @@
 import type { ChatComposerProps } from "./ChatComposer";
+import { ForkFolderSwitch } from "../fork/folderSwitch/ForkFolderSwitch"; // Fork (folder switch)
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
@@ -42,6 +43,7 @@ const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-for
 
 export function ComposerControlsBar(props: {
   environmentId: EnvironmentId;
+  projectId: ChatComposerProps["activeProjectId"]; // Fork (folder switch)
   workspaceCwd: string | null;
   routeKind: ChatComposerProps["routeKind"];
   routeThreadRef: ChatComposerProps["routeThreadRef"];
@@ -233,6 +235,7 @@ export function ComposerControlsBar(props: {
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
           onRuntimeModeChange={handleRuntimeModeChange}
+          folderSwitch={<ForkFolderSwitch {...props} />} // Fork (folder switch)
         />
       }
       terminalOpen={terminalOpen}

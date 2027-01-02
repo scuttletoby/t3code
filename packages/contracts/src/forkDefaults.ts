@@ -519,6 +519,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#3058",
   },
   {
+    scope: "projectOverride",
+    key: "folderLimit",
+    default: undefined,
+    off: true,
+    reason: "Not set: agents may use files outside the project, as today.",
+    decidedIn: "#3229",
+  },
+  {
     scope: "client",
     key: "calmSidebarEnabled",
     default: true,
