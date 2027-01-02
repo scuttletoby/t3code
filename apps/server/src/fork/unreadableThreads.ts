@@ -16,7 +16,7 @@ import type { ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore
  * which SQLite reports by failing the whole statement. A database that fails is not that, and must
  * keep stopping whoever asked.
  */
-export const isUnreadableData = (error: unknown): boolean => {
+const isUnreadableData = (error: unknown): boolean => {
   let fromDatabase = false;
   let undecodable = false;
   for (
