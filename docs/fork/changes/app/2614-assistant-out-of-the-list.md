@@ -1,4 +1,4 @@
-- Change: The assistant has no row in the sidebar any more, web and desktop: its face is in the corner of every page, now also of the pages without a thread (Issues, Pull requests, Workflows, the first page) and of a new thread. Ctrl/Cmd + . opens and closes it, and its panel has a button to its own page. A search still finds its thread. Switched off, the thread is an ordinary row again.
+- Change: The assistant has no row in the sidebar any more, web and desktop: its face is in the corner of every page, now also of the pages without a thread (Issues, Pull requests, Workflows, the first page) and of a new thread. Ctrl/Cmd + . opens and closes it, and its panel has a button to its own page. A search still finds its thread. Its new thread is no row on its way in either (#3340). Switched off, the thread is an ordinary row again.
 - Why: The assistant is not one of your threads; with a place of its own in the corner, its row only took the top of the list.
 - Setting: none of its own (`server.assistant`)
 - Default: on, but nothing changes until a thread holds the assistant role (`server.assistant`, off)

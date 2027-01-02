@@ -202,6 +202,16 @@ const NOT_STARTED_TASK = new Set(["idle", "pending"]);
 /** A run that ended before it ever started did no work: it is no run of its thread or task. */
 const ranAtAll = (run: Pick<SourceRun, "status" | "started">) =>
   run.started !== false || ACTIVE_RUN.has(run.status);
+
+/**
+ * Each thread's newest run that ever ran, from runs in order. Supervisor.ts reads the sessions of
+ * these runs and the snapshot judges them, so both must pick the same one: a queued message
+ * cancelled behind a working run is not the newest (issue 3170).
+ */
+export const newestRuns = <R extends Pick<SourceRun, "thread" | "status" | "started">>(
+  runs: ReadonlyArray<R>,
+): ReadonlyMap<string, R> =>
+  new Map(runs.filter(ranAtAll).map((run) => [run.thread, run] as const));
 const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 export const runStatus = (status: string): RunRecord["status"] =>
@@ -376,6 +386,7 @@ export function buildSnapshot(input: SourceInput): {
   const projectOf = new Map(input.threads.map((thread) => [thread.id, thread.projectId]));
   const sourceRuns = input.runs.filter(ranAtAll);
   const runsOf = groupBy(sourceRuns, (run) => run.thread);
+  const newestOf = newestRuns(input.runs);
   const tasksByChild = groupBy(input.tasks, (task) => task.child ?? task.remote?.threadId ?? "");
 
   const kindOf = new Map<string, string>();
@@ -385,8 +396,7 @@ export function buildSnapshot(input: SourceInput): {
   }
 
   const threads: ThreadRecord[] = input.threads.map((thread) => {
-    const runs = runsOf.get(thread.id) ?? [];
-    const newest = runs.at(-1);
+    const newest = newestOf.get(thread.id);
     const inSession = newest !== undefined && IN_SESSION_RUN.has(newest.status);
     const status = thread.archived ? "archived" : thread.stopped ? "stopped" : "open";
     return {

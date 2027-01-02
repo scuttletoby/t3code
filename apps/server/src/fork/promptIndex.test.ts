@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, type HttpServerRequest } from "effect/http";
 
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -208,6 +209,8 @@ const reader = (world: World) =>
         ].map((id) => ThreadId.make(id));
       }),
       steps: Effect.sync(() => world.steps),
+      projectTitles: (ids) =>
+        Effect.succeed(new Map([...ids].map((id) => [id, "Photo Library"] as const))),
       readPeer: () =>
         Effect.sync(() => {
           world.boxAsks += 1;
@@ -266,6 +269,36 @@ describe("the prompt index", () => {
       expect((yield* localPage).entries.map(({ entry }) => entry.promptId)).not.toContain(
         "request:launched-question",
       );
+    }),
+  );
+
+  it.effect("a row names its project and since when it waits; an older machine's has neither", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.steps = [step("step_1", LAUNCHED)];
+      const asked = {
+        threadId: ThreadId.make("thread:remote"),
+        title: "Remote",
+        kind: "question",
+        label: null,
+        readingThreadId: ORCHESTRATOR,
+        direct: true,
+      } as const;
+      world.box = [
+        { ...asked, promptId: "request:new", project: "Web Shop", since: 2_000 },
+        { ...asked, promptId: "request:old" },
+      ];
+      const { reader: index } = yield* reader(world);
+      const rows = new Map(
+        (yield* index.read).index.map(({ entry }) => [
+          entry.promptId,
+          [entry.project, entry.since],
+        ]),
+      );
+      expect(rows.get("request:launched-question")).toEqual(["Photo Library", 1_000]);
+      expect(rows.get("step_1")).toEqual(["Photo Library", 1_000]);
+      expect(rows.get("request:new")).toEqual(["Web Shop", 2_000]);
+      expect(rows.get("request:old")).toEqual([undefined, undefined]);
     }),
   );
 
@@ -681,6 +714,8 @@ describe("the prompt index", () => {
           kind: "question",
           promptId: "request:delegated-question",
           label: null,
+          project: "Photo Library",
+          since: 1_000,
           direct: true,
           readingThreadId: BOX_THREAD,
         },
@@ -690,6 +725,7 @@ describe("the prompt index", () => {
           kind: "pairing",
           promptId: "item:delegated-link",
           label: "pc-a",
+          project: "Photo Library",
           direct: true,
           readingThreadId: BOX_THREAD,
         },
@@ -847,8 +883,27 @@ describe("the prompt index", () => {
         yield* item("i:2", "t:link", "link_request", "waiting");
         yield* item("i:3", "t:answered", "secret_request", "completed");
         yield* item("i:4", "t:message", "assistant_message", "waiting");
-        const ids = yield* PromptIndex.threadsWithOpenPrompts();
+        yield* request("r:5", "t:link", "pending");
+        let compiled: readonly [string, ReadonlyArray<unknown>] | undefined;
+        const ids = yield* PromptIndex.threadsWithOpenPrompts().pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            compiled = statement.compile();
+            return Effect.succeed(statement);
+          }),
+        );
         expect([...ids].toSorted()).toEqual(["t:link", "t:question", "t:secret"]);
+        // Starts from the open prompts, never from every thread.
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${compiled![0]}`,
+          compiled![1],
+        );
+        const steps = plan.map((row) => row.detail);
+        expect(steps.filter((step) => /^SCAN/.test(step))).toEqual([
+          "SCAN request USING COVERING INDEX orchestration_v2_projection_requests_recovery_idx",
+          "SCAN item USING INDEX orchestration_v2_projection_turn_items_active_run_idx",
+          "SCAN prompted",
+        ]);
+        expect(steps.some((step) => /^SEARCH t .*\(thread_id=\?\)/.test(step))).toBe(true);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

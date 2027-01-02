@@ -1,7 +1,8 @@
 /**
  * Fork (issue 2542): before upstream's usage-limit resume is sent, an old delegated child asks its
- * parent instead, and a resume whose account still reads spent waits. A held resume stores nothing,
- * as a refused slot does; upstream asks again next tick. Docs: settings/server.limitResumeChildMaxAge.md.
+ * parent instead, a resume whose account still reads spent waits, and so does one whose turn on the
+ * account has not come (limitResumeTurn.ts). A held resume stores nothing, as a refused slot does;
+ * upstream asks again next tick. Docs: settings/server.limitResumeChildMaxAge.md.
  */
 import {
   CommandId,
@@ -16,7 +17,6 @@ import {
   type ServerSettingsError,
   type ThreadId,
 } from "@t3tools/contracts";
-import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -25,6 +25,8 @@ import * as Layer from "effect/Layer";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { LimitResumeTurn } from "./limitResumeTurn.ts";
+import { spentUntil } from "./spentAccountHold.ts";
 
 type LimitResume = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
 
@@ -76,18 +78,6 @@ function lastWorkStop(
   return run?.completedAt ?? null;
 }
 
-/** The spent window of the account that holds the resume, with its later reset; null: room. */
-function spentUntil(
-  provider: ServerProvider | undefined,
-  model: string,
-  nowMs: number,
-): { readonly label: string; readonly resetsAt: string } | null {
-  const window = exhaustedUsageWindow(provider, nowMs, model);
-  // A window with no reset clock is not evidence of when it opens: it does not hold a resume.
-  if (window?.resetsAt == null || !(Date.parse(window.resetsAt) > nowMs)) return null;
-  return { label: window.label, resetsAt: window.resetsAt };
-}
-
 const iso = (at: DateTime.Utc) => DateTime.formatIso(at);
 
 /** The notice to the parent; `prompt` is the task's brief, cut to its start. */
@@ -116,6 +106,7 @@ function oldChildNotice(input: {
 interface HoldDeps {
   readonly maxAge: Effect.Effect<Duration.Duration, ServerSettingsError>;
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>>;
+  readonly turn: LimitResumeTurn["Service"];
 }
 
 /**
@@ -258,8 +249,24 @@ const holdLimitResumes = (
         window: spent.label,
         resetsAt: spent.resetsAt,
       });
-    told.delete(command.commandId);
-    return yield* threads.dispatch(command);
+    // A person who pressed Resume on this thread does not wait behind automatic resumes.
+    if (!armedAutomatically(command.usageLimitRecoveryRequestId)) {
+      told.delete(command.commandId);
+      return yield* threads.dispatch(command);
+    }
+    const turn = yield* deps.turn.take(command.threadId, thread.providerInstanceId);
+    if (turn.type === "wait")
+      return yield* held(command, "usage-limit resume waits for its turn on its account", {
+        instanceId: thread.providerInstanceId,
+        live: turn.live,
+        max: turn.max,
+      });
+    const giveBack = deps.turn.giveBack(command.threadId);
+    const sent = yield* threads.dispatch(command).pipe(Effect.onError(() => giveBack));
+    // Nothing was stored: no agent slot is free, so it is not live on the account either.
+    if (sent.sequence === 0) yield* giveBack;
+    else told.delete(command.commandId);
+    return sent;
   });
 
   return {
@@ -284,9 +291,11 @@ export const layerOver = Layer.effect(
     const threads = yield* ThreadManagement.ThreadManagementService;
     const settings = yield* ServerSettings.ServerSettingsService;
     const registry = yield* ProviderRegistry;
+    const turn = yield* LimitResumeTurn;
     return holdLimitResumes(threads, {
       maxAge: settings.getSettings.pipe(Effect.map((current) => current.limitResumeChildMaxAge)),
       providers: registry.getProviders,
+      turn,
     });
   }),
 );

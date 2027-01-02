@@ -70,6 +70,7 @@ describe("fork setting defaults", () => {
       "server.childPullRequestWatch",
       "server.limitReportOnce",
       "server.limitResumeChildMaxAge",
+      "server.limitResumesPerAccount",
       "client.calmSidebarEnabled",
       "client.ownerQuestionsPage",
     ]);

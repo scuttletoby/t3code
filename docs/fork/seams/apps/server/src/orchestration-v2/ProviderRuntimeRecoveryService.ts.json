@@ -1,5 +1,5 @@
 {
-  "why": "Fork lines in upstream's provider runtime recovery, from before every upstream file was counted (pending, ceiling 127): the runs an automatic update holds (#5). Startup recovery takes them out of its lists (takeRunsHeldForUpdate), so the held queue, restart resend and cancel leave them alone, saves which runs it held, and starts them and their held worktree preparations once the update commits (startHeldWork). Moved out of `pending` so its lines are listed, not counted. And S12 of #886: a request an update closes stays askable (closeRequestsForUpdate), and what waited behind a run that goes on afterwards stays queued (runGoesOnAfterUpdate).",
+  "why": "Fork lines in upstream's provider runtime recovery, from before every upstream file was counted (pending, ceiling 127): the runs an automatic update holds (#5). Startup recovery takes them out of its lists (takeRunsHeldForUpdate), so the held queue, restart resend and cancel leave them alone, saves which runs it held, and starts them and their held worktree preparations once the update commits (startHeldWork). Moved out of `pending` so its lines are listed, not counted. And S12 of #886: a request an update closes stays askable (closeRequestsForUpdate), and what waited behind a run that goes on afterwards stays queued (runGoesOnAfterUpdate). #3119: an unread child result item stays pending at startup recovery, so the orchestrator can deliver it again (isUnreadResultItem in fork/resultsJoinTurn.ts).",
   "added": [
     "type RunId,",
     "import * as Ref from \"effect/Ref\";",
@@ -130,6 +130,9 @@
     "});",
     "import { closeRequestsForUpdate, runGoesOnAfterUpdate } from \"../fork/updateBarrierRequests.ts\";",
     "goesOn: yield* runGoesOnAfterUpdate(heldForUpdate, projection, projections, outbox),",
-    "yield* closeRequestsForUpdate(threadId, { admission, projections, eventSink, ids });"
+    "yield* closeRequestsForUpdate(threadId, { admission, projections, eventSink, ids });",
+    "import { isUnreadResultItem } from \"../fork/resultsJoinTurn.ts\";",
+    "// Fork: nor is a child result lost when the server stops before it is read.",
+    "!isUnreadResultItem(candidate) &&"
   ]
 }

@@ -96,6 +96,8 @@ export interface KitReading {
    * by it (`heavy.capacity.mode` `real`); absent: an older kit, another mode, or none measured yet.
    */
   readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
+  /** The same, by how many of them were starting (`agentGrowth.byStarting`); never without `agentGrowth`. */
+  readonly startGrowth?: ReadonlyArray<AgentGrowthPoint>;
 }
 
 const NO_KIT: KitReading = { costs: {}, tier: "none" };
@@ -356,7 +358,7 @@ interface KindFacts {
   readonly tier?: string;
   /** Whether the answer says it accepts `--pending` (absent: no answer object). */
   readonly accepts?: boolean;
-  readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
+  readonly growth?: Pick<KitReading, "agentGrowth" | "startGrowth">;
 }
 
 /** The kit's measured points when each is whole and both numbers rise; else null (today's rule). */
@@ -389,6 +391,7 @@ const factsOf = (stdout: string, kind: string): KindFacts => {
       : {};
   const said = objectAt(answer, "agentGrowth");
   const growth = said?.mode === "real" ? growthPoints(said.byAgents) : null;
+  const starts = growth === null ? null : growthPoints(said?.byStarting);
   const memory = objectAt(answer, "memory");
   const mb = memory?.costMb;
   const costLearned = memory?.costLearned;
@@ -407,7 +410,9 @@ const factsOf = (stdout: string, kind: string): KindFacts => {
       ? { tier: answer.tier }
       : {}),
     ...(typeof answer.v === "number" ? { accepts: acceptsPending(answer) } : {}),
-    ...(growth === null ? {} : { agentGrowth: growth }),
+    ...(growth === null
+      ? {}
+      : { growth: { agentGrowth: growth, ...(starts === null ? {} : { startGrowth: starts }) } }),
   };
 };
 
@@ -452,15 +457,15 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
   const said = answers.flatMap(([, { accepts }]) => (accepts === undefined ? [] : [accepts]));
   if (said.length > 0) form.pending = said.every(Boolean);
   // Every kind's answer names the same measurement; one without it (the setting just changed): none.
-  const growth = answers.every(([, facts]) => facts.tier === undefined || facts.agentGrowth)
-    ? answers.find(([, facts]) => facts.agentGrowth)?.[1].agentGrowth
+  const growth = answers.every(([, facts]) => facts.tier === undefined || facts.growth)
+    ? answers.find(([, facts]) => facts.growth)?.[1].growth
     : undefined;
   return {
     costs: Object.fromEntries(
       answers.flatMap(([kind, { cost }]) => (cost === undefined ? [] : [[kind, cost] as const])),
     ),
     tier: answers.find(([, { tier }]) => tier !== undefined)?.[1].tier ?? "unknown",
-    ...(growth === undefined ? {} : { agentGrowth: growth }),
+    ...growth,
   } satisfies KitReading;
 });
 

@@ -76,6 +76,8 @@ import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
+import * as SpentAccountHold from "../fork/spentAccountHold.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
@@ -135,7 +137,9 @@ export type SlotRefusal =
       readonly batch?: { readonly needed: number; readonly free: number } | undefined;
     }
   /** The running agents could not be counted. */
-  | { readonly type: "unread"; readonly problem: CountReadProblem };
+  | { readonly type: "unread"; readonly problem: CountReadProblem }
+  /** Its account is out of usage, or its turn after the reset has not come (`layer` only). */
+  | SpentAccountHold.AccountWait;
 
 /** Slots held by delivered slot waits, as the wait store keeps them (`reservedUntil`). */
 export interface StoredReservations {
@@ -214,6 +218,8 @@ export interface SlotPlace {
   readonly retryHoldFor?: Duration.Input | undefined;
   /** A refused external wake needs a writer until the sender retries or its place lapses. */
   readonly reserveMemory?: boolean | undefined;
+  /** The asker moves off a spent account itself: it is not held for usage (fork/spentAccountHold.ts). */
+  readonly ownAccountRule?: boolean | undefined;
   /** When it became due (a scheduled run's due time, a stored delivery's): its age; else now. */
   readonly sinceMs?: number | undefined;
 }
@@ -279,6 +285,8 @@ export interface SlotAcquireInput {
    * Unread, it refuses only where a count limit applies.
    */
   readonly intoThreadId?: ThreadId | undefined;
+  /** The model the start runs on, when it is not the one of `intoThreadId` (a new thread's). */
+  readonly model?: string | undefined;
   /**
    * A wake keeps the caller's hold. It counts against memory alongside the wake,
    * without charging a second fixed slot for the caller.
@@ -1019,7 +1027,7 @@ const make = Effect.gen(function* () {
   /** What the kit measured all agents to grow together, and when; null: its last answer had none. */
   let kitGrowth: {
     readonly atMs: number;
-    readonly points: NonNullable<KitFacts.KitReading["agentGrowth"]>;
+    readonly points: Pick<KitFacts.KitReading, "agentGrowth" | "startGrowth">;
   } | null = null;
   /** When a read last counted as an answer (asked again after `KIT_COSTS_FRESH`); null: ask at once. */
   let kitReadAtMs: number | null = null;
@@ -1047,14 +1055,17 @@ const make = Effect.gen(function* () {
       ? kitTier.tier
       : UNREAD_KIT.tier;
   /** It, for the gate's own rule, as long as a learned cost holds; none: today's rule. */
-  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth"> =>
-    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? { agentGrowth: kitGrowth.points } : {};
+  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth" | "startGrowth"> =>
+    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? kitGrowth.points : {};
   const keepKitReading = (reading: KitFacts.KitReading, nowMs: number) => {
     kitMissed = reading.tier === UNREAD_KIT.tier;
     if (!kitMissed) kitTier = { atMs: nowMs, tier: reading.tier };
     // Any answer without it ends it (the mode was set back); a failed read leaves it.
-    if (reading.agentGrowth !== undefined) kitGrowth = { atMs: nowMs, points: reading.agentGrowth };
-    else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
+    if (reading.agentGrowth !== undefined) {
+      const { agentGrowth, startGrowth } = reading;
+      const points = { agentGrowth, ...(startGrowth === undefined ? {} : { startGrowth }) };
+      kitGrowth = { atMs: nowMs, points };
+    } else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
     kitCostsGiven = {
       // `none` is an answer: the kit is gone, and its costs with it.
       ...(reading.tier === "none" ? {} : kitCostsGiven),
@@ -2568,12 +2579,29 @@ const make = Effect.gen(function* () {
  */
 export const layerOver = Layer.effect(SlotGate, make);
 
-/**
- * The server's gate, reading the running agents through `ActiveRunShells` and keeping the learned
- * agent costs in the state folder (`AgentPeaksFile`, a requirement here so a server wired without
- * it is a type error, not a gate that forgets on every restart). One constant, so runtimeLayer.ts
- * and server.ts share one gate (layers memoize by reference).
- */
-export const layer = layerOver.pipe(
-  Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer, KitFacts.layer)),
+/** A gate whose starts with a place in line wait for their account first (fork/spentAccountHold.ts). */
+export const layerAccounts = Layer.effect(
+  SlotGate,
+  Effect.gen(function* () {
+    const hold = yield* SpentAccountHold.SpentAccountHold;
+    return hold.over(yield* SlotGate);
+  }),
 );
+
+/**
+ * The server's one gate (layers memoize by reference). `AgentPeaksFile` is a requirement, so a server
+ * wired without it is a type error, not a gate that forgets its learned costs. A host with no provider
+ * list (upstream's test wirings) has no usage to ask about; fork/forkLayers.ts requires one.
+ */
+export const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const registry = yield* Effect.serviceOption(ProviderRegistry);
+    if (Option.isNone(registry)) return layerOver;
+    return layerAccounts.pipe(
+      Layer.provide(layerOver),
+      Layer.provide(
+        SpentAccountHold.layer.pipe(Layer.provide(Layer.succeed(ProviderRegistry, registry.value))),
+      ),
+    );
+  }),
+).pipe(Layer.provide(Layer.mergeAll(ActiveRunShells.layer, AgentPeaksFile.layer, KitFacts.layer)));

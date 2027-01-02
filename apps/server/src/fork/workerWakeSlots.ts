@@ -114,9 +114,13 @@ export const compactionWindowOpen = (
   return runId !== null && window?.runId === runId && nowMs < window.endMs - COMPACTION_MIN_LEFT_MS;
 };
 
-/** Places in the gate's line: one per held question wake and per waiting compaction. */
+/**
+ * Places in the gate's line: one per held message and per waiting compaction. A held message refused
+ * for memory keeps one agent's room from every newer start until it is sent, as an external sender's.
+ */
 const questionPlace = (command: MessageDispatch): SlotGate.SlotPlace => ({
   key: `question-wake:${command.commandId}`,
+  reserveMemory: true,
 });
 const compactionPlace = (command: MessageDispatch): SlotGate.SlotPlace => ({
   key: `idle-compaction:${command.commandId}`,

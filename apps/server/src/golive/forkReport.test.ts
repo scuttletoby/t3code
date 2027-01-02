@@ -1236,6 +1236,7 @@ describe("__fork-report settings", () => {
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     limitResumeChildMaxAge:
       "on by default in every fork build; only holds old resumes for the parent",
+    limitResumesPerAccount: "on by default in every fork build; only spaces resumes out",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",
     mcpProfile: "MCP profiles: nothing applies a profile yet",
     mcpSubagentProfile: "MCP profiles: nothing applies a profile yet",

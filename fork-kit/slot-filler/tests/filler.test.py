@@ -10675,6 +10675,25 @@ class ModelTiers(Base):
                 self.assertEqual(self.started_ids(), [])
                 self.assertEqual(self.w.api.starts, [])
 
+        # T3's present history name and the older one both count, the newest reading wins; a meter that differs
+        # only by case, or a file T3 set aside, is never read for this one.
+        full = {'checkedAt': fresh, 'windows': self.ag_windows(95)}
+        newer = (NOW - datetime.timedelta(minutes=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        room = {'checkedAt': newer, 'windows': self.ag_windows(20, 15)}
+        for name, old, new, held in (('antigravity_a', None, room, False), ('antigravity_a', room, full, False),
+                                     ('antigravity_a', dict(full, checkedAt=newer), dict(room, checkedAt=fresh), True),
+                                     ('Antigravity_A', room, room, True), ('antigravity_a.shared', room, None, True)):
+            with self.subTest(name=name, old=old, new=new):
+                clear_ag()
+                paths = [self.ag_jsonl(n, json.dumps(r)) for n, r in (
+                    (name, old), (re.sub('[A-Z]', lambda m: '~' + m.group().lower(), name) + '~', new)) if r]
+                f, u = sf.Filler(self.cfg, self.w), dict(self.cfg['usage'])
+                why = f._antigravity_usage_uncached(u, 'local', 'antigravity_a', 'gemini-4-neon')
+                self.assertEqual(why is not None, held, why)
+                self.assertEqual(f._has_antigravity_meter(u, 'local', 'antigravity_a'), name == 'antigravity_a')
+                for p in paths:
+                    os.remove(p)
+
         # Generic Gemini buckets alone must NOT satisfy Argon or 3P models; Neon starts on generic Gemini buckets
         clear_ag()
         self.item('ag-argon-1', kind='lens', jobKind='ag-argon')

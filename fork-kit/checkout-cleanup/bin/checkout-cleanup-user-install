@@ -6,9 +6,9 @@
 
 Copies the tool to ~/.local/share/fork-kit/checkout-cleanup, where the machine's event sources run it
 (`checkout-cleanup event ...`). It starts no timer: a daily job that an earlier install started (a systemd user timer,
-a launchd agent, a scheduled task) is stopped and its files removed. First it does a dry run with the same settings,
-and installs nothing when the tool refuses them; a copy that fails half-way takes back every file it wrote. Run again:
-updates the copy. --uninstall takes the copy (and any old job) away and leaves the settings and the log. No root.
+a launchd agent, a scheduled task) is stopped and its files removed. The new copy first does a dry run with the same
+settings beside the old one: refused, and nothing is installed. Then the whole folder is switched; an error puts the
+old one back. Run again: updates the copy. --uninstall takes the copy (and any old job) away and leaves the settings and the log. No root.
 Exit 0 done, 2 an error.
 """
 import argparse, os, shutil, subprocess, sys
@@ -16,12 +16,15 @@ import argparse, os, shutil, subprocess, sys
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 COMMON = os.path.join(os.path.dirname(KIT), 'common')
+sys.path.insert(0, COMMON)
+import user_kit  # noqa: E402
+
 JOB = 'fork-checkout-cleanup'
 LABEL = 'fork-kit.checkout-cleanup'
 # not %LOCALAPPDATA%: Windows gives the Microsoft Store Python a private copy of AppData that no other program sees
 HOME_DIR = ('.local', 'share', 'fork-kit', 'checkout-cleanup')
-FILES = [('bin/checkout-cleanup', os.path.join(KIT, 'bin', 'checkout-cleanup'))] + [
-    (f'common/{name}', os.path.join(COMMON, name)) for name in ('alert.py', 'checkout_files.py', 'git_objects.py', 'machine_file.py')]
+FILES = {'bin/checkout-cleanup': os.path.join(KIT, 'bin', 'checkout-cleanup')} | {
+    f'common/{name}': os.path.join(COMMON, name) for name in ('alert.py', 'checkout_files.py', 'git_objects.py', 'machine_file.py')}
 
 
 class Refused(Exception):
@@ -63,61 +66,6 @@ def remove_old_job(platform, home, run):
     return bool(there)
 
 
-def write(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    part = path + '.part'
-    try:
-        with open(part, 'wb') as f:
-            f.write(data)
-        os.replace(part, path)
-    except BaseException:
-        if os.path.lexists(part):
-            os.unlink(part)
-        raise
-
-
-class Undo:
-    """What an install changes, so a failed one can put it back: each file as it was (or none), each folder it made."""
-
-    def __init__(self):
-        self.files, self.folders = {}, []
-
-    def write(self, path, data):
-        if path not in self.files:      # read first: one it cannot read fails the install before anything is written
-            if os.path.islink(path):
-                self.files[path] = ('link', os.readlink(path))
-            elif os.path.lexists(path):
-                with open(path, 'rb') as f:
-                    self.files[path] = f.read()
-            else:
-                self.files[path] = None
-        made, folder = [], os.path.dirname(path)
-        while not os.path.isdir(folder):
-            made.append(folder)
-            folder = os.path.dirname(folder)
-        self.folders += reversed(made)
-        write(path, data)
-
-    def back(self):
-        """Every file and folder put back that can be; the first that cannot is raised after the rest."""
-        failed = None
-        for path, old in self.files.items():
-            try:
-                if os.path.lexists(path) and (old is None or isinstance(old, tuple)):
-                    os.unlink(path)
-                if isinstance(old, tuple):
-                    os.symlink(old[1], path)
-                elif old is not None:
-                    write(path, old)
-            except OSError as ex:
-                failed = failed or ex
-        for folder in reversed(self.folders):
-            if os.path.isdir(folder) and not os.listdir(folder):
-                os.rmdir(folder)
-        if failed:
-            raise failed
-
-
 def call(argv, must=True, run=subprocess.run):
     try:
         done = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -132,20 +80,12 @@ def install(config, home, platform=sys.platform, run=subprocess.run):
     dest = os.path.join(home, *HOME_DIR)
     python = getattr(sys, '_base_executable', None) or sys.executable      # not a virtual environment's: that may go
     tail = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
-    dry = call([python, '-I', '-B', FILES[0][1], 'run', *tail, '--dry-run'], must=False, run=run)
-    if dry.returncode not in (0, 1):
-        raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
-    undo = Undo()
-    try:
-        for name, source in FILES:
-            with open(source, 'rb') as f:
-                undo.write(os.path.join(dest, *name.split('/')), f.read())
-    except BaseException as ex:
-        try:
-            undo.back()
-        except OSError as back:
-            raise Refused(f'{ex}; this run\'s files could not all be taken back ({back}): run --uninstall') from None
-        raise
+    with user_kit.Install(dest) as kit:
+        tool = os.path.join(kit.stage(FILES), 'bin', 'checkout-cleanup')
+        dry = call([python, '-I', '-B', tool, 'run', *tail, '--dry-run'], must=False, run=run)
+        if dry.returncode not in (0, 1):
+            raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
+        kit.switch()
     removed = remove_old_job(platform, home, run)
     print(dry.stdout, end='')
     command = subprocess.list2cmdline([python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), 'event', *tail])

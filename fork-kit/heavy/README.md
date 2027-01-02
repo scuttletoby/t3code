@@ -112,7 +112,8 @@ of the user's: kept fail-closed) of the user's that no one else can write; an ol
 (heavy then skips it and says so):
 `sudo chown "$USER:" ~/.local && sudo chown -R "$USER:" ~/.local/state && chmod go-w ~/.local` gives them back;
 heavy tells `docker-label` which folders it reads in `HEAVY_MARKS`; without either folder heavy asks after every
-run), so a run with no containers costs no `docker ps`. No Docker, or none this user can reach (a
+run), so a run with no containers costs no `docker ps`. Before heavy starts a stopped job again (`--restartable`) it
+always asks: a missing note proves nothing. No Docker, or none this user can reach (a
 rootless Docker through `docker context use` counts as reachable): nothing to do, nothing said. Docker down: one
 line (`could not remove the containers of ...`); the leftover sweep looks again. `HEAVY_KEEP=1` keeps the scope's
 containers with it, unless heavy was stopped by a signal. When systemd cannot stop the scope, heavy stops what is
@@ -129,7 +130,9 @@ that waits for heavy. Its environment is the caller's without `RUNNER_TRACKING_I
 unit (an agent's stop kills what is left after 10 s) nor a CI runner's end-of-job kill of every process with that
 variable takes it down with heavy (#2605, #2624). Where its unit cannot be made it runs in heavy's cgroup as before.
 When heavy's own unit is being stopped, heavy passes the signal on and leaves the scope's stop to the guard at once
-(TERM now, KILL after the grace time), so the caller stops in time. It is not heavy's child (a double fork), so a
+(TERM now, KILL after the grace time), so the caller stops in time. When the command outlives that time, the guard
+kills it, sends the other processes in the scope one TERM and kills what is left a second later. If the guard is
+gone, heavy keeps the grace time and the clean-up itself. It is not heavy's child (a double fork), so a
 kill of heavy's process tree (`pkill -9 -P`, a tool that walks children) misses it. The command refuses to start
 when heavy is already gone. heavy tells the guard
 "done" after its own clean-up, and ends only once the guard has ended. When heavy goes away without that (`kill -9`,
@@ -340,7 +343,8 @@ its scope as a job).
   - Heavy writes the requests together under the queue lock. Each job's own heavy sees its ticket, scope and
     start time, sends TERM, gives the command its normal grace period and cleans up as usual. A command already
     ending finishes its cleanup. Only exact scope labels permit container removal. A process label is for
-    accounting only. If cleanup cannot be confirmed, heavy fails instead of starting another copy.
+    accounting only. With a Docker client, heavy always asks it before the new start. If cleanup cannot be
+    confirmed, heavy fails instead of starting another copy.
   - After cleanup the same heavy takes a fresh ticket, waits again (including any `--wait` or `--stall` limit)
     and runs the command from the beginning in a new scope. `HEAVY_RESTART_COUNT` is `0` initially, then `1`
     and `2`. After two stops the job runs to completion. An external stop cancels the restart.
@@ -582,7 +586,7 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 | Case                                                                 | What happens                                                                                                    |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
-| a job without containers                                             | no note, no Docker call                                                                                         |
+| a job without containers                                             | no note, no Docker call (one stopped to start again: a check before the new start)                              |
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
 | `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
 | `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
@@ -1191,7 +1195,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
-  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb", "starting"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
   user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
@@ -1206,7 +1210,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
-  their growth together from it. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
+  their growth together from it. `starting` is how many of the agents were younger than 10 minutes. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
   process (the agent; T3 starts it in its thread's folder), a git worktree counted as its main checkout. A project with at least 10 runs in
   the window costs what its own runs give (the same rule); any other project, an agent whose folder cannot be read
@@ -1586,6 +1590,13 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   the count: were each further agent to grow like the measured ones, all at once, that is what they would need.
   Proportion is the safe side (growth that is not all at once adds up to less), and it ends by itself once the
   machine has run that many agents for 2 hours.
+- **While agents start** (`byStarting` in the answer and in the kept file, #2523): the p99 of the same growth over the
+  readings of the last 7 days with at least that many agents younger than 10 minutes, for each number with 2 hours of
+  such readings. New agents then share the one amount, which is at least that much. New agents beyond the highest
+  measured number, and those not read yet, owe their whole cost less their use, as all new ones do before there is a
+  measurement. Lines of a kit before `starting` take the number from the runs still on file (`ranS`); a run no longer
+  there makes it too low, which only raises the amount of fewer. So an update counts at once. Linux only, like the
+  recorder: on macOS and Windows nothing is measured and new agents owe their whole cost.
 - **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents
   (#2841), or agents that never grew. Each user reads their own log. `heavy facts`
   and `t3-capacity --long` say so in a note.

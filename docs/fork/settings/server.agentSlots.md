@@ -75,8 +75,15 @@ These routes start a new agent run and go through the same gate, with the same c
   An external sender without a local thread (including the CLI) cannot register a slot wait.
   A refusal keeps one place per receiver in the same line for six minutes. The first free slot
   offer lasts 15 seconds. If the sender retries while still in line, the offer can last until
-  six minutes after its last attempt so a five-minute retry can use it. The sender still owns
-  the message and must retry. Local agents can use their own slot hold to send to an idle thread.
+  six minutes after its last attempt so a five-minute retry can use it.
+- A `t3_thread_send` from a client outside T3 (the `t3` CLI, an MCP client; not a linked machine) is
+  held when it is refused for a slot: the answer has `delivery: "held"` and no `runId`, and the
+  server sends the message itself. It asks every 5 s in the message's own place in the line, keeps
+  one agent's room from every newer start, and keeps the message over a restart
+  (`fork-held-notifies.json`, shared with the slot filler's notify messages, at most 200). A repeat
+  with the same `clientRequestId` is the same message. Not held, so refused as before and the
+  sender's to retry: `steer` and `restart`, `freshContext`, `outputSchema`, attachments, a thread in
+  a worktree, and a message that could not be saved. Local agents can use their own slot hold to send to an idle thread.
   A `mode: "restart"` send into a thread whose run waits in `t3_thread_wait` is let through as a
   message into a running thread (that run is not counted while it waits), so the run it starts can
   go one over the limit until it ends.
@@ -132,6 +139,20 @@ These routes start a new agent run and go through the same gate, with the same c
   an account that still reads spent), which takes no slot. The fork's early resume on the next
   account in the account order ([`accountOrder`](server.accountOrder.md)) takes a slot on that
   account the same way, asked again once a minute.
+- An automatic start first asks for its account's usage
+  ([#3118](https://github.com/scuttletoby/t3code/issues/3118), `fork/spentAccountHold.ts`; also with
+  the limits here off). This covers every start that asks again while refused: a wait's message, a
+  child's result, a PR-watch wake-up, a scheduled run, a webhook delivery. While the
+  account's last usage reading shows a window used up that has a reset time, for the thread's model,
+  it is refused with no place in the line, so nothing starts that the provider would refuse, and its
+  asker keeps it as for a full machine. After the reset the ones that waited go a few at a time, and
+  one at least every 2 minutes on an account that stays busy
+  ([`limitResumesPerAccount`](server.limitResumesPerAccount.md)). An earlier reset, a fresh reading
+  with room or a thread moved to another account lets it go at its next ask. A scheduled run's
+  history says `Waiting for its account: ` and the reason; an open thread shows a chip with the
+  account and the time. Not held: a typed message, "Run now", a launch or delegated task (asked
+  once), a message another machine sends here, a handoff (it moves on to the next account itself), and a
+  message into a thread that shows a run (it only queues). After a restart each asker asks again; only the turns after a reset are forgotten.
 - One line, oldest first ([#738](https://github.com/scuttletoby/t3code/issues/738)): every
   wake-up that asks again while refused keeps a place in the gate's line from its first ask (the
   PR-watch wake-up, the usage-limit resume, a wait's message, a waiting scheduled run or webhook
@@ -340,7 +361,8 @@ minutes old, a kind the kit gives none for, or no kit: the server's own learned 
 cost raises after an OOM kill apply to either. The same background read takes over the kit's one growth
 amount for all agents while its `heavy.capacity.mode` is `real` (#2850, `agentGrowth`): the gate's own
 rule then holds that amount in place of room for each agent, so it does not refuse what the kit would
-allow. An older kit, another mode, no amount measured yet, or an answer more than 5 minutes old: the
+allow. With it comes what the kit measured while agents started (`byStarting`, #2523): new agents then share the
+amount too, up to the number the kit measured. An older kit, another mode, no amount measured yet, or an answer more than 5 minutes old: the
 gate's rule as before. The gate still counts only its own agents: heavy's
 jobs, other agents and reservations stay counted in the kit alone. The kit counts pending starts in
 the cost of one piece of `--kind`, so a count ceiling for that kind in the kit's rule sees one piece

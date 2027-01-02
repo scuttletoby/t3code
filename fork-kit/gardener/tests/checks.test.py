@@ -833,7 +833,27 @@ class WaitingList(Check):
                          [('#1', 'waiting-list.check-again'), ('#2', 'waiting-list.check-again'),
                           ('#3', 'waiting-list.orchestrator')])
         self.assertNotIn('src/limits', str(findings))
-        self.run_check('waiting-list', gh=self.script('offline', 'raise SystemExit(1)'), code=1)
+        offline = self.script('offline', 'raise SystemExit(1)')
+        self.run_check('waiting-list', gh=offline, code=1)
+
+        # On the server's own machine the page gets the same flags, and a failed read keeps them.
+        import sqlite3
+        sqlite3.connect(os.path.join(self.root, 'statev2.sqlite')).executescript("""
+            CREATE TABLE orchestration_v2_projection_threads (thread_id, project_id, deleted_at, archived_at);
+            CREATE TABLE orchestration_v2_projection_turn_items (thread_id, turn_item_id, type, status, payload_json);
+        """)
+        local = {'label': 'review', 'stateDir': self.root, 'projectId': 'one'}
+        self.run_check('waiting-list', local, gh=gh, dryRun=True)
+        folder = os.path.join(self.root, 'question-checks')
+        self.assertFalse(os.path.exists(folder))
+        self.run_check('waiting-list', local, gh=gh)
+        self.run_check('waiting-list', local, gh=offline, code=1)
+        self.assertEqual(os.listdir(folder), ['example-owner__app.json'])
+        with open(os.path.join(folder, 'example-owner__app.json'), encoding='utf-8') as source:
+            saved = json.load(source)
+        self.assertEqual((saved['version'], saved['repository']), (1, 'example-owner/app'))
+        self.assertEqual(saved['questions'], [{'number': 1, 'reason': 'issue-decided', 'issue': 7},
+                                              {'number': 2, 'reason': 'file-changed'}])
 
     def test_only_old_open_cards_without_a_recent_run_in_the_asking_chat(self):
         import sqlite3

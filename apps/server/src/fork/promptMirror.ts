@@ -28,6 +28,7 @@ import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import * as SpentAccountHold from "./spentAccountHold.ts";
 
 /** A linked machine's answer is used again for this long: many open views ask it once. */
 const REMOTE_FRESH = Duration.seconds(5);
@@ -220,6 +221,10 @@ const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
 const text = (body: string, status: number) =>
   HttpServerResponse.text(body, { status, headers: { "cache-control": "no-store" } });
 
+/** What messages sent to the thread by T3 or an agent wait for (spentAccountHold.ts). */
+type WaitRead = SpentAccountHold.SpentAccountHold["Service"]["waitOf"];
+const NO_WAITS: WaitRead = () => Effect.succeed(null);
+
 /** A live thread's cards; none when the thread is not here or was deleted. */
 const mirrorOfLive = Effect.fn("fork.promptMirror.mirrorOfLive")(function* (
   threads: Pick<
@@ -228,11 +233,16 @@ const mirrorOfLive = Effect.fn("fork.promptMirror.mirrorOfLive")(function* (
   >,
   readRemote: RemoteTaskPrompts.ReadRemotePrompts,
   index: IndexRead | null,
+  waitOf: WaitRead,
   threadId: ThreadId,
 ) {
   const shell = yield* threads.getThreadShell(threadId);
   if (shell === null || inactiveThread(shell)) return Option.none<PromptMirror>();
-  return Option.some(yield* mirrorOf(threads, readRemote, threadId, index));
+  const mirror: PromptMirror = yield* mirrorOf(threads, readRemote, threadId, index);
+  const wait = yield* waitOf(threadId);
+  if (wait === null) return Option.some(mirror);
+  const accountWait = { name: wait.name, resetsAt: wait.spent?.resetsAt ?? null };
+  return Option.some({ ...mirror, accountWait });
 });
 
 /** The route's work: a session that may read orchestration, and a parent thread that is there. */
@@ -244,6 +254,7 @@ export const handlePromptMirror = Effect.fn("fork.promptMirror.handle")(function
   >,
   readRemote: RemoteTaskPrompts.ReadRemotePrompts,
   index: IndexRead | null = null,
+  waitOf: WaitRead = NO_WAITS,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const session = yield* auth.authenticateHttpRequest(request).pipe(Effect.option);
@@ -253,7 +264,7 @@ export const handlePromptMirror = Effect.fn("fork.promptMirror.handle")(function
     new URL(request.url, "http://mirror.invalid").searchParams.get("threadId"),
   );
   if (Option.isNone(threadId)) return text("threadId is required", 400);
-  const answer = yield* mirrorOfLive(threads, readRemote, index, threadId.value).pipe(
+  const answer = yield* mirrorOfLive(threads, readRemote, index, waitOf, threadId.value).pipe(
     Effect.asSome,
     Effect.catchCause(() => Effect.succeedNone),
   );
@@ -276,6 +287,7 @@ export const layer = Layer.unwrap(
     const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const http = yield* Effect.serviceOption(HttpClient.HttpClient);
     const { reader } = yield* PromptIndex.PromptIndexService;
+    const { waitOf } = yield* SpentAccountHold.SpentAccountHold;
     const index: IndexRead = {
       here: reader.here,
       read: reader.read.pipe(Effect.map(({ index: entries }) => entries)),
@@ -287,7 +299,7 @@ export const layer = Layer.unwrap(
     // The same read for fork.ownerRead (fork issue 2269).
     yield* OwnerViews.register({
       mirror: (threadId) =>
-        mirrorOfLive(threads, readRemote, index, threadId).pipe(
+        mirrorOfLive(threads, readRemote, index, waitOf, threadId).pipe(
           Effect.map(Option.getOrNull),
           Effect.catchCause(() => Effect.succeed("failed" as const)),
         ),
@@ -295,7 +307,7 @@ export const layer = Layer.unwrap(
     return HttpRouter.add(
       "GET",
       PROMPT_MIRROR_PATH,
-      handlePromptMirror(auth, threads, readRemote, index),
+      handlePromptMirror(auth, threads, readRemote, index, waitOf),
     );
   }),
 );

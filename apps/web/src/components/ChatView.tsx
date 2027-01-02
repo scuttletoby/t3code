@@ -432,6 +432,7 @@ import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // 
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
 import { useForkUpdatePauseItems } from "./fork/updatePause/useForkUpdatePauseItems"; // Fork (update pause)
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
+import { useForkLimitTurnItems } from "./fork/limitTurn/useForkLimitTurnItems"; // Fork (limit turn)
 import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
 import { ForkAssistantCorner } from "./fork/assistantPanel/ForkAssistantCorner"; // Fork (assistant panel)
@@ -3193,6 +3194,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
   const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
+  const forkLimitTurnItems = useForkLimitTurnItems(routeThreadRef); // Fork (limit turn)
   const forkUpdatePauseItems = useForkUpdatePauseItems(routeThreadRef); // Fork (update pause)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
@@ -3310,6 +3312,7 @@ export default function ChatView(props: ChatViewProps) {
         ...systemComposerBannerItems,
         ...handoffItems,
         ...forkNoEffortItems, // Fork (model policy)
+        ...forkLimitTurnItems, // Fork (limit turn)
         ...forkPromptMirrorItems, // Fork (prompt mirror)
       ];
     }
@@ -3328,6 +3331,7 @@ export default function ChatView(props: ChatViewProps) {
       ...systemComposerBannerItems,
       ...handoffItems,
       ...forkNoEffortItems, // Fork (model policy)
+      ...forkLimitTurnItems, // Fork (limit turn)
       ...forkPromptMirrorItems, // Fork (prompt mirror)
       branchMismatchBannerItem(
         {

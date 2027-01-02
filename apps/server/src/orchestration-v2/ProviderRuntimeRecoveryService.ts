@@ -33,6 +33,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification, isUnreadSteer } from "./NotificationMailbox.ts";
+import { isUnreadResultItem } from "../fork/resultsJoinTurn.ts";
 import {
   takeRunsHeldForUpdate,
   WorkAdmission,
@@ -831,6 +832,8 @@ export const make = Effect.gen(function* () {
             candidate.type !== "handoff_request" &&
             // The orchestrator queues a steer the provider never reported reading.
             !isUnreadSteer(candidate) &&
+            // Fork: nor is a child result lost when the server stops before it is read.
+            !isUnreadResultItem(candidate) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
               candidate.status === "waiting"),

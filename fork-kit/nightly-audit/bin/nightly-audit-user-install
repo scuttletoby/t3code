@@ -6,15 +6,19 @@
 
 Copies the tool to ~/.local/share/fork-kit/nightly-audit and starts it with a systemd user timer (Linux, WSL). Each
 start does at most one step per project and exits; the project's night window decides when a night starts. First it
-runs `status` with the same settings (it checks them and reads no GitHub: a `plan` costs hundreds of calls of the
-shared rate limit, #2724) and installs nothing when the tool refuses them. Run again: updates the copy and
-the timer. --uninstall takes the timer and the copy away and leaves the settings, the state and the log. No root.
+runs `status` of the new copy with the same settings (it checks them and reads no GitHub: a `plan` costs hundreds of
+calls of the shared rate limit, #2724) and installs nothing when the tool refuses them; a later error puts the old
+copy and units back. Run again: updates the copy and the units. Only the first install starts the timer: an update
+leaves it on or off as it was, and keeps the PATH the service has. --uninstall takes the timer and the copy away and leaves the settings, the state and the log. No root.
 Exit 0 done, 2 an error.
 """
-import argparse, os, shutil, subprocess, sys
+import argparse, os, re, shutil, subprocess, sys
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common'))
+import user_kit  # noqa: E402
+
 JOB = 'fork-nightly-audit'
 HOME_DIR = ('.local', 'share', 'fork-kit', 'nightly-audit')
 TOOL = os.path.join(KIT, 'bin', 'nightly-audit')
@@ -29,21 +33,25 @@ def unit_word(text):
     return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 
+def path_line(service, path):
+    """The PATH line an installed service has: an update may run from a timer, whose PATH is another one. `path` on a
+    first install."""
+    try:
+        with open(service, encoding='utf-8') as f:
+            found = re.search(r'^Environment="PATH=.*"$', f.read(), re.M)
+    except FileNotFoundError:
+        found = None
+    return found[0] if found else f'Environment={unit_word("PATH=" + path).replace("$$", "$")}'
+
+
 def units(home, argv, path):
     where = os.path.join(home, '.config', 'systemd', 'user')
     service = ('[Unit]\nDescription=Nightly audit of fast-lane merges (one step)\n\n[Service]\nType=oneshot\nNice=10\n'
-               f'Environment={unit_word("PATH=" + path).replace("$$", "$")}\n'
+               f'{path_line(os.path.join(where, f"{JOB}.service"), path)}\n'
                f'ExecStart={" ".join(map(unit_word, argv))}\n')
     timer = ('[Unit]\nDescription=nightly-audit every 10 minutes\n\n[Timer]\nOnCalendar=*:0/10\nPersistent=true\n\n'
              '[Install]\nWantedBy=timers.target\n')
     return {os.path.join(where, f'{JOB}.service'): service, os.path.join(where, f'{JOB}.timer'): timer}
-
-
-def write(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + '.part', 'w') as f:
-        f.write(data)
-    os.replace(path + '.part', path)
 
 
 def call(argv, must=True, run=subprocess.run):
@@ -60,26 +68,27 @@ def install(config, home, run=subprocess.run, path=None):
     dest = os.path.join(home, *HOME_DIR)
     python = getattr(sys, '_base_executable', None) or sys.executable
     conf = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
-    check = call([python, '-I', '-B', TOOL, 'status', *conf], must=False, run=run)
-    if check.returncode != 0:
-        why = (check.stderr or check.stdout).strip()[:500]
-        raise Refused(f'the tool refused the settings, nothing installed: {why}')
-    with open(TOOL) as f:
-        write(os.path.join(dest, 'bin', 'nightly-audit'), f.read())
-    for name, data in units(home, [python, '-I', '-B', os.path.join(dest, 'bin', 'nightly-audit'), 'run', *conf],
-                            path or os.environ.get('PATH', os.defpath)).items():
-        write(name, data)
-    call(['systemctl', '--user', 'daemon-reload'], run=run)
-    call(['systemctl', '--user', 'enable', '--now', f'{JOB}.timer'], run=run)
+    installed = os.path.join(dest, 'bin', 'nightly-audit')
+    texts = units(home, [python, '-I', '-B', installed, 'run', *conf], path or os.environ.get('PATH', os.defpath))
+    with user_kit.Install(dest) as kit:
+        tool = os.path.join(kit.stage({'bin/nightly-audit': TOOL}), 'bin', 'nightly-audit')
+        check = call([python, '-I', '-B', tool, 'status', *conf], must=False, run=run)
+        if check.returncode != 0:
+            why = (check.stderr or check.stdout).strip()[:500]
+            raise Refused(f'the tool refused the settings, nothing installed: {why}')
+        kit.switch()
+        on = kit.timer(f'{JOB}.timer', texts, lambda *args, must=True: call(['systemctl', '--user', *args], must, run))
     print(check.stdout, end='')
-    print(f'installed in {dest}; the timer starts a step every 10 minutes')
+    print(f'installed in {dest}; ' + ('the timer starts a step every 10 minutes' if on else
+          f'the timer is off, as it was (systemctl --user enable --now {JOB}.timer turns it on)'))
 
 
 def uninstall(home, run=subprocess.run):
     call(['systemctl', '--user', 'disable', '--now', f'{JOB}.timer'], must=False, run=run)
     for name in units(home, ['python'], ''):
-        if os.path.lexists(name):
-            os.unlink(name)
+        for path in (name, name + user_kit.FIRST):
+            if os.path.lexists(path):
+                os.unlink(path)
     call(['systemctl', '--user', 'daemon-reload'], must=False, run=run)
     dest = os.path.join(home, *HOME_DIR)
     if os.path.isdir(dest) and not os.path.islink(dest):

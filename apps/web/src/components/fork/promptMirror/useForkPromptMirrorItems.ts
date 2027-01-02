@@ -6,7 +6,7 @@
  */
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
-import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, MirrorEntry, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
 import * as Hash from "effect/Hash";
 import * as Schema from "effect/Schema";
 import { useLocalStorage } from "../../../hooks/useLocalStorage";
@@ -16,9 +16,12 @@ import { createElement, useEffect, useState } from "react";
 import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entities";
 import { useConnectedEnvironmentIds } from "../../../state/environments";
 import { environmentThreadDetails } from "../../../state/threads";
+import { usePrimarySettings } from "../../../hooks/useSettings";
+import { formatUpcomingTimestamp } from "../../../timestampFormat";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 import { useGuardApprovalItems } from "../guardApprovals/useGuardApprovalItems";
 import { useRoleQuestionItems } from "../roleQuestions/useRoleQuestionItems";
+import { accountWaitItem } from "./accountWaitItem";
 import { PromptMirrorAnswer, PromptMirrorMachineName } from "./PromptMirrorAnswer";
 import { answerHere } from "./promptMirrorAnswer.logic";
 import type { PromptMirrorRead } from "./promptMirrorApi";
@@ -111,10 +114,6 @@ export function useForkPromptMirrorItems(
   const roleQuestionItems = useRoleQuestionItems(threadRef);
   // Requests from this chat and its direct helpers.
   const guardApprovalItems = useGuardApprovalItems(threadRef);
-  const ownItems =
-    guardApprovalItems.length === 0
-      ? roleQuestionItems
-      : [...roleQuestionItems, ...guardApprovalItems];
   // Upstream's children asking this parent, from every machine's last thread list (one this app is
   // not connected to now included); only those on connected machines are answerable here.
   const shownHere = useChildThreadInputs(threadRef);
@@ -135,6 +134,7 @@ export function useForkPromptMirrorItems(
   const [read, setRead] = useState<{
     readonly key: string;
     readonly entries: ReadonlyArray<MirrorEntry>;
+    readonly accountWait: PromptMirror["accountWait"];
   } | null>(null);
   const key = environmentId !== null && threadId !== null ? `${environmentId}:${threadId}` : null;
   const [hidden, setHidden] = useLocalStorage("fork:steps:later", [], HIDDEN_STEPS);
@@ -155,6 +155,15 @@ export function useForkPromptMirrorItems(
       ]),
     );
   const entries = read !== null && read.key === key ? read.entries : NO_ENTRIES;
+  const accountWait = read !== null && read.key === key ? read.accountWait : undefined;
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const ownItems = [
+    ...roleQuestionItems,
+    ...guardApprovalItems,
+    ...(accountWait === undefined
+      ? []
+      : [accountWaitItem(accountWait, (at) => formatUpcomingTimestamp(at, timestampFormat))]),
+  ];
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's prompt mirror for this thread when it changes, and polls while the thread is open
   useEffect(() => {
@@ -169,7 +178,11 @@ export function useForkPromptMirrorItems(
       );
       if (controller.signal.aborted) return;
       // A failed read shows nothing: the cards are a hint, the task's own thread holds the prompt.
-      setRead({ key, entries: promptMirrorEntries(result) });
+      setRead({
+        key,
+        entries: promptMirrorEntries(result),
+        accountWait: result.type === "read" ? result.mirror.accountWait : undefined,
+      });
       timer = setTimeout(() => void readOnce(), nextPromptMirrorRead(result));
     };
     void readOnce();
@@ -186,7 +199,7 @@ export function useForkPromptMirrorItems(
     connected: connectedSet,
     childQuestionsHidden,
   });
-  if (kept.length === 0) return ownItems;
+  if (kept.length === 0) return ownItems.length === 0 ? NONE : ownItems;
   const items = promptMirrorItems(
     kept.filter(
       (entry) =>

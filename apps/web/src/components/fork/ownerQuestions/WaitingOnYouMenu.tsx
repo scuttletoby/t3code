@@ -1,25 +1,20 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Fork-only UI. */
 import { useNavigate } from "@tanstack/react-router";
+import { T } from "gt-react";
 import { HandIcon } from "lucide-react";
-import { useConnectedEnvironmentIds } from "~/state/environments";
 import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
   useSidebarMobile,
 } from "../../ui/sidebar";
-import { useGuardApprovals } from "../guardApprovals/GuardApprovals";
-import { waitingRequestCount } from "./needsYou.logic";
-import { usePromptIndexRows } from "./NeedsYouPrompts";
+import { useWaitingList } from "./useWaitingList";
 
+/** The way to the page, with how many rows it has. Hidden while nothing waits. */
 export function WaitingOnYouMenu() {
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebarMobile();
-  const index = usePromptIndexRows(30000);
-  const connected = useConnectedEnvironmentIds();
-  const guards = useGuardApprovals(connected);
-  const count = waitingRequestCount(index, guards.rows.length);
-  if (count === 0 && !index.unavailable) return null;
+  const { groups, requestsHidden } = useWaitingList("sidebar");
+  if (groups.count === 0 && !requestsHidden) return null;
   return (
     <SidebarMenu>
       <SidebarMenuItem>
@@ -30,8 +25,12 @@ export function WaitingOnYouMenu() {
           }}
         >
           <HandIcon />
-          <span>Waiting on you</span>
-          {count > 0 ? <span className="ms-auto text-xs tabular-nums">{count}</span> : null}
+          <span>
+            <T>Waiting on you</T>
+          </span>
+          {groups.count > 0 ? (
+            <span className="ms-auto text-xs tabular-nums">{groups.count}</span>
+          ) : null}
         </SidebarMenuButton>
       </SidebarMenuItem>
     </SidebarMenu>
