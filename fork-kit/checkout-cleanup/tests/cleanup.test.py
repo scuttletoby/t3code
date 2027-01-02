@@ -217,6 +217,17 @@ class Deletes(Case):
         main = self.at('home', 'main')
         self.assertIn('work', self.git(main, 'branch', '--list', 'work'))
         self.assertNotIn('agents', self.git(main, 'worktree', 'list'))
+        # Where its main repository keeps its own files is no matter of the worktree, and git may be told to refuse a
+        # git directory that nobody named.
+        path = self.worktree('second', 'second')
+        self.git(main, 'config', 'core.worktree', '../../no/such')
+        self.git(self.top, 'config', '--global', 'safe.bareRepository', 'explicit')
+        code, text = self.run_tool(really=False)
+        self.assertEqual((code, 'would delete 1' in text), (0, True), text)
+        self.git(self.top, 'config', '--global', '--unset', 'safe.bareRepository')
+        self.goes(path)
+        with self.assertRaisesRegex(tool.Unreadable, '^git cat-file: '):
+            tool.git(path, 'cat-file', '-e', 'HEAD', bare=True)
 
     def test_git_gc_in_the_repository_is_no_use_of_its_worktrees(self):
         path = self.worktree()
@@ -243,14 +254,18 @@ class Deletes(Case):
         self.git(seed, 'push', '-q', 'origin', 'refs/pull/*:refs/pull/*')
         pushed, mine = self.worktree('pushed', 'done'), self.worktree('mine', 'open')
         self.commit(mine, 'only-here.txt')
-        real, said = tool.run_git, []
+        real, said, inventories = tool.run_git, [], []
 
         def failing(cwd, *args, stdin=None, **options):
             done = real(cwd, *args, stdin=stdin, **options)
             said.append(done.stderr)
-            return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr) if '--batch-all-objects' in args else done
+            if '--batch-all-objects' in args:
+                inventories.append(cwd)
+                return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr)
+            return done
         with mock.patch.object(tool, 'run_git', failing):
             self.kept(pushed, 'could not read', code=1)
+        self.assertEqual(len(inventories), 1)
 
         def watched(cwd, *args, stdin=None, **options):
             done = real(cwd, *args, stdin=stdin, **options)
@@ -738,6 +753,36 @@ class TakenOff(Case):
 
 
 class Events(Case):
+    def test_a_parent_event_revisits_the_checkouts_that_end_with_it(self):
+        parent = self.thread(None)
+        sub = {'relationshipToParent': 'subagent', 'parentThreadId': parent}
+        child = self.thread(self.clone('child', thread=False), lineage=sub)
+        nested = dict(sub, parentThreadId=child)
+        self.thread(self.clone('nested', thread=False), lineage=nested)
+        self.thread(self.clone('pinned', thread=False), lineage=sub, pinnedAt=stamp(self.now))
+        self.thread(self.clone('running', thread=False), lineage=nested, run='running')
+        middle = self.thread(self.clone('middle', thread=False), lineage=sub, run='running')
+        self.thread(self.clone('deep', thread=False), lineage=dict(sub, parentThreadId=middle))
+        self.thread(self.clone('shared', thread=False), lineage=sub)
+        self.thread(os.path.join(self.root, 'shared'))
+        self.thread(self.clone('other', thread=False), self.now - DAY, lineage=dict(sub, relationshipToParent='fork'))
+        code, text = self.event(thread=[child])
+        self.assertEqual(code, 0, text)
+        self.assertIn('has not ended', text)
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute('UPDATE orchestration_v2_projection_threads SET archived_at = ? WHERE thread_id = ?',
+                       (stamp(self.now - DAY), parent))
+        code, text = self.event(thread=[parent])
+        left = ['deep', 'middle', 'other', 'pinned', 'running', 'shared']
+        self.assertEqual((code, sorted(os.listdir(self.root))), (0, left), text)
+        self.assertIn('total: deleted 2, kept 1', text)
+        self.assertIn('total: deleted 0, kept 1', self.event(thread=[parent])[1])
+        # The middle of a chain ends last: its own event takes what is below it too.
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE thread_id = ?", (middle,))
+        code, text = self.event(thread=[middle])
+        self.assertEqual((code, sorted(os.listdir(self.root))), (0, ['other', 'pinned', 'running', 'shared']), text)
+
     def test_an_event_judges_only_what_it_names_and_again_finds_nothing(self):
         mine, other = self.clone('mine'), self.clone('other')
         key = self.thread(mine, self.now - 60)
@@ -817,6 +862,83 @@ class Keeps(Case):
         self.git(path, 'reset', '-q', '--hard', 'main')
         self.git(path, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', 'HEAD')
         self.stays(path, 'only a reflog has')
+
+        # A reflog names a commit that is not found. Nothing tells whether it is gone or only out of sight.
+        for make in (self.clone, self.worktree):
+            with self.subTest(make.__name__, lost='gone from the repository'):
+                name = f'{make.__name__}-gone'
+                path = make(name, **({'branch': name} if make == self.worktree else {}))
+                self.commit(path, 'dropped.txt')
+                lost = self.git(path, 'rev-parse', 'HEAD')
+                self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+                store = self.git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                os.unlink(os.path.join(store, 'objects', lost[:2], lost[2:]))
+                self.stays(path, f'could not read: commit {lost}, which its reflog names, is not found', code=1)
+
+    def test_another_repository_in_its_place_while_its_reflog_is_checked(self):
+        """Another clone answers for a moment, or from then on. It has everything but the dropped commit."""
+        local, judge = tool.git_objects.Local, tool.Run.judge
+        missing, only = ('which its reflog names, is not found', 1), ('a commit that only a reflog has', 0)
+        cases = [
+            (self.worktree, 'main/.git', '_look_up', True, missing),
+            (self.worktree, 'main', '_look_up', True, missing),
+            (self.worktree, '.git', '_look_up', True, only),
+            (self.worktree, '.git', 'with_tips', True, missing),
+            (self.worktree, '.git', 'with_tips', False, missing),
+            (self.clone, '.git', '_look_up', True, missing),
+            (self.clone, '.git', 'with_tips', True, missing),
+            (self.clone, '.git', 'with_tips', False, missing),
+            (self.clone, '.', '_look_up', True, missing),
+            (self.clone, '.', 'with_tips', True, missing),
+            # The questions after that one: git fails, or a file is missing, which proves nothing.
+            *((make, place, asked, True, answer)
+              for make, place in ((self.worktree, 'main/.git'), (self.worktree, '.git'), (self.clone, '.'))
+              for asked, answer in (('rev-list', ('could not read: git rev-list: ', 1)),
+                                    ('changed_files', ('could not read: git log: ', 1)),
+                                    ('lines_of', ('could not read: git cat-file: ', 1) if '/' in place else only))),
+        ]
+        for number, (make, place, asked, back, answer) in enumerate(cases):
+            with self.subTest(make.__name__, place=place, asked=asked, back=back):
+                name = f'swap-{number}'
+                other, used, aside = (self.at('home', f'{what}-{number}') for what in ('other', 'used', 'aside'))
+                path = make(name, **({'branch': name} if make == self.worktree else {}))
+                self.git(self.top, 'clone', '-q', self.url(), other)
+                self.git(other, 'fetch', '-q', path, 'refs/heads/*:refs/remotes/all/*')   # every branch tip
+                self.git(path, 'checkout', '-q', '--detach')                 # no branch's reflog has the commit
+                here, there = os.path.normpath(os.path.join(path, place)), os.path.normpath(os.path.join(other, place))
+                if place.startswith('main'):
+                    here, there = self.at('home', place), other + place[len('main'):]
+                elif make == self.worktree:
+                    there = self.write(self.at('home', f'link-{number}'), f'gitdir: {other}/.git\n')
+                holder, patched = (local, asked) if hasattr(local, asked) else (tool, asked)
+                if asked == 'rev-list':
+                    patched = 'run_git'
+                real, swaps = getattr(holder, patched), []
+
+                def judged(run, checkout, borrowed):
+                    run.local.objects(path)                                  # as for a sibling before it
+                    self.commit(path, 'dropped.txt')
+                    self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+                    judge(run, checkout, borrowed)
+
+                def swapped(*args, **options):
+                    if swaps or asked == 'rev-list' and (args[1] != asked or '--max-count=1' in args):
+                        return real(*args, **options)
+                    swaps.append(args)
+                    os.rename(here, aside)
+                    os.rename(there, here)
+                    try:
+                        return real(*args, **options)
+                    finally:
+                        if back:
+                            os.rename(here, used)
+                            os.rename(aside, here)
+                try:
+                    with mock.patch.object(tool.Run, 'judge', judged), mock.patch.object(holder, patched, swapped):
+                        self.stays(path, *answer)
+                    self.assertEqual(len(swaps), 1)
+                finally:
+                    shutil.rmtree(path, ignore_errors=True)
 
     def test_an_earlier_drop_does_not_widen_a_later_drops_history(self):
         for earlier in ('on\n', 'on\nextra\n'):
@@ -1213,6 +1335,13 @@ class Keeps(Case):
             check = ['check', '--config', self.at('machine.json')]
             self.assertEqual(tool.main(check), 0)
             self.assertIn('1 roots, 1 folders', out.getvalue())
+            self.section['roots'] += [{'path': '~/file/one'}, {'path': '~/file/two'}]
+            self.write(self.at('home', 'file'), 'no folder')
+            self.settings_file()
+            self.assertEqual(tool.main(check), 2)
+            self.assertEqual(tool.main([*check, '--allow-shut-roots']), 0)
+            for name in ('one', 'two'):
+                self.assertRegex(out.getvalue(), f'root may not be opened, .*{self.at("home", "file", name)}')
             self.write(self.database, 'no database')
             self.assertEqual(tool.main(check), 2)
             self.section['roots'] = []
@@ -1961,6 +2090,19 @@ class Stops(Case):
             self.kept(path, 'a commit or ref in it changed during the check')
         self.assertEqual(os.listdir(self.root), ['one'])
         self.kept(path, 'only a reflog has')
+        shutil.rmtree(path)
+
+        path, judge = self.worktree(), tool.Run.judge
+
+        def fetches(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            self.git(path, 'fetch', '-q')
+        with mock.patch.object(tool.Run, 'judge', fetches):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, ['tree']), text)
+        self.assertIn(f'kept {path}: worktree registration changed', text)
+        self.assertIn('(1 only because something changed during the check)', text)
+        self.goes(path)
 
     def test_a_worktree_added_during_deletion_keeps_the_owner_even_on_recovery(self):
         for stopped in ('before', 'after', 'live'):
@@ -2064,6 +2206,70 @@ class Stops(Case):
             code, text = self.run_tool()
         self.assertEqual(code, 0, text)
         self.assertIn(f'gone during the scan: {path}\n', text)
+
+        # A worktree goes, loses its .git or points at another repository after common directory discovery. Its
+        # sibling still needs the list of their own repository, from the one scan of the run.
+        other = self.at('home', 'other')
+        self.git(self.top, 'init', '-q', other)
+        self.commit(other, 'other.txt')
+
+        def during_inventory(cwd, *args, **more):
+            if '--batch-all-objects' not in args:
+                return git(cwd, *args, **more)
+            scans.append(cwd)
+            if len(scans) == 1:
+                if what == 'gone':
+                    shutil.rmtree(first)
+                else:
+                    os.unlink(link)
+                if what.startswith('swapped'):
+                    self.write(link, f'gitdir: {other}/.git\n')
+            try:
+                return git(cwd, *args, **more)
+            finally:
+                if what == 'swapped and back':
+                    self.write(link, linked)
+
+        for what, left, right in (
+            ('gone', 'first', 'second'),
+            ('partial', 'partial', 'sibling'),
+            ('swapped', 'swapped', 'twin'),
+            ('swapped and back', 'back', 'brother'),
+        ):
+            with self.subTest(what):
+                first, second, scans = self.worktree(left, left), self.worktree(right, right), []
+                link = os.path.join(first, '.git')
+                with open(link, encoding='utf-8') as f:
+                    linked = f.read()
+                with mock.patch.object(tool, 'run_git', during_inventory):
+                    code, text = self.run_tool()
+                self.assertFalse(os.path.exists(second), text)
+                self.assertEqual(len(scans), 1, text)
+                if what in ('partial', 'swapped'):
+                    unread = f'kept {first}: could not read: git ' in text
+                    self.assertEqual(code, int(unread), text)
+                    if not unread:                                           # the other repository lacks its files
+                        self.assertEqual(what, 'swapped', text)
+                        self.assertIn(f'kept {first}: uncommitted or untracked changes', text)
+                    shutil.rmtree(first)
+                else:
+                    self.assertEqual((code, os.path.exists(first)), (0, False), text)
+                    self.assertEqual(f'gone during the scan: {first}\n' in text, what == 'gone', text)
+
+        path, main = self.worktree('last', 'last'), self.at('home', 'main')
+
+        def together(cwd, *args, **more):
+            if '--batch-all-objects' in args:
+                shutil.rmtree(path)
+                shutil.rmtree(main)
+            return git(cwd, *args, **more)
+        with mock.patch.object(tool, 'run_git', together):
+            code, text = self.run_tool()
+        self.assertEqual((code, f'gone during the scan: {path}\n' in text), (0, True), text)
+        path = self.worktree('last', 'again')
+        with mock.patch.object(tool, 'run_git', together), self.assertRaises(tool.Unreadable) as failed:
+            tool.git_objects.Local(tool.git, tool.Unreadable).objects(path)
+        self.assertIsInstance(failed.exception.__context__, FileNotFoundError)   # what tells "gone" from "unreadable"
 
         path = self.clone('one')
         code, text = run(lambda: shutil.rmtree(os.path.join(path, '.git')))  # it is there, something inside is not

@@ -3,7 +3,7 @@ temporary home. Nothing is started: every command goes to a stand-in that writes
 
   python3 -I -B fork-kit/checkout-cleanup/tests/install.test.py
 """
-import contextlib, io, os, shutil, subprocess, tempfile, unittest
+import contextlib, io, json, os, shutil, subprocess, tempfile, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from unittest import mock
@@ -77,6 +77,32 @@ class Install(unittest.TestCase):
         with self.assertRaisesRegex(tool.Refused, 'bad settings'):
             self.install('linux')
         self.assertFalse(os.path.exists(self.home))
+
+    def test_a_root_that_may_not_be_opened_is_a_warning_and_another_fault_still_stops_it(self):
+        config = os.path.join(self.home, 'm.json')
+        os.makedirs(os.path.join(self.home, 'open'))
+        os.chmod(self.home, 0o700)                      # the settings are refused in a folder others can write
+        with open(os.path.join(self.home, 'file'), 'w') as f:
+            f.write('no folder')
+
+        def real(argv, **options):
+            return subprocess.run(argv, **options) if 'check' in argv else self.run_command(argv)
+
+        def install(**section):
+            with open(config, 'w') as f:
+                json.dump({'version': 1, 'checkout-cleanup': {
+                    'roots': [{'path': '~/open'}, {'path': '~/file/shut'}], 't3Databases': [], **section}}, f)
+            os.chmod(config, 0o600)
+            with mock.patch.dict(os.environ, {'HOME': self.home}), contextlib.redirect_stdout(io.StringIO()) as out:
+                tool.install(config, self.home, 'linux', real)
+            return out.getvalue()
+        for section, why in (({'days': 1, 'rots': []}, 'rots'), ({'t3Databases': ['~/none.sqlite']}, 'T3 database')):
+            with self.assertRaisesRegex(tool.Refused, f'nothing installed: .*{why}'):
+                install(**section)
+            self.assertFalse(os.path.exists(self.copy))
+        for _ in range(2):                              # and again, as an update
+            self.assertRegex(install(), 'warning: root may not be opened, every checkout is kept: .*file/shut')
+            self.assertTrue(os.path.isfile(os.path.join(self.copy, 'bin', 'checkout-cleanup')))
 
     def test_an_error_or_a_stop_leaves_one_whole_copy(self):
         def version():

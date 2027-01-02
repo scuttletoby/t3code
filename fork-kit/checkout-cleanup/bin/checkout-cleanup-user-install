@@ -8,8 +8,8 @@ Copies the tool to ~/.local/share/fork-kit/checkout-cleanup, where the machine's
 (`checkout-cleanup event ...`). It starts no timer: a daily job that an earlier install started (a systemd user timer,
 a launchd agent, a scheduled task) is stopped and its files removed. The new copy is first asked, beside the old one,
 to read the same settings and T3's databases (`check`: no scan of the checkouts, which takes minutes on a large
-machine): refused, and nothing is installed. Then the whole folder is switched; an error puts the
-old one back. Run again: updates the copy. --uninstall takes the copy (and any old job) away and leaves the settings and the log. No root.
+machine): refused, and nothing is installed. A root that may not be opened is only a warning: every checkout is kept
+while it is shut, and the old copy may be less careful. Then the whole folder is switched; an error puts the old one back. Run again: updates the copy. --uninstall takes the copy (and any old job) away and leaves the settings and the log. No root.
 Exit 0 done, 2 an error.
 """
 import argparse, os, shutil, subprocess, sys
@@ -83,7 +83,7 @@ def install(config, home, platform=sys.platform, run=subprocess.run):
     tail = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
     with user_kit.Install(dest) as kit:
         tool = os.path.join(kit.stage(FILES), 'bin', 'checkout-cleanup')
-        check = call([python, '-I', '-B', tool, 'check', *tail], must=False, run=run)
+        check = call([python, '-I', '-B', tool, 'check', '--allow-shut-roots', *tail], must=False, run=run)
         if check.returncode:
             raise Refused(f'the new copy refused, nothing installed: {(check.stderr or check.stdout).strip()[:500]}')
         kit.switch()

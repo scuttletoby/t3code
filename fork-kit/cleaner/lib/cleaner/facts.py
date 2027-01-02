@@ -839,7 +839,8 @@ def _git(cwd, args, bare, stdin):
     """Git never looks for a repository above `cwd`, takes no optional lock (so reading changes nothing), runs no
     file-system monitor and asks nothing. Only `ls-remote` may reach another machine: every other command runs with
     every transport off, so a partial clone never fetches a missing object (git 2.44 and later also read
-    GIT_NO_LAZY_FETCH); a missing object stays missing, and whoever asked keeps."""
+    GIT_NO_LAZY_FETCH); a missing object stays missing, and whoever asked keeps. `bare`: `cwd` is the git directory
+    itself; naming a work tree too keeps git from changing to a core.worktree that may be gone."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in GIT_ENV_KEPT}
     env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', LC_ALL='C')
     env['GIT_NO_REPLACE_OBJECTS'] = '1'
@@ -847,7 +848,7 @@ def _git(cwd, args, bare, stdin):
     if offline:
         env['GIT_NO_LAZY_FETCH'] = '1'
     argv = [GIT, '--no-optional-locks', '--no-pager', '-c', 'core.fsmonitor=false',
-            *(['-c', 'protocol.allow=never'] if offline else []), *(['--git-dir=.'] if bare else []), *args]
+            *(['-c', 'protocol.allow=never'] if offline else []), *(['--git-dir=.', '--work-tree=.'] if bare else []), *args]
     return _run(argv, 'git', cwd, env, stdin)
 
 
