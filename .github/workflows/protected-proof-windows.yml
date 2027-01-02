@@ -1,0 +1,57 @@
+name: Protected proof windows
+
+# Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, with made-up files and sign-ins.
+on:
+  push:
+    branches: [research/protected-proof-windows-3229]
+
+permissions: {}
+
+jobs:
+  parts:
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      parts: ${{ steps.read.outputs.parts }}
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/protected-proof-windows
+      - id: read
+        run: echo "parts=$(jq -c . fork-kit/protected-proof-windows/parts.json)" >> "$GITHUB_OUTPUT"
+  proof:
+    needs: parts
+    name: ${{ matrix.part.os }} ${{ matrix.part.run }}
+    runs-on: ${{ matrix.part.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        part: ${{ fromJSON(needs.parts.outputs.parts) }}
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/protected-proof-windows
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Free-time agents as a second standard Windows account
+        shell: bash
+        env:
+          PART: ${{ matrix.part.run }}
+        run: |
+          set -euo pipefail
+          lab=/c/lab-tools; mkdir -p "$lab"
+          cp -r fork-kit/protected-proof-windows/account fork-kit/protected-proof-windows/work "$lab/"; cd "$lab"
+          powershell -NoProfile -Command '$o = Get-CimInstance Win32_OperatingSystem; "## system: $($o.Caption) $($o.Version) $env:PROCESSOR_ARCHITECTURE"'
+          if [ "$PART" = "work agents" ]; then npm init -y >/dev/null; npm install --ignore-scripts --no-audit --no-fund --save-exact @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358; fi
+          if [ "$PART" = "work t3" ] || [ "$PART" = "work policy" ]; then
+            curl -sSLo t3.zip https://github.com/scuttletoby/t3code/releases/download/v0.1.18-nightly.20261222.6600.fork.121/t3-0.1.18-nightly.20261222.6600.fork.121-win32-x64.zip
+            mkdir t3zip && /c/Windows/System32/tar.exe -xf t3.zip -C t3zip
+            mv "$(dirname "$(find t3zip -name t3.exe | head -1)")" t3app
+          fi
+          read -r script rest <<<"$PART"
+          node "account/$script.mjs" $rest

@@ -1,0 +1,7 @@
+[
+ {"os":"windows-2025","run":"service"},{"os":"windows-2025","run":"drives"},
+ {"os":"windows-2022","run":"service"},{"os":"windows-2022","run":"walls"},
+ {"os":"windows-11-arm","run":"walls"},{"os":"windows-11-arm","run":"service"},{"os":"windows-11-arm","run":"drives"},
+ {"os":"windows-11-arm","run":"life faults"},{"os":"windows-11-arm","run":"life cut"},{"os":"windows-11-arm","run":"stop"},
+ {"os":"windows-11-arm","run":"work node"},{"os":"windows-11-arm","run":"work agents"},{"os":"windows-11-arm","run":"work t3"},{"os":"windows-11-arm","run":"life person"}
+]
