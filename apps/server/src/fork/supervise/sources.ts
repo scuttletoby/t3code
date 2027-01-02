@@ -64,6 +64,17 @@ export interface SourceRead {
   readonly at: number;
 }
 
+/** Whether `read` is the parent's read of this task's child. */
+export const isReadOf = (
+  read: SourceRead,
+  task: Pick<SourceTask, "id" | "parent" | "child"> & {
+    readonly remote?: { readonly threadId: string } | undefined;
+  },
+) =>
+  read.reader === task.parent &&
+  (read.task === task.id ||
+    (read.thread !== undefined && read.thread === (task.child ?? task.remote?.threadId)));
+
 /** A pull request as the forge shows it now, read just before an alarm about it. */
 export interface CurrentPullRequest {
   readonly state: "open" | "closed" | "merged";
@@ -94,6 +105,8 @@ export interface SourceTask {
   readonly delivery: string | null;
   /** The task stored a result text (a linked child's report). */
   readonly result: boolean;
+  /** When it ended (ms): a linked child's run has no other time here. Absent: not ended, or not known. */
+  readonly endedAt?: number;
   readonly prompt: string | null;
 }
 
@@ -436,17 +449,19 @@ export function buildSnapshot(input: SourceInput): {
           ? taskWindow(firstRun, firsts, childRuns).map((at) => childRuns[at]!)
           : childRuns.slice(-1);
       // The parent read the result (as the supervisor's alarm asks) after the run ended.
+      const read = (input.reads ?? []).filter((entry) => isReadOf(entry, task));
       if (task.child !== null) {
-        const read = (input.reads ?? []).filter(
-          (entry) =>
-            entry.reader === task.parent && (entry.thread === child || entry.task === task.id),
-        );
         for (const run of window) {
           const ended = run.endedAt;
           if (runStatus(run.status) === "running" || ended == null) continue;
           if (read.some((entry) => entry.at >= ended))
             receipts.push({ task: task.id, run: run.id });
         }
+      } else if (SETTLED_TASK.has(task.status) && task.endedAt !== undefined) {
+        // A linked child's one run here ended when its task did.
+        const ended = task.endedAt;
+        if (read.some((entry) => entry.at >= ended))
+          receipts.push({ task: task.id, run: remoteRunId(task) });
       }
       if (task.delivery === null || !SETTLED_DELIVERY.has(task.delivery)) return;
       if (task.child === null) {
@@ -478,6 +493,7 @@ export function buildSnapshot(input: SourceInput): {
         since: remoteRunId(task),
         // Links unread: no thread is judged dead by its machine on this tick.
         ...(input.links === null ? {} : { machine: task.remote.environmentId }),
+        environment: task.remote.environmentId,
       });
     }
     if (NOT_STARTED_TASK.has(task.status)) continue;

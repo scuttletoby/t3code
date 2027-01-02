@@ -1,0 +1,5 @@
+- Change: The Supervisor no longer says a child's result is undelivered while that result waits for a free agent slot, or while the parent's turn reads it. An alarm still in the queue is looked at again just before it starts a turn, and leaves when its reason is gone. Alarms due for one thread at the same time are one message. An alarm about a thread in a linked environment names the environment. A result that really was lost is still told once.
+- Why: With every agent slot taken, a result's own message waited in line and the Supervisor took it for lost. Its alarm waited too, and went out the moment the parent started to read that result, which cost a full turn each time.
+- Setting: `server.waitFor`
+- Default: on (with `server.waitFor`)
+- PR: [#3213](https://github.com/scuttletoby/t3code/issues/3213)

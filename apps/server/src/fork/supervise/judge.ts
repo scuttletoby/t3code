@@ -21,6 +21,8 @@ export interface ThreadRecord {
   readonly since: string;
   /** The machine the thread runs on; absent: this machine, which never loses its own link. */
   readonly machine?: string;
+  /** The linked environment the thread is in, also while its link is unread; absent: this one. */
+  readonly environment?: string;
 }
 
 /** One turn run of a thread. A thread's runs are in start order; its newest is the last. */
@@ -554,11 +556,18 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     person?: string,
   ) => {
     const key = `${kind}:${subject}:${episode}`;
+    // A thread elsewhere cannot be read by its id alone.
+    const environment = subject.startsWith("thread:")
+      ? threads.get(subject.slice("thread:".length))?.environment
+      : undefined;
     events.push({
       kind,
       subject,
       ...(notify === undefined ? {} : { notify }),
-      evidence,
+      evidence:
+        environment === undefined
+          ? evidence
+          : `${evidence} The thread is in a linked environment: give its tools environmentId ${environment}.`,
       key,
       ...(task === undefined ? {} : { task }),
       ...(person === undefined ? {} : { person }),
