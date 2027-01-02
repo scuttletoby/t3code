@@ -1,6 +1,6 @@
 # `server.checkoutCleanupCommand`
 
-Default: `[]`, which leaves the machine as upstream's: no command runs. Since [#3016](https://github.com/scuttletoby/t3code/pull/3016).
+Default: `[]`, which leaves the machine as upstream's. Decided in [#3016](https://github.com/scuttletoby/t3code/issues/3016).
 
 A program and its fixed arguments that T3 runs, without a shell, when a thread, a delegated task or a linked pull
 request ends. T3 appends `event` and what ended. The
