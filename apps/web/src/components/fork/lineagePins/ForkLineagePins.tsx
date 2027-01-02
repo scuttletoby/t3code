@@ -15,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import { BotIcon, SproutIcon } from "lucide-react";
 import { useMessages } from "gt-react";
 
+import { contextMenuSourceOf } from "../../../contextMenuSource";
 import type { ProviderInstanceEntry } from "../../../providerInstances";
 import { environmentThreadShells } from "../../../state/threads";
 import { textDirection } from "~/textDirection";
@@ -25,23 +26,28 @@ import {
   threadRelationshipStatusLabel,
 } from "../../chat/ThreadRelationshipIcon";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
+import { openThreadRoleMenu } from "../calmSidebar/openThreadRoleMenu";
 import { forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
 import { type LineagePin, lineagePins } from "./lineagePins.logic";
 
 type PinnedShell = OrchestrationV2ThreadShell;
 
+export interface ForkLineagePin extends LineagePin<PinnedShell> {
+  readonly environmentId: EnvironmentId;
+}
+
 /** The open thread's pins: none unless it is its project's orchestrator. */
 export function useForkLineagePins(
   environmentId: EnvironmentId,
   threadId: ThreadId,
-): ReadonlyArray<LineagePin<PinnedShell>> {
+): ReadonlyArray<ForkLineagePin> {
   const roles = useAtomValue(forkThreadRolesAtom);
   const threads = useAtomValue(environmentThreadShells.environmentThreadIndexAtom(environmentId));
   return lineagePins({
     open: threads.get(threadId) ?? null,
     threads,
     roles: roles.get(environmentId),
-  });
+  }).map((pin) => ({ ...pin, environmentId }));
 }
 
 const ROLE_LABEL = { gardener: "Gardener", subOrchestrator: "Sub-orchestrator" } as const;
@@ -50,7 +56,7 @@ const isoOrNull = (value: DateTime.Utc | null | undefined) =>
   value == null ? null : DateTime.formatIso(value);
 
 export function ForkLineagePinnedRows(props: {
-  readonly pins: ReadonlyArray<LineagePin<PinnedShell>>;
+  readonly pins: ReadonlyArray<ForkLineagePin>;
   readonly providers: ReadonlyArray<ServerProvider> | undefined;
   readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly onOpen: (threadId: ThreadId) => void;
@@ -59,7 +65,7 @@ export function ForkLineagePinnedRows(props: {
   if (props.pins.length === 0) return null;
   return (
     <ul aria-label="Pinned threads" className="m-0 mb-1.5 list-none p-0" data-fork-lineage-pins>
-      {props.pins.map(({ role, thread }) => {
+      {props.pins.map(({ role, thread, environmentId }) => {
         const status = thread.activityRunStatus ?? null;
         const providerInstanceId = thread.modelSelection.instanceId ?? thread.providerInstanceId;
         const provider = props.providers?.find((entry) => entry.instanceId === providerInstanceId);
@@ -69,7 +75,19 @@ export function ForkLineagePinnedRows(props: {
           completedAt: null,
         };
         return (
-          <li key={thread.id} className="group relative flex h-8 items-center rounded-lg">
+          <li
+            key={thread.id}
+            className="group relative flex h-8 items-center rounded-lg"
+            // The sidebar does not list these threads, so their role is changed here.
+            onContextMenu={(event) => {
+              event.preventDefault();
+              void openThreadRoleMenu(
+                { environmentId, threadId: thread.id },
+                { x: event.clientX, y: event.clientY },
+                contextMenuSourceOf(event),
+              );
+            }}
+          >
             <Tooltip>
               <TooltipTrigger
                 delay={200}

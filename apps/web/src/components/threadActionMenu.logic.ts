@@ -3,7 +3,7 @@ import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled"
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
-import * as ForkRoleMenu from "./fork/calmSidebar/threadRoleMenu.logic"; // Fork (calm sidebar)
+import * as ForkRoleMenu from "@t3tools/client-runtime/state/thread-roles"; // Fork (calm sidebar)
 import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
 import * as ForkMcpMenu from "./fork/mcpProfile/threadMcpProfile.logic"; // Fork (MCP profile)
 import * as ForkAccountRuleMenu from "./fork/accountRule/threadAccountRuleMenu.logic"; // Fork (account order)
@@ -173,6 +173,7 @@ export type SidebarThreadMenuState = Omit<
  * Hand off are only submenus; their children decide.
  */
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
+  if (ForkRoleMenu.isThreadRoleMenuId(action)) return false; // Fork (roles need settings access)
   return ![
     "find",
     "organize",
@@ -356,6 +357,7 @@ function lockForReadOnly(
   canTriage: boolean,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   return items.map((item) => {
+    if (item.id === ForkRoleMenu.THREAD_ROLE_MENU) return item; // Fork (roles need settings access)
     const locked =
       threadActionRequiresOperate(item.id) && !(canTriage && isThreadTriageAction(item.id));
     if (locked) {
@@ -634,6 +636,7 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
+    ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")), icon: "mail-open" }]
       : []),
@@ -692,7 +695,6 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
-    ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
     ...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)
     ...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)
     ...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)

@@ -1,6 +1,7 @@
 import type { ThreadGroupRow } from "@t3tools/client-runtime/state/thread-groups";
 import { useAtomValue } from "@effect/atom-react";
 import * as Dialog from "../../components/ui/Dialog";
+import * as ForkRoles from "../../fork/calmSidebar/forkThreadRoleMenu"; // Fork (thread roles)
 import type { ThreadRowProviderInstance } from "./thread-provider-instance";
 import {
   THREAD_LIST_FOLDER_ROW_CONTENT_CLASS_NAME,
@@ -1889,6 +1890,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     ],
     [canMarkUnread, gt, m, props.titleRegenerationSupported, isRegeneratingTitle],
   );
+  const forkRole = ForkRoles.useForkRoleMenuActions(thread); // Fork (thread roles)
   const menuActions = useMemo<MenuAction[]>(() => {
     const localized = (action: UnresolvedMenuAction): MenuAction => ({
       ...action,
@@ -1909,6 +1911,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         title: gt({ context: "verb, thread action" })`Rename`,
         image: "square.and.pencil",
       },
+      ...forkRole, // Fork (thread roles)
     ];
     // iOS MenuView encodes only three menu levels, so More > Organize > group
     // submenu would lose its children there.
@@ -2037,6 +2040,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       m,
     );
   }, [
+    forkRole, // Fork (thread roles)
     autoSettleMenuItems,
     canShareWithGuest,
     canContinueElsewhere,
@@ -2063,6 +2067,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         onStartMultiSelect?.(thread);
         return;
       }
+      if (ForkRoles.runIfForkRolePick(thread, nativeEvent.event)) return; // Fork (thread roles)
       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
       if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
       if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);

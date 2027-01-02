@@ -79,10 +79,4 @@ machine that has the setting, with the machine's name when there are several). E
 the assistant, then one orchestrator per project that is not archived (a scratch project gets none),
 then any other pointer (an archived or unknown project), so it can be removed. A row names the
 thread that holds it, or None, and the same mark as the web list when that thread cannot hold it now.
-Tapping a row opens the threads that would hold the role (live, unarchived top-level threads; for an
-orchestrator, of its project), newest first, at most 20, and Remove role when one holds it. A pick is
-one settings save: it gives that role alone to the thread (its old holder loses it), and Remove
-clears that one pointer. Without the right to change the machine's settings the rows only show. The
-phone's thread rows have no Role menu entry, which would need new seam lines. The list rules
-(`roleSlots`, `roleCandidates`, `setRolePatch`, and the web list's `roleListEntries`) live in
-`@t3tools/client-runtime/state/thread-roles`, shared with the web Settings list.
+NEWTEXT

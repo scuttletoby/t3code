@@ -196,7 +196,7 @@ describe("handoff settings", () => {
     ).toBeNull();
   });
 
-  it("knows a sub-orchestrator and a gardener under their project's own orchestrator (#3306)", () => {
+  it("knows a sub-orchestrator under any project's orchestrator and a gardener under its own (#3306, #3308)", () => {
     const roles = {
       assistant: null,
       orchestrators: { "p-1": "t-orch", "p-2": "t-orch-2" },
@@ -207,10 +207,10 @@ describe("handoff settings", () => {
     expect(role("t-sub")).toBe("subOrchestrator");
     expect(role("t-garden")).toBe("gardener");
     expect(role("t-orch")).toBe("orchestrator");
-    // A stale mark: its orchestrator was replaced, or is another project's, or there is none.
+    // A stale mark: its orchestrator was replaced; a gardener's also when it is another project's.
     for (const id of ["t-stale", "t-stale-garden"]) expect(role(id)).toBeNull();
     for (const projectId of ["p-2", "p-3", "toString"]) {
-      expect(role("t-sub", projectId)).toBeNull();
+      expect(role("t-sub", projectId)).toBe("subOrchestrator");
       expect(role("t-garden", projectId)).toBeNull();
     }
     expect(role("toString")).toBeNull();

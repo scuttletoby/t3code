@@ -1,16 +1,13 @@
-// Fork (calm sidebar): the Settings list of thread roles (web and phone): which pointers it marks,
-// what Remove and a pick save, and which threads a role offers. Each test names its question.
-import { ThreadId, type ThreadRoles } from "@t3tools/contracts";
+// Fork (calm sidebar): the Settings list of thread roles (web and phone): which pointers it marks
+// and what Remove saves. Each test names its question.
+import type { ThreadRoles } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   removeRolePatch,
-  roleCandidates,
   roleEntryText,
   roleListEntries,
   type RoleListThread,
-  roleSlots,
-  setRolePatch,
 } from "./threadRoles.ts";
 const topLevel = { parentThreadId: null, relationshipToParent: null, rootThreadId: "t" } as never;
 const thread = (id: string, projectId: string, changes: Partial<RoleListThread> = {}) =>
@@ -99,80 +96,6 @@ describe("thread roles list", () => {
     expect(removeRolePatch(assistant!)).toEqual({ threadRoles: { assistant: null } });
     expect(removeRolePatch(game!)).toEqual({
       threadRoles: { orchestrators: { "project-game": null } },
-    });
-  });
-});
-
-describe("roles a person may set (the phone's Calm view section)", () => {
-  const PROJECTS = [
-    { id: "project-game" },
-    { id: "project-new" },
-    { id: "project-old", archivedAt: "2026-11-01T00:00:00.000Z" },
-  ];
-
-  it("settings not loaded, or a server that predates roles: nothing to set", () => {
-    expect(roleSlots(null, THREADS, PROJECTS)).toEqual([]);
-    expect(roleSlots(undefined, THREADS, PROJECTS)).toEqual([]);
-  });
-
-  it("offers the assistant and each unarchived project, then every other pointer so it can be removed", () => {
-    expect(
-      roleSlots(ROLES, THREADS, PROJECTS).map((slot) => [slot.key, slot.entry?.threadId ?? null]),
-    ).toEqual([
-      ["assistant", "helper"],
-      ["orchestrator:project-game", "lead"],
-      ["orchestrator:project-new", null],
-      // An archived project gets no new orchestrator; pointers for projects not listed stay.
-      ["orchestrator:project-site", "gone"],
-      ["orchestrator:project-docs", "archived"],
-      ["orchestrator:project-app", "wanderer"],
-      ["orchestrator:project-api", "subagent"],
-      ["orchestrator:project-web", "deleted"],
-    ]);
-  });
-
-  it("with no roles yet, still offers the assistant and one orchestrator per project", () => {
-    const empty = { assistant: null, orchestrators: {} } as unknown as ThreadRoles;
-    expect(roleSlots(empty, THREADS, PROJECTS).map((slot) => [slot.key, slot.entry])).toEqual([
-      ["assistant", null],
-      ["orchestrator:project-game", null],
-      ["orchestrator:project-new", null],
-    ]);
-  });
-
-  it("a role offers only threads that would hold it, newest first, without its holder", () => {
-    const threads = [
-      ...THREADS,
-      thread("fresh", "project-game", { updatedAt: "2026-11-29T00:00:00.000Z" }),
-      thread("stale", "project-game", { updatedAt: "2026-11-02T00:00:00.000Z" }),
-      thread("elsewhere", "project-site", { updatedAt: "2026-11-30T00:00:00.000Z" }),
-    ];
-    const [assistant, game] = roleSlots(ROLES, threads, PROJECTS);
-    // The orchestrator: its own project's top-level, unarchived threads (not the holder "lead").
-    expect(roleCandidates(game!, threads).map((t) => t.id)).toEqual(["fresh", "stale", "wanderer"]);
-    // The assistant: any project's, still without archived, deleted or sub-agent threads.
-    expect(roleCandidates(assistant!, threads).map((t) => t.id)).toEqual([
-      "elsewhere",
-      "fresh",
-      "stale",
-      "lead",
-      "wanderer",
-    ]);
-    expect(roleCandidates(assistant!, threads, 2).map((t) => t.id)).toEqual(["elsewhere", "fresh"]);
-    // The caller's list keeps its order.
-    expect(threads.at(-1)!.id).toBe("elsewhere");
-  });
-
-  it("a pick gives that one role to the thread; Remove on a slot clears that one pointer", () => {
-    const [assistant, , newProject] = roleSlots(ROLES, THREADS, PROJECTS);
-    expect(setRolePatch(assistant!, ThreadId.make("lead"))).toEqual({
-      threadRoles: { assistant: "lead" },
-    });
-    expect(setRolePatch(newProject!, ThreadId.make("wanderer"))).toEqual({
-      threadRoles: { orchestrators: { "project-new": "wanderer" } },
-    });
-    expect(removeRolePatch(newProject!)).toEqual({
-      threadRoles: { orchestrators: { "project-new": null } },
     });
   });
 });

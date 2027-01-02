@@ -36,11 +36,12 @@ const roles: ResolvedThreadRoles = {
 };
 
 describe("lineagePins", () => {
-  it("pins the orchestrator's gardener, then its loaded sub-orchestrators of its project by title", () => {
+  it("pins the orchestrator's gardener, then its loaded sub-orchestrators of any project by title", () => {
     expect(
       lineagePins({ open: ORCH, threads, roles }).map((pin) => [pin.role, pin.thread.id]),
     ).toEqual([
       ["gardener", "gardener"],
+      ["subOrchestrator", "elsewhere"],
       ["subOrchestrator", "sub-a"],
       ["subOrchestrator", "sub-b"],
     ]);
