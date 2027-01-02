@@ -172,9 +172,12 @@ export const closedRequestsPrompt = Effect.fn("fork.updateBarrier.closedRequests
     return feedback ? `${call}\n\nThe user said:\n${feedback}` : call;
   });
   const asked = approvals.length > refusals.length;
-  const replies = answers.flatMap(({ answers: given, questionTextById }) =>
-    Object.entries(given).flatMap(([id, answer]) => {
-      const reply = (Array.isArray(answer) ? answer.join(", ") : String(answer)).trim();
+  const replies = answers.flatMap(({ answers: given, questionTextById, attachmentsByQuestionId }) =>
+    [...new Set([...Object.keys(given), ...Object.keys(attachmentsByQuestionId)])].flatMap((id) => {
+      const answer = given[id] ?? "";
+      const text = (Array.isArray(answer) ? answer.join(", ") : String(answer)).trim();
+      const attached = (attachmentsByQuestionId[id] ?? []).length > 0;
+      const reply = text === "" && attached ? "See the attached files." : text;
       return reply === "" ? [] : [`${questionTextById?.[id] ?? id}\n${reply}`];
     }),
   );
@@ -190,9 +193,7 @@ export const closedRequestsPrompt = Effect.fn("fork.updateBarrier.closedRequests
             `Your question was answered, but the restart came before the answer reached you:\n\n${replies.join("\n\n")}`,
           ]),
     ].join("\n\n"),
-    attachments: answers.flatMap((answer) =>
-      Object.values(answer.attachmentsByQuestionId ?? {}).flat(),
-    ),
+    attachments: answers.flatMap((answer) => Object.values(answer.attachmentsByQuestionId).flat()),
   };
   return prompt;
 });

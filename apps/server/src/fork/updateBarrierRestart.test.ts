@@ -3,6 +3,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   EventId,
   MessageId,
@@ -438,6 +439,34 @@ describe("a restart behind the update barrier", () => {
       const texts = yield* continuationsOf(runId);
       assert.lengthOf(texts, 1);
       assert.include(texts[0], "Which color?\nBlue");
+    }).pipe(Effect.provide(layerServer)),
+  );
+
+  it.effect("an answer that is only an attachment goes on with the run too", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const runId = yield* askingRun("user_input");
+      const { store, gate } = yield* raised;
+      const image = {
+        type: "image",
+        id: ChatAttachmentId.make("swatch"),
+        name: "swatch.png",
+        mimeType: "image/png",
+        sizeBytes: 1,
+      } as const;
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("command:answer"),
+        threadId,
+        requestId,
+        answers: { color: "" },
+        attachmentsByQuestionId: { color: [image] },
+      });
+      yield* restart(store, gate);
+      assert.isTrue(yield* runContinuation(runId));
+      const { messages } = yield* orchestrator.getThreadProjection(threadId);
+      assert.include(messages.at(-1)?.text, "Which color?");
+      assert.deepEqual(messages.at(-1)?.attachments, [image]);
     }).pipe(Effect.provide(layerServer)),
   );
 
