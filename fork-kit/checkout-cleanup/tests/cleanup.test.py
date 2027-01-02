@@ -152,9 +152,12 @@ class Case(unittest.TestCase):
         return key
 
     def settings(self, **other):
+        return tool.Settings(self.settings_file(**other))
+
+    def settings_file(self, **other):
         path = self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section, **other}))
         os.chmod(path, 0o600)
-        return tool.Settings(path)
+        return path
 
     def run_tool(self, really=True, now=None, **other):
         """The run's exit code and its lines as one text."""
@@ -617,13 +620,17 @@ class TakenOff(Case):
         for url in ('https://github.com/O/R', 'git@work-login:o/r.git', '/srv/mirror/o/r'):
             with self.subTest(url):
                 self.git(path, 'config', 'remote.origin.url', url)
-                self.stays(path, '1: dist/mine, ...')
+                with self.assertRaisesRegex(tool.Keep, '1: dist/mine, ...'):
+                    tool.no_changes(path, self.settings())
+                self.stays(path, 'origin is on this machine' if url.startswith('/') else '1: dist/mine, ...')
         shutil.rmtree(os.path.join(path, 'dist'))
         self.git(path, 'config', 'remote.origin.url', 'https://github.com/o/r.git')
         self.git(path, 'config', '--add', 'remote.origin.url', 'https://github.com/other/r.git')
         self.stays(path, 'expected one origin URL', code=1)
         self.git(path, 'config', '--unset-all', 'remote.origin.url')
-        self.stays(path, 'no origin URL')
+        with self.assertRaisesRegex(tool.Keep, 'no origin URL'):
+            tool.no_changes(path, self.settings())
+        self.stays(path, 'kept')
         self.git(path, 'config', 'remote.origin.url', 'https://github.com/o/r.git')
         self.goes(path)
         # Another repository, and no setting: today's answer.
@@ -726,6 +733,51 @@ class Keeps(Case):
         self.git(path, 'reset', '-q', '--hard', 'main')
         self.git(path, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', 'HEAD')
         self.stays(path, 'only a reflog has')
+
+    def test_what_is_inside_a_checkout_is_told_without_reading_a_file_of_it(self):
+        path, outside = self.clone(), self.at('outside')
+        inside = os.path.join(path, 'node_modules')
+        for number in range(20):
+            self.write(os.path.join(inside, 'x', f'{number}.js'), 'x')
+        os.makedirs(os.path.join(outside, '.git'))
+        os.symlink(outside, os.path.join(inside, 'link'))       # never entered: it would keep the checkout
+        real, read = os.lstat, []
+
+        def lstat(name, **changed):
+            read.append(os.path.relpath(name, path))
+            st = real(name)
+            return mock.Mock(st_mode=st.st_mode, st_dev=changed.get(read[-1], st.st_dev),
+                             st_file_attributes=0x400 if read[-1] == changed.get('junction') else 0)
+        with mock.patch.object(tool.os, 'lstat', lstat):
+            tool.nothing_inside(path)
+        self.assertEqual(sorted(read), ['.', 'node_modules', os.path.join('node_modules', 'x')])
+        with mock.patch.object(tool.os, 'lstat', lambda name: lstat(name, node_modules=-1)):
+            with self.assertRaisesRegex(tool.Keep, 'another disk is mounted inside'):
+                tool.nothing_inside(path)
+        for make in (lambda git: os.makedirs(git), lambda git: self.write(git, 'gitdir: ../../.git/modules/x')):
+            nested = os.path.join(inside, 'x', '.git')          # a clone's folder, a submodule's file
+            make(nested)
+            self.kept(path, 'another git folder inside')
+            with mock.patch.object(tool.os, 'lstat', lambda name: lstat(name, junction='node_modules')):
+                tool.nothing_inside(path)                       # a junction is not entered either
+            shutil.rmtree(nested) if os.path.isdir(nested) else os.unlink(nested)
+
+    def test_an_entry_whose_type_cannot_be_read_keeps_the_checkout(self):
+        path, scandir = self.clone(), os.scandir
+        lost = os.path.join(path, 'node_modules', 'lost')
+
+        def refused(**_):
+            raise PermissionError(13, 'Permission denied', lost)
+        # A file system that lists no types: the answer is an error, or "nothing" for an entry that is gone.
+        for answer, why in ((refused, 'Permission denied'), (lambda **_: False, 'No such file')):
+            entry = mock.Mock(path=lost, is_file=answer, is_dir=answer, is_symlink=answer)
+            entry.name = 'lost'
+
+            def listing(top):
+                return contextlib.nullcontext([entry]) if top == os.path.dirname(lost) else scandir(top)
+            os.makedirs(os.path.dirname(lost), exist_ok=True)
+            with self.subTest(why), mock.patch.object(tool.os, 'scandir', listing):
+                self.kept(path, why, code=1)
 
     def test_a_changed_an_untracked_and_a_precious_ignored_file(self):
         for name, why in (('a.txt', 'uncommitted'), ('new.txt', 'uncommitted or untracked'), ('.env', 'only here')):
@@ -890,6 +942,8 @@ class Keeps(Case):
         far = self.clone('far')
         shutil.move(self.hub, self.hub + '.away')
         self.kept(far, 'could not read', code=1)
+        self.write(os.path.join(far, 'new.txt'), 'mine')        # a reason of its own needs no answer: no failure
+        self.kept(far, 'uncommitted or untracked')
 
     def test_a_checkout_a_process_works_in(self):
         path = self.clone()
@@ -944,6 +998,23 @@ class Keeps(Case):
             answers.append('')
             with self.assertRaisesRegex(tool.Unreadable, 'lsof named no process'):
                 tool.in_use()
+
+    def test_check_reads_the_settings_and_the_threads_and_looks_at_no_checkout(self):
+        self.clone()
+        self.settings()
+        err = io.StringIO()
+        with mock.patch.object(tool.Run, 'checkouts', side_effect=AssertionError('a scan')), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+            check = ['check', '--config', self.at('machine.json')]
+            self.assertEqual(tool.main(check), 0)
+            self.assertIn('1 roots, 1 folders', out.getvalue())
+            self.write(self.database, 'no database')
+            self.assertEqual(tool.main(check), 2)
+            self.section['roots'] = []
+            self.settings_file()
+            self.assertEqual(tool.main(check), 2)
+        self.assertRegex(err.getvalue(), r'T3 database .*\n.*must name at least one folder')
+        self.assertFalse(os.path.exists(self.at('home', '.local')))
 
     def test_everything_when_the_threads_cannot_be_read(self):
         path = self.clone()

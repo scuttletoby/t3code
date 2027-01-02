@@ -46,6 +46,7 @@ import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import * as OwnHandoffRead from "./handoff/ownHandoffRead.ts";
 import * as KernelFiles from "./kernelFiles.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
@@ -55,6 +56,7 @@ import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
+import * as ProtectedAccountCheck from "./protectedAccountCheck.ts";
 import * as PullRequestHold from "./pullRequestHold.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -65,6 +67,7 @@ import * as PromptMirror from "./promptMirror.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
+import * as WaitingFacts from "./waitingFacts.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
@@ -139,6 +142,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   // The one slot gate; its count is also written beside server-runtime.json for the agent-slots
   // hook (agentSlotsCountFile.ts, fork issue 849).
   AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
+  // Messages that found no free slot, sent by the server once one is: /mcp and the filler's routes.
+  HeldMessages.layer,
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
   CheckoutCleanup.layer,
@@ -218,7 +223,8 @@ export const handoffThreadsSkipIdleCompaction = Layer.merge(
  * provider switch plan built there reads the switch check (fork/mcpProfileSwitchCheck.ts) too.
  */
 export const mcpProfileTurnCheck = Layer.merge(
-  McpProfileTurnCheck.layer,
+  // Nearest upstream's registry: a protected project's sessions, on its picked account only.
+  McpProfileTurnCheck.layer.pipe(Layer.provide(ProtectedAccountCheck.layer)),
   McpProfileSwitchCheckLayer.layer,
 );
 
@@ -239,6 +245,7 @@ export const layerRoutes = Layer.mergeAll(
     Effect.gen(function* () {
       yield* UsagePacer.UsagePacer;
       yield* SlotGate.SlotGate;
+      yield* HeldMessages.HeldMessages;
     }).pipe(Effect.withSpan("ForkLayers.mcpGatesPresent")),
   ),
   // Runs when nothing is busy and no updateCommand is set; shares ServerSelfUpdate in server.ts.
@@ -297,6 +304,8 @@ export const layerRoutes = Layer.mergeAll(
   // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
   // for the Waiting on you page; a signed-in session only.
   NeedsYouRoutes.layer,
+  // Since when things wait here and the daily check's flags, for that page (issue 3290).
+  WaitingFacts.layer,
   // GET /api/fork/role-questions and POST .../answer, .../dismiss: the answer card of a role
   // thread's kept questions (issue 808); a signed-in session only.
   RoleQuestionRoutes.layer.pipe(Layer.provide(OwnerQuestionStore.layer)),

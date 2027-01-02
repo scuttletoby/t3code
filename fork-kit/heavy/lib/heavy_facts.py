@@ -83,7 +83,7 @@ project's writer cost as before. Other users' agents cost the start cost, never 
 older or newer file is no runs (the start cost; a v2 file's runs have no time, so they count as old, while its live
 scopes are kept); a busy file lock skips learning once.
 """
-import collections, datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess
+import bisect, collections, datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess
 import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
@@ -2134,15 +2134,41 @@ def agent_usage(rule, facts, learned, own_scopes):
     return math.ceil(used), details
 
 
-def growth_amounts(rule, rows, now_s):
-    """#2850: ([{agents, mb}] or None, seconds seen) from the recorder's lines, oldest first: for each number of agents
+def _point(points, agents, mb):
+    """Add one measured count to the rising points: never less than for fewer agents, the same amount one point."""
+    mb = max(mb, points[-1]['mb'] if points else 0)
+    if points and points[-1]['mb'] == mb:
+        points[-1]['agents'] = agents           # the same amount up to this count
+    elif mb > 0:                                # agents that never grew: a broken reading, not calm ones
+        points.append({'agents': agents, 'mb': mb})
+
+
+def _p99(growth):
+    return math.ceil(sorted(growth)[min(len(growth) - 1, len(growth) * AGENT_AMOUNT_PERCENTILE // 100)])
+
+
+def growth_amounts(rule, rows, now_s, runs=()):
+    """#2850: ([{agents, mb}] or None, the same by starting agents or None, seconds seen) from the recorder's lines,
+    oldest first: for each number of agents
     with AGENT_AMOUNT_COUNT_SECONDS of readings the p99 of how much all agents together grew within
     AGENT_AMOUNT_SECONDS from there, each counted up to its charge (`usedMb`), never less than for fewer agents
     (cr.agent_growth_mb reads it). None, so today's rule, below a day of time with agents in it. A line with no
     measured agent (including older logs blind to agents of other users, #2841) is no evidence and
     ends the stretch, as a gap or a clock that went back does. A line of a kit before `usedMb` counts the agents'
     whole use less what each of its growths has above the largest charge the rule allows, so an update does not start
-    the day again."""
+    the day again.
+
+    By starting agents: the p99 of the same growth over the readings with at least that many agents `starting`, once
+    there are AGENT_AMOUNT_COUNT_SECONDS of them. A line of a kit before `starting` counts the agents of `runs`
+    ([(first, last reading)] of the runs still known) that were new then. A run no longer known makes that count too
+    low, so its growth only raises the amount of fewer."""
+    born = sorted(first for first, _ in runs)
+    grown_up = sorted(min(last, first + AGENT_SETTLE_SECONDS) for first, last in runs)
+
+    def starting_of(row):
+        if 'starting' in row:
+            return row['starting'] if type(row['starting']) is int else 0
+        return bisect.bisect_right(born, row['atS']) - bisect.bisect_right(grown_up, row['atS'])
     rest = max(math.floor(k['startMb'] * rule['learnedBounds']['maxPercent'] / 100) - cr.usual_mb(rule, name)
                for name, k in rule['kinds'].items() if k['group'] == 'agent')
 
@@ -2165,15 +2191,16 @@ def growth_amounts(rule, rows, now_s):
             continue
         if last is None or last[1] != used[0] or not 0 <= at - last[0] <= AGENT_AMOUNT_GAP_SECONDS:
             stretches.append([])
-        stretches[-1].append((at, used[1], row['agents']))
+        stretches[-1].append((at, used[1], row['agents'], starting_of(row)))
         last = at, used[0]
     seen_s = sum(s[-1][0] - s[0][0] for s in stretches)
     if seen_s < AGENT_AMOUNT_DAY_SECONDS:
-        return None, seen_s
+        return None, None, seen_s
     grew = {}                                   # agents: [seconds read, growth from each reading]
+    began = []                                  # the readings with starting agents: (how many, seconds, growth)
     for s in stretches:
         end, tops = 0, collections.deque()      # tops: the window's readings, each higher than those after it
-        for i, (at, used, agents) in enumerate(s):
+        for i, (at, used, agents, starting) in enumerate(s):
             if s[-1][0] < at + AGENT_AMOUNT_SECONDS:
                 break                           # not seen to its end
             while end < len(s) and s[end][0] <= at + AGENT_AMOUNT_SECONDS:
@@ -2186,17 +2213,29 @@ def growth_amounts(rule, rows, now_s):
             of = grew.setdefault(agents, [0, []])
             of[0] += s[i + 1][0] - at
             of[1].append(s[tops[0]][1] - used)
-    points = []
+            if starting > 0:
+                began.append((starting, s[i + 1][0] - at, of[1][-1]))
+    points, starts = [], []
     for agents, (read_s, growth) in sorted(grew.items()):
-        if read_s < AGENT_AMOUNT_COUNT_SECONDS:
-            continue
-        mb = math.ceil(sorted(growth)[min(len(growth) - 1, len(growth) * AGENT_AMOUNT_PERCENTILE // 100)])
-        mb = max(mb, points[-1]['mb'] if points else 0)
-        if points and points[-1]['mb'] == mb:
-            points[-1]['agents'] = agents       # the same amount up to this count
-        elif mb > 0:                            # agents that never grew: a broken reading, not calm ones
-            points.append({'agents': agents, 'mb': mb})
-    return points or None, seen_s
+        if read_s >= AGENT_AMOUNT_COUNT_SECONDS:
+            _point(points, agents, _p99(growth))
+    for starting in range(1, max((n for n, _, _ in began), default=0) + 1):
+        began = [reading for reading in began if reading[0] >= starting]
+        if sum(read_s for _, read_s, _ in began) < AGENT_AMOUNT_COUNT_SECONDS:
+            break
+        _point(starts, starting, _p99([growth for _, _, growth in began]))
+    return points or None, points and starts or None, seen_s
+
+
+def known_runs(rule, state_dir):
+    """[(first, last reading)] in epoch seconds of this user's agent runs still on file; one that runs has no end."""
+    out = []
+    for name in (AGENT_RUNS_FILE, AGENT_RUNS_OTHER_FILE):
+        runs, live, _ok = read_agent_runs(rule, os.path.join(state_dir, name), [])
+        out += [(r['atMs'] / 1000 - r['ranS'], r['atMs'] / 1000) for of in runs.values() for r in of
+                if cr.is_num(r.get('ranS')) and r['ranS'] >= 0]
+        out += [(rec['first'], math.inf) for rec in live.values() if rec['first'] is not None]
+    return out
 
 
 def _growth_points(value):
@@ -2210,28 +2249,29 @@ def _growth_points(value):
 
 
 def agent_growth(hq, rule, state_dir, now_s):
-    """growth_amounts from this user's log, worked out at most every AGENT_AMOUNT_SECONDS: (points or None, seconds
-    seen). The kept answer is only a shortcut: missing, broken, older or from the future, it is worked out again."""
+    """growth_amounts from this user's log, worked out at most every AGENT_AMOUNT_SECONDS: (points or None, points by
+    starting agents or None, seconds seen). The kept answer is only a shortcut: missing, broken, older, from the future
+    or of a kit before `byStarting`, it is worked out again."""
     path, now_s = os.path.join(state_dir, AGENT_AMOUNT_FILE), math.floor(now_s)
     try:
         with open(path, encoding='utf-8') as f:
             kept = cr.loads(f.read(1 << 14))
         if (kept['v'] == 1 and type(kept['atS']) is int and 0 <= now_s - kept['atS'] < AGENT_AMOUNT_SECONDS
                 and type(kept['seenS']) is int):
-            return _growth_points(kept['byAgents']), kept['seenS']
+            return _growth_points(kept['byAgents']), _growth_points(kept['byStarting']), kept['seenS']
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
         rows = hq._history(state_dir, AGENT_GROWTH_FILE, now_s - AGENT_AMOUNT_LOOKBACK_SECONDS)
-        points, seen_s = growth_amounts(rule, rows, now_s)
+        points, starts, seen_s = growth_amounts(rule, rows, now_s, known_runs(rule, state_dir))
     except OSError:
-        return None, 0
+        return None, None, 0
     try:
         if writable_state_home():
-            _write_state(path, {'v': 1, 'atS': now_s, 'byAgents': points, 'seenS': seen_s})
+            _write_state(path, {'v': 1, 'atS': now_s, 'byAgents': points, 'byStarting': starts, 'seenS': seen_s})
     except OSError:
         pass
-    return points, seen_s
+    return points, starts, seen_s
 
 
 def usual_seconds(hq, rule, state_dir, kind, rule_kind):
@@ -2395,7 +2435,8 @@ def growth_sample(rule, host, scopes, complete, now_s, readings, own_scopes):
         used_mb, over = agent_usage(rule, readings['facts'], readings['learned'], own_scopes)
         if over:
             row['overshoots'] = over
-        row.update(agents=len(scopes), tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
+        row.update(agents=len(scopes), starting=sum(p.get('starting') is True for p in readings['facts']['pieces']),
+                   tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
                    otherGrowMb=largest(untagged), agentsMb=math.ceil(total), usedMb=used_mb)
     return row
 
@@ -2461,6 +2502,8 @@ def read_machine(rule, where, carry, now):
             notes += waiter_notes(t, installed)
             continue
         running += 1
+        if where.get('holdNote') and where['holdNote'](t):      # #2467: its work is counted twice
+            notes.append(where['holdNote'](t))
         scope = t.get('scope')
         demand = None
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
@@ -2984,16 +3027,16 @@ def without_owes(readings):
 
 
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=(),
-           mode='reserve', points=None, shadow=None):
+           mode='reserve', points=None, starts=None, shadow=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
     project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged.
     step_cost: the learned cost map of the asked job's step (step_learned, `--step`), which replaces its kind's.
     pending: (raw kind, count) of the caller's starts that run nowhere yet (`--pending`): added to the ask's cost.
     mode: heavy.capacity.mode; points: the measured growth of all agents together (agent_growth), None without any:
-    then every mode answers as "reserve" (#2850). shadow: the starts it holds ([{kind, mb}], Shadow.held), None:
+    then every mode answers as "reserve" (#2850); starts: the same by how many of them started. shadow: the starts it holds ([{kind, mb}], Shadow.held), None:
     no start's ask, so only one answer."""
     if mode == 'real' and points:
-        rule = dict(rule, agentGrowth=points)
+        rule = dict(rule, agentGrowth=points, startGrowth=starts)
     given = readings                # #2850: with each running job's owesMb, which only mode real decides by
     if mode != 'real':
         readings = without_owes(readings)
@@ -3071,16 +3114,17 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     blocks = eval_rule.get('growthBlocks') is True
     other, _, _, other_within = evaluate(dict(eval_rule, growthBlocks=not blocks), facts_eval, readings)
     other_free = not basic and not busy_cpu and (other_within or other['admit'])
-    points = None if mode == 'reserve' else points
+    points, starts = (None, None) if mode == 'reserve' else (points, starts)
     growth = {'mode': mode, 'mb': points and cr.agent_growth_mb(points, readings['queue']['agents']),
-              'byAgents': points}
+              'byAgents': points, 'byStarting': starts}
     if points and shadow is not None:           # #2850: both rules on this one reading
         # The starts held are not there yet: each owes just its charge, and counts as one more of its group.
         kinds = {f'held-{i}': {k: v for k, v in dict(rule['kinds'][cr.capacity_kind(rule, h['kind'])], startMb=max(
             1, h['mb'])).items() if k != 'plusDeclared'} for i, h in enumerate(shadow)}
         for name, by_rule, source, held in (
                 ('reserve', dict(eval_rule, agentGrowth=None), without_owes(given), []),
-                ('real', dict(eval_rule, agentGrowth=points, kinds=dict(eval_rule['kinds'], **kinds)),
+                ('real', dict(eval_rule, agentGrowth=points, startGrowth=starts,
+                              kinds=dict(eval_rule['kinds'], **kinds)),
                  given, [{'kind': k, 'demandMb': None} for k in kinds])):
             facts_by = facts_group if source is readings else per_project(
                 rule, facts_for(source, group, job), learned)[0]
@@ -3780,6 +3824,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'reserveDir': reserve_dir()}
         if hasattr(hq, 'container_cgroups'):    # #2698: what each job's labelled containers hold counts as its use
             where['containers'] = lambda scope, own: hq.container_cgroups(where['queueDir'], scope, own)
+        if hasattr(hq, 'hold_note'):
+            where['holdNote'] = hq.hold_note
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
@@ -3825,14 +3871,14 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         if caps:
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
-        points = None
+        points = starts = None
         if settings['mode'] != 'reserve':       # #2850: per call, so the setting counts at once, both ways
             # A nonempty curve keeps the shared rule even with no history. Only already measured
             # agents owe zero. Unread starts, job debts, the margin and pressure checks still count.
             if settings['zeroAgentGrowth']:
                 points = [{'agents': 1, 'mb': 0}]
             else:
-                points, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
+                points, starts, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
                 if points is None:
                     readings = dict(readings, notes=list(readings['notes']) + [
                         f'capacity mode {settings["mode"]}: {seen_s // 3600} h of agent growth seen, less than a day (or '
@@ -3844,7 +3890,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             if step_notes:
                 readings = dict(readings, notes=list(readings['notes']) + step_notes)
         asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job,
-                 own_agent_project(), step_cost, opts.get('--pending', ()), settings['mode'], points)
+                 own_agent_project(), step_cost, opts.get('--pending', ()), settings['mode'], points, starts)
         box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
 
         def answered(shadow=None):

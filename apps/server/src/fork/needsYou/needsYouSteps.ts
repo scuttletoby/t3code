@@ -189,16 +189,21 @@ export const ownStep = (
 export const openStepsForPage = (
   records: ReadonlyArray<StepRecord>,
   titleOf: (threadId: string) => string | null,
+  projectOf: (threadId: string) => string | undefined = () => undefined,
 ): ReadonlyArray<NeedsYouStep> =>
   records
     .filter((record) => record.state === "open")
     .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-    .map((record) => ({
-      id: record.id,
-      step: record.step,
-      ...stepFields(record),
-      why: record.why,
-      threadId: record.threadId as NeedsYouStep["threadId"],
-      threadTitle: titleOf(record.threadId),
-      createdAt: record.createdAt,
-    }));
+    .map((record) => {
+      const project = projectOf(record.threadId);
+      return {
+        id: record.id,
+        step: record.step,
+        ...stepFields(record),
+        why: record.why,
+        threadId: record.threadId as NeedsYouStep["threadId"],
+        threadTitle: titleOf(record.threadId),
+        ...(project === undefined ? {} : { project }),
+        createdAt: record.createdAt,
+      };
+    });

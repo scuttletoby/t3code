@@ -228,6 +228,44 @@ Scans report matching losses as `acceptedPromptGaps`. New gaps, changed prompts
 and conflicting events still fail. Keep the decision file private and use the
 updated kit for subsequent scans.
 
+### Accepting a lost session by name
+
+Look for the original on every machine and in every backup first. A session whose
+file is truly gone can be accepted with the same command and a `sessions` array.
+Name every field. There is no wildcard.
+
+```json
+{
+  "sessions": [
+    {
+      "provider": "claude",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "a",
+      "id": "11111111-2222-4333-8444-555555555555",
+      "reason": "disk replaced before the first capture"
+    }
+  ]
+}
+```
+
+Run a scan first. The import accepts only what that scan recorded as lost: a session
+known from T3 or agent-history without an archived original, or a provider file that
+check saw and that was gone before the next capture. For a file other than a session
+transcript, `id` is its path below the source root, or both UUIDs joined by `_` for
+a second Codex rollout. It refuses an unknown ID, one that is archived or still
+present, and any ID whose provider folder was unavailable or empty. One bad entry
+rejects the whole file. Importing the same decision again changes nothing, and a
+different reason for an accepted ID is refused.
+
+Raw counters stay as they were. `acceptedMissingNative`, `acceptedMissingHistory`
+and `acceptedUnverified` say how much of `missingNative`, `missingHistory` and
+`unverified` was accepted, and only the rest fails. A runner that compares raw
+counters must subtract them. When an accepted session comes back it is captured as
+usual and its decision ends. Losing it again before a capture fails until
+it is accepted again. A lost T3 row or a file with an older archived revision cannot
+be accepted.
+
 ### After agent-history drains on macOS
 
 Use the same store and config as a manual capture. The launcher can start under
@@ -299,7 +337,14 @@ the receipt with the same four fields as `after-drain` above. Record `started`
 before capture, with fractional seconds. The due check decides timing only.
 Check both phase results for failures, including any nonzero `promptGaps`,
 even if an older counter was higher. Only `accept-gaps` can acknowledge a
-specific historical prompt. Leave the last success intact on failure.
+specific historical prompt or lost session. Leave the last success intact on failure.
+
+Phase exit 1 means the scan finished with coverage gaps. A runner that still
+records success over reviewed old gaps must compare every failing counter,
+including `missingHistory`, `missingNative`, `unresolved` and `skipped`, and log
+that it did so. Agent history names a Codex session by its rollout file. The kit
+matches that name to the archived UUID, so a rise in `missingHistory` means a
+session without an original.
 
 ### Native Windows capture
 
@@ -350,8 +395,9 @@ pause capture without refreshing the receipt and silence all popups.
 Monitor checks every five minutes. The scheduled monitor gives a missing or
 stale receipt one wake (15 minutes) to recover at logon. It reports PENDING
 for up to two hours with the capture lock held. Stale and running share a
-clock. When a deferral ends or Monitor resumes after a gap longer than
-15 minutes, capture gets a fresh wake. The 24-hour outage limit includes
+clock. When a deferral ends, Monitor resumes after a gap longer than
+15 minutes, or its first run since GREEN finds a pending retry, capture gets
+a fresh wake. The 24-hour outage limit includes
 repeated deferrals but excludes those gaps in monitoring. A completed
 capture with new items awaiting retry restarts that limit. A retry turns
 RED when the same item misses three consecutive captures or a pending

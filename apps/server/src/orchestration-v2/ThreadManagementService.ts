@@ -88,6 +88,7 @@ import {
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { onlyPicked } from "../fork/protectedAccount.ts"; // Fork
 import * as ModelPolicyBackstop from "../fork/modelPolicyBackstop.ts"; // Fork: model policy backstop
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
@@ -746,6 +747,7 @@ const make = Effect.gen(function* () {
         Effect.map((current) =>
           resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId),
         ),
+        onlyPicked(serverSettings, input), // Fork
       );
 
   const hasReceipt: ThreadManagementServiceShape["hasReceipt"] = (commandId) =>

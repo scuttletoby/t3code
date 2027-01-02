@@ -21,7 +21,8 @@ The `end` step prints one line in every app job, passed or not:
 
 ```
 fork-ci-pressure: job failure; 612 s since start; memory stall full 14.2% some 30.1% of the job;
-full avg10/60/300 22.0/18.4/12.9%; available 310 MB, swap used 1024 MB, OOM kills 1;
+full avg10/60/300 22.0/18.4/12.9%; disk stall full 3.1% some 9.4%, CPU wait some 41.0% of the job;
+available 310 MB, swap used 1024 MB, OOM kills 1;
 cgroup /fleet.slice/fork-fleet-x.service: high None MB max None MB use 2900 MB, events high None max None oom_kill None, full 15.0%; ...
 ```
 
@@ -29,12 +30,17 @@ cgroup /fleet.slice/fork-fleet-x.service: high None MB max None MB use 2900 MB, 
   some tasks of the machine waited for memory (`/proc/pressure/memory`, from
   its `total` counters between `start` and `end`).
 - **avg10/60/300**: the kernel's own full-stall averages at the end.
+- **disk stall, CPU wait**: the same shares for the disk and the processor
+  (`/proc/pressure/io`, `cpu`). In this line only: not in the note, so no
+  re-run is decided by them. A job whose whole log stands still for minutes
+  (#3381) had a stalled disk when the disk share is high; when memory,
+  disk and CPU are all low, its host most likely paused the machine.
 - **OOM kills**: `/proc/vmstat` `oom_kill` since `start`.
 - **cgroup**: the job's own cgroup and each ancestor with a memory limit (the
   box: a slice or unit with `MemoryHigh` or `MemoryMax`), with limit, use,
   `memory.events` (high, max, oom_kill) since `start` and its own stall share.
 
-A job that did not succeed also leaves the same numbers as one notice
+A job that did not succeed also leaves the memory numbers as one notice
 annotation (`fork-ci-pressure`), which the decision reads from GitHub after the
 run. `null` (or `None` in the line) is a number that could not be read: no
 start sample, a reboot in between, a file the runner cannot see.

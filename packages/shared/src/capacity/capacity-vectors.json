@@ -280,6 +280,64 @@
       "expect": { "owedMb": 8544, "freeMb": 3884, "admit": true, "reason": "fits" }
     },
     {
+      "name": "Starting agents join the one amount once it was measured with as many starting",
+      "why": "All four owe 11688 alone; with two or more starting all agents grew 4000 together. Free 14000 - 1572 - 4000; the 2700 of calm agents would be too little.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 2, "mb": 4000 }],
+      "expect": { "owedMb": 4000, "freeMb": 8428, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "More starting agents than were measured: those beyond owe their whole debt",
+      "why": "Measured up to two: 4000 for them and the settled one, 2922 each for the other two and for the one not read yet 3072. Free 14000 - 1572 - 12916 is under zero.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": null, "starting": true }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 2, "mb": 4000 }],
+      "expect": { "owedMb": 12916, "freeMb": -488, "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "A measured start amount never owes more than the starting agents' debts",
+      "why": "One starting agent that uses 2900 can still grow 172: 2700 + 172, not the 4000 measured with one starting. Free 14000 - 1572 - 2872.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 14000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 2900, "starting": true },
+          { "kind": "agent-writer", "demandMb": 150 },
+          { "kind": "agent-writer", "demandMb": 150 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "agentGrowth": [{ "agents": 10, "mb": 2700 }],
+      "startGrowth": [{ "agents": 1, "mb": 4000 }],
+      "expect": { "owedMb": 2872, "freeMb": 9556, "admit": true, "reason": "fits" }
+    },
+    {
       "name": "Starting agents owe their whole debt under today's rule",
       "why": "Three starting: 3 x 2922 = 8766; the settled one 234 and its growth of 2688. Free 14000 - 1572 - 11688 = 740.",
       "facts": "idle-agents-16gb",
@@ -3938,6 +3996,124 @@
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
       "expect": { "level": "elevated", "calmSinceMs": null }
+    },
+    {
+      "name": "#2778: one stall sample in a wait that is read often is noted",
+      "why": "Full avg10 1 is at the calm line, the last read was 12.5 s ago (half of pressure.elevatedConfirmSeconds 25): noted, the wait goes on.",
+      "facts": "host-12gb-idle",
+      "patch": { "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 } },
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 950000,
+        "waitReadMs": 987500,
+        "swapFreeMb": 4096
+      },
+      "nowMs": 1000000,
+      "expect": {
+        "level": "elevated",
+        "calmSinceMs": 950000,
+        "elevatedSeenMs": 1000000,
+        "waitReadMs": 1000000
+      }
+    },
+    {
+      "name": "#2778: reads too far apart forgive no stall",
+      "why": "The last read was 12.501 s ago: reads that far apart cannot tell one stall from many, so the wait starts again.",
+      "facts": "host-12gb-idle",
+      "patch": { "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 } },
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 950000,
+        "waitReadMs": 987499,
+        "swapFreeMb": 4096
+      },
+      "nowMs": 1000000,
+      "expect": {
+        "level": "elevated",
+        "calmSinceMs": null,
+        "elevatedSeenMs": null,
+        "waitReadMs": null
+      }
+    },
+    {
+      "name": "#2778: the step to ok waits until calm has lasted after the stall",
+      "why": "The wait of 60 s is over, but the first calm read after the stall was 24.999 s ago (pressure.elevatedConfirmSeconds 25). Still elevated.",
+      "facts": "host-12gb-idle",
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 960000,
+        "stallOverMs": 975001,
+        "swapFreeMb": 4096,
+        "waitReadMs": 999500
+      },
+      "nowMs": 1000000,
+      "expect": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 960000,
+        "stallOverMs": 975001,
+        "waitReadMs": 1000000
+      }
+    },
+    {
+      "name": "#2778: one stall in the wait, calm for 25 s after it: ok",
+      "why": "Calm since 0 but for one stall sample, and calm again for 25 s: both waits are over, so it steps down.",
+      "facts": "host-12gb-idle",
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "elevatedSeenMs": 960000,
+        "stallOverMs": 975000,
+        "swapFreeMb": 4096,
+        "waitReadMs": 999500
+      },
+      "nowMs": 1000000,
+      "expect": { "level": "ok", "calmSinceMs": null, "elevatedSeenMs": null }
+    },
+    {
+      "name": "#2778: a second stall in the same wait restarts it",
+      "why": "A stall 25 s after the first one of this wait is pressure that goes on: the wait starts again.",
+      "facts": "host-12gb-idle",
+      "patch": { "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 } },
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 950000,
+        "elevatedSeenMs": 975000,
+        "swapFreeMb": 4096,
+        "waitReadMs": 999500
+      },
+      "nowMs": 1000000,
+      "expect": {
+        "level": "elevated",
+        "calmSinceMs": null,
+        "elevatedSeenMs": null,
+        "waitReadMs": null
+      }
+    },
+    {
+      "name": "#2778: short memory restarts the wait at once",
+      "why": "Total 12000: margin 1200; available 1799 is under 150% of it. That is no stall, so nothing is forgiven.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "totalMb": 12000,
+        "availableMb": 1799,
+        "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 }
+      },
+      "ask": { "kind": "agent-light" },
+      "previous": {
+        "level": "elevated",
+        "calmSinceMs": 0,
+        "swapFreeMb": 4096,
+        "waitReadMs": 999500
+      },
+      "nowMs": 1000000,
+      "expect": { "level": "elevated", "calmSinceMs": null, "elevatedSeenMs": null }
     },
     {
       "name": "#800 both ways: available exactly at the calm share steps down",

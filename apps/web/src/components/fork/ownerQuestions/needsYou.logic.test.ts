@@ -11,12 +11,9 @@ import {
   combinePrompts,
   isSignedOut,
   needsYou,
-  needsYouCountText,
   needsYouMachines,
   pagePromptIndex,
-  waitingRequestCount,
   type NeedsYouMachine,
-  waitingEmptyTitle,
 } from "./needsYou.logic";
 
 const laptop = EnvironmentId.make("laptop");
@@ -92,14 +89,12 @@ describe("needsYou", () => {
           machineLabel: "Laptop",
           instanceId: ProviderInstanceId.make("codex"),
           providerName: "Work Codex",
-          step: "Open provider settings to sign in.",
         },
         {
           environmentId: server,
           machineLabel: "Server",
           instanceId: ProviderInstanceId.make("claude"),
           providerName: "Claude Agent",
-          step: "Sign in from a terminal on that machine, then refresh provider status in settings.",
         },
       ],
       unread: [],
@@ -144,60 +139,6 @@ describe("needsYouMachines", () => {
   });
 });
 
-const empty = {
-  prompts: { entries: [] },
-  guards: 0,
-  localSteps: 0,
-  questions: 0,
-  signIns: 0,
-  updates: 0,
-  pairings: 0,
-};
-
-describe("needsYouCountText", () => {
-  it("leaves room for the loading or empty state only when no rows are shown", () => {
-    expect(needsYouCountText(empty)).toBe("");
-    expect(needsYouCountText({ ...empty, guards: 1 })).toBe("1 approval");
-    expect(needsYouCountText({ ...empty, localSteps: 1 })).toBe("1 step");
-  });
-
-  it("keeps all page-only rows separate from the sidebar requests", () => {
-    expect(needsYouCountText({ ...empty, questions: 1, signIns: 2, updates: 1, pairings: 3 })).toBe(
-      "1 open question · 2 sign-ins · 1 update · 3 pairings",
-    );
-  });
-});
-
-describe("waitingEmptyTitle", () => {
-  const steps = (nothingWaits: boolean, rows = 0) => ({
-    rows: Array.from({ length: rows }, (_, i) => ({
-      id: String(i),
-      threadId: ThreadId.make(`thread:${i}`),
-      title: "Needs you at Desk",
-      step: "Do it",
-      detail: "",
-    })),
-    problem: null,
-    nothingWaits,
-  });
-
-  it("says nothing waits only when no sign-in waits and the steps were read as none", () => {
-    expect(waitingEmptyTitle(0, steps(true))).toBe("Nothing is waiting on you");
-  });
-
-  it("stays neutral while a sign-in or a step waits", () => {
-    expect(waitingEmptyTitle(1, steps(true))).toBe("No question is waiting");
-    expect(waitingEmptyTitle(0, steps(false, 1))).toBe("No question is waiting");
-  });
-
-  it("stays neutral while the steps load or cannot be read", () => {
-    expect(waitingEmptyTitle(0, { ...steps(false), problem: "cannot be read" })).toBe(
-      "No question is waiting",
-    );
-    expect(waitingEmptyTitle(0, steps(false))).toBe("No question is waiting");
-  });
-});
-
 it("counts each request once across machines and trusts an answer on the source machine", () => {
   const entry = {
     taskId: null,
@@ -236,15 +177,12 @@ it("counts each request once across machines and trusts an answer on the source 
     },
   };
   const index = combinePrompts(server, [local, source]);
-  expect(waitingRequestCount(index, 1)).toBe(5);
-  const prompts = pagePromptIndex(index);
-  expect(needsYouCountText({ ...empty, prompts, guards: 1, localSteps: 2, updates: 1 })).toBe(
-    "5 requests (2 approvals, 3 steps) · 1 update",
-  );
-  // A local Done can reach the step list before the next index refresh.
-  expect(needsYouCountText({ ...empty, prompts, localSteps: 1 })).toBe(
-    "3 requests (1 approval, 2 steps)",
-  );
+  expect(index.entries).toHaveLength(4);
+  // This machine's own steps come from its step list, which a Done reaches first.
+  expect(pagePromptIndex(index).entries.map(({ entry }) => entry.promptId)).toEqual([
+    "approve",
+    "sign-in",
+  ]);
   expect(
     combinePrompts(server, [peer, { ...source, index: { entries: [] } }]).entries,
   ).toHaveLength(0);

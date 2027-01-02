@@ -2328,6 +2328,46 @@ signal.pause()
         watch.done()
         self.assertFalse(os.path.exists(note))
 
+    def test_a_holds_named_containers_count_only_when_they_started_after_it(self):
+        # #2467: by the caller's own label, with no owner label, so heavy never removes them. One that ran before the
+        # hold, has another value or cannot be read counts nothing; Docker down keeps the last note.
+        hq = self.mod.queue_module()
+        unit, since = 'heavy-t-0a1b2c3d.scope', self.mod.boot_ticks()
+        proc = self.mod.PROC = os.path.join(self.dir, 'proc')
+        rows = []
+        for pid, value, started in ((101, 'a', since + 500), (102, 'a', since - 500), (103, 'ab', since + 500),
+                                    (104, 'a', None)):
+            cid = secrets.token_hex(32)
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), 'cgroup'), 'w') as f:
+                f.write(f'0::/docker/{cid}\n')
+            if started is not None:
+                with open(os.path.join(proc, str(pid), 'stat'), 'w') as f:
+                    f.write(f'{pid} (a (b) c) S ' + '0 ' * 18 + f'{started} 0\n')
+            rows.append({'Id': cid, 'State': {'Running': True, 'Pid': pid}, 'Config': {'Labels': {'net': value}}})
+        state = os.path.join(self.dir, 'docker.json')
+        docker = os.path.join(self.dir, 'docker')
+        with open(docker, 'w') as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{FAKE_TOOLS}" "{state}" docker "$@"\n')
+        os.chmod(docker, 0o755)
+
+        def look(**docker_state):
+            with open(state, 'w') as f:
+                json.dump(docker_state, f)
+            watch.look()
+            return hq.container_cgroups(box.queue_dir, unit)
+        box = hq.Box('heavy.slice', '', None, queue_root=os.path.join(self.dir, 'queue'))
+        os.makedirs(os.path.dirname(os.path.dirname(box.queue_dir)), exist_ok=True)
+        watch = self.mod.ContainerWatch(hq, box, docker, unit, (), named='net=a')
+        watch.since = since
+        self.assertEqual(look(containers=rows[1:]), [], 'none of them is the hold\'s')
+        self.assertEqual(look(containers=rows, psMatchesKeyOnly=True), ['/docker/' + rows[0]['Id']])
+        self.assertEqual(look(dockerDown=True), ['/docker/' + rows[0]['Id']], 'the last note')
+        self.assertEqual(look(containers=rows[1:]), [], 'it ended')
+        look(containers=rows)
+        watch.done()
+        self.assertFalse(os.path.exists(hq.note_path(box.queue_dir, unit)))
+
     def test_pid_labels_count_only_for_the_live_owners_job_and_never_trigger_removal(self):
         import io
         from unittest import mock

@@ -64,6 +64,7 @@ import {
   overdue,
   type ThreadNow,
 } from "./ladder.ts";
+import { readLogArchiveAlarms } from "./logArchiveAlarms.ts";
 import { type CommentFacts, parseReport, type PullRequestFacts } from "./reportCheck.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
@@ -1266,7 +1267,19 @@ export const make = Effect.fn("Supervisor.make")(function* (
       .filter((entry) => entry.state === "listing" || entry.state === "listed")
       .toSorted((a, b) => a.at - b.at)
       .slice(0, MAX_ALERTS);
-    const alerts = owed.map((entry) => {
+    // No thread can act on these, so they go to the owner at once. The log archive's own
+    // collector reports them too, but it may be the part that is missing.
+    const archiveAlerts = readLogArchiveAlarms(path.dirname(config.serverTracePath), wall).map(
+      ({ kind, problem, since }) => ({
+        key: `log_archive:${kind}:${problem}:${Math.floor(since)}`,
+        text:
+          problem === "outage"
+            ? `Supervisor: the ${kind} log archive has not worked for 30 minutes. New ${kind} logs may not be archived. See the server log and fork-kit/log-archive/README.md.`
+            : `Supervisor: nothing collects the sealed ${kind} logs. They are safe but use more disk space every day. Install or repair the collector: fork-kit/log-archive/README.md.`,
+        since: DateTime.formatIso(DateTime.makeUnsafe(since)),
+      }),
+    );
+    const ladderAlerts = owed.map((entry) => {
       const text = stepText(entry);
       return {
         key: entry.key,
@@ -1274,6 +1287,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
         since: DateTime.formatIso(DateTime.makeUnsafe(entry.at)),
       };
     });
+    const alerts = [...archiveAlerts, ...ladderAlerts].slice(0, MAX_ALERTS);
     yield* writeFile(alertsPath, `${yield* encodeAlerts({ version: 1, alerts })}\n`);
 
     const toldOf = new Map(acted.map((entry) => [entry.key, entry]));

@@ -152,7 +152,8 @@ browser request (one with `Origin`) gets a plain `404`.
   parent one message the way the wake is sent: queued after its active run, through the slot gate, once per
   parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
   to 1,500 characters. The slot filler's idle alarm and the host kits' alerts use it. With no agent slot free to give
-  the parent a run it is held (in `fork-held-notifies.json` in the state folder, kept over a restart) and sent once
+  the parent a run it is held (`fork/heldMessages.ts`, in `fork-held-notifies.json` in the state folder, kept over
+  a restart; an outside client's refused `t3_thread_send` is held there too) and sent once
   a slot frees, oldest first per parent; a send that fails then is kept and tried again, under a fresh command
   id when T3 recorded the one before as rejected (it does so for one failed read too), at most 8 times over about 20
   minutes. A delegated task's question held for a slot is sent by the same code. A `503` send asked again gets a

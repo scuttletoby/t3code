@@ -92,6 +92,28 @@ describe("ownerQuestionsPage", () => {
 
 // Does a role thread's question wait (upstream) for a file that never named the setting, or named it
 // badly, and does a save refuse a bad value (fork issue 808)?
+describe("checkoutCleanupCommand", () => {
+  const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+  const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+
+  it("is off by default; a bad value in the file reads as off and keeps the other settings", () => {
+    const command = ["/usr/bin/python3", "-I", "/opt/cleanup"];
+    expect(decodeServer({}).checkoutCleanupCommand).toEqual([]);
+    expect(decodeServer({ checkoutCleanupCommand: command }).checkoutCleanupCommand).toEqual(
+      command,
+    );
+    for (const value of [null, "/opt/cleanup", [""], [1], ["/opt/a\0b"], {}]) {
+      const settings = decodeServer({ checkoutCleanupCommand: value, activityProbe: true });
+      expect(settings.checkoutCleanupCommand).toEqual([]);
+      expect(settings.activityProbe).toBe(true);
+      expect(() => decodeServerPatch({ checkoutCleanupCommand: value })).toThrow();
+    }
+    expect(decodeServerPatch({ checkoutCleanupCommand: [] })).toEqual({
+      checkoutCleanupCommand: [],
+    });
+  });
+});
+
 describe("roleQuestionsWait", () => {
   const decodeServer = Schema.decodeUnknownSync(ServerSettings);
   const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);

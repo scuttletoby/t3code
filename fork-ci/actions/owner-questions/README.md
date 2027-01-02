@@ -52,7 +52,7 @@ Known limits (the row stays visible):
   [owner-question template](../../../docs/fork/owner-questions.md) each waiting question's body lacks, in the summary's
   Template column, a `template: owner/repo#N lacks ...` log line and the `incomplete` output. It only reports: it never
   fails the step or writes to an issue, and answered questions are not checked. Only the part names leave the body.
-  `off` checks nothing. Its cases are in [`template-cases.json`](template-cases.json).
+  `off` checks nothing. The optional `Quick yes:` line is named only when it says neither yes nor no. Its cases are in [`template-cases.json`](template-cases.json).
 - **`label` mode:** puts the label on a waiting question that lacks it (a question asked by title), and takes it off an
   answered or closed one. For open issues it first posts a short reason and undo instructions keyed to the label
   event. An interrupted run reuses that comment. Closed issues need no comment because their timeline records

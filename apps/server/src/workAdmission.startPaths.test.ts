@@ -172,6 +172,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: wraps each session's startTurn with the MCP profile check and calls it only from
         // that wrap, so the turn still starts only through the gated turn services below.
         "fork/mcpProfileTurnCheck.ts",
+        // Fork: wraps it the same way with the check for a protected project's account.
+        "fork/protectedAccountCheck.ts",
         "orchestration-v2/ProviderSessionManager.ts",
         "orchestration-v2/ProviderTurnStartService.ts",
         "orchestration-v2/RunExecutionService.ts",

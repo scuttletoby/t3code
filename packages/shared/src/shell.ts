@@ -13,6 +13,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import type { ShellEnvironmentPatch } from "@t3tools/contracts";
+import { nodeLauncherCommand } from "./fork/windowsPrograms.ts";
+export * from "./fork/windowsPrograms.ts";
 import * as HostProcess from "./HostProcess.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
@@ -1561,6 +1563,9 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
   if (shimExecutable !== undefined) {
     return { command: shimExecutable, args: [...args], shell: false };
   }
+  const findNode = () => resolveExecutable("node", platform, env);
+  const nodeLaunch = yield* Effect.promise(() => nodeLauncherCommand(resolvedCommand, findNode));
+  if (nodeLaunch) return { ...nodeLaunch, args: [...nodeLaunch.args, ...args], shell: false };
 
   // Build the escaped command line without separate args to avoid Node DEP0190 with shell:true.
   return {

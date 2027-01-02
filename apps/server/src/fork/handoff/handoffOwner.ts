@@ -24,6 +24,7 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ServerSettings from "../../serverSettings.ts";
 import { type LineageThread, makeThreadMcpProfiles } from "../claudeMcpProfile.ts";
 import { mcpProfileDriverRefusal } from "../mcpProfile.ts";
+import { onlyPicked } from "../protectedAccount.ts";
 
 /**
  * A thread's handoff settings and mode: its project's override, else the server's; a thread that
@@ -133,8 +134,13 @@ export const handoffInstanceBlocked = Effect.fn("HandoffOwner.handoffInstanceBlo
   projectId: ProjectId,
   instanceId: ProviderInstanceId,
 ) {
-  if (!resolveProjectProviderInstanceEnabled(current, projectId, instanceId))
-    return { instanceId, reason: "instance-off" } as HandoffBlocked;
+  const enabled = yield* Effect.succeed(
+    resolveProjectProviderInstanceEnabled(current, projectId, instanceId),
+  ).pipe(
+    // A protected project's work never moves to another account: it waits for the reset.
+    onlyPicked(yield* ServerSettings.ServerSettingsService, { projectId, instanceId }),
+  );
+  if (!enabled) return { instanceId, reason: "instance-off" } as HandoffBlocked;
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   // Any lookup failure means the send would fail the same way: count it as missing.
   const registered = yield* adapters.get(instanceId).pipe(
@@ -195,6 +201,7 @@ export const make = Effect.gen(function* () {
       const current = yield* serverSettings.getSettings;
       const handoff = yield* threadHandoff(current, thread, profileFor).pipe(
         Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+        Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
       );
       if (handoff.mode === "handoff" && handoff.blocked !== null)
         yield* Effect.logWarning("handoff cannot run; idle compaction covers this thread", {

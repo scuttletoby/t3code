@@ -91,7 +91,7 @@ elif a[0] == '__fork-report':
              'reviewRules': lambda v: v.get('preset', 'recommended') != 'off',
              'handoff': lambda v: v.get('mode') == 'handoff', 'playtest': enabled, 'modelPolicy': mode,
              'activityProbe': bool, 'stopFinishedChildren': enabled, 'childPullRequestWatch': bool, 'armedSweep': mode,
-             'limitReportOnce': bool}}
+             'limitReportOnce': bool, 'checkoutCleanupCommand': bool}}
     where = {{}}
     def look(k, v, at):
         if feats[k](v):
@@ -1988,7 +1988,8 @@ class FeaturesOff(Base):
         on = {'agentSlots': {'enabled': True}, 'waitFor': {}, 'usagePacingGate': 'advise', 'accountOrder': ['codex'],
               'automaticUpdates': True, 'reviewRules': {}, 'handoff': {'mode': 'handoff'}, 'playtest': {'enabled': True},
               'modelPolicy': {'mode': 'enforce'}, 'activityProbe': True, 'stopFinishedChildren': {'enabled': True},
-              'childPullRequestWatch': True, 'armedSweep': {'mode': 'dry'}, 'limitReportOnce': True}
+              'childPullRequestWatch': True, 'armedSweep': {'mode': 'dry'}, 'limitReportOnce': True,
+              'checkoutCleanupCommand': ['/opt/cleanup']}
         self.assertEqual(set(on), set(rehearse.FEATURE_OFF))
         self.switched_off({'providerInstances': INSTANCES, **on},
                           {'providerInstances': INSTANCES, **rehearse.FEATURE_OFF}, list(on))

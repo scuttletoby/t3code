@@ -718,6 +718,8 @@ class UserKits(Base):
             self.env.branch if path == f'repos/{SRC}/branches/ci-release' else {'tag_name': 'v1.0.0'})
         self.env.archive = self.archive
         fake, self.installs, self.stop = self.env.run, [], False
+        self.text = {}                  # release -> what its files say when that is not its own sha
+        self.common = {}                # release -> what its common/user_kit.py ends with
 
         def run(args, **kw):
             if not args[3:4] or not args[3].endswith('-user-install'):
@@ -740,17 +742,23 @@ class UserKits(Base):
             'roots': [{'path': roots, 'depth': 1}], 't3Databases': []}})
 
     def archive(self, repo, sha, path, mirror):
-        """Each release's checkout-cleanup names that release in its last line."""
+        """Each release's checkout-cleanup names that release, or self.text's, in its last line; its tests and README
+        always differ."""
         self.env.calls.append(('archive', sha))
         with tarfile.open(path, 'w:gz') as t:
             for part in ('checkout-cleanup/bin', 'common'):
                 t.add(os.path.join(os.path.dirname(KIT), part), f'fork-{sha}/fork-kit/{part}',
                       filter=lambda m: None if 'tests' in m.name or '__pycache__' in m.name else m)
             with open(os.path.join(os.path.dirname(KIT), 'checkout-cleanup', 'bin', 'checkout-cleanup'), 'rb') as f:
-                data = f.read() + f'# {sha}\n'.encode()
-            info = tarfile.TarInfo(f'fork-{sha}/fork-kit/checkout-cleanup/bin/checkout-cleanup')
-            info.size = len(data)
-            t.addfile(info, io.BytesIO(data))
+                data = f.read() + f'# {self.text.get(sha, sha)}\n'.encode()
+            with open(os.path.join(os.path.dirname(KIT), 'common', 'user_kit.py'), 'rb') as f:
+                shared = f.read() + self.common.get(sha, '').encode()
+            for name, content in (('checkout-cleanup/bin/checkout-cleanup', data), ('common/user_kit.py', shared),
+                                  ('checkout-cleanup/README.md', sha.encode()),
+                                  ('checkout-cleanup/tests/a.test.py', sha.encode())):
+                info = tarfile.TarInfo(f'fork-{sha}/fork-kit/{name}')
+                info.size = len(content)
+                t.addfile(info, io.BytesIO(content))
 
     def release(self, n):
         self.env.latest, self.env.tip = n, SHA[n]
@@ -783,6 +791,23 @@ class UserKits(Base):
         self.tick()
         self.assertEqual((self.installs[2:], self.installed()), ([SHA[8], SHA[8]], SHA[8]))
 
+    def test_a_release_that_changes_nothing_in_the_kit_installs_nothing(self):
+        self.release(6)
+        self.tick()
+        self.text = {SHA[n]: SHA[6] for n in (7, 8, 9)}
+        self.release(7)
+        kit = self.kit(self.tick())
+        self.assertEqual((kit['status'], kit['sha'], self.installs), ('current', SHA[7], [SHA[6]]))
+        self.common = {SHA[n]: '# changed\n' for n in (8, 9)}        # a shared file the installer uses
+        self.release(8)
+        self.tick()
+        self.assertEqual(self.installs, [SHA[6], SHA[8]])
+        with open(os.path.join(self.copy, 'bin', 'checkout-cleanup'), 'a') as f:
+            f.write('# by hand\n')                                   # not the copy that install left
+        self.release(9)
+        self.tick()
+        self.assertEqual((self.installs, self.installed()), ([SHA[6], SHA[8], SHA[9]], SHA[6]))
+
     def test_refused_settings_keep_the_old_copy_and_are_reported_once(self):
         self.release(7)
         self.tick()
@@ -795,12 +820,13 @@ class UserKits(Base):
                     mock.patch.object(align, 'Env', return_value=self.env), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 codes.append(align.main(['tick']))
-            self.assertIn('was not installed: checkout-cleanup-user-install: the dry run refused', out.getvalue())
+            self.assertIn('was not installed: checkout-cleanup-user-install: the new copy refused', out.getvalue())
         self.assertEqual((codes, self.installs, self.installed()), ([2, 0], [SHA[7], SHA[8]], SHA[7]))
         self.assertEqual([f['id'] for f in self.findings()], ['align.user-kit-failed'])
         self.release(9)
+        self.text = {SHA[9]: SHA[8]}         # the same files as the release that failed: tried again all the same
         self.good_settings()
-        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[9]))
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
         self.assertEqual(self.findings(), [])
 
     def test_an_install_stopped_half_way_is_done_again(self):

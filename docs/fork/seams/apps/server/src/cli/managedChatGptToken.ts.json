@@ -1,0 +1,8 @@
+{
+  "why": "The token helper sends its request, and takes a token, only after the listener proved the key T3 handed it as its last argument (packages/shared/src/forkPipeProof.ts).",
+  "added": [
+    "import { requirePipeProof } from \"@t3tools/shared/desktopAppControl\"; // Fork",
+    "Schema.NonEmptyString, // Fork: the listener's key (fork/tokenPipeKey.ts)",
+    "requirePipeProof(socket, args[4]!); // Fork: nothing is sent before the listener proves it."
+  ]
+}

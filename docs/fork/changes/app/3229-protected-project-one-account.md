@@ -1,0 +1,5 @@
+- Change: The server side of a protected project: only the provider account picked for it may receive its text. Titles, branch names, commit and pull request texts, review guides and dictation clean-up ask the picked account only, and are made without a model when it does not answer. Sessions and turns on any other account are refused with the reason, an account nobody picked does not start, no account order, limit resume, delegate or handoff changes the account, and cloud voice, usage events and relay traces are off. Nothing can record a protected project yet, so nothing changes for anyone.
+- Why: A sensitive project's text must reach one chosen account and nobody else, and when T3 is unsure it refuses.
+- Setting: none
+- Default: off (no protected project can be recorded yet)
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)

@@ -554,5 +554,31 @@
       ],
       "expect": false
     }
+  ],
+  "//quickYes": "May one yes settle it? The page's \"Quick yes\" group.",
+  "quickYes": [
+    {
+      "//": "says yes with a recommendation",
+      "body": "**Recommendation:** yes, after 30 days (sure).\n**Quick yes:** yes, it can be undone",
+      "expect": true
+    },
+    {
+      "//": "text below the labels",
+      "body": "## Recommendation\n\nkeep it\n## Quick yes\nyes",
+      "expect": true
+    },
+    { "//": "no recommendation to say yes to", "body": "Quick yes: yes", "expect": false },
+    { "//": "an issue without the line", "body": "Recommendation: yes", "expect": false },
+    { "//": "says no", "body": "Recommendation: yes\nQuick yes: no", "expect": false },
+    {
+      "//": "a copied template line",
+      "body": "Recommendation: yes\nQuick yes: yes or no",
+      "expect": false
+    },
+    {
+      "//": "quoted in a code block",
+      "body": "Recommendation: yes\n```\nQuick yes: yes\n```",
+      "expect": false
+    }
   ]
 }

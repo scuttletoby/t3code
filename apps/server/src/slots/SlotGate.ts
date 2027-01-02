@@ -1027,7 +1027,7 @@ const make = Effect.gen(function* () {
   /** What the kit measured all agents to grow together, and when; null: its last answer had none. */
   let kitGrowth: {
     readonly atMs: number;
-    readonly points: NonNullable<KitFacts.KitReading["agentGrowth"]>;
+    readonly points: Pick<KitFacts.KitReading, "agentGrowth" | "startGrowth">;
   } | null = null;
   /** When a read last counted as an answer (asked again after `KIT_COSTS_FRESH`); null: ask at once. */
   let kitReadAtMs: number | null = null;
@@ -1055,14 +1055,17 @@ const make = Effect.gen(function* () {
       ? kitTier.tier
       : UNREAD_KIT.tier;
   /** It, for the gate's own rule, as long as a learned cost holds; none: today's rule. */
-  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth"> =>
-    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? { agentGrowth: kitGrowth.points } : {};
+  const kitGrowthHeld = (nowMs: number): Pick<KitFacts.KitReading, "agentGrowth" | "startGrowth"> =>
+    kitGrowth !== null && kitHolds(kitGrowth.atMs, nowMs) ? kitGrowth.points : {};
   const keepKitReading = (reading: KitFacts.KitReading, nowMs: number) => {
     kitMissed = reading.tier === UNREAD_KIT.tier;
     if (!kitMissed) kitTier = { atMs: nowMs, tier: reading.tier };
     // Any answer without it ends it (the mode was set back); a failed read leaves it.
-    if (reading.agentGrowth !== undefined) kitGrowth = { atMs: nowMs, points: reading.agentGrowth };
-    else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
+    if (reading.agentGrowth !== undefined) {
+      const { agentGrowth, startGrowth } = reading;
+      const points = { agentGrowth, ...(startGrowth === undefined ? {} : { startGrowth }) };
+      kitGrowth = { atMs: nowMs, points };
+    } else if (!kitMissed || Object.keys(reading.costs).length > 0) kitGrowth = null;
     kitCostsGiven = {
       // `none` is an answer: the kit is gone, and its costs with it.
       ...(reading.tier === "none" ? {} : kitCostsGiven),

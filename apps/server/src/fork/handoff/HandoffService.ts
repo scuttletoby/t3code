@@ -519,6 +519,7 @@ export const make = Effect.gen(function* () {
     (effect) =>
       effect.pipe(
         Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+        Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
       ),
   );
 
@@ -659,6 +660,7 @@ export const make = Effect.gen(function* () {
     if (kept !== undefined) return { input, decision: cleanPauseDecision(input) };
     const { blocked, ...resolved } = yield* threadHandoff(current, thread, profileFor).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+      Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
     );
     if (resolved.mode !== "handoff" || blocked !== null) return null;
     const read = yield* accountInput(
@@ -1198,6 +1200,7 @@ export const make = Effect.gen(function* () {
   ) {
     const { blocked } = yield* threadHandoff(reading.current, reading.thread, profileFor).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+      Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
     );
     if (blocked !== null) return null;
     const records = yield* withStores(readHandoffRecords(threadId));
@@ -1395,6 +1398,7 @@ export const make = Effect.gen(function* () {
     const thread = yield* projections.getThread(threadId);
     const { blocked, ...resolved } = yield* threadHandoff(current, thread, profileFor).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+      Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
     );
     // Off (the default) and `compact` read nothing more.
     if (resolved.mode !== "handoff") return null;
@@ -3328,7 +3332,10 @@ export const make = Effect.gen(function* () {
         current,
         read.records.thread.projectId,
         retrySelection.instanceId,
-      ).pipe(Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters));
+      ).pipe(
+        Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+        Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+      );
       if (blocked !== null) {
         return yield* Effect.logWarning("handoff not sent again: its run's instance cannot run", {
           threadId,

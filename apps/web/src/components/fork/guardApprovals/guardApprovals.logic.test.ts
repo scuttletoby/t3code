@@ -1,5 +1,6 @@
 // The top orchestrator thread's banner shows the commands its sub-agents' guards refused.
 import type { GuardApproval } from "@t3tools/contracts";
+import { mSource } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 
 import { approvalsForThread, commandSize, shownParts } from "./guardApprovals.logic";
@@ -57,6 +58,6 @@ describe("shownParts", () => {
       "\\u{2028}",
     ]);
     expect(parts.map((part) => part.text).join("")).toContain("x\\u{2028}\ny");
-    expect(commandSize(command).text).toBe("2 lines, 20 characters");
+    expect(commandSize(command, mSource).text).toBe("2 lines, 20 characters");
   });
 });
