@@ -94,6 +94,15 @@ def stamp(directory, name):
         return None
 
 
+def safe_stamp(directory, name, counts):
+    # A link is refused and counted. The walk goes on, so the files after it are still read.
+    try:
+        return stamp(directory, name)
+    except ERRORS:
+        counts["unverified"] += 1
+        return True
+
+
 @contextmanager
 def snapshot(directory, names, before):
     if os.name == "nt":
@@ -263,6 +272,7 @@ def collect_file(directory, name, identity, path, archive):
     compressed = kind == "codex" and name.endswith(".zst")
     with source as stream, decoded(stream, compressed) as data:
         validation = Counter() if os.name == "nt" else archive.counts
+        unresolved = validation["unresolved"]
         valid = (
             database
             or (category != "session" and kind != "codex")
@@ -276,8 +286,15 @@ def collect_file(directory, name, identity, path, archive):
                     archive.file_read(identity, before, after, False)
                     return
                 archive.counts.update(validation)
+            second = identity in archive.observed
             matched = archive.add(identity, path, ready)
-        archive.file_read(identity, before, read_stamps(stream), valid and matched)
+        after = read_stamps(stream)
+        if second and valid and before == after and archive.second_copy(identity, path):
+            archive.counts["filesRead"] += 1
+            return
+        # A torn file is still archived whole. One that names another session proves nothing.
+        torn = matched and not valid and validation["unresolved"] == unresolved
+        archive.file_read(identity, before, after, valid and matched, torn)
 
 
 def collect(root, sub, scope, archive):
@@ -287,6 +304,12 @@ def collect(root, sub, scope, archive):
         info = (root / sub).lstat()
     except FileNotFoundError:
         if kind == "neon" and sub == "media_cas":
+            return 0
+        # Codex creates this folder when it archives its first session.
+        if (kind, sub) == ("codex", "archived_sessions") and not any(
+            name[:4] == scope and item["path"].startswith(f"{sub}/")
+            for name, item in archive.latest.items()
+        ):
             return 0
         raise
     if not stat.S_ISDIR(info.st_mode) or reparse(info):
@@ -305,7 +328,7 @@ def collect(root, sub, scope, archive):
                     # A second UUID names a separate rollout sharing the session ID.
                     category, key = "sidecar", f"{key}_{match[2]}"
         elif kind == "claude" and re.fullmatch(r"[^/]+/memory/[^/]+\.md", path):
-            stamp(directory, name)
+            safe_stamp(directory, name, counts)
             continue
         elif kind == "claude" and SIDECAR.fullmatch(path) and not SECRET.search(name):
             category, key = "sidecar", path
@@ -314,7 +337,7 @@ def collect(root, sub, scope, archive):
         elif kind == "neon" and re.fullmatch(
             rf"conversations/{UUID}\.db-(?:wal|shm)", path
         ):
-            if not stamp(directory, name.rsplit("-", 1)[0]):
+            if not safe_stamp(directory, name.rsplit("-", 1)[0], counts):
                 counts["skipped"] += 1
             continue
         else:
@@ -371,6 +394,38 @@ def new_prune_mark(config, started, now):
         except ERRORS:
             continue
     return False
+
+
+def deleted_threads(db):
+    try:
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL"
+            )
+        }
+    except sqlite3.Error:
+        # Without T3's mark every absent row stays a loss.
+        return set()
+
+
+def purged_rows(scope, deleted, archive):
+    # T3 removes the messages, message events and runs of a deleted thread for good. It keeps
+    # the thread row with its mark, and the provider bindings, so an absent binding is a loss.
+    threads = {
+        "prompt": lambda row: row["threadId"],
+        "event": lambda row: row[1]["threadId"],
+        "run": lambda row: row[0],
+    }
+    return {
+        name
+        for name, item in archive.latest.items()
+        if deleted
+        and name[:4] == scope
+        and name[4] in threads
+        and name not in archive.observed
+        and threads[name[4]](archive.read_row(item)) in deleted
+    }
 
 
 def prune_candidates(db, scope, archive, fingerprint):
@@ -472,6 +527,7 @@ def prompts(db, scope, accounts, archive):
         archive.row((*scope, "event", eid), [seq, msg])
         events[msg["id"]] = (seq, fingerprint(msg))
         counts["promptEvents"] += 1
+    deleted = deleted_threads(db)
     candidates = prune_candidates(db, scope, archive, fingerprint)
     for mid, thread, raw in db.execute(
         "SELECT message_id,thread_id,payload_json FROM orchestration_v2_projection_messages WHERE role='user'"
@@ -539,12 +595,14 @@ def prompts(db, scope, accounts, archive):
         )
         if mid:
             counts["runReferences"] += 1
-            if projected.get(mid) != thread:
+            # A purge removes the messages of a deleted thread before its runs.
+            if projected.get(mid) != thread and (mid in projected or thread not in deleted):
                 counts["runGaps"] += 1
         if tid and bindings.get(tid) != thread:
             counts["runGaps"] += 1
 
     counts["runGaps"] += len(message_runs - runs)
+    archive.purged |= purged_rows(scope, deleted, archive)
 
 
 def real_folder(path):

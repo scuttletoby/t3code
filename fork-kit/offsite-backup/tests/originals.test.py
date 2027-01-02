@@ -465,6 +465,85 @@ class Archive(unittest.TestCase):
         self.cfg["sources"].pop(0)
         self.assertEqual(self.capture()["missing"], 1)
 
+    def test_a_second_copy_expires_like_any_other_session(self):
+        project = self.claude().parent
+        (project.parent / "second").mkdir()
+
+        def pair(digit, first, second):
+            native = ID.replace("1", digit)
+            files = [folder / f"{native}.jsonl" for folder in (project, project.parent / "second")]
+            for file, rest in zip(files, (first, second)):
+                file.write_bytes(LINE.replace(ID.encode(), native.encode()) + rest)
+            return files
+
+        def scan(**expected):
+            for phase in (self.capture, self.check):
+                result = phase()
+                self.assertEqual({k: result[k] for k in vault.FAILURES if result[k]}, expected)
+            return result
+
+        # Which copy the walk meets first differs by file system. The result may not.
+        for digit, rest in (("2", b""), ("3", b"{}\n")):
+            with self.subTest(rest=rest):
+                first, second = pair(digit, b"", rest)
+                red = {"conflicts": 1} if rest else {}
+                scan(**red)
+                second.unlink()
+                before = scan()["archivedOnly"]
+                pair(digit, b"", rest)
+                scan(**red)
+                first.unlink()
+                second.unlink()
+                self.assertEqual(scan()["archivedOnly"], before + 1)
+
+        # The longer copy goes. The other one is whole, until it really gets shorter.
+        first, second = pair("4", b"{}\n", b"")
+        scan(conflicts=1)
+        first.unlink()
+        scan()
+        second.write_bytes(second.read_bytes()[:-3] + b"\n")
+        self.assertEqual(self.capture()["shortened"], 1)
+
+        # Bytes that only check saw in a second copy are a loss when both copies go.
+        pair("4", b"{}\n", b"")[1].unlink()
+        first, second = pair("5", b"", b"")
+        second.unlink()
+        scan()
+        pair("5", b"", b"{}\n")
+        self.assertTrue(self.check()["pending"])
+        first.unlink()
+        second.unlink()
+        # Without its registered folder no absent session counts as expired.
+        archived = scan(missing=1, unverified=1)["destinationItems"]
+        self.cfg["sources"].pop()
+        self.claude("two")
+        self.assertEqual(self.capture()["missing"], archived)
+
+    def test_codex_may_lack_its_archive_folder_until_an_item_was_seen_below_it(self):
+        codex = self.source("codex")
+        active = codex / "sessions/2025/01/01"
+        active.mkdir(parents=True)
+        path = active / f"rollout-2025-01-01T00-00-00-{ID}.jsonl"
+        path.write_text(json.dumps({"payload": {"id": ID}}) + "\n")
+        for scan in (self.capture, self.check):
+            self.assertFalse(vault.incomplete(scan()))
+        archived = codex / "archived_sessions"
+        archived.mkdir()
+        self.assertFalse(vault.incomplete(self.capture()))
+        # Another session stays active, so the scan is not empty.
+        other = ID.replace("1", "2")
+        (active / path.name.replace(ID, other)).write_text(json.dumps({"payload": {"id": other}}) + "\n")
+        path.rename(archived / path.name)
+        self.assertFalse(vault.incomplete(self.capture()))
+        archived.rename(codex / "offline")
+        for scan in (self.capture, self.check):
+            self.assertEqual(scan()["unverified"], 1)
+        (codex / "offline").rename(archived)
+        self.assertFalse(vault.incomplete(self.capture()))
+        # The folder with the active sessions is never optional.
+        (codex / "sessions").rename(codex / "offline")
+        self.assertEqual(self.capture()["unverified"], 1)
+
     def test_rollback_replacement_shrink_loss_and_retry(self):
         self.assertTrue(self.capture()["empty"])
         file = self.claude()
@@ -652,6 +731,44 @@ class Archive(unittest.TestCase):
             self.assertEqual(self.check()["unverified"], 1)
             self.assertEqual(self.restored()[0][1].read_bytes(), LINE)
 
+    def test_a_settled_torn_transcript_expires_and_an_unsettled_one_is_a_loss(self):
+        project = self.claude().parent
+        torn = LINE.replace(b"1", b"2") + b'{"cut":'
+        file = project / f"{ID.replace('1', '2')}.jsonl"
+
+        def scan(action, **expected):
+            result = action()
+            self.assertEqual({k: result[k] for k in vault.FAILURES if result[k]}, expected)
+            return result
+
+        file.write_bytes(torn)
+        scan(self.capture, torn=1)
+        file.unlink()
+        # Gone after one look: its writer may have been in the middle of a line.
+        for action in (self.capture, self.check):
+            scan(action, missing=1, unverified=1)
+
+        file.write_bytes(torn)
+        scan(self.capture, torn=1)
+        scan(self.check, torn=1)
+        file.write_bytes(torn + b"1")
+        scan(self.check, torn=1, pending=1)
+        file.unlink()  # Check saw bytes that no capture stored.
+        scan(self.capture, missing=1, unverified=1)
+
+        file.write_bytes(torn + b"1")
+        scan(self.capture, torn=1)
+        scan(self.check, torn=1)
+        file.unlink()
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.capture()
+        for action in (self.capture, self.check, self.capture):
+            self.assertEqual(scan(action)["archivedOnly"], 1)
+        self.assertIn(torn + b"1", [p.read_bytes() for _, p in self.restored()])
+
     def version_one(self):
         # Rebuild the original v1 head over the actual ordered revision bytes.
         key = (self.archive / "inventory.key").read_bytes()
@@ -763,6 +880,32 @@ class Archive(unittest.TestCase):
                         restored.execute("SELECT * FROM steps").fetchall(), [(7,)]
                     )
         self.assertTrue(any(item["path"].endswith(".db") for item, _ in result))
+
+    def test_a_linked_file_is_refused_without_ending_the_walk(self):
+        outside = self.root / "outside"
+        outside.write_bytes(b"outside")
+        root = self.claude().parent.parent
+        conv = self.source("neon") / "conversations"
+        conv.mkdir()
+        ids = [ID.replace("2", n) for n in "3456"]
+        # A note in every project and the first database: the walk order does not matter.
+        for native in ids:
+            (root / native / "memory").mkdir(parents=True)
+            (root / native / "memory/note.md").hardlink_to(outside)
+            (root / native / f"{native}.jsonl").write_bytes(LINE.replace(ID.encode(), native.encode()))
+        (conv / f"{ID}.db").hardlink_to(outside)
+        (conv / f"{ID}.db-wal").write_bytes(b"")
+        with closing(sqlite3.connect(conv / f"{ID.replace('1', '9')}.db")) as db:
+            db.executescript("CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data)")
+        for scan in (self.capture, self.check):
+            result = scan()
+            self.assertEqual(result["destinationItems"], 1 + len(ids) + 1)
+            self.assertGreater(result["unverified"], len(ids))  # Each link still fails the scan.
+        self.assertFalse([p for _, p in self.restored() if b"outside" in p.read_bytes()])
+        for native in ids:
+            (root / native / "memory/note.md").unlink()
+        # The notes no longer count, the linked database still does.
+        self.assertEqual(self.capture()["unverified"], result["unverified"] - len(ids))
 
     def t3(self):
         self.claude()
@@ -1107,6 +1250,12 @@ class Archive(unittest.TestCase):
         (project / "unknown.bin").write_bytes(b"x")
         refused(ID, other, skipped=1)
         (project / "unknown.bin").unlink()
+        note = self.root / "note"
+        note.write_bytes(b"x")
+        (project / "memory").mkdir()
+        (project / "memory/note.md").hardlink_to(note)
+        refused(ID, other, unverified=1)
+        (project / "memory/note.md").unlink()
         whole = (project / f"{other}.jsonl").read_bytes()
         (project / f"{other}.jsonl").write_bytes(whole[:-1])
         refused(ID, other, torn=1, unverified=1)
@@ -1311,6 +1460,53 @@ class Archive(unittest.TestCase):
                 result = self.check()
                 self.assertEqual((result["missing"], result["prunedEvents"]), (1, 0))
                 self.assertTrue(result["promptGaps"])
+
+    def test_a_deleted_thread_is_not_a_loss_but_rows_without_the_mark_are(self):
+        db = self.t3()
+        db.executescript("""
+            CREATE TABLE orchestration_v2_projection_threads(thread_id,deleted_at);
+            INSERT INTO orchestration_v2_projection_threads VALUES('t',NULL),('kept',NULL);
+            INSERT INTO orchestration_events SELECT 9,'9',2,replace(replace(payload_json,'"m"','"k"'),
+                '"t"','"kept"'),event_type,'thread','kept' FROM orchestration_events WHERE sequence=8;
+            INSERT INTO orchestration_v2_projection_messages SELECT 'k',payload_json,'user','kept'
+                FROM orchestration_events WHERE sequence=9;
+        """)
+        before = self.capture()
+        self.assertFalse(vault.incomplete(before))
+
+        def scan(missing, deleted, phases=(self.capture, self.check)):
+            for phase in phases:
+                result = phase()
+                self.assertEqual((result["missing"], result["deletedThreadRows"]), (missing, deleted))
+                self.assertEqual([k for k in vault.FAILURES if result[k]], ["missing"] * bool(missing))
+
+        # T3 marks the thread, then removes its messages, its runs and its events, in that order.
+        db.executescript("""
+            UPDATE orchestration_v2_projection_threads SET deleted_at='2027-01-01' WHERE thread_id='t';
+            DELETE FROM orchestration_v2_projection_messages WHERE thread_id='t';
+        """)
+        scan(0, 1)
+        db.executescript("""
+            DELETE FROM orchestration_v2_projection_runs;
+            DELETE FROM orchestration_events WHERE stream_id='t';
+        """)
+        scan(0, 4)
+        self.assertEqual(self.check()["verifiedRevisions"], before["revisions"])
+
+        # Any other loss stays one: a row of a live thread, a binding, a thread without its mark.
+        row = db.execute("SELECT * FROM orchestration_events WHERE sequence=9").fetchone()
+        db.execute("DELETE FROM orchestration_events WHERE sequence=9")
+        db.commit()
+        self.assertEqual(self.check()["missing"], 1)
+        db.execute("INSERT INTO orchestration_events VALUES(?,?,?,?,?,?,?)", row)
+        db.commit()
+        scan(0, 4)
+        db.executescript("UPDATE orchestration_v2_projection_threads SET deleted_at=NULL")
+        scan(4, 0)
+        db.executescript("DROP TABLE orchestration_v2_projection_threads")
+        scan(4, 0)
+        db.executescript("DELETE FROM orchestration_v2_projection_provider_threads")
+        scan(5, 0)
 
     def test_ordered_events_bindings_and_independent_expectations(self):
         db = self.t3()

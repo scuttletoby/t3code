@@ -69,6 +69,7 @@ class Inventory:
         self.latest = {}
         self.observed = {}
         self.pruned = set()
+        self.purged = set()
         self.longest = {}
         self.native = set()
         self.bound = set()
@@ -141,6 +142,9 @@ class Inventory:
             {tuple(k): v for k, v in self.state.get("verified", [])} if reuse else {}
         )
         self.retries = {tuple(k): v for k, v in self.state.get("retries", [])}
+        # Only the scan right before this one counts. An older kit in between did not keep it.
+        saved, torn = self.state.get("torn", (None, []))
+        self.torn = {tuple(k): v for k, v in torn} if saved == last else {}
         self.verified = {}
         self.failed = set()
         self.busy = set()
@@ -168,9 +172,11 @@ class Inventory:
             self.retries[identity] = self.retries.get(identity, 0) + int(self.write)
             self.busy.add(identity)
         self.verified.pop(identity, None)
+        self.torn.pop(identity, None)
 
-    def file_read(self, identity, stamps, after, valid):
+    def file_read(self, identity, stamps, after, valid, torn=False):
         self.counts["filesRead"] += 1
+        before = self.torn.pop(identity, None)
         if stamps != after:
             self.counts["changedWhileRead"] += 1
             if os.name == "nt" and after[0]:
@@ -185,6 +191,9 @@ class Inventory:
         elif not valid:
             # Even a pending file first seen by check can disappear before capture.
             self.retries[identity] = 0
+            if torn:
+                # Archived to its last byte. Settled once a later scan finds it unchanged.
+                self.torn[identity] = [stamps, bool(before and before[0] == stamps)]
         else:
             self.retries.pop(identity, None)
             # A coarse filesystem clock can hide another write in the same tick.
@@ -218,6 +227,7 @@ class Inventory:
         self.counts["unverified"] += len(self.failed)
         for identity in self.failed:
             self.verified.pop(identity, None)
+            self.torn.pop(identity, None)
             self.retries.setdefault(identity, 0)
         self.review_losses()
         finished = time.time()
@@ -228,6 +238,7 @@ class Inventory:
             full=self.full,
             verified=list(self.verified.items()),
             retries=list(self.retries.items()),
+            torn=[finished, list(self.torn.items())],
         )
         self.save_state()
 
@@ -428,6 +439,9 @@ class Inventory:
             "sidecar",
             "media",
         ) and length < self.longest.get(identity, 0)
+        # The longer first copy went away. This file is the second one, still whole.
+        copy = self.latest.get((*identity, path))
+        shortened = shortened and not (copy and copy["digest"] == item["digest"])
         if shortened:
             self.counts["shortened"] += 1
         if old != item:
@@ -443,6 +457,12 @@ class Inventory:
                 self.counts["pending"] += 1
         return not duplicate and not shortened and self.latest.get(identity) == item
 
+    def second_copy(self, identity, path):
+        # The first copy's own read decides its retries once both copies are archived.
+        name = (*identity, path)
+        name = name if name in self.observed else identity
+        return self.latest.get(name) == self.observed[name]
+
     def row(self, identity, data):
         matched = self.add(identity, "", io.BytesIO(encode(data)))
         if os.name == "nt" and self.write and matched:
@@ -450,12 +470,18 @@ class Inventory:
 
     def reconcile(self):
         absent = self.latest.keys() - self.observed.keys() - self.busy
+        # A torn file that had settled before it expired has no later bytes to lose.
+        for k in absent & self.torn.keys() - self.failed:
+            if self.torn[k][1] and k[:4] in self.provider_scopes:
+                del self.torn[k]
+                self.retries.pop(k, None)
         pruned = absent & self.pruned
+        purged = (absent & self.purged) - pruned
         archived = {
             k
             for k in absent
-            if len(k) == 6
-            and (
+            # A second copy carries its path as a seventh part. It expires like any other.
+            if (
                 # An imported copy has no provider folder of its own to come back to.
                 "source" in self.latest[k]
                 or (k[:4] in self.provider_scopes and k[4] in ("session", "sidecar"))
@@ -465,7 +491,7 @@ class Inventory:
         }
         # A Codex sidecar is a second rollout file, which agent history lists by its own name.
         covered = self.native | {
-            k[:4] + k[5:]
+            item_name(k)
             for k in archived | self.observed.keys()
             if k[4] == "session" or (k[0] == "codex" and k[4] == "sidecar")
         }
@@ -473,8 +499,9 @@ class Inventory:
             archivedOnly=len(archived),
             sourceItems=sum(k[0] != "registry" for k in self.observed),
             destinationItems=sum(k[0] != "registry" for k in self.latest),
-            missing=len(absent - pruned - archived),
+            missing=len(absent - pruned - purged - archived),
             prunedEvents=len(pruned),
+            deletedThreadRows=len(purged),
             nativeSessions=len(self.native),
             unbound=len(self.native - self.bound),
             missingNative=len(self.bound - covered),

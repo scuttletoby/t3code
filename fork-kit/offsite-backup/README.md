@@ -43,7 +43,8 @@ entry stops the run before cleanup. The job logs and removes verified leftovers,
 it after success or error. If cleanup is interrupted, the next run checks the remaining entries again.
 
 After cleanup, `verify` can check the restored content but cannot compare hashes with the deleted source.
-Include the database and its sidecars in the same verification, or restore the whole directory.
+It also cannot see whether an absent path was ever in that source, so an absent path fails. Name the whole
+directory in `verifyPaths`: a `-wal` listed by itself fails whenever the database had none.
 
 ## Again, half-way, empty or old state
 
@@ -100,6 +101,9 @@ The check runs on Linux only; elsewhere it refuses and says so. It is never a ba
 temporary folder under `/var/tmp`, compares each file's sha256 with the snapshot it was made from (still on disk
 while the snapshot job keeps it), opens each restored SQLite database (`PRAGMA quick_check`) and reads each
 `.sql.gz` dump to its end, then removes the folder. Pick small paths: it downloads them.
+
+A path that is not in the backup passes only when the snapshot folder is still there and does not hold it either.
+A `mustExist` file at or below a path must be in the backup. Otherwise `verify` prints `MISSING` and exits 1.
 
 ## The machine file
 
@@ -207,7 +211,10 @@ Keep the configuration private, outside the checkout. For example, with invented
   substitute for the originals. Omit a root to declare unavailable coverage.
 - Claude includes project session JSONL, subagents, titles and supported tool results.
   Markdown documents directly in project memory folders are outside that inventory.
-  Codex includes dated rollouts and flat archived rollouts. A move changes the restore
+  A linked file is refused and counts as `unverified`. The files after it are still read.
+  Codex includes dated rollouts and flat archived rollouts. It creates `archived_sessions`
+  when it archives its first session, so that folder may be absent until a scan has
+  seen a rollout below it. After that an absent folder fails. A move changes the restore
   path and retains a single identity. Compressed rollouts require temporary space
   for one decoded file and, on POSIX, the `zstd` executable. They restore as the original JSONL.
   A second UUID suffix identifies a separate file for the same session. Neon reads only UUID conversation databases
@@ -222,7 +229,10 @@ Keep the configuration private, outside the checkout. For example, with invented
   `event-log-pruned-through` boundary, with a newer row in the same thread stream,
   no retained prompt reference, and a matching projected user message. The latest
   update across archived and surviving events must match the projected prompt.
-  Without that evidence the event stays `missing`. A projection with no proven
+  Without that evidence the event stays `missing`. Deleting a thread in T3 removes its
+  messages, events and runs for good. Archived rows of a thread whose T3 row has
+  `deleted_at` set count as `deletedThreadRows`, which does not fail, and their bytes
+  stay. Rows that are gone without that mark are `missing`. A projection with no proven
   event still has an ordering gap. Attachment references travel with prompts. Back up
   external T3 attachments with the app data. Use a consistent read-only source
   snapshot when available to avoid long readers on the live WAL.
@@ -431,7 +441,7 @@ Register only real directories, including each separate profile in use.
 
 | Kind     | Root                                                                                              |
 | -------- | ------------------------------------------------------------------------------------------------- |
-| `codex`  | `~/.codex` (both `sessions` and `archived_sessions`)                                              |
+| `codex`  | `~/.codex` (`sessions`, and `archived_sessions` once Codex has made it)                           |
 | `claude` | `~/.claude/projects`                                                                              |
 | `neon`   | `~/.gemini/antigravity` and each `~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp` |
 | `t3`     | `~/.t3/userdata` when running a local server. Map its instances in `accounts`.                    |
@@ -512,7 +522,12 @@ scan state and revisions. A transaction commits them together with any new block
 after verification. An interruption rolls the transaction back. A partial scan
 keeps readable originals and reports gaps. Register a trusted recovery directory
 as another root with the same provider, origin, owner and account. A verified
-session or sidecar absent from those roots counts as `archivedOnly`. Archived
+session or sidecar absent from those roots counts as `archivedOnly`. So does a second
+copy with the same session ID: two different copies count as `conflicts` while both
+exist, and each stays archived under its own path. A torn session or sidecar counts as
+`torn` while it exists. It expires like the others once a later scan found it unchanged
+after its capture. Gone before that it stays `missing`, because its writer may have
+been in the middle of a line. Archived
 sessions also satisfy matching native and history references. Empty inputs,
 unavailable roots, unresolved retries, shorter files and other missing items
 still fail. Returning files are read again.
