@@ -1,0 +1,5 @@
+- Change: The Windows system part of protected projects, for a PC and for a server without a window: one PowerShell program that closes the project's folders, makes the second account that agents of other projects will run in, checks, repairs, stops and takes everything back. It needs an administrator once, for setup and for undo, and also runs by itself in an administrator's PowerShell. Nothing in the app calls it yet.
+- Why: Only Windows itself can keep agents of one project out of another one; an agent cannot be trusted to keep a limit it is told.
+- Setting: none
+- Default: not used by the app yet
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)
