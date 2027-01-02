@@ -100,7 +100,7 @@ if part("states"):
         ("something is added to the unit (drop-in)", "mkdir -p {0} && printf '[Service]\\nNoNewPrivileges=no\\n' > {0}/x.conf && systemctl daemon-reload".format(DROP), "rm -r %s; systemctl daemon-reload" % DROP),
         ("the unit gets a hole through an addition for all units", "mkdir -p {0} && printf '[Service]\\nBindReadOnlyPaths=/srv\\n' > {0}/x.conf && systemctl daemon-reload".format(WIDE), "rm -r %s; systemctl daemon-reload" % WIDE),
         ("the folder is renamed", "mv {0} {0}-2".format(P2), "mv {0}-2 {0}".format(P2)),
-        ("the folder is swapped for another", "mv {0} {0}-2 && mkdir {0} && chown {1}: {0}".format(P2, PERSON), "rmdir {0}; mv {0}-2 {0}".format(P2)),
+        ("the folder is swapped for another", "mv {0} {0}-2 && mkdir -m 700 {0} && chown {1}: {0}".format(P2, PERSON), "rmdir {0}; mv {0}-2 {0}".format(P2)),
         ("the folder became a link", "mv {0} {0}-2 && ln -s {0}-2 {0}".format(P2), "rm {0}; mv {0}-2 {0}".format(P2)),
         ("a part is mounted elsewhere", "mkdir -p /mnt/part && mount --bind %s/a /mnt/part" % P2, "umount /mnt/part"),
         ("the record is damaged", "echo '{' > /etc/t3code/protected/record.json", "setup"),

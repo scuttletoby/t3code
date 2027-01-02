@@ -30,7 +30,7 @@ RULES = {
     ],
     "check": [
         ("a number that went to another account is left alone", [("filter(still_ours, free_numbers(record))", "free_numbers(record)")], "life states", "the account that got the old number keeps its programs"),
-        ("the account is in no other group", [("    if names or grp", "    if False or grp")], "life states", "the account is put into group disk"),
+        ("the account is in no other group", [("    if names or grp", "    if False or grp")], "life states", "the account is put into group sudo or wheel"),
         ("additions to the unit are seen", [('    if [p for p in got.get("DropInPaths"', '    if False and [p for p in got.get("DropInPaths"'), ("        if got.get(k, \"\") != v:", "        if False:"), ("    if extra:", "    if False:")], "life states", "something is added to the unit (drop-in)"),
         ("the running programs are looked at", [("    processes = running(record[\"uid\"])\n", "    return\n")], "life states", "a program of the account outside the unit"),
         ("the folder is the same one", [('        if number != f["number"]:', "        if False:")], "life states", "the folder is swapped for another"),
