@@ -107,6 +107,43 @@ export function usageHoldStories() {
     );
   });
 
+  it.effect.each(["while it waits", "from a restart on"])(
+    "keeps one thread's unreadable records from stopping the others (%s)",
+    (since) => {
+      const name = `hold-unreadable-${since.split(" ")[0]}`;
+      const { accounts, story, t: resumes } = bench(name, { autoResume: true });
+      // The unreadable thread comes first in every list.
+      const [bad, good] = [Thread.ref(`${name}-a`), Thread.ref(`${name}-b`)];
+      return story(
+        ...[bad, good].flatMap((t) => [Story.runningTurn(t, "work"), done(t)]),
+        Story.runningTurn(resumes, "work"),
+        limited(resumes),
+        accounts.reads("codex", { spentFor: "1 hour" }),
+        accounts.tick,
+        Story.when(Thread.send(bad, "typed"), Thread.send(good, "typed")),
+        waits(bad, 60),
+        waits(good, 60),
+        accounts.canRead(bad, false),
+        ...(since === "from a restart on" ? [accounts.restart, accounts.tick] : []),
+        ...accounts.later("59 minutes"),
+        Story.runs(good, ["completed", "queued"]),
+        ...accounts.later("1 minute"),
+        Story.turnStarts(good, "typed"),
+        done(good),
+        ...accounts.later("30 seconds"),
+        Story.turnStarts(resumes, "Continue where you left off."),
+        done(resumes),
+        Story.runs(bad, ["completed", "queued"]),
+        accounts.canRead(bad, true),
+        ...accounts.later("5 minutes"),
+        Story.turnStarts(bad, "typed"),
+        done(bad),
+        ...accounts.later("1 hour"),
+        ...[bad, good].map((t) => Story.runs(t, ["completed", "completed"])),
+      );
+    },
+  );
+
   it.effect("follows a reset that moves, and goes as soon as the usage is back", () => {
     const b = bench("hold-moved");
     const { accounts, story, t } = b;

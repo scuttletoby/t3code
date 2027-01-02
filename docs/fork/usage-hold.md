@@ -23,6 +23,8 @@ either: it has no earlier turn to queue behind.
   begun goes on until the reset it was given.
 - Several waiting messages keep their order, one turn each. Automatic messages and resumes on the same
   account let them go first for up to 30 seconds after the reset.
+- A thread whose records cannot be read stops no other thread. It is tried again, at first after
+  5 seconds and then less often, up to every 5 minutes.
 - _Send anyway_ sends that one message. If the account refuses it, it waits again; the others kept
   waiting all along.
 - _Switch account_ moves every message that waits for that account, unchanged, and the composer with

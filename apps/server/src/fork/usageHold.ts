@@ -49,7 +49,7 @@ import { waitsForUsage } from "./usageHoldRun.ts";
 
 /** Automatic work on the account lets a typed message go first for this long after the reset. */
 const TYPED_FIRST_MS = 30_000;
-/** A due message that could not start (paused, archived) is asked for again, less and less often. */
+/** What could not start (paused, archived) or be read is tried again, less and less often. */
 const ASK_AGAIN_MS = 5_000;
 const ASK_AGAIN_MAX_MS = 5 * 60_000;
 
@@ -72,7 +72,20 @@ interface Waiting {
   readonly asks: number;
 }
 
+/** A part of the work a restart left. */
+interface Leftover {
+  readonly work: Effect.Effect<
+    void,
+    ProjectionStore.ProjectionStoreV2Error | Orchestrator.OrchestratorV2Error
+  >;
+  readonly askAtMs: number;
+  readonly asks: number;
+}
+
 const ms = (at: DateTime.Utc) => DateTime.toEpochMillis(at);
+/** When to try again after `asks` tries. */
+const nextAsk = (nowMs: number, asks: number) =>
+  nowMs + Math.min(ASK_AGAIN_MAX_MS, ASK_AGAIN_MS * 2 ** asks);
 const ahead = (at: string, nowMs: number) => Date.parse(at) > nowMs;
 
 /**
@@ -80,7 +93,7 @@ const ahead = (at: string, nowMs: number) => Date.parse(at) > nowMs;
  * The newest word wins. A reading that failed or is not there yet after a restart says nothing, so
  * it starts no wait, and one that began on a real reading goes on until that reading's own reset.
  */
-export function holdFor(
+function holdFor(
   providers: ReadonlyArray<ServerProvider>,
   { instanceId, model }: Selection,
   nowMs: number,
@@ -372,18 +385,31 @@ const make = Effect.gen(function* () {
     const providers = yield* registry.getProviders;
     for (const [threadId, one] of waiting) {
       const now = holdFor(providers, one.hold, nowMs, one.hold, one.refusal);
-      if (nowMs < one.askAtMs || sameHold(one.hold, now)) continue;
-      if ((yield* readWaiting(threadId)) === undefined) {
-        waiting.delete(threadId);
-        continue;
-      }
-      waiting.set(threadId, {
+      // The moment it comes due is never put off by earlier tries.
+      const comesDue = now === null && one.dueSinceMs === null;
+      if ((nowMs < one.askAtMs && !comesDue) || sameHold(one.hold, now)) continue;
+      // Noted before the read: a thread that cannot be read is tried again later, and does not keep
+      // automatic work on its account waiting.
+      const asked: Waiting = {
         ...one,
-        dueSinceMs: one.dueSinceMs ?? (now === null ? nowMs : null),
-        askAtMs: nowMs + Math.min(ASK_AGAIN_MAX_MS, ASK_AGAIN_MS * 2 ** one.asks),
+        dueSinceMs: comesDue ? nowMs : one.dueSinceMs,
+        askAtMs: nextAsk(nowMs, one.asks),
         asks: one.asks + 1,
-      });
-      yield* gate.ask(threadId);
+      };
+      waiting.set(threadId, asked);
+      yield* readWaiting(threadId).pipe(
+        Effect.flatMap((run) => {
+          if (run !== undefined) return gate.ask(threadId);
+          if (waiting.get(threadId) === asked) waiting.delete(threadId);
+          return Effect.void;
+        }),
+        Effect.catch((cause) =>
+          Effect.logWarning("could not read a thread whose message waits for usage", {
+            threadId,
+            cause,
+          }),
+        ),
+      );
     }
   });
 
@@ -453,19 +479,48 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  /** What the last stop left: messages that waited, and refused ones not yet back in the queue. */
+  /** What the last stop left, in parts: one that fails is tried again and stops no other. */
+  const left = new Map<string, Leftover>();
+  const leave = (name: string, work: Leftover["work"]) =>
+    left.set(name, { work, askAtMs: 0, asks: 0 });
+  leave(
+    "messages that waited",
+    Effect.gen(function* () {
+      for (const threadId of yield* store.getRecoveryThreadIds("queued-runs"))
+        leave(
+          `waiting message of ${threadId}`,
+          Effect.map(readWaiting(threadId), (run) => {
+            if (run?.usageHold !== undefined && !waiting.has(threadId))
+              track(threadId, run.usageHold);
+          }),
+        );
+    }),
+  );
+  leave(
+    "refused messages not yet back in the queue",
+    Effect.gen(function* () {
+      const limited = yield* store.getLimitRecoveryCandidates({
+        now: yield* DateTime.now,
+        autoResume: true,
+        snooze: false,
+      });
+      for (const { id, latestRunId } of limited)
+        if (latestRunId) leave(`refused message of ${id}`, holdAgain(id, latestRunId));
+    }),
+  );
   const recover = Effect.gen(function* () {
-    for (const threadId of yield* store.getRecoveryThreadIds("queued-runs")) {
-      const run = yield* readWaiting(threadId);
-      if (run?.usageHold !== undefined && !waiting.has(threadId)) track(threadId, run.usageHold);
+    const nowMs = yield* Clock.currentTimeMillis;
+    // A part that adds parts adds them to this same pass.
+    for (const [name, one] of left) {
+      if (nowMs < one.askAtMs) continue;
+      left.set(name, { ...one, askAtMs: nextAsk(nowMs, one.asks), asks: one.asks + 1 });
+      yield* one.work.pipe(
+        Effect.andThen(Effect.sync(() => left.delete(name))),
+        Effect.catch((cause) =>
+          Effect.logWarning("could not recover what waited for usage", { part: name, cause }),
+        ),
+      );
     }
-    const limited = yield* store.getLimitRecoveryCandidates({
-      now: yield* DateTime.now,
-      autoResume: true,
-      snooze: false,
-    });
-    for (const { id, latestRunId } of limited)
-      if (latestRunId) yield* holdAgainLogged(id, latestRunId);
   });
 
   yield* gate.setAccountHold(hold);
@@ -476,17 +531,7 @@ const make = Effect.gen(function* () {
         : Effect.void,
     ),
   );
-  let recovered = false;
-  yield* scheduler.register(
-    "fork-usage-hold",
-    Effect.gen(function* () {
-      if (!recovered) {
-        yield* recover;
-        recovered = true;
-      }
-      yield* sweep();
-    }),
-  );
+  yield* scheduler.register("fork-usage-hold", Effect.andThen(recover, Effect.suspend(sweep)));
   yield* forkParked(Stream.runForEach(registry.streamChanges, () => Effect.ignore(sweep())));
 });
 

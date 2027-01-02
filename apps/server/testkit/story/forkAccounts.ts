@@ -3,7 +3,12 @@
  * messages and resume stopped threads over them, on a scheduler the story ticks.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -15,6 +20,7 @@ import * as Scope from "effect/Scope";
 
 import * as UsageHold from "../../src/fork/usageHold.ts";
 import * as Orchestrator from "../../src/orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../../src/orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../src/orchestration-v2/ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "../../src/orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as ProviderRegistry from "../../src/provider/ProviderRegistry.ts";
@@ -30,11 +36,18 @@ export function forkAccounts(options: { readonly autoResume?: boolean } = {}) {
   let sources: Array<Effect.Effect<void>> = [];
   let runtime: Context.Context<AttachContext> | undefined;
   let running: Scope.Closeable | undefined;
+  const unreadable = new Set<ThreadId>();
 
   const layerScheduler = Layer.succeed(Scheduler.Scheduler, {
     register: Effect.fnUntraced(function* <E, R>(_name: string, work: Effect.Effect<void, E, R>) {
       const context = yield* Effect.context<R>();
-      sources.push(work.pipe(Effect.provideContext(context), Effect.orDie));
+      // As in the server's scheduler: a source that fails is logged and runs again at the next tick.
+      sources.push(
+        work.pipe(
+          Effect.provideContext(context),
+          Effect.catchCause((cause) => Effect.logWarning("Scheduler source failed", cause)),
+        ),
+      );
     }),
   });
   const layerThreads = Layer.effect(
@@ -52,6 +65,20 @@ export function forkAccounts(options: { readonly autoResume?: boolean } = {}) {
       }),
     ),
   ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+  const layerRecords = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.map(ProjectionStore.ProjectionStoreV2, (store) =>
+      ProjectionStore.ProjectionStoreV2.of({
+        ...store,
+        getThreadRecords: (threadId, fields, filter) =>
+          unreadable.has(threadId)
+            ? Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({ threadId, cause: "unreadable" }),
+              )
+            : store.getThreadRecords(threadId, fields, filter),
+      }),
+    ),
+  );
   const start = Effect.gen(function* () {
     if (running !== undefined) yield* Scope.close(running, Exit.void);
     sources = [];
@@ -59,7 +86,7 @@ export function forkAccounts(options: { readonly autoResume?: boolean } = {}) {
     yield* Layer.buildWithScope(
       Layer.mergeAll(
         UsageLimitRecoveryWorker.layer.pipe(Layer.provide(layerThreads)),
-        UsageHold.layerOver,
+        UsageHold.layerOver.pipe(Layer.provide(layerRecords)),
       ).pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -131,6 +158,12 @@ export function forkAccounts(options: { readonly autoResume?: boolean } = {}) {
             provider,
           ];
         }),
+      ),
+    /** Whether the service that holds typed messages can read the thread's records. */
+    canRead: (threadId: ThreadId, can: boolean): Step =>
+      act(
+        `records ${can ? "readable" : "unreadable"}`,
+        Effect.sync(() => void (can ? unreadable.delete(threadId) : unreadable.add(threadId))),
       ),
     /** The server's periodic work runs once. */
     tick: act("tick", tick),
