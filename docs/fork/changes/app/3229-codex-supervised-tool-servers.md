@@ -2,4 +2,4 @@
 - Why: Codex runs a tool without a question when its server says it only reads, and the server decides that itself.
 - Setting: none
 - Default: always
-- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)
+- PR: [#3419](https://github.com/scuttletoby/t3code/pull/3419)
