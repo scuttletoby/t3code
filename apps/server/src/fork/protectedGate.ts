@@ -1,7 +1,7 @@
 /**
  * Fork: the one gate in front of everything T3 starts while a protected project is recorded here.
  * Agents ask by project (fork/protectedAccountCheck.ts), all else by folder. Without a record it
- * asks nothing. fork/protectedGate.test.ts turns red for a new way to start something.
+ * asks nothing. workAdmission.startPaths.test.ts turns red for a start nobody judged.
  */
 import { ProjectId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -84,6 +84,13 @@ export const recordIsThere = Effect.gen(function* () {
   );
 });
 
+/**
+ * For `t3 app`: the app's key file is what tells the real app from another program on its address.
+ * Without a key nobody can prove that, which a computer with a protected project does not accept.
+ */
+export const APP_NOT_PROVEN =
+  "This computer has a protected project, and T3 cannot make sure that the app that answers is T3 Code. Start or update the T3 Code app on this computer, then run `t3 app` again.";
+
 /** For `t3 triage`, an agent that knows no projects: with a record it does not start. */
 export const assertNoneProtected = Effect.gen(function* () {
   if (!(yield* recordIsThere)) return;
@@ -92,6 +99,13 @@ export const assertNoneProtected = Effect.gen(function* () {
       "This computer has a protected project, so T3 starts agents only from the app, for that project.",
   });
 });
+
+/** A terminal shows only the message of a failed start, so here that is the reason. */
+class RefusedSpawnError extends PtySpawnError {
+  override get message(): string {
+    return this.cause instanceof Error ? this.cause.message : super.message;
+  }
+}
 
 /** The terminals' way to a shell. Scripts of a project run in terminals too. */
 export const gatedPty = <E, R>(pty: Layer.Layer<PtyAdapter, E, R>) =>
@@ -105,7 +119,7 @@ export const gatedPty = <E, R>(pty: Layer.Layer<PtyAdapter, E, R>) =>
         spawn: Effect.fnUntraced(function* (input) {
           const reason = yield* startRefusal(settings, input.cwd);
           if (reason === undefined) return yield* adapter.spawn(input);
-          return yield* new PtySpawnError({
+          return yield* new RefusedSpawnError({
             adapter: "protected-project",
             cause: new ProtectedAccountError({ reason }),
           });

@@ -1,7 +1,6 @@
 /**
  * Fork: the record of protected projects as every system reads it, and the gate in front of what T3
- * starts. The ways to start something are found in the source, not listed here: a new one turns this
- * red until it asks the gate or is judged to start nothing of a project.
+ * starts. That nothing starts beside the gate is workAdmission.startPaths.test.ts.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";

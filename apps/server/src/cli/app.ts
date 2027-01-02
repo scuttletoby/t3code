@@ -28,6 +28,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Argument, Command } from "effect/cli";
 
+import { ProtectedAccountError } from "../fork/protectedAccount.ts"; // Fork
+import { APP_NOT_PROVEN, recordIsThere } from "../fork/protectedGate.ts"; // Fork
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
 
@@ -35,6 +37,7 @@ const CLI_RESPONSE_TIMEOUT_MS = 17_000;
 const SOCKET_RETRY_MS = 200;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const isDesktopAppActivationResponse = Schema.is(DesktopAppActivationResponse);
+const isProtectedAccountError = Schema.is(ProtectedAccountError); // Fork
 
 export class DesktopAppSshUnsupportedError extends Schema.TaggedError<DesktopAppSshUnsupportedError>()(
   "DesktopAppSshUnsupportedError",
@@ -92,6 +95,7 @@ async function sendDesktopAppActivationRequest(
     readonly fallbackAddress?: DesktopAppControlAddress;
     readonly userId: number | undefined;
     readonly request: DesktopAppActivationRequest;
+    readonly proofNeeded: boolean; // Fork
   },
   retryMs = input.request.platform === "darwin"
     ? MACOS_SOCKET_RECLAIM_INTERVAL_MS + SOCKET_RETRY_MS
@@ -103,9 +107,9 @@ async function sendDesktopAppActivationRequest(
       await new Promise<void>((resolve) => setTimeout(resolve, SOCKET_RETRY_MS));
       return sendDesktopAppActivationRequest(input, retryMs - SOCKET_RETRY_MS);
     }
-    const { fallbackAddress, userId, request } = input;
+    const { fallbackAddress, ...rest } = input;
     if (fallbackAddress === undefined) throw error;
-    return sendDesktopAppActivationRequest({ address: fallbackAddress, userId, request }, 0);
+    return sendDesktopAppActivationRequest({ ...rest, address: fallbackAddress }, 0);
   };
   if (input.address.directory !== null) {
     let stat;
@@ -129,6 +133,9 @@ async function sendDesktopAppActivationRequest(
   // Fork: once the app has made a key, whoever answers must prove it before the request is sent.
   const { stateDir } = input.address;
   const pipeKey = stateDir === undefined ? undefined : await readPipeKey(stateDir, input.userId);
+  if (input.proofNeeded && pipeKey === undefined) {
+    throw new ProtectedAccountError({ reason: APP_NOT_PROVEN }); // Fork
+  }
   return new Promise((resolve, reject) => {
     const socket = NodeNet.createConnection(input.address.address);
     if (pipeKey !== undefined) requirePipeProof(socket, pipeKey); // Fork
@@ -256,6 +263,7 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   const address = resolveAddress("userdata");
   const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
 
+  const proofNeeded = yield* recordIsThere; // Fork
   const response = yield* Effect.tryPromise({
     try: () =>
       sendDesktopAppActivationRequest({
@@ -263,17 +271,20 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
         userId,
         ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
         request,
+        proofNeeded, // Fork
       }),
     catch: (cause) =>
-      new DesktopAppUnreachableError({
-        candidateAddresses:
-          fallbackAddress === undefined
-            ? [address.address]
-            : [address.address, fallbackAddress.address],
-        requestId: request.requestId,
-        workspaceRoot,
-        cause,
-      }),
+      isProtectedAccountError(cause) // Fork
+        ? cause
+        : new DesktopAppUnreachableError({
+            candidateAddresses:
+              fallbackAddress === undefined
+                ? [address.address]
+                : [address.address, fallbackAddress.address],
+            requestId: request.requestId,
+            workspaceRoot,
+            cause,
+          }),
   });
   if (!response.ok) {
     return yield* new DesktopAppRequestFailedError({

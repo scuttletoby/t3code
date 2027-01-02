@@ -228,4 +228,25 @@ describe("t3 app", () => {
       }).pipe(Effect.scoped),
     ),
   );
+
+  // Fork
+  it.effect("sends no path to an app without a key while a protected project is recorded", () =>
+    withTempDirectory("t3-app-protected-", (root) =>
+      Effect.gen(function* () {
+        const policy = NodePath.join(root, "policy.json");
+        const baseDir = NodePath.join(root, "t3-home");
+        const desktop = yield* fakeDesktop({ baseDir });
+        // The record is damaged: that it is there is enough to refuse.
+        yield* Effect.promise(() => NodeFSP.writeFile(policy, '{"protectedProjects":{}}'));
+        const error = yield* runCli(["app", "--base-dir", baseDir], {
+          T3CODE_DEV_MANAGED_POLICY_PATH: policy,
+        }).pipe(Effect.flip);
+        expect(String(error)).toContain("This computer has a protected project");
+        expect(desktop.received).toEqual([]);
+
+        yield* runCli(["app", "--base-dir", baseDir]);
+        expect(desktop.received).toHaveLength(1);
+      }).pipe(Effect.scoped),
+    ),
+  );
 });
