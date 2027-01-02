@@ -82,6 +82,10 @@ Anything else keeps the checkout: a line an amend rewrote, a binary or a file ov
 changed places, a file whose name changed since, the result of a conflicted merge. An empty reflog names nothing (git
 has let go of those commits); a missing or damaged one keeps the checkout.
 
+A commit that the reflog names but git does not find keeps the checkout too, exit 1, and the log names it. Another
+repository may have been in that place for a moment, so "not found" does not prove that the commit is gone. If it really
+is, look at the checkout and delete it by hand.
+
 ## Settings
 
 The `checkout-cleanup` section of the [machine file](../common/README.md), or the same shape in a file given with
@@ -136,7 +140,8 @@ py -3 fork-kit\checkout-cleanup\bin\checkout-cleanup-user-install --config FILE 
 ```
 
 As the user whose checkouts these are, never root. The new copy first reads the settings and T3's databases
-(`checkout-cleanup check`: no scan of the checkouts) and nothing is installed when it cannot; then the installer
+(`checkout-cleanup check`: no scan of the checkouts) and nothing is installed when it cannot. A root that may not be
+opened is only a warning here: the new copy keeps every checkout while it is shut. Then the installer
 copies the tool to `~/.local/share/fork-kit/checkout-cleanup`; it starts no timer. The daily job an earlier install
 started (a systemd user timer, a launchd agent, a scheduled task) is stopped and its files removed. It prints the
 command the machine's event sources run, and the dry run that shows what a run would delete. Run it again to update
@@ -213,15 +218,16 @@ sparse or compacted.
   the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
 - **a journal is from an older version:** an intact, unchecked move is put back for fresh judgment. A checked
   move may already be partly deleted. It and its journal stay in place for inspection, with exit 1.
-- **a `git fetch` or `git status` runs in a worktree during a run:** the worktree is put back, exit 1. The next run judges
-  it again.
+- **a `git fetch` or `git status` runs in a worktree during a run:** the worktree is put back, exit code unchanged, and the
+  next run judges it again. This holds until the journal is marked. After that, what is left stays with its journal for
+  inspection (exit 1).
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
 - **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
   folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
 - **a root is missing or empty:** the other roots run. If a missing root appears during a run, deletion
   waits for the next run to check it for borrowers. A root that disappears, changes directory identity
   or resolves to a different target also stops deletion. While a root may not be opened, every checkout stays, exit 1;
-  `check` names that root and exits 2, so the installer installs nothing.
+  `check` names that root and exits 2; the installer names it and goes on.
 - **a checkout or a root is a btrfs subvolume** (a folder kept out of snapshots that way): it is renamed and
   deleted like a plain folder; the kernel lets its owner delete an emptied subvolume. A subvolume or mount further
   inside a checkout keeps it.
@@ -241,6 +247,9 @@ something changed during the check. 2: refused, nothing deleted.
 
 - A dropped commit's message, and the order in which it put its lines, count for nothing when its lines live on.
 - A commit no reflog names (`git reflog expire`, a deleted branch of a clone that `HEAD` was never on) is not seen.
+- A clone is asked by its path for its stash, tags and branches. Another repository in that place during just that step,
+  there and back, is not noticed. On Windows no such swap was tried, so it is not proven that one during any other step is
+  seen.
 - Files a container has open are seen only under the same path, and only when the container's processes can be read.
 - T3's own snapshots of a thread's files (`refs/t3/`) go with a clone; its thread is over by then.
 - Unregistered borrowers outside the roots or below the configured depth are not seen. The tool rechecks

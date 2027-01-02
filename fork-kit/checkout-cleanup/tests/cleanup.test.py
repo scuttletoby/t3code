@@ -863,24 +863,57 @@ class Keeps(Case):
         self.git(path, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', 'HEAD')
         self.stays(path, 'only a reflog has')
 
-        # Another clone answers for a moment, or from then on, when git is asked for the dropped commit. It has
-        # everything but that one.
-        judge, local = tool.Run.judge, tool.git_objects.Local
-        for number, (make, asked, back, why, code) in enumerate((
-            (self.worktree, '_look_up', True, 'only a reflog has', 0),
-            (self.worktree, 'with_tips', True, 'only a reflog has', 0),
-            (self.worktree, 'with_tips', False, 'could not read: git rev-list: ', 1),
-            (self.clone, 'with_tips', True, 'its git folder changed during the check', 0),
-            (self.clone, 'with_tips', False, 'its git folder changed during the check', 0),
-        )):
-            with self.subTest(make.__name__, asked=asked, back=back):
+        # A reflog names a commit that is not found. Nothing tells whether it is gone or only out of sight.
+        for make in (self.clone, self.worktree):
+            with self.subTest(make.__name__, lost='gone from the repository'):
+                name = f'{make.__name__}-gone'
+                path = make(name, **({'branch': name} if make == self.worktree else {}))
+                self.commit(path, 'dropped.txt')
+                lost = self.git(path, 'rev-parse', 'HEAD')
+                self.git(path, 'reset', '-q', '--hard', 'HEAD~1')
+                store = self.git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                os.unlink(os.path.join(store, 'objects', lost[:2], lost[2:]))
+                self.stays(path, f'could not read: commit {lost}, which its reflog names, is not found', code=1)
+
+    def test_another_repository_in_its_place_while_its_reflog_is_checked(self):
+        """Another clone answers for a moment, or from then on. It has everything but the dropped commit."""
+        local, judge = tool.git_objects.Local, tool.Run.judge
+        missing, only = ('which its reflog names, is not found', 1), ('a commit that only a reflog has', 0)
+        cases = [
+            (self.worktree, 'main/.git', '_look_up', True, missing),
+            (self.worktree, 'main', '_look_up', True, missing),
+            (self.worktree, '.git', '_look_up', True, only),
+            (self.worktree, '.git', 'with_tips', True, missing),
+            (self.worktree, '.git', 'with_tips', False, missing),
+            (self.clone, '.git', '_look_up', True, missing),
+            (self.clone, '.git', 'with_tips', True, missing),
+            (self.clone, '.git', 'with_tips', False, missing),
+            (self.clone, '.', '_look_up', True, missing),
+            (self.clone, '.', 'with_tips', True, missing),
+            # The questions after that one: git fails, or a file is missing, which proves nothing.
+            *((make, place, asked, True, answer)
+              for make, place in ((self.worktree, 'main/.git'), (self.worktree, '.git'), (self.clone, '.'))
+              for asked, answer in (('rev-list', ('could not read: git rev-list: ', 1)),
+                                    ('changed_files', ('could not read: git log: ', 1)),
+                                    ('lines_of', ('could not read: git cat-file: ', 1) if '/' in place else only))),
+        ]
+        for number, (make, place, asked, back, answer) in enumerate(cases):
+            with self.subTest(make.__name__, place=place, asked=asked, back=back):
                 name = f'swap-{number}'
                 other, used, aside = (self.at('home', f'{what}-{number}') for what in ('other', 'used', 'aside'))
                 path = make(name, **({'branch': name} if make == self.worktree else {}))
                 self.git(self.top, 'clone', '-q', self.url(), other)
                 self.git(other, 'fetch', '-q', path, 'refs/heads/*:refs/remotes/all/*')   # every branch tip
-                self.git(other, 'checkout', '-q', '--detach', self.git(path, 'rev-parse', 'HEAD'))
-                link, real, swaps = os.path.join(path, '.git'), getattr(local, asked), []
+                self.git(path, 'checkout', '-q', '--detach')                 # no branch's reflog has the commit
+                here, there = os.path.normpath(os.path.join(path, place)), os.path.normpath(os.path.join(other, place))
+                if place.startswith('main'):
+                    here, there = self.at('home', place), other + place[len('main'):]
+                elif make == self.worktree:
+                    there = self.write(self.at('home', f'link-{number}'), f'gitdir: {other}/.git\n')
+                holder, patched = (local, asked) if hasattr(local, asked) else (tool, asked)
+                if asked == 'rev-list':
+                    patched = 'run_git'
+                real, swaps = getattr(holder, patched), []
 
                 def judged(run, checkout, borrowed):
                     run.local.objects(path)                                  # as for a sibling before it
@@ -889,21 +922,20 @@ class Keeps(Case):
                     judge(run, checkout, borrowed)
 
                 def swapped(*args, **options):
+                    if swaps or asked == 'rev-list' and (args[1] != asked or '--max-count=1' in args):
+                        return real(*args, **options)
                     swaps.append(args)
-                    os.rename(link, aside)
-                    if make == self.worktree:
-                        self.write(link, f'gitdir: {other}/.git\n')
-                    else:
-                        os.rename(os.path.join(other, '.git'), link)
+                    os.rename(here, aside)
+                    os.rename(there, here)
                     try:
                         return real(*args, **options)
                     finally:
                         if back:
-                            os.rename(link, used)
-                            os.rename(aside, link)
+                            os.rename(here, used)
+                            os.rename(aside, here)
                 try:
-                    with mock.patch.object(tool.Run, 'judge', judged), mock.patch.object(local, asked, swapped):
-                        self.stays(path, why, code)
+                    with mock.patch.object(tool.Run, 'judge', judged), mock.patch.object(holder, patched, swapped):
+                        self.stays(path, *answer)
                     self.assertEqual(len(swaps), 1)
                 finally:
                     shutil.rmtree(path, ignore_errors=True)
@@ -1307,6 +1339,7 @@ class Keeps(Case):
             self.write(self.at('home', 'file'), 'no folder')
             self.settings_file()
             self.assertEqual(tool.main(check), 2)
+            self.assertEqual(tool.main([*check, '--allow-shut-roots']), 0)
             for name in ('one', 'two'):
                 self.assertRegex(out.getvalue(), f'root may not be opened, .*{self.at("home", "file", name)}')
             self.write(self.database, 'no database')
@@ -2066,8 +2099,9 @@ class Stops(Case):
             self.git(path, 'fetch', '-q')
         with mock.patch.object(tool.Run, 'judge', fetches):
             code, text = self.run_tool()
-        self.assertEqual((code, os.listdir(self.root)), (1, ['tree']), text)
-        self.assertIn('worktree registration changed', text)
+        self.assertEqual((code, os.listdir(self.root)), (0, ['tree']), text)
+        self.assertIn(f'kept {path}: worktree registration changed', text)
+        self.assertIn('(1 only because something changed during the check)', text)
         self.goes(path)
 
     def test_a_worktree_added_during_deletion_keeps_the_owner_even_on_recovery(self):

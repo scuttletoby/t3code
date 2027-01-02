@@ -21,7 +21,7 @@ read as a checkout again, and the next run finishes it (or puts it back) from th
 Exit 0 done, also when checkouts were kept for a reason the log names; 1 something needs a person (a delete that
 failed, a half-deleted folder with no journal, an answer that could not be read, two runs in a row that kept most
 checkouts because something changed during the check); 2 refused, nothing deleted (bad settings, run as root; `check`:
-also a T3 database it cannot read).
+also a T3 database it cannot read or a root that may not be opened).
 """
 import argparse, collections, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat
 import subprocess, sys, tempfile, time  # noqa: E401
@@ -672,7 +672,7 @@ def shared_tips(path):
     return frozenset(git(path, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags').splitlines())
 
 
-def check_registration(entry, tips=None):
+def check_registration(entry, tips=None, changed=ValueError):
     admin, path = entry['gitDir'], entry['path']
     if (
         registration(admin, path) != entry['registration']
@@ -681,7 +681,7 @@ def check_registration(entry, tips=None):
         or (tips is not None and shared_tips(admin) != tips)
         or registration(admin, path) != entry['registration']
     ):
-        raise ValueError(f'worktree registration changed: {admin}')
+        raise changed(f'worktree registration changed: {admin}')
 
 
 def linked_worktrees(git_dir, planned, restoring, dependencies):
@@ -839,9 +839,6 @@ def only_in_a_reflog(path, kind, git_dir, here, local, expected_logs):
     keeps nothing when each file it changed lives on (lives_on) in a commit that stays, made since it was written; so
     the leftovers of an amend, a rebase, a cherry-pick or a squash go, unless a part of one is only there."""
     named = set()
-    # A clone's git directory is inside the checkout, so it can be exchanged, even for a moment. Another one may lack
-    # a commit that is only here, and a commit that is missing counts as gone.
-    before = stamp(directory(git_dir)) if kind == 'clone' else None
     logs = reflogs(path, kind, git_dir)
     if hashlib.sha256(b''.join(logs)).hexdigest() != expected_logs:
         raise Busy('a reflog changed during the check')
@@ -851,12 +848,15 @@ def only_in_a_reflog(path, kind, git_dir, here, local, expected_logs):
             if not ids:
                 raise Unreadable('a reflog has a line that is none')
             named.update(oid.decode() for oid in ids.groups() if oid.strip(b'0'))
-    if named:                                   # one that is gone from here cannot be lost again
-        named &= local.with_tips(git_dir, named, bare=True)
-    if before is not None and stamp(directory(git_dir)) != before:
-        raise Busy('its git folder changed during the check')
     if not named:
         return
+    # A path can name another repository for a moment, so "not found" never means "gone, so it cannot be lost again".
+    # One that is found stays safe below: git exits 0 only with a whole answer, and a repository that lacks it fails.
+    missing = sorted(named - local.with_tips(path, named))
+    if missing:
+        more = f' (and {len(missing) - 1} more)' if missing[1:] else ''
+        raise Unreadable(f'commit {missing[0]}, which its reflog names, is not found{more}: cannot tell whether it is only '
+                         'here; if it is really gone, look at the checkout and delete it by hand')
     alone = git(
         path,
         'rev-list',
@@ -1710,7 +1710,7 @@ class Run:
                     tips = self.replay_history(entry, gone, git_dir)
                 taken = goes_with(nothing_inside(gone, ignored))
                 if not clone and entry.get('registration') is not None:
-                    check_registration(entry, tips)     # here a git fetch or git status since the first look puts it back
+                    check_registration(entry, tips, Busy)   # a git fetch or git status since the first look: put back
             except (Keep, OSError, ValueError):
                 if not checked:
                     self.restore(record, entry)
@@ -2025,6 +2025,8 @@ def main(argv):
     parser.add_argument('command', choices=['run', 'event', 'check'])
     parser.add_argument('--dry-run', action='store_true', help='print what a run would delete; change nothing')
     parser.add_argument('--config', metavar='FILE', help='a file in the shape of the machine file (needed on Windows)')
+    parser.add_argument('--allow-shut-roots', action='store_true',
+                        help='check: a root that may not be opened is only a warning (for the installer)')
     parser.add_argument('--thread', action='append', default=[], metavar='ID',
                         help='event: the checkouts this T3 thread works in (archived, deleted, settled, its task ended)')
     parser.add_argument('--path', action='append', default=[], metavar='FOLDER',
@@ -2037,6 +2039,8 @@ def main(argv):
         parser.error('event needs --thread, --path or --branch')
     if args.command != 'event' and named:
         parser.error('--thread, --path and --branch are for event')
+    if args.command != 'check' and args.allow_shut_roots:
+        parser.error('--allow-shut-roots is for check')
     pick = picker(set(args.thread), args.path, set(args.branch)) if args.command == 'event' else None
     try:
         if not WINDOWS and os.geteuid() == 0:
@@ -2050,9 +2054,9 @@ def main(argv):
             for root in settings.missing:
                 print(f'root not there, skipped: {root}')
             for why in settings.inaccessible:
-                print(f'root may not be opened, every checkout is kept: {why}')
+                print(f'warning: root may not be opened, every checkout is kept: {why}')
             print(f'settings read: {len(settings.roots)} roots, {len(threads.folders)} folders of T3 threads')
-            return 2 if settings.inaccessible else 0
+            return 2 if settings.inaccessible and not args.allow_shut_roots else 0
         if args.dry_run:
             return Run(settings, False, print).whole(pick)
         os.makedirs(settings.state, mode=0o700, exist_ok=True)
