@@ -40,14 +40,20 @@ LATER = 'CI still checks it.'
 def _settings():
     try:
         sys.path.insert(0, os.path.join(KIT, 'lib'))
-        global issuedup, visualq
-        from agent_guards import config, issuedup, visualq
+        from agent_guards import config
         return config.load('issuesNamed')
     except BaseException as e:   # noqa: BLE001 - off without its config: no repository is named
         return {'repos': [], 'visualRepos': []}, f'cannot load the kit\'s config code ({type(e).__name__}: {e})'
 
 
 SETTINGS, SETTINGS_PROBLEM = _settings()
+
+
+def load_visual():
+    """The modules of the visual questions, loaded only where those are checked: without them the pull request check
+    still answers."""
+    global issuedup, visualq
+    from agent_guards import issuedup, visualq
 
 
 _RG = []
@@ -337,7 +343,10 @@ def check_visual(found):
 
 def stop(event):
     """The Stop hook's answer: a reply that links a visual question and shows no picture is sent back once."""
-    why, note = visualq.at_stop(event, SETTINGS['visualRepos']) if SETTINGS['visualRepos'] else (None, None)
+    why = note = None
+    if SETTINGS['visualRepos']:
+        load_visual()
+        why, note = visualq.at_stop(event, SETTINGS['visualRepos'])
     text = with_problem(f'{NAME}: not checked whether this reply shows the pictures of the questions it links: {note}.'
                         if note else '')
     out = dict({'decision': 'block', 'reason': f'{NAME} (#3435): {why}'} if why else {},
@@ -394,12 +403,14 @@ def main(argv=None):
                 why, note = run_check(repo, body, number, head, where, base)
             if len(found) > 1 and not why:
                 note = '; '.join(filter(None, [note, 'only the first pull request body of a call is checked']))
-        visual, visual_note = [], None
-        if SETTINGS['visualRepos'] and name in TOOLS and isinstance(tool_input.get('command'), str):
-            visual = visual_of_bash(tool_input['command'], cwd)
-        elif SETTINGS['visualRepos'] and isinstance(name, str) and re.match(issuedup.TOOL_MATCHER, name):
-            visual = visual_of_tool(tool_input, cwd)
-        if visual and not why:
+        visual_note = None
+        if SETTINGS['visualRepos'] and not why:   # a refusal stands, whatever goes wrong here
+            load_visual()
+            visual = []
+            if name in TOOLS and isinstance(tool_input.get('command'), str):
+                visual = visual_of_bash(tool_input['command'], cwd)
+            elif isinstance(name, str) and re.match(issuedup.TOOL_MATCHER, name):
+                visual = visual_of_tool(tool_input, cwd)
             why, visual_note = check_visual(visual)
     except BaseException as e:   # noqa: BLE001 - fail open: it saves a CI round
         sys.stderr.write(f'{NAME}: failed ({type(e).__name__}: {e}); nothing is checked here (a pull request body, the '

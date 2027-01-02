@@ -5,6 +5,7 @@ question about a look (#3435): the Visual tests, with the same fake gh. No netwo
 Run: python3 fork-kit/agent-guards/tests/issues-named.test.py
 """
 import json, os, shutil, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -162,6 +163,30 @@ class Guard(unittest.TestCase):
         commit('more.md')   # stacked on a branch that changed the app: only its own files count
         self.assertEqual(self.run_bash(create % GOOD + ' --base parent')[0].returncode, 0)
         self.assertEqual(self.run_bash(f"gh pr edit work --body '{GOOD}'")[0].returncode, 0)   # may be an older one: CI
+
+    def test_a_copy_without_the_visual_module_blocks_nothing_and_keeps_this_check(self):
+        """State: an install cut short, or changed by hand (#3435)."""
+        kit = os.path.join(self.tmp, 'kit')
+        for d in ('bin', 'lib'):
+            shutil.copytree(os.path.join(fx.KIT, d), os.path.join(kit, d), ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(os.path.join(ROOT, 'fork-kit', 'common'), os.path.join(kit, 'common'),
+                        ignore=shutil.ignore_patterns('__pycache__', 'tests'))
+        os.remove(os.path.join(kit, 'lib', 'agent_guards', 'visualq.py'))
+        machine = fx.own_machine(self.tmp, {'issuesNamed': {
+            'repos': [{'repo': 'o/r', 'config': '.github/issues.json'}], 'visualRepos': ['o/r']}})
+
+        def run(event):
+            with mock.patch.object(fx, 'LIB', os.path.join(kit, 'lib')):
+                return fx.run_hook(HOOK, dict(event, cwd=self.clone), machine, env=self.env,
+                                   hook=os.path.join(kit, 'bin', HOOK))
+        bash = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash'}
+        self.assertIn('it has no step S9', run({**bash, 'tool_input': {
+            'command': f"gh pr create --title t --body '{BAD}'"}}).stderr)
+        for event in ({**bash, 'tool_input': {'command': 'ls'}}, {'hook_event_name': 'Stop', 'last_assistant_message': LINK}):
+            with self.subTest(event):
+                r = run(event)
+                self.assertEqual((r.returncode, r.stdout), (1, ''))   # 1: Claude Code shows it and goes on
+                self.assertIn('visualq', r.stderr)
 
     def test_another_repository_or_a_body_left_alone_is_not_checked(self):
         for command in (f"gh pr create -R other/repo --title t --body '{BAD}'", 'gh pr edit 7 --add-label x',

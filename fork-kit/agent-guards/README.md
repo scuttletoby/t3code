@@ -263,6 +263,9 @@ label counts; the guard never guesses from words.
 - **GitHub is asked only for linked issues of those repositories**, and for a label put on an existing issue: one call,
   6 seconds at most. Answers are kept for 3 minutes in `~/.cache/agent-guards/visual`; giving the label drops them. No
   network, no quota or an answer that does not fit: nothing is refused, and one line says it was not checked.
+- **A copy without its module** (`visualq`, an install changed by hand): each call and each turn end goes on with an error line,
+  and the "Issues named" check still refuses. The installer tests a copy before it puts it in use, so an install cut short
+  leaves the old version running.
 - **Not seen:** a bare `#N` with no link, a label given with `gh api` or on GitHub's own page, pictures taken out of the
   body later, and whether a picture is the right one or opens.
 
