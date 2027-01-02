@@ -1,0 +1,34 @@
+# Disposable hosted Windows runner only. One ordinary account for one project.
+param([string]$Name, [string]$Project, [string]$Home_, [string]$Node, [string]$Here)
+$ErrorActionPreference = "Stop"
+if (-not $env:GITHUB_ACTIONS) { throw "hosted Windows runner only" }
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Security.Principal;
+public static class Lab {
+  [StructLayout(LayoutKind.Sequential)] struct LUS { public ushort Length, Max; public IntPtr Buffer; }
+  [StructLayout(LayoutKind.Sequential)] struct LOA { public int Length; public IntPtr Root, Name; public int Attr; public IntPtr Sd, Qos; }
+  [DllImport("advapi32")] static extern uint LsaOpenPolicy(IntPtr sys, ref LOA a, int access, out IntPtr h);
+  [DllImport("advapi32")] static extern uint LsaAddAccountRights(IntPtr h, byte[] sid, LUS[] r, int n);
+  public static uint Right(string sid, string right) {
+    var s = new SecurityIdentifier(sid); var b = new byte[s.BinaryLength]; s.GetBinaryForm(b, 0);
+    var a = new LOA(); a.Length = Marshal.SizeOf(a); IntPtr h; uint e = LsaOpenPolicy(IntPtr.Zero, ref a, 0xF0FFF, out h); if (e != 0) return e;
+    var u = new LUS { Length = (ushort)(right.Length * 2), Max = (ushort)(right.Length * 2 + 2), Buffer = Marshal.StringToHGlobalUni(right) };
+    return LsaAddAccountRights(h, b, new[] { u }, 1);
+  }
+}
+"@
+$bytes = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$plain = [Convert]::ToBase64String($bytes) + "aA1!"
+New-LocalUser $Name -Password (ConvertTo-SecureString $plain -AsPlainText -Force) -PasswordNeverExpires -Description "lab" | Out-Null
+Add-LocalGroupMember -SID "S-1-5-32-545" -Member $Name
+$sid = (Get-LocalUser $Name).SID.Value
+if ([Lab]::Right($sid, "SeBatchLogonRight")) { throw "right" }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+New-Item -ItemType Directory -Force $Home_ | Out-Null
+icacls $Home_ /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${sid}:(OI)(CI)M" /Q | Out-Null
+icacls $Project /grant "*${sid}:(OI)(CI)M" /T /Q | Out-Null
+# Places every ordinary account may write: closed for this one.
+foreach ($place in "C:\", "C:\ProgramData", "C:\Users\Public", "C:\Windows\Temp") { icacls $place /deny "*${sid}:(WD,AD,WEA,WA)" /Q | Out-Null }
+$a = New-ScheduledTaskAction -Execute $Node -Argument "`"$Here\start.mjs`" `"$Home_`"" -WorkingDirectory $Home_
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -MultipleInstances Queue -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask $Name -Action $a -Settings $s -User "$env:COMPUTERNAME\$Name" -Password $plain -RunLevel Limited -Force | Out-Null

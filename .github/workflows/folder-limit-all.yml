@@ -1,0 +1,44 @@
+name: Folder limit all providers
+
+# Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, without any sign-in.
+on:
+  push:
+    branches: [research/folder-limit-all-providers-3229]
+
+permissions: {}
+
+concurrency:
+  group: folder-limit-all-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    name: ${{ matrix.os }} ${{ matrix.provider }} ${{ matrix.modes }}
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        os: [ubuntu-24.04, macos-26, windows-2025, windows-11-arm]
+        provider: [claude, codex, pi, opencode2, fx]
+        modes: [none own, wall]
+        exclude:
+          - { os: windows-2025, provider: fx }
+          - { os: windows-11-arm, provider: fx }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: fork-kit/folder-limit-all
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Lab
+        shell: bash
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          MODES: ${{ matrix.modes }}
+        run: bash fork-kit/folder-limit-all/run.sh
