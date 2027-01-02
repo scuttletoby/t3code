@@ -62,9 +62,25 @@ null: just started) still owes its whole debt, so starts in a row never share on
 (#2523) does too, less what it uses, in both forms: its reader marks it for its first 10 minutes (`AGENT_SETTLE_MS`,
 `AGENT_SETTLE_SECONDS`). That is the time the points cover: they say what agents at any moment grow in the next 10
 minutes, which agents that all just started do not follow. Half of the writers measured peak within that time; a
-shorter window lets waves in before they grow, a longer one keeps memory free that agents do not use. The rule file has no
-points: the kit passes them in its mode `real` (`heavy.capacity.mode`, fork-kit/heavy/README.md), the server takes
-them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
+shorter window lets waves in before they grow, a longer one keeps memory free that agents do not use.
+
+**The same while agents start (`startGrowth`, #2523).** New agents hardly ever all grow to their cost either, and a
+machine where each run starts a new agent always has new ones: on the always-on host six new agents that used 1.2 GB
+held 13.5 GB, and nothing else could start. So the machine measures this too: points `[{agents, mb}]` by the number
+of `starting` agents, the p99 of how much all agents together (new and older) grew in the next 10 minutes while at
+least that many were new. With them, in the `agentGrowth` form:
+
+```
+joined   = the starting agents that were read, at most as many as the last point; the largest debts stay out
+amount   = max(amount(n), min(startAmount(joined), amount(n) + debts of joined))
+owed     = sum over jobs, agents with no reading yet and starting agents not joined: debt
+         + min(debts of the settled and the joined, amount)
+```
+
+Above the last point nothing is estimated: each further new agent owes its whole debt. No points: every new agent does.
+
+The rule file has no points of either kind: the kit passes them in its mode `real` (`heavy.capacity.mode`,
+fork-kit/heavy/README.md), the server takes them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
 first-job allowance do not change.
 
 **What a running job can still grow (`owesMb`, #2850).** A job's reader may say how much the job can still grow

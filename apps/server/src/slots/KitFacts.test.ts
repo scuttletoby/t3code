@@ -169,6 +169,9 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           `{"mode":"real","byAgents":[{"agents":6,"mb":2100},{"agents":11,"mb":2000}]}`,
           `{"mode":"real","byAgents":[null]}`,
           `null`, // as an older kit, which has no such key
+          `{"mode":"real","byAgents":${points},"byStarting":[{"agents":2,"mb":4000}]}`,
+          `{"mode":"real","byAgents":${points},"byStarting":null}`,
+          `{"mode":"real","byAgents":null,"byStarting":[{"agents":2,"mb":4000}]}`,
         ]) {
           const path = kitIn(
             dir,
@@ -177,15 +180,20 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           const reading = yield* KitFacts.readKit(path, UID, ["agent-writer"]).pipe(
             Effect.provide(realRunner),
           );
-          read.push(reading.agentGrowth);
+          const { agentGrowth, startGrowth } = reading;
+          read.push([agentGrowth, startGrowth]);
         }
+        const all = [
+          { agents: 6, mb: 2100 },
+          { agents: 11, mb: 3400 },
+        ];
         assert.deepStrictEqual(read, [
-          [
-            { agents: 6, mb: 2100 },
-            { agents: 11, mb: 3400 },
-          ],
-          [{ agents: 1, mb: 0 }],
-          ...Array.from({ length: 5 }, () => undefined),
+          [all, undefined],
+          [[{ agents: 1, mb: 0 }], undefined],
+          ...Array.from({ length: 5 }, () => [undefined, undefined]),
+          [all, [{ agents: 2, mb: 4000 }]],
+          [all, undefined],
+          [undefined, undefined],
         ]);
       }),
     );

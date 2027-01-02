@@ -486,19 +486,31 @@ def charges_of(rule, live):
     With agentGrowth (#2850: agent_growth_mb) all agents that were read owe the one amount measured for as many agents
     as run, never more than their debts; one not read yet still owes its whole debt, so starts in a row never share
     one room. An agent marked `starting` (#2523: younger than the caller's settle window) owes its whole debt too,
-    under both forms. A job with owesMb (#2850: what its reader measured it can still grow at its age) owes
-    at most that, never more than its debt."""
+    under both forms, unless startGrowth says what all agents were measured to grow together while at least that many
+    started: then the starting ones that were read join the one amount, which is at least that much. Only as many as
+    were measured join; the largest debts beyond them stay whole. A job with owesMb (#2850: what its reader measured it
+    can still grow at its age) owes at most that, never more than its debt."""
     debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
     debts = [debt if p['group'] != 'job' or p.get('owesMb') is None else min(debt, p['owesMb'])
              for p, debt in zip(live, debts)]
     if rule.get('agentGrowth'):
         amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
         settled = [i for i, p in enumerate(live) if p['group'] == 'agent' and not p['unread'] and not p['starting']]
+        measured = rule.get('startGrowth')
+        if measured:
+            starting = sorted((i for i, p in enumerate(live)
+                               if p['group'] == 'agent' and not p['unread'] and p['starting']), key=debts.__getitem__)
+            joined = starting[:measured[-1]['agents']]
+            if joined:
+                # Never more than these agents owe beside the amount of the others.
+                amount = max(amount, min(agent_growth_mb(measured, len(joined)),
+                                         amount + sum(debts[i] for i in joined)))
+                settled = sorted(settled + joined)
         pooled = sum(debts[i] for i in settled)
         if pooled <= amount:
             return debts, debts
-        # Attribute the one pool in proportion to settled debts. Round cumulative shares so no MB is lost
-        # or credited twice. Unread and starting agents and jobs keep their own charges.
+        # Attribute the one pool in proportion to its agents' debts. Round cumulative shares so no MB is lost
+        # or credited twice. Jobs and the agents outside the pool keep their own charges.
         charges = debts.copy()
         through = paid = 0
         for i in settled:
@@ -687,6 +699,7 @@ def run_vector(rule, vectors, vector):
     if ('ask' in vector) == ('fill' in vector):
         raise ValueError(f'{vector["name"]}: needs exactly one of ask and fill')
     rule = dict(rule, growthBlocks=vector.get('growthBlocks') is True, agentGrowth=vector.get('agentGrowth'),
+                startGrowth=vector.get('startGrowth'),
                 floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']),
                 growthRoom=rule['growthRoom'] if vector.get('shippedGrowthRoom') is True   # these hold the shipped one
                 else {**rule['growthRoom'], **vectors.get('growthRoom', {})})

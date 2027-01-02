@@ -140,6 +140,10 @@
           "minItems": 1,
           "array": { "object": { "agents": "uint", "mb": "uint" } }
         },
+        "startGrowth?": {
+          "minItems": 1,
+          "array": { "object": { "agents": "uint", "mb": "uint" } }
+        },
         "expect": {
           "object": {
             "admit?": "bool",
