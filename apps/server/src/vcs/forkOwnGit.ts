@@ -12,11 +12,13 @@ import {
   joinGitPrograms,
   looksIntoSubmodules,
   needsProgramNames,
+  noHooksPathOn,
   ownGitArgs,
   parseGitPrograms,
   PROGRAM_SETTINGS,
   programsOff,
   startsNothing,
+  withNoHooksPath,
   type GitCommandKind,
   type GitPrograms,
 } from "./forkOwnGitRules.ts";
@@ -315,6 +317,11 @@ const forgetFiltered = Effect.fnUntraced(function* <E, R>(
     yield* Effect.promise(() => orUndefined(NodeFSP.utimes(index, before.atime, before.mtime)));
 });
 
+/** The hooks folder for a command that may start no hook. Nobody can put one there. */
+export const noHooksPath = Effect.gen(function* () {
+  return noHooksPathOn(yield* HostProcess.Platform, yield* HostProcess.Environment);
+});
+
 const ASKED_COUNT = Symbol("t3/vcs/ForkOwnGit/argumentCount");
 /** For an error: how many arguments the command had before the guard added its own. */
 export const argumentCount = (input: {
@@ -333,16 +340,18 @@ const PROBE = {
 } as const;
 
 /**
- * `input` as it may run. Commands a person or an agent asked for come back unchanged, but for the
- * hooks when `withoutHooks` (an automatic pull).
+ * `given` as it may run. Commands a person or an agent asked for come back unchanged, but for the
+ * hooks when `withoutHooks` (an automatic pull), and for the folder of a caller that wants none.
  */
 const guard = Effect.fnUntraced(function* <I extends GitInput, E, R>(
-  input: I,
+  given: I,
   readWith: Read<E, R>,
   // Handed in: importing it here would load the modules that use this one in a circle.
   addConfig: typeof gitConfigEnv,
   withoutHooks: boolean,
 ) {
+  const noHooks = yield* noHooksPath;
+  const input = withNoHooksPath(given, noHooks);
   const scope = yield* Scope;
   if (scope?.isCapture && readsFilters(input.args))
     return {
@@ -351,7 +360,9 @@ const guard = Effect.fnUntraced(function* <I extends GitInput, E, R>(
     };
   if (startsNothing(input.args)) return input;
   const read: Read<E, R> = (probe) =>
-    readWith(startsNothing(probe.args) ? probe : { ...probe, args: ownGitArgs(probe.args) });
+    readWith(
+      startsNothing(probe.args) ? probe : { ...probe, args: ownGitArgs(probe.args, noHooks) },
+    );
   const asked = gitCommandKind(input.args);
   const kind =
     scope !== null && asked !== "asked"
@@ -377,7 +388,7 @@ const guard = Effect.fnUntraced(function* <I extends GitInput, E, R>(
     const known = scope.known ?? (yield* readPrograms(read, input, { submodules: false }));
     if (known.programs.filters.length > 0) args = [...args, "-m", RAW_TRAILER];
   }
-  const own = { ...input, args: ownGitArgs(args), [ASKED_COUNT]: input.args.length };
+  const own = { ...input, args: ownGitArgs(args, noHooks), [ASKED_COUNT]: input.args.length };
   return yield* withConfig(own, entries, addConfig);
 });
 

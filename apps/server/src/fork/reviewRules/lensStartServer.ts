@@ -14,6 +14,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type { WaitRecord } from "@t3tools/contracts/waitFor";
+import { noHooksPath } from "../../vcs/forkOwnGit.ts";
 import { ownGitArgs } from "../../vcs/forkOwnGitRules.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
@@ -727,14 +728,17 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     });
 
     const git = (dir: string, gitArgs: ReadonlyArray<string>) =>
-      runner
-        .run({
-          command: "git",
-          args: ownGitArgs(["-C", dir, ...gitArgs]),
-          cwd: dir,
-          timeout: Duration.seconds(20),
-        })
-        .pipe(Effect.option);
+      noHooksPath.pipe(
+        Effect.flatMap((noHooks) =>
+          runner.run({
+            command: "git",
+            args: ownGitArgs(["-C", dir, ...gitArgs], noHooks),
+            cwd: dir,
+            timeout: Duration.seconds(20),
+          }),
+        ),
+        Effect.option,
+      );
 
     const checkout = Effect.fn("LensStartServer.checkout")(function* (prHead: string) {
       if (checkoutDir === null) return null;

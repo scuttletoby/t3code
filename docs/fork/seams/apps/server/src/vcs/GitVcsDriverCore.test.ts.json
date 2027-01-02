@@ -1,5 +1,5 @@
 {
-  "why": "T3 starts only filters it knows in a status (#3229), so this test puts a stand-in git-lfs on PATH (testUtils/forkOwnGit.ts).",
+  "why": "T3 starts only filters it knows in a status (#3229), so this test puts a stand-in filter program on PATH (testUtils/forkOwnGit.ts).",
   "added": [
     "import * as ForkOwnGit from \"../testUtils/forkOwnGit.ts\"; // Fork",
     "ForkOwnGit.dropGuardArgs(command); // Fork",

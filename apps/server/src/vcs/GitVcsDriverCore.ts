@@ -1897,6 +1897,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
         const limits = yield* hookLimits(input);
+        // Fork: Git for Windows can find hooks below /dev/null.
+        if (limits?.hooksPath === "/dev/null") limits.hooksPath = yield* ForkOwnGit.noHooksPath; // Fork
         // Git reads these from the environment since 2.31, well before it had configured hooks.
         const env = { ...serverEnv };
         for (const name of limits?.off ?? []) {

@@ -8,6 +8,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { CheckpointRef, type GitCommandError, type VcsError } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ForkOwnGit from "./forkOwnGit.ts";
 import { gitSubcommandIndex, parseGitPrograms, startsNothing } from "./forkOwnGitRules.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -102,6 +104,7 @@ it.effect("Git that T3 starts on its own starts no program that the settings nam
       program(event, "cat >/dev/null", "hooks");
     const settings: ReadonlyArray<readonly [string, string]> = [
       ["core.fsmonitor", program("fsmonitor", "exit 1")],
+      ["core.alternateRefsCommand", program("alternate-refs")],
       ["core.hooksPath", NodePath.join(root, "hooks").replaceAll("\\", "/")],
       ["diff.external", program("external-diff")],
       ["diff.named.command", program("diff-driver")],
@@ -128,6 +131,10 @@ it.effect("Git that T3 starts on its own starts no program that the settings nam
           return `[${head}]\n\t${setting} = "${value}"\n`;
         })
         .join(""),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repo, ".git", "objects", "info", "alternates"),
+      `${NodePath.join(inner, ".git", "objects").replaceAll("\\", "/")}\n`,
     );
     for (const folder of ["sub", "embedded"])
       yield* git(
@@ -278,6 +285,34 @@ it.effect("a checkpoint of files with an unknown filter restores every byte", ()
     yield* restore("old");
     assert.strictEqual(read(repo, "a.nb"), "one@\n");
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("nobody can put a hook where T3 says there is none", () =>
+  Effect.gen(function* () {
+    const folder = yield* ForkOwnGit.noHooksPath;
+    // On Windows this worked for `/dev/null`.
+    assert.throws(() => NodeFS.mkdirSync(NodePath.join(folder, "x"), { recursive: true }));
+
+    // A caller's own `/dev/null` is replaced too, also in a command someone asked for.
+    const env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath" };
+    const guarded = yield* ForkOwnGit.guardProcess(
+      {
+        operation: "test",
+        command: "git",
+        cwd: NodeOS.tmpdir(),
+        args: ["-c", "core.hooksPath=/dev/null", "worktree", "add", "a"],
+        env: { ...env, GIT_CONFIG_VALUE_0: "/dev/null" },
+      },
+      () => Effect.succeed({ code: 1, stdout: "" }),
+      VcsProcess.gitConfigEnv,
+    ).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Environment, { SystemRoot: "D:\\Windows" }),
+    );
+    const none = "D:/Windows/System32/ntdll.dll";
+    assert.deepEqual(guarded.args.slice(0, 2), ["-c", `core.hooksPath=${none}`]);
+    assert.deepEqual(guarded.env, { ...env, GIT_CONFIG_VALUE_0: none });
+  }),
 );
 
 it("only the exact commands of Git LFS and git-crypt are known filters", () => {

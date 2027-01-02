@@ -3,6 +3,8 @@
  * name: a file monitor, hooks, filters, merge drivers, diff tools. An agent may be able to write one.
  */
 
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
+
 /**
  * - `asked`: someone asked for it, and it needs the repository's hooks. Git's own behaviour.
  * - `files`: writes or stages files for an asked step, so filters stay. No hooks, no file monitor.
@@ -91,11 +93,40 @@ const HOOK_EVENTS = [
   "reference-transaction",
 ];
 
+/**
+ * A hooks folder nobody can make, as it is below a file of the system. Git for Windows reads
+ * `/dev/null` as a folder in its own install folder, which a user may write when Git is theirs.
+ */
+export const noHooksPathOn = (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) =>
+  platform === "win32" ? windowsSystem32Path(env, "ntdll.dll").replaceAll("\\", "/") : "/dev/null";
+
+const HOOKS_PATH = /^core\.hooksPath=/i;
+const NO_HOOKS = /^core\.hooksPath=\/dev\/null$/i;
+
+/** `input` with `noHooks` wherever its caller wrote `/dev/null` as the hooks folder. */
+export function withNoHooksPath<
+  I extends { readonly args: ReadonlyArray<string>; readonly env?: NodeJS.ProcessEnv },
+>(input: I, noHooks: string): I {
+  if (noHooks === "/dev/null") return input;
+  const env = Object.entries(input.env ?? {}).flatMap(([name, value]) => {
+    const at = /^GIT_CONFIG_VALUE_(\d+)$/.exec(name)?.[1];
+    return at !== undefined && NO_HOOKS.test(`${input.env![`GIT_CONFIG_KEY_${at}`]}=${value}`)
+      ? [[name, noHooks] as const]
+      : [];
+  });
+  return {
+    ...input,
+    args: input.args.map((arg) => (NO_HOOKS.test(arg) ? `core.hooksPath=${noHooks}` : arg)),
+    ...(env.length > 0 ? { env: { ...input.env, ...Object.fromEntries(env) } } : {}),
+  };
+}
+
 /** Settings that need no names. A later `-c` wins, such as Git's built-in monitor for a status. */
 const OWN_GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
   ["core.fsmonitor", "false"],
-  // No path has anything below it, on Windows neither.
-  ["core.hooksPath", "/dev/null"],
+  // What a fetch asks about a borrowed object store. It saves a download and is not needed. Git
+  // prints an error for an empty value.
+  ["core.alternateRefsCommand", "true"],
   ...HOOK_EVENTS.map((event) => [`hook.${event}.enabled`, "false"] as const),
   // Starts `gpg.program`.
   ["log.showSignature", "false"],
@@ -107,7 +138,7 @@ const configArgs = (config: typeof OWN_GIT_CONFIG) =>
 const OWN_GIT_ARGS = configArgs(OWN_GIT_CONFIG);
 // For a command that brings a hook of T3's own. Git 2.55 would switch that one off by its event too.
 const OWN_GIT_ARGS_WITH_HOOK = configArgs(
-  OWN_GIT_CONFIG.filter(([key]) => !/^(?:core\.hooksPath|hook\..+)$/.test(key)),
+  OWN_GIT_CONFIG.filter(([key]) => !key.startsWith("hook.")),
 );
 
 /**
@@ -139,14 +170,18 @@ export function startsNothing(args: ReadonlyArray<string>): boolean {
 const PATCH_OPTIONS = ["--no-ext-diff", "--no-textconv"];
 const PRINTS_PATCHES = new Set(["diff", "diff-files", "diff-index", "diff-tree", "log", "show"]);
 
-/** `args` for a command T3 starts on its own, without what Git's settings name for every command. */
-export function ownGitArgs(args: ReadonlyArray<string>): string[] {
+/**
+ * `args` for a command T3 starts on its own, without what Git's settings name for every command.
+ * `noHooks` is `noHooksPathOn` this system.
+ */
+export function ownGitArgs(args: ReadonlyArray<string>, noHooks: string): string[] {
   const at = gitSubcommandIndex(args);
   const withOptions = PRINTS_PATCHES.has(args[at] ?? "")
     ? [...args.slice(0, at + 1), ...PATCH_OPTIONS, ...args.slice(at + 1)]
     : args;
-  const bringsHook = args.slice(0, at).some((arg) => /^core\.hooksPath=/i.test(arg));
-  return [...(bringsHook ? OWN_GIT_ARGS_WITH_HOOK : OWN_GIT_ARGS), ...withOptions];
+  const off = `core.hooksPath=${noHooks}`;
+  const bringsHook = args.slice(0, at).some((arg) => HOOKS_PATH.test(arg) && arg !== off);
+  return [...(bringsHook ? OWN_GIT_ARGS_WITH_HOOK : ["-c", off, ...OWN_GIT_ARGS]), ...withOptions];
 }
 
 /**

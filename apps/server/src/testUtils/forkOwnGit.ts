@@ -15,9 +15,10 @@ function setPath(path: string | undefined) {
 }
 
 /**
- * Puts a `git-lfs` on PATH that runs `script` with Node, for as long as the scope lives. T3 starts
+ * Puts a `git-crypt` on PATH that runs `script` with Node, for as long as the scope lives. T3 starts
  * only filters it knows by their exact command, so a test that needs a filter to run takes this one.
- * Returns the `filter.<name>.clean` setting for it.
+ * Returns the `filter.<name>.clean` setting for it. Only Git LFS has a `process` command, so there is
+ * a `git-lfs` as well, but Git for Windows brings its own one and finds that first.
  */
 export const gitLfsStandIn = (folder: string, script: string, processScript = script) =>
   Effect.acquireRelease(
@@ -26,19 +27,20 @@ export const gitLfsStandIn = (folder: string, script: string, processScript = sc
       NodeFS.mkdirSync(bin, { recursive: true });
       const slashes = (file: string) => file.replaceAll("\\", "/");
       // Git starts filters with its own sh, on Windows too.
-      NodeFS.writeFileSync(
-        NodePath.join(bin, "git-lfs"),
-        `#!/bin/sh
+      for (const name of ["git-crypt", "git-lfs"])
+        NodeFS.writeFileSync(
+          NodePath.join(bin, name),
+          `#!/bin/sh
 script="${slashes(script)}"
 [ "$1" = filter-process ] && script="${slashes(processScript)}"
 exec "${slashes(process.execPath)}" "$script"
 `,
-        { mode: 0o755 },
-      );
+          { mode: 0o755 },
+        );
       return setPath(`${bin}${NodePath.delimiter}${pathBefore() ?? ""}`);
     }),
     (before) => Effect.sync(() => setPath(before)),
-  ).pipe(Effect.as("git-lfs clean -- %f"));
+  ).pipe(Effect.as("git-crypt clean"));
 
 /** A stand-in that writes a line to `.filter-runs` in the checkout and passes the file on. */
 export const gitLfsRecorder = Effect.fnUntraced(function* (folder: string) {
@@ -67,8 +69,11 @@ export const noProgramNames = {
 
 /** `args` as the caller gave them, without what the guard puts in front. */
 export const withoutOwnGitArgs = (args: ReadonlyArray<string>) => {
-  const added = ownGitArgs([]);
-  return added.every((arg, at) => args[at] === arg) ? args.slice(added.length) : args;
+  const added = ownGitArgs([], "");
+  // The folder without hooks differs by system.
+  const isAdded = (arg: string, at: number) =>
+    arg === "core.hooksPath=" ? args[at]?.startsWith(arg) : args[at] === arg;
+  return added.every(isAdded) ? args.slice(added.length) : args;
 };
 
 /** The same in place, for a list a test watches. */
